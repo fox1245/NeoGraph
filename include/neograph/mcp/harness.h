@@ -68,6 +68,7 @@ struct HarnessWorkerCall {
     std::shared_ptr<UsageAccumulator> usage;
     std::uint64_t                     model_token_budget = 0;
     std::shared_ptr<std::atomic_bool> budget_exhausted;
+    bool                              model_token_budget_bounded = false;
 };
 
 /** Typed worker response; failure classes never masquerade as valid output. */

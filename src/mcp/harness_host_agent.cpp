@@ -15,6 +15,7 @@ HarnessWorkerExecutor make_host_agent_executor(HostAgentExecutorConfig) {
 #include <neograph/provider_outcome_codec.h>
 
 #include "harness_journal_internal.h"
+#include "provider_mediation.h"
 
 #include <algorithm>
 #include <cstdlib>
@@ -613,7 +614,31 @@ HarnessWorkerExecutor make_host_agent_executor(HostAgentExecutorConfig config) {
             return HarnessWorkerResponse::tool_error("HOST_POLICY: host worker only supports read-only policy");
         if (!call.tool_catalog.empty())
             return HarnessWorkerResponse::tool_error("HOST_POLICY: host CLI cannot execute Harness capability tools");
-        if (call.model_token_budget && !call.usage)
+        const bool model_budget_enforced = model_token_ceiling_enforced(
+            call.model_token_budget, call.model_token_budget_bounded);
+        const auto mediation = ::neograph::detail::current_provider_mediation_policy();
+        if (mediation.requirement == ::neograph::detail::ProviderMediationRequirement::BrokerRequired) {
+            return HarnessWorkerResponse::tool_error(
+                "HOST_POLICY: RuntimeInterpositionConsumer broker mediation required; host worker cannot bypass active broker");
+        }
+        if (mediation.requirement == ::neograph::detail::ProviderMediationRequirement::BudgetRequired) {
+            if (!call.usage || call.usage.get() != mediation.usage ||
+                call.model_token_budget != mediation.model_token_budget ||
+                call.model_token_budget_bounded != mediation.model_token_budget_bounded ||
+                call.budget_exhausted.get() != mediation.budget_exhausted ||
+                mediation.managed_budget_lease != nullptr || mediation.recorded_replay) {
+                return HarnessWorkerResponse::tool_error(
+                    "HOST_POLICY: RuntimeInterpositionConsumer budget mediation mismatch on host worker");
+            }
+        }
+        if (model_budget_enforced && call.model_token_budget == 0) {
+            if (call.budget_exhausted)
+                call.budget_exhausted->store(true, std::memory_order_release);
+            if (cancel) cancel->cancel();
+            return HarnessWorkerResponse::cancelled(
+                "Program model-token budget exhausted before host dispatch");
+        }
+        if (model_budget_enforced && !call.usage)
             return HarnessWorkerResponse::tool_error("bounded host execution requires usage accounting");
         const auto budget = call.worker.value("_harness_provider_budget", json::object());
         const auto timeout_seconds = budget.value("provider_timeout_seconds", std::uint64_t{0});
@@ -633,9 +658,13 @@ HarnessWorkerExecutor make_host_agent_executor(HostAgentExecutorConfig config) {
             return HarnessWorkerResponse::tool_error("host worker prompt exceeds configured input ceiling");
         const auto reserve = input_tokens + output_tokens;
         bool held = false;
-        if (call.model_token_budget) {
-            if (!call.usage->try_reserve(reserve, call.model_token_budget)) {
-                if (call.budget_exhausted) call.budget_exhausted->store(true);
+        if (model_budget_enforced) {
+            if ((call.budget_exhausted &&
+                 call.budget_exhausted->load(std::memory_order_acquire)) ||
+                !call.usage->try_reserve(reserve, call.model_token_budget)) {
+                if (call.budget_exhausted)
+                    call.budget_exhausted->store(true, std::memory_order_release);
+                if (cancel) cancel->cancel();
                 return HarnessWorkerResponse::cancelled("Program model-token budget exhausted before host dispatch");
             }
             held = true;
@@ -713,15 +742,17 @@ HarnessWorkerExecutor make_host_agent_executor(HostAgentExecutorConfig config) {
                 const auto input = final.usage.input_total;
                 const auto output_count = final.usage.output_total;
                 const auto reported = call.usage ? call.usage->snapshot() : sp::Usage{};
-                if (call.model_token_budget && call.usage &&
-                    (static_cast<std::uint64_t>(call.usage->total_tokens_wide()) > call.model_token_budget ||
+                if (model_budget_enforced && call.usage &&
+                    (call.usage->total_tokens_wide() > call.model_token_budget ||
                      (reported.total && reported.total->value > call.model_token_budget))) {
-                    if (call.budget_exhausted) call.budget_exhausted->store(true);
+                    if (call.budget_exhausted)
+                        call.budget_exhausted->store(true, std::memory_order_release);
+                    if (cancel) cancel->cancel();
                     response = HarnessWorkerResponse::cancelled("Program model-token budget exhausted during host request");
                 } else if (!final.error.empty())
                     response = final.error.rfind("HOST_", 0) == 0 ?
                         HarnessWorkerResponse::tool_error(final.error) : HarnessWorkerResponse::parse_error(final.error);
-                else if (call.model_token_budget &&
+                else if (model_budget_enforced &&
                          (!input || !output_count || final.usage.quality != sp::UsageQuality::Consistent))
                     response = HarnessWorkerResponse::tool_error("HOST_USAGE: host did not provide enforceable final token usage");
                 else if (output_count && output_count->value > static_cast<std::uint64_t>(output_tokens))

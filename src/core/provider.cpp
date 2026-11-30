@@ -3,6 +3,8 @@
 #include <neograph/graph/cancel.h>
 #include <neograph/graph/checkpoint.h>
 #include <neograph/graph/provider_call_broker.h>
+#include "provider_mediation.h"
+#include "run_context_runtime.h"
 #include "canonical_json.h"
 #include "provider_wake.h"
 #include "sha256.h"
@@ -10,8 +12,14 @@
 #include <core/native.h>
 
 #include <asio/cancellation_state.hpp>
+#include <asio/co_spawn.hpp>
+#include <asio/prefer.hpp>
+#include <asio/query.hpp>
+#include <asio/require.hpp>
+#include <asio/use_awaitable.hpp>
 #include <algorithm>
 #include <array>
+#include <concepts>
 #include <filesystem>
 #include <fstream>
 #include <type_traits>
@@ -27,8 +35,14 @@
 #include <memory_resource>
 #include <new>
 
+namespace neograph::graph::detail {
+struct RecordedReplayAuthority final {};
+} // namespace neograph::graph::detail
+
 namespace neograph {
 namespace {
+const graph::detail::RecordedReplayAuthority kRecordedReplayAuthority{};
+
 sp::runtime::Result failure(sp::Error error) {
     return std::make_shared<const sp::Outcome>(sp::Failure{std::move(error), {}});
 }
@@ -250,6 +264,183 @@ void observe_hooks(const std::shared_ptr<DispatchHooks>& hooks, Function&& invok
 const sp::runtime::PreparedRequest& unprepared() noexcept {
     static const sp::runtime::PreparedRequest none;
     return none;
+}
+
+thread_local detail::ProviderMediationPolicy tls_provider_mediation{};
+
+class MediatedProviderExecutor final {
+public:
+    MediatedProviderExecutor(asio::any_io_executor inner, detail::ProviderMediationPolicy policy) noexcept
+        : inner_(std::move(inner)), policy_(std::move(policy)) {}
+
+    const asio::any_io_executor& inner() const noexcept { return inner_; }
+
+    template <typename Function>
+    void execute(Function&& function) const {
+        inner_.execute([fn = std::forward<Function>(function), policy = policy_]() mutable {
+            detail::ScopedProviderMediation guard(policy);
+            fn();
+        });
+    }
+
+    template <typename Property>
+    auto query(const Property& property) const
+        noexcept(noexcept(asio::query(std::declval<const asio::any_io_executor&>(), property)))
+        -> decltype(asio::query(std::declval<const asio::any_io_executor&>(), property)) {
+        return asio::query(inner_, property);
+    }
+
+    template <typename Property>
+        requires asio::can_require<const asio::any_io_executor&, const Property&>::value &&
+                 std::convertible_to<
+                     asio::require_result_t<const asio::any_io_executor&, const Property&>,
+                     asio::any_io_executor>
+    MediatedProviderExecutor require(const Property& property) const {
+        return MediatedProviderExecutor(asio::require(inner_, property), policy_);
+    }
+
+    template <typename Property>
+        requires asio::can_prefer<const asio::any_io_executor&, const Property&>::value &&
+                 std::convertible_to<
+                     asio::prefer_result_t<const asio::any_io_executor&, const Property&>,
+                     asio::any_io_executor>
+    MediatedProviderExecutor prefer(const Property& property) const {
+        return MediatedProviderExecutor(asio::prefer(inner_, property), policy_);
+    }
+
+    friend bool operator==(const MediatedProviderExecutor& left,
+                           const MediatedProviderExecutor& right) noexcept {
+        return left.policy_ == right.policy_ && left.inner_ == right.inner_;
+    }
+
+    friend bool operator!=(const MediatedProviderExecutor& left,
+                           const MediatedProviderExecutor& right) noexcept {
+        return !(left == right);
+    }
+
+private:
+    asio::any_io_executor inner_;
+    detail::ProviderMediationPolicy policy_;
+};
+
+asio::any_io_executor unwrap_provider_mediation(asio::any_io_executor executor) {
+    while (const auto* mediated = executor.target<MediatedProviderExecutor>()) {
+        executor = mediated->inner();
+    }
+    return executor;
+}
+
+asio::awaitable<sp::runtime::Result> run_authorized_broker_invoke(
+    std::shared_ptr<graph::ProviderCallBroker> inner,
+    graph::ProviderCallIdentity identity,
+    std::shared_ptr<Provider> provider,
+    ProviderRequest request) {
+    auto op = inner->invoke(std::move(identity), std::move(provider), std::move(request));
+    co_return co_await std::move(op);
+}
+
+asio::awaitable<sp::runtime::Result> invoke_authorized_broker_coro(
+    std::shared_ptr<graph::ProviderCallBroker> inner,
+    const graph::ProviderCallBroker* expected_broker,
+    graph::ProviderCallIdentity identity,
+    std::shared_ptr<Provider> provider,
+    ProviderRequest request) {
+    const auto policy = detail::current_provider_mediation_policy();
+    if (policy.requirement != detail::ProviderMediationRequirement::None &&
+        (policy.requirement != detail::ProviderMediationRequirement::BrokerRequired ||
+         policy.broker != expected_broker || !detail::identity_matches_mediation(identity, policy))) {
+        co_return detail::provider_mediation_refusal(
+            policy.requirement == detail::ProviderMediationRequirement::BudgetRequired
+                ? policy.requirement
+                : detail::ProviderMediationRequirement::BrokerRequired);
+    }
+    const auto executor = co_await asio::this_coro::executor;
+    auto       op       = asio::co_spawn(
+        detail::cleared_provider_mediation(executor),
+        run_authorized_broker_invoke(std::move(inner), std::move(identity), std::move(provider), std::move(request)),
+        asio::use_awaitable);
+    co_return co_await std::move(op);
+}
+
+class AuthorizingProviderCallBroker final : public graph::ProviderCallBroker {
+public:
+    explicit AuthorizingProviderCallBroker(std::shared_ptr<graph::ProviderCallBroker> inner)
+        : inner_(std::move(inner)) {}
+
+    asio::awaitable<sp::runtime::Result> invoke(
+        graph::ProviderCallIdentity identity,
+        std::shared_ptr<Provider> provider,
+        ProviderRequest request) override {
+        const auto policy = detail::current_provider_mediation_policy();
+        if (policy.requirement != detail::ProviderMediationRequirement::BrokerRequired ||
+            policy.broker != this || !detail::identity_matches_mediation(identity, policy)) {
+            return detail::provider_mediation_refusal_async(
+                policy.requirement == detail::ProviderMediationRequirement::BudgetRequired
+                    ? policy.requirement
+                    : detail::ProviderMediationRequirement::BrokerRequired);
+        }
+        return invoke_authorized_broker_coro(
+            inner_, this, std::move(identity), std::move(provider), std::move(request));
+    }
+
+private:
+    std::shared_ptr<graph::ProviderCallBroker> inner_;
+};
+
+struct BudgetClaimSnapshot {
+    const UsageAccumulator*               usage                      = nullptr;
+    std::uint64_t                         model_token_budget         = 0;
+    bool                                  model_token_budget_bounded = false;
+    const std::atomic<bool>*              budget_exhausted           = nullptr;
+    const graph::CancelToken*             budget_cancel_token        = nullptr;
+    const graph::OwnedManagedBudgetLease* managed_budget_lease       = nullptr;
+    const graph::CheckpointStore*         managed_budget_store       = nullptr;
+    bool                                  dispatched                 = false;
+    std::shared_ptr<std::atomic<bool>>    settled_flag;
+    bool                                  settled_at_call            = false;
+    bool                                  mediated                   = false;
+    bool                                  can_consume                = false;
+    bool                                  request_matches            = false;
+    bool                                  authorized_under_budget    = false;
+
+    bool is_settled() const noexcept {
+        return settled_at_call || (settled_flag && settled_flag->load(std::memory_order_acquire));
+    }
+
+    bool matches(const detail::ProviderMediationPolicy& policy) const noexcept {
+        return usage == policy.usage && model_token_budget == policy.model_token_budget &&
+               model_token_budget_bounded == policy.model_token_budget_bounded &&
+               budget_exhausted == policy.budget_exhausted &&
+               budget_cancel_token == policy.budget_cancel_token &&
+               managed_budget_lease == policy.managed_budget_lease &&
+               managed_budget_store == policy.managed_budget_store;
+    }
+};
+
+template <class AuthorizedCoro>
+asio::awaitable<sp::runtime::Result> dispatch_budgeted_coro(
+    PreparedProviderRequest request, BudgetClaimSnapshot claim, AuthorizedCoro authorized) {
+    const auto policy = detail::current_provider_mediation_policy();
+    if (policy.requirement == detail::ProviderMediationRequirement::BrokerRequired) {
+        co_return detail::provider_mediation_refusal(policy.requirement);
+    }
+    if (claim.authorized_under_budget && claim.is_settled()) {
+        co_return detail::provider_mediation_refusal(detail::ProviderMediationRequirement::BudgetRequired);
+    }
+    if (policy.requirement == detail::ProviderMediationRequirement::BudgetRequired) {
+        if (!claim.mediated || !claim.dispatched || claim.is_settled() || !claim.can_consume ||
+            !claim.request_matches || !claim.matches(policy)) {
+            co_return detail::provider_mediation_refusal(policy.requirement);
+        }
+        const auto executor = co_await asio::this_coro::executor;
+        auto       op       = asio::co_spawn(
+            detail::cleared_provider_mediation(executor),
+            authorized(std::move(request)),
+            asio::use_awaitable);
+        co_return co_await std::move(op);
+    }
+    auto op = authorized(std::move(request));
+    co_return co_await std::move(op);
 }
 }
 
@@ -526,15 +717,80 @@ std::string Provider::request_digest(const PreparedProviderRequest& request) {
         detail::canonical_json_bytes(identity));
 }
 asio::awaitable<sp::runtime::Result> Provider::dispatch_async(PreparedProviderRequest request) {
-    return dispatch_impl(std::move(request));
+    if (const auto mediation = detail::current_provider_mediation();
+        mediation != detail::ProviderMediationRequirement::None) {
+        return detail::provider_mediation_refusal_async(mediation);
+    }
+    return dispatch_mediated_check(std::move(request));
 }
 asio::awaitable<sp::runtime::Result> Provider::invoke_async(ProviderRequest request) {
-    return dispatch_impl(prepare(std::move(request)));
+    if (const auto mediation = detail::current_provider_mediation();
+        mediation != detail::ProviderMediationRequirement::None) {
+        return detail::provider_mediation_refusal_async(mediation);
+    }
+    return dispatch_mediated_check(prepare(std::move(request)));
 }
 sp::runtime::Result Provider::dispatch(PreparedProviderRequest request) {
+    if (const auto mediation = detail::current_provider_mediation();
+        mediation != detail::ProviderMediationRequirement::None) {
+        return detail::provider_mediation_refusal(mediation);
+    }
     return async::run_sync(dispatch_async(std::move(request)));
 }
-sp::runtime::Result Provider::invoke(ProviderRequest request) { return dispatch(prepare(std::move(request))); }
+sp::runtime::Result Provider::invoke(ProviderRequest request) {
+    if (const auto mediation = detail::current_provider_mediation();
+        mediation != detail::ProviderMediationRequirement::None) {
+        return detail::provider_mediation_refusal(mediation);
+    }
+    return dispatch(prepare(std::move(request)));
+}
+asio::awaitable<sp::runtime::Result> Provider::dispatch_mediated_check(PreparedProviderRequest request) {
+    if (const auto mediation = detail::current_provider_mediation();
+        mediation != detail::ProviderMediationRequirement::None) {
+        co_return detail::provider_mediation_refusal(mediation);
+    }
+    auto op = dispatch_impl(std::move(request));
+    co_return co_await std::move(op);
+}
+asio::awaitable<sp::runtime::Result> Provider::dispatch_authorized(PreparedProviderRequest request) {
+    auto op = dispatch_impl(std::move(request));
+    co_return co_await std::move(op);
+}
+asio::awaitable<sp::runtime::Result> Provider::dispatch_budgeted_async(
+    PreparedProviderRequest request, ProviderBudgetClaim& claim) {
+    const auto policy = detail::current_provider_mediation_policy();
+    if (policy.requirement == detail::ProviderMediationRequirement::BrokerRequired) {
+        return detail::provider_mediation_refusal_async(policy.requirement);
+    }
+    const bool can_consume = !claim.dispatch_consumed_;
+    const bool request_matches =
+        request.valid() && !claim.reserved_request_digest_.empty() &&
+        request.is_endpoint() == claim.reserved_is_endpoint_ &&
+        Provider::request_digest(request) == claim.reserved_request_digest_;
+    BudgetClaimSnapshot snapshot{
+        claim.budget_.usage.get(),
+        claim.budget_.model_token_budget,
+        claim.budget_.model_token_budget_bounded,
+        claim.budget_.budget_exhausted.get(),
+        claim.budget_.budget_cancel_token.get(),
+        claim.budget_.managed_budget_lease.get(),
+        claim.budget_.managed_budget_store.get(),
+        claim.dispatched_,
+        claim.settled_flag_,
+        claim.settled_,
+        claim.mediated_,
+        can_consume,
+        request_matches,
+        policy.requirement == detail::ProviderMediationRequirement::BudgetRequired,
+    };
+    if (policy.requirement == detail::ProviderMediationRequirement::BudgetRequired &&
+        (!snapshot.mediated || !snapshot.dispatched || snapshot.is_settled() || !snapshot.can_consume ||
+         !snapshot.request_matches || !snapshot.matches(policy))) {
+        return detail::provider_mediation_refusal_async(policy.requirement);
+    }
+    if (can_consume) claim.dispatch_consumed_ = true;
+    return dispatch_budgeted_coro(std::move(request), std::move(snapshot), &Provider::dispatch_authorized);
+}
 
 asio::awaitable<sp::runtime::Result> Provider::dispatch_impl(PreparedProviderRequest request) {
     auto hooks = request.valid() && request.impl_ ? request.impl_->hooks : nullptr;
@@ -1222,23 +1478,36 @@ const sp::EndpointFacts& Provider::endpoint_facts(const PreparedProviderRequest&
     return (request.valid() ? request.impl_->prepared : unprepared()).endpoint_facts();
 }
 ProviderBudgetClaim::ProviderBudgetClaim() = default;
-ProviderBudgetClaim::ProviderBudgetClaim(ProviderDispatchBudget budget, std::uint64_t amount)
-    : budget_(std::move(budget)), amount_(amount) {}
+ProviderBudgetClaim::ProviderBudgetClaim(ProviderDispatchBudget budget, std::uint64_t amount, bool mediated,
+                                         std::string reserved_request_digest, bool reserved_is_endpoint)
+    : budget_(std::move(budget)), amount_(amount),
+      reserved_request_digest_(std::move(reserved_request_digest)),
+      settled_flag_(std::make_shared<std::atomic<bool>>(false)),
+      mediated_(mediated), reserved_is_endpoint_(reserved_is_endpoint) {}
 ProviderBudgetClaim::~ProviderBudgetClaim() { release_undispatched(); }
 ProviderBudgetClaim::ProviderBudgetClaim(ProviderBudgetClaim&& other) noexcept
     : budget_(std::move(other.budget_)), amount_(std::exchange(other.amount_, 0)),
       managed_effect_(std::move(other.managed_effect_)),
+      reserved_request_digest_(std::exchange(other.reserved_request_digest_, std::string{})),
+      settled_flag_(std::move(other.settled_flag_)),
       dispatched_(other.dispatched_), settled_(other.settled_),
-      writeahead_committed_(other.writeahead_committed_) {}
+      writeahead_committed_(other.writeahead_committed_), mediated_(std::exchange(other.mediated_, false)),
+      reserved_is_endpoint_(std::exchange(other.reserved_is_endpoint_, false)),
+      dispatch_consumed_(std::exchange(other.dispatch_consumed_, true)) {}
 ProviderBudgetClaim& ProviderBudgetClaim::operator=(ProviderBudgetClaim&& other) noexcept {
     if (this != &other) {
         release_undispatched();
         budget_ = std::move(other.budget_);
         amount_ = std::exchange(other.amount_, 0);
         managed_effect_ = std::move(other.managed_effect_);
+        reserved_request_digest_ = std::exchange(other.reserved_request_digest_, std::string{});
+        settled_flag_ = std::move(other.settled_flag_);
         dispatched_ = other.dispatched_;
         settled_ = other.settled_;
         writeahead_committed_ = other.writeahead_committed_;
+        mediated_ = std::exchange(other.mediated_, false);
+        reserved_is_endpoint_ = std::exchange(other.reserved_is_endpoint_, false);
+        dispatch_consumed_ = std::exchange(other.dispatch_consumed_, true);
     }
     return *this;
 }
@@ -1246,6 +1515,9 @@ bool ProviderBudgetClaim::active() const noexcept { return budget_.usage && amou
 std::uint64_t ProviderBudgetClaim::amount() const noexcept { return amount_; }
 asio::awaitable<void> ProviderBudgetClaim::begin_managed_effect(
     const PreparedProviderRequest& request, std::string effect_id) {
+    if (!reserved_request_digest_.empty() &&
+        (!request.valid() || Provider::request_digest(request) != reserved_request_digest_))
+        throw std::logic_error("Managed provider effect request does not match reserved budget claim");
     if (!budget_.managed_budget_lease) co_return;
     if (!active() || dispatched_ || settled_ || writeahead_committed_)
         throw std::logic_error("Managed provider effect requires an undispatched live claim");
@@ -1289,8 +1561,10 @@ void ProviderBudgetClaim::mark_dispatched() {
     dispatched_ = true;
 }
 void ProviderBudgetClaim::release_undispatched() noexcept {
-    if (active() && !dispatched_ && !settled_ && !writeahead_committed_)
+    if (active() && !dispatched_ && !settled_ && !writeahead_committed_) {
         budget_.usage->release_reservation(amount_);
+        if (settled_flag_) settled_flag_->store(true, std::memory_order_release);
+    }
     amount_ = 0;
 }
 std::uint64_t ProviderBudgetClaim::settle(sp::runtime::Result result) {
@@ -1321,6 +1595,7 @@ std::uint64_t ProviderBudgetClaim::settle_accounting(sp::runtime::Result result)
         }
     }
     settled_ = true;
+    if (settled_flag_) settled_flag_->store(true, std::memory_order_release);
     if (budget_.usage->total_tokens_wide() > budget_.model_token_budget) {
         if (budget_.budget_exhausted) budget_.budget_exhausted->store(true, std::memory_order_release);
         if (budget_.budget_cancel_token) budget_.budget_cancel_token->cancel();
@@ -1328,6 +1603,13 @@ std::uint64_t ProviderBudgetClaim::settle_accounting(sp::runtime::Result result)
     return committed;
 }
 ProviderBudgetClaim reserve_provider_dispatch(const PreparedProviderRequest& request, ProviderDispatchBudget budget) {
+    if (const auto policy = detail::current_provider_mediation_policy();
+        policy.requirement == detail::ProviderMediationRequirement::BrokerRequired) {
+        throw ProviderFailure(detail::provider_mediation_refusal(policy.requirement));
+    } else if (policy.requirement == detail::ProviderMediationRequirement::BudgetRequired &&
+               !detail::budget_matches_mediation(budget, policy)) {
+        throw ProviderFailure(detail::provider_mediation_refusal(policy.requirement));
+    }
     if (!request.valid()) {
         if (const auto* error = request.error()) throw ProviderFailure(failure(*error));
         throw ProviderFailure(failure(local_error(sp::ErrorKind::Misuse, "Invalid provider preparation")));
@@ -1345,13 +1627,22 @@ ProviderBudgetClaim reserve_provider_dispatch(const PreparedProviderRequest& req
         // token bound is unknown ends the run exhausted, like every call that does not fit its budget.
         // A SchemaProvider endpoint call has no token bound to hold (a ceiling above 0 refuses it for that
         // reason), so this ceiling does not hold it either; the run's post-call check still counts what it reports.
-        if (request.is_endpoint()) return {};
+        if (request.is_endpoint())
+            return ProviderBudgetClaim(std::move(budget), 0, /*mediated=*/true,
+                                       Provider::request_digest(request), /*reserved_is_endpoint=*/true);
         if (budget.budget_exhausted) budget.budget_exhausted->store(true, std::memory_order_release);
         if (budget.budget_cancel_token) budget.budget_cancel_token->cancel();
         throw ProviderFailure(failure(local_error(sp::ErrorKind::QuotaExhausted, "Provider token budget exhausted")));
     }
     if (!budget.usage)
         throw ProviderFailure(failure(local_error(sp::ErrorKind::InvalidConfig, "Bounded provider dispatch requires a usage authority")));
+    if (const auto policy = detail::current_provider_mediation_policy();
+        policy.requirement == detail::ProviderMediationRequirement::BudgetRequired &&
+        policy.recorded_replay && !policy.model_token_budget_bounded &&
+        policy.managed_budget_lease == nullptr && budget.usage->is_observation_only()) {
+        return ProviderBudgetClaim(std::move(budget), 0, /*mediated=*/true,
+                                   Provider::request_digest(request), request.is_endpoint());
+    }
     const auto amount = Provider::conservative_token_upper_bound(request);
     if (!amount || *amount == 0)
         throw ProviderFailure(failure(local_error(sp::ErrorKind::LimitUnknown,
@@ -1362,8 +1653,211 @@ ProviderBudgetClaim reserve_provider_dispatch(const PreparedProviderRequest& req
         if (budget.budget_cancel_token) budget.budget_cancel_token->cancel();
         throw ProviderFailure(failure(local_error(sp::ErrorKind::QuotaExhausted, "Provider token budget exhausted")));
     }
-    return ProviderBudgetClaim(std::move(budget), *amount);
+    return ProviderBudgetClaim(std::move(budget), *amount, /*mediated=*/true,
+                               Provider::request_digest(request), request.is_endpoint());
 }
+
+namespace detail {
+
+ProviderMediationRequirement current_provider_mediation() noexcept {
+    return tls_provider_mediation.requirement;
+}
+
+ProviderMediationPolicy current_provider_mediation_policy() noexcept {
+    return tls_provider_mediation;
+}
+
+ProviderMediationPolicy exchange_provider_mediation_policy(ProviderMediationPolicy policy) noexcept {
+    return std::exchange(tls_provider_mediation, std::move(policy));
+}
+
+sp::runtime::Result provider_mediation_refusal(ProviderMediationRequirement requirement) {
+    sp::Error error;
+    error.kind         = sp::ErrorKind::Misuse;
+    error.retry_safety = sp::RetrySafety::NotSent;
+    switch (requirement) {
+        case ProviderMediationRequirement::BrokerRequired:
+            error.reason = "neograph.provider.broker_required";
+            error.safe_message =
+                "Direct Provider calls inside GraphNode::run() are not allowed when a provider call broker is active; "
+                "use RuntimeInterpositionConsumer::invoke_provider with provider_call_broker(in.ctx) and "
+                "make_provider_call_identity(in.ctx, get_name())";
+            break;
+        case ProviderMediationRequirement::BudgetRequired:
+            error.reason = "neograph.provider.budget_mediation_required";
+            error.safe_message =
+                "Direct Provider calls inside GraphNode::run() are not allowed under an enforced model-token budget; "
+                "use RuntimeInterpositionConsumer::invoke_provider with make_provider_call_identity(in.ctx, get_name())";
+            break;
+        case ProviderMediationRequirement::None:
+            error.safe_message = "Direct Provider call refused";
+            break;
+    }
+    return failure(std::move(error));
+}
+
+asio::awaitable<sp::runtime::Result> provider_mediation_refusal_async(
+    ProviderMediationRequirement requirement) {
+    co_return provider_mediation_refusal(requirement);
+}
+
+bool requires_provider_mediation(const graph::RunContext& ctx) {
+    return graph::provider_call_broker(ctx) != nullptr || ctx.model_tokens_enforced() ||
+           ctx.managed_budget_lease != nullptr;
+}
+
+ProviderMediationPolicy provider_mediation_policy(const graph::RunContext& ctx) {
+    ProviderMediationPolicy policy;
+    const auto runtime = graph::detail::runtime_for(ctx);
+    const bool recorded_replay = runtime && runtime->recorded_replay_observation_only;
+    const auto active_broker = graph::provider_call_broker(ctx);
+    if (active_broker != nullptr) {
+        policy.requirement                = ProviderMediationRequirement::BrokerRequired;
+        policy.broker                     = active_broker.get();
+        policy.usage                      = ctx.usage.get();
+        policy.model_token_budget         = ctx.model_token_budget;
+        policy.model_token_budget_bounded = ctx.model_token_budget_bounded;
+        policy.budget_exhausted           = ctx.budget_exhausted.get();
+        policy.budget_cancel_token        = ctx.budget_cancel_token.get();
+        policy.managed_budget_lease       = ctx.managed_budget_lease.get();
+        policy.managed_budget_store       = ctx.managed_budget_store.get();
+        policy.recorded_replay            = recorded_replay;
+        return policy;
+    }
+    if (ctx.model_tokens_enforced() || ctx.managed_budget_lease != nullptr) {
+        policy.requirement                = ProviderMediationRequirement::BudgetRequired;
+        policy.usage                      = ctx.usage.get();
+        policy.model_token_budget         = ctx.model_token_budget;
+        policy.model_token_budget_bounded = ctx.model_token_budget_bounded;
+        policy.budget_exhausted           = ctx.budget_exhausted.get();
+        policy.budget_cancel_token        = ctx.budget_cancel_token.get();
+        policy.managed_budget_lease       = ctx.managed_budget_lease.get();
+        policy.managed_budget_store       = ctx.managed_budget_store.get();
+        policy.recorded_replay            = recorded_replay;
+    }
+    return policy;
+}
+
+bool budget_matches_mediation(const ProviderDispatchBudget& budget,
+                              const ProviderMediationPolicy& policy) noexcept {
+    return budget.usage.get() == policy.usage &&
+           budget.model_token_budget == policy.model_token_budget &&
+           budget.model_token_budget_bounded == policy.model_token_budget_bounded &&
+           budget.budget_exhausted.get() == policy.budget_exhausted &&
+           budget.budget_cancel_token.get() == policy.budget_cancel_token &&
+           budget.managed_budget_lease.get() == policy.managed_budget_lease &&
+           budget.managed_budget_store.get() == policy.managed_budget_store;
+}
+
+bool identity_matches_mediation(const graph::ProviderCallIdentity& identity,
+                                const ProviderMediationPolicy& policy) noexcept {
+    return identity.usage.get() == policy.usage &&
+           identity.model_token_budget == policy.model_token_budget &&
+           identity.model_token_budget_bounded == policy.model_token_budget_bounded &&
+           identity.budget_exhausted.get() == policy.budget_exhausted &&
+           identity.budget_cancel_token.get() == policy.budget_cancel_token &&
+           identity.managed_budget_lease.get() == policy.managed_budget_lease &&
+           identity.managed_budget_store.get() == policy.managed_budget_store;
+}
+
+struct ProviderClaimAccess {
+    static std::optional<ProviderMediationRequirement> check_prepared(
+        const PreparedProviderRequest& request, const ProviderBudgetClaim& claim) {
+        const auto policy = current_provider_mediation_policy();
+        if (policy.requirement == ProviderMediationRequirement::None) {
+            return std::nullopt;
+        }
+        if (policy.requirement == ProviderMediationRequirement::BrokerRequired) {
+            return policy.requirement;
+        }
+        if (!claim.mediated_ || claim.settled_ ||
+            (claim.settled_flag_ && claim.settled_flag_->load(std::memory_order_acquire)) ||
+            claim.dispatch_consumed_ || !request.valid() || claim.reserved_request_digest_.empty() ||
+            request.is_endpoint() != claim.reserved_is_endpoint_ ||
+            Provider::request_digest(request) != claim.reserved_request_digest_ ||
+            !budget_matches_mediation(claim.budget_, policy)) {
+            return policy.requirement;
+        }
+        return std::nullopt;
+    }
+};
+
+std::optional<ProviderMediationRequirement> check_provider_invocation_mediation(
+    const graph::ProviderCallBroker* broker,
+    const graph::ProviderCallIdentity& identity) noexcept {
+    const auto policy = current_provider_mediation_policy();
+    if (policy.requirement == ProviderMediationRequirement::None) {
+        return std::nullopt;
+    }
+    if (policy.requirement == ProviderMediationRequirement::BrokerRequired) {
+        if (broker == nullptr || broker != policy.broker || !identity_matches_mediation(identity, policy)) {
+            return policy.requirement;
+        }
+        return std::nullopt;
+    }
+    if (broker != nullptr || !identity_matches_mediation(identity, policy)) {
+        return policy.requirement;
+    }
+    return std::nullopt;
+}
+
+std::optional<ProviderMediationRequirement> check_prepared_claim_mediation(
+    const PreparedProviderRequest& request, const ProviderBudgetClaim& claim) {
+    return ProviderClaimAccess::check_prepared(request, claim);
+}
+
+std::shared_ptr<const graph::detail::RecordedReplayAuthority> recorded_replay_authority_token() noexcept {
+    return std::shared_ptr<const graph::detail::RecordedReplayAuthority>(
+        std::shared_ptr<void>{}, &kRecordedReplayAuthority);
+}
+
+bool is_authentic_recorded_replay_authority(
+    const std::shared_ptr<const graph::detail::RecordedReplayAuthority>& token) noexcept {
+    return token.get() == &kRecordedReplayAuthority;
+}
+
+std::shared_ptr<graph::ProviderCallBroker> make_authorizing_provider_call_broker(
+    std::shared_ptr<graph::ProviderCallBroker> inner) {
+    if (!inner || dynamic_cast<const AuthorizingProviderCallBroker*>(inner.get()) != nullptr) {
+        return inner;
+    }
+    return std::make_shared<AuthorizingProviderCallBroker>(std::move(inner));
+}
+
+asio::any_io_executor with_provider_mediation(const asio::any_io_executor& executor,
+                                              const ProviderMediationPolicy& policy) {
+    return asio::any_io_executor(
+        MediatedProviderExecutor(unwrap_provider_mediation(executor), policy));
+}
+
+asio::any_io_executor cleared_provider_mediation(const asio::any_io_executor& executor) {
+    return asio::any_io_executor(
+        MediatedProviderExecutor(unwrap_provider_mediation(executor), ProviderMediationPolicy{}));
+}
+
+sp::runtime::Result dispatch_pre_reserved_budget_sync(
+    Provider& provider, PreparedProviderRequest request, const UsageAccumulator* usage,
+    std::uint64_t model_token_budget, bool model_token_budget_bounded,
+    const std::atomic<bool>* budget_exhausted) {
+    const auto policy = current_provider_mediation_policy();
+    if (policy.requirement == ProviderMediationRequirement::BrokerRequired) {
+        return provider_mediation_refusal(policy.requirement);
+    }
+    if (policy.requirement == ProviderMediationRequirement::BudgetRequired) {
+        if (!usage || usage != policy.usage || model_token_budget != policy.model_token_budget ||
+            model_token_budget_bounded != policy.model_token_budget_bounded ||
+            model_token_budget == 0 ||
+            budget_exhausted != policy.budget_exhausted || policy.managed_budget_lease != nullptr ||
+            policy.recorded_replay) {
+            return provider_mediation_refusal(policy.requirement);
+        }
+        ScopedProviderMediation cleared(ProviderMediationPolicy{});
+        return provider.dispatch(std::move(request));
+    }
+    return provider.dispatch(std::move(request));
+}
+
+} // namespace detail
 
 std::string graph::managed_provider_effect_id(const ProviderCallIdentity& identity) {
     if (!identity.managed_budget_lease) return {};

@@ -108,6 +108,10 @@ public:
         std::lock_guard lock(mutex_);
         observation_only_ = true;
     }
+    bool is_observation_only() const noexcept {
+        std::lock_guard lock(mutex_);
+        return observation_only_;
+    }
     // Caller must authenticate custody and original scope/ceiling first.
     // Restoration is one-shot into a pristine bank, never replacement/reset.
     void restore_authority(AuthoritySnapshot snapshot) {

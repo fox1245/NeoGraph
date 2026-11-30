@@ -225,6 +225,7 @@ public:
         call.usage        = in.ctx.usage;
         call.model_token_budget = in.ctx.model_token_budget;
         call.budget_exhausted   = in.ctx.budget_exhausted;
+        call.model_token_budget_bounded = in.ctx.model_token_budget_bounded;
         const auto provider_timeout_ms = config_.at("provider_timeout_ms").get<std::uint64_t>();
         const auto max_output_tokens = config_.at("max_output_tokens").get<std::uint64_t>();
         const auto input_token_ceiling =
@@ -248,7 +249,9 @@ public:
         }
         json recorded_calls = json::array();
         auto worker_cancel =
-            (call.model_token_budget != 0 && in.ctx.budget_cancel_token)
+            (neograph::model_token_ceiling_enforced(call.model_token_budget,
+                                                    call.model_token_budget_bounded) &&
+             in.ctx.budget_cancel_token)
                 ? in.ctx.budget_cancel_token
                 : (in.ctx.cancel_token ? in.ctx.cancel_token->fork()
                                         : std::make_shared<graph::CancelToken>());

@@ -11,6 +11,7 @@
 #include "failure_routing.h"
 #include "host_timer.h"
 #include "process_owned.h"
+#include "provider_mediation.h"
 #include "run_context_runtime.h"
 #include "text_safety.h"
 #include "tool_failure.h"
@@ -648,6 +649,21 @@ struct DispatchedAttempt {
     }
 };
 
+asio::awaitable<NodeResult> run_node_body_async(GraphNode& node, NodeInput in) {
+    auto task = node.run(std::move(in));
+    co_return co_await std::move(task);
+}
+
+asio::awaitable<NodeResult> run_mediated_node_async(GraphNode& node, NodeInput in) {
+    const auto policy   = ::neograph::detail::provider_mediation_policy(in.ctx);
+    const auto executor = co_await asio::this_coro::executor;
+    auto       spawned  = asio::co_spawn(
+        ::neograph::detail::with_provider_mediation(executor, policy),
+        run_node_body_async(node, std::move(in)),
+        asio::use_awaitable);
+    co_return co_await std::move(spawned);
+}
+
 asio::awaitable<void> run_dispatched_body(std::shared_ptr<DispatchedAttempt> unit) {
     {
         // Timed out before a worker picked it up: the node never runs.
@@ -674,7 +690,10 @@ asio::awaitable<void> run_dispatched_body(std::shared_ptr<DispatchedAttempt> uni
     std::exception_ptr        error;
     try {
         NodeInput in{*unit->state, unit->context, unit->events ? &unit->fenced_sink : nullptr};
-        result.emplace(co_await unit->node->run(in));
+        auto      task = ::neograph::detail::requires_provider_mediation(in.ctx)
+                             ? run_mediated_node_async(*unit->node, in)
+                             : unit->node->run(in);
+        result.emplace(co_await std::move(task));
     } catch (...) {
         error = std::current_exception();
     }
@@ -1704,7 +1723,10 @@ asio::awaitable<NodeResult> AttemptsAccess::run(NodeExecutor& self, const std::s
                         // Single dispatch point. NodeInput bundles state, per-run
                         // context, and the optional streaming callback.
                         NodeInput in{state, scope ? scope->context() : ctx, cb ? &cb : nullptr};
-                        ok_result.emplace(co_await node->run(in));
+                        auto      task = ::neograph::detail::requires_provider_mediation(in.ctx)
+                                             ? run_mediated_node_async(*node, in)
+                                             : node->run(in);
+                        ok_result.emplace(co_await std::move(task));
                     } catch (...) {
                         failure = std::current_exception();
                     }

@@ -415,7 +415,7 @@ void hydrate_scope(SQLiteProgramProviderCallJournal::Impl& impl,
                    std::string_view current_id, const Stored* current,
                    sp::runtime::Result& current_result) {
     if (!identity.usage) {
-        if (identity.model_token_budget != 0)
+        if (identity.model_tokens_enforced())
             throw std::invalid_argument("Program provider budget requires an accounting authority");
         return;
     }
@@ -444,6 +444,7 @@ void hydrate_scope(SQLiteProgramProviderCallJournal::Impl& impl,
                 throw std::runtime_error("Program provider persisted authority differs from the full outcome");
         }
         if (id == current_id) current_result = restored;
+        // Zero-token Program runs permit endpoint calls with claim == 0 (provider.cpp).
         if (identity.model_token_budget != 0 && stored->claim == 0) {
             bool recoverable = stored->state == "failed";
             if (restored) {
@@ -475,7 +476,7 @@ void hydrate_scope(SQLiteProgramProviderCallJournal::Impl& impl,
         if (restored) identity.usage->observe(outcome_usage(*restored));
     }
     sink.hydrated_scopes.insert(std::string(scope));
-    if (identity.model_token_budget != 0 &&
+    if (identity.model_tokens_enforced() &&
         identity.usage->total_tokens_wide() > identity.model_token_budget) {
         if (identity.budget_exhausted) identity.budget_exhausted->store(true, std::memory_order_release);
         if (identity.budget_cancel_token) identity.budget_cancel_token->cancel();
@@ -845,9 +846,10 @@ private:
                 // and the row stays as it was, with the restart recorded beside it. A later call may have written into the session, and its position
                 // is bound to that session, so the upload has to be sent again from the start. A priced binding does
                 // not price the opening of a session, whose operation the policy states the provider does not bill,
-                // so it holds nothing for it and takes this path too; a token-budgeted binding refuses every endpoint
-                // call before it is journaled. The conditions keep an upload that is priced or budgeted from skipping
-                // its hold or its claim.
+                // so it holds nothing for it and takes this path too; a token-budgeted binding with a positive
+                // ceiling refuses every endpoint call before it is journaled, whereas a zero-token binding (even
+                // bounded) holds nothing for endpoint calls (provider.cpp). The conditions keep an upload that is
+                // priced or holds a token claim from skipping its hold or its claim.
                 if (admitted.opens_upload && !hold.active() && identity.model_token_budget == 0 &&
                     (!answered || !existing->withheld.empty())) {
                     if (auto later = later_call(impl->db, owner, admitted.scope, identity))

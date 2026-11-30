@@ -191,7 +191,8 @@ inline ProviderCallIdentity make_provider_call_identity(const RunContext& ctx,
 /// Fold exactly the actual nullable report, never a reservation or charge.
 inline void record_usage(const RunContext& ctx, const sp::runtime::Result& result) {
     if (!result) throw std::runtime_error("Provider returned no outcome");
-    if (ctx.usage && ctx.model_token_budget == 0 && !provider_call_broker(ctx))
+    if (ctx.usage && ctx.model_token_budget == 0 && !provider_call_broker(ctx) &&
+        !ctx.usage->is_observation_only())
         ctx.usage->add(outcome_usage(*result));
     if (ctx.provider_outcomes) ctx.provider_outcomes->add(result);
 }

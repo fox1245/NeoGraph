@@ -24,6 +24,8 @@ class CancelToken;
 class CheckpointStore;
 class OwnedManagedBudgetLease;
 class ManagedBudgetEffectReceipt;
+class ProviderCallBroker;
+struct ProviderCallIdentity;
 }
 
 namespace neograph {
@@ -308,6 +310,10 @@ private:
     friend class Provider;
 };
 
+namespace detail {
+struct ProviderClaimAccess;
+}
+
 class NEOGRAPH_API ProviderBudgetClaim;
 NEOGRAPH_API ProviderBudgetClaim reserve_provider_dispatch(
     const PreparedProviderRequest& request, ProviderDispatchBudget budget);
@@ -329,13 +335,19 @@ public:
     void mark_dispatched();
     std::uint64_t settle(sp::runtime::Result result);
 private:
-    ProviderBudgetClaim(ProviderDispatchBudget budget, std::uint64_t amount);
+    ProviderBudgetClaim(ProviderDispatchBudget budget, std::uint64_t amount, bool mediated = false,
+                        std::string reserved_request_digest = {}, bool reserved_is_endpoint = false);
     void release_undispatched() noexcept;
     std::uint64_t settle_accounting(sp::runtime::Result result);
     ProviderDispatchBudget budget_;
     std::uint64_t amount_ = 0;
     std::unique_ptr<graph::ManagedBudgetEffectReceipt> managed_effect_;
-    bool dispatched_ = false, settled_ = false, writeahead_committed_ = false;
+    std::string reserved_request_digest_;
+    std::shared_ptr<std::atomic<bool>> settled_flag_;
+    bool dispatched_ = false, settled_ = false, writeahead_committed_ = false, mediated_ = false;
+    bool reserved_is_endpoint_ = false, dispatch_consumed_ = false;
+    friend class Provider;
+    friend struct detail::ProviderClaimAccess;
     friend ProviderBudgetClaim reserve_provider_dispatch(
         const PreparedProviderRequest&, ProviderDispatchBudget);
 };
@@ -442,6 +454,23 @@ NEOGRAPH_API asio::awaitable<void> await_endpoint(EndpointStart start);
 NEOGRAPH_API bool on_blocking_bridge(const asio::any_io_executor& executor) noexcept;
 /// The SDK's refusal of such a call: Misuse, `runtime.blocking.host_pumped`, nothing sent.
 NEOGRAPH_API sp::runtime::Result blocking_bridge_refusal();
+/// Whether `GraphNode::run` requires provider calls on the calling thread to
+/// cross the run's provider call broker or model-token budget mediation.
+enum class ProviderMediationRequirement : std::uint8_t {
+    None = 0,
+    BrokerRequired = 1,
+    BudgetRequired = 2,
+};
+NEOGRAPH_API ProviderMediationRequirement current_provider_mediation() noexcept;
+NEOGRAPH_API sp::runtime::Result provider_mediation_refusal(ProviderMediationRequirement requirement);
+NEOGRAPH_API asio::awaitable<sp::runtime::Result> provider_mediation_refusal_async(
+    ProviderMediationRequirement requirement);
+/// Returns the violated mediation requirement if `invoke_provider` or
+/// `RuntimeInterpositionController::invoke_async` is not permitted under
+/// the calling thread's active GraphNode::run mediation policy.
+NEOGRAPH_API std::optional<ProviderMediationRequirement> check_provider_invocation_mediation(
+    const graph::ProviderCallBroker* broker,
+    const graph::ProviderCallIdentity& identity) noexcept;
 } // namespace detail
 
 /// Capability identity plus a single prepared, owned operation contract.
@@ -455,6 +484,10 @@ public:
     virtual PreparedProviderRequest prepare(ProviderRequest request) = 0;
     sp::runtime::Result dispatch(PreparedProviderRequest request);
     asio::awaitable<sp::runtime::Result> dispatch_async(PreparedProviderRequest request);
+    /// Internal mediation seam for RuntimeInterpositionConsumer, ControlledProvider,
+    /// and runtime brokers that already validated an active ProviderBudgetClaim.
+    asio::awaitable<sp::runtime::Result> dispatch_budgeted_async(
+        PreparedProviderRequest request, ProviderBudgetClaim& claim);
     sp::runtime::Result invoke(ProviderRequest request);
     asio::awaitable<sp::runtime::Result> invoke_async(ProviderRequest request);
     /// The dispatch digest of a prepared request: its content and everything the descriptor policy decided about
@@ -534,10 +567,21 @@ public:
     /// Runs a prepared call on this provider's client and blocks for its outcome.
     template <class Outcome>
     Outcome complete_endpoint(sp::runtime::PreparedEndpoint<Outcome> prepared) {
+        if (const auto mediation = detail::current_provider_mediation();
+            mediation != detail::ProviderMediationRequirement::None) {
+            return sp::runtime::detail::typed_outcome(
+                *detail::provider_mediation_refusal(mediation), static_cast<const Outcome*>(nullptr));
+        }
         return require_endpoint_runtime()->complete(std::move(prepared));
     }
     template <EndpointRequest Request>
     EndpointOutcomeOf<Request> complete_endpoint(Request request, sp::runtime::RunOptions options = {}) {
+        if (const auto mediation = detail::current_provider_mediation();
+            mediation != detail::ProviderMediationRequirement::None) {
+            return sp::runtime::detail::typed_outcome(
+                *detail::provider_mediation_refusal(mediation),
+                static_cast<const EndpointOutcomeOf<Request>*>(nullptr));
+        }
         return require_endpoint_runtime()->complete(std::move(request), std::move(options));
     }
     /// The same call without blocking a thread. The awaitable owns the client and
@@ -545,11 +589,19 @@ public:
     /// outcome is then the SDK's Cancelled failure.
     template <class Outcome>
     asio::awaitable<Outcome> complete_endpoint_async(sp::runtime::PreparedEndpoint<Outcome> prepared) {
+        if (const auto mediation = detail::current_provider_mediation();
+            mediation != detail::ProviderMediationRequirement::None) {
+            return refused_mediation_endpoint<Outcome>(mediation);
+        }
         return run_endpoint(require_endpoint_runtime(), std::move(prepared), host_pumped());
     }
     template <EndpointRequest Request>
     asio::awaitable<EndpointOutcomeOf<Request>> complete_endpoint_async(
         Request request, sp::runtime::RunOptions options = {}) {
+        if (const auto mediation = detail::current_provider_mediation();
+            mediation != detail::ProviderMediationRequirement::None) {
+            return refused_mediation_endpoint<EndpointOutcomeOf<Request>>(mediation);
+        }
         auto client = require_endpoint_runtime();
         try { return run_endpoint(client, client->prepare(std::move(request), std::move(options)), host_pumped()); }
         catch (const sp::runtime::AdmissionError& error) { return refused_endpoint<EndpointOutcomeOf<Request>>(error); }
@@ -581,6 +633,8 @@ protected:
 private:
     static asio::awaitable<sp::runtime::Result> dispatch_impl(PreparedProviderRequest request);
     static asio::awaitable<sp::runtime::Result> dispatch_operation(PreparedProviderRequest request);
+    static asio::awaitable<sp::runtime::Result> dispatch_mediated_check(PreparedProviderRequest request);
+    static asio::awaitable<sp::runtime::Result> dispatch_authorized(PreparedProviderRequest request);
     std::shared_ptr<sp::runtime::Client> require_endpoint_runtime() const;
     template <class Outcome>
     static asio::awaitable<Outcome> run_endpoint(
@@ -588,6 +642,10 @@ private:
         bool host_pumped) {
         if (host_pumped && detail::on_blocking_bridge(co_await asio::this_coro::executor))
             co_return sp::runtime::detail::typed_outcome(*detail::blocking_bridge_refusal(),
+                                                         static_cast<const Outcome*>(nullptr));
+        if (const auto mediation = detail::current_provider_mediation();
+            mediation != detail::ProviderMediationRequirement::None)
+            co_return sp::runtime::detail::typed_outcome(*detail::provider_mediation_refusal(mediation),
                                                          static_cast<const Outcome*>(nullptr));
         sp::runtime::EndpointCall<Outcome> call;
         auto delivered = std::make_shared<std::optional<Outcome>>();
@@ -612,6 +670,11 @@ private:
     template <class Outcome>
     static asio::awaitable<Outcome> refused_endpoint(sp::runtime::AdmissionError error) {
         co_return sp::runtime::detail::typed_outcome(*error.outcome(), static_cast<const Outcome*>(nullptr));
+    }
+    template <class Outcome>
+    static asio::awaitable<Outcome> refused_mediation_endpoint(detail::ProviderMediationRequirement requirement) {
+        co_return sp::runtime::detail::typed_outcome(
+            *detail::provider_mediation_refusal(requirement), static_cast<const Outcome*>(nullptr));
     }
 };
 

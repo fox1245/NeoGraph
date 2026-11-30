@@ -16,6 +16,7 @@
 #include "provider_failure.h"
 #include "strand_join_signal.h"
 #include "task_graph_scheduler.h"
+#include "../core/provider_mediation.h"
 #include "../core/runtime_clock.h"
 #include "../core/tool_failure.h"
 #include <asio/as_tuple.hpp>
@@ -2901,6 +2902,10 @@ asio::awaitable<void> execute_run_attempt(std::shared_ptr<RunControl> control,
                             control->owner_scope, control->run_id, control->fence);
                     }
                     graph::RunResources resources{operation_checkpoints, control->state_store};
+                    if (control->recorded_replay) {
+                        resources.recorded_replay_authority =
+                            ::neograph::detail::recorded_replay_authority_token();
+                    }
                     resources.provider_call_broker =
                         control->resolve_core_provider_call_broker(operation_id);
                     // Core tool calls cross the host's tool Hooks like any other.

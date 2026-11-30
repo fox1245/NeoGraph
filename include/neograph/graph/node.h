@@ -113,10 +113,14 @@ public:
      * ``co_return``, or ``co_await`` asynchronous dependencies.
      *
      * @code
-     * class MyNode : public GraphNode {
+     * class MyNode : public GraphNode, public RuntimeInterpositionConsumer {
      *     asio::awaitable<NodeOutput> run(NodeInput in) override {
      *         auto request = make_provider_request(*provider_, model_, in.state.get_provider_messages());
-     *         auto outcome = co_await provider_->invoke_async(std::move(request));
+     *         auto outcome = co_await observe_provider_result(
+     *             in.ctx,
+     *             invoke_provider(provider_, std::move(request), {}, {},
+     *                             provider_call_broker(in.ctx),
+     *                             make_provider_call_identity(in.ctx, get_name())));
      *         record_usage(in.ctx, outcome);
      *         outcome_or_throw(outcome);
      *         NodeOutput out;
@@ -126,6 +130,15 @@ public:
      *     std::string get_name() const override { return "my_node"; }
      * };
      * @endcode
+     *
+     * Direct `Provider` calls inside `GraphNode::run()` are refused (`Misuse`,
+     * `RetrySafety::NotSent`, `NG.ConfigError`) when a `ProviderCallBroker` or an
+     * enforced model-token budget is active; routing through
+     * `RuntimeInterpositionConsumer::invoke_provider` with
+     * `provider_call_broker(in.ctx)` and `make_provider_call_identity(in.ctx, get_name())`
+     * participates in broker accounting, durable journaling, and budget
+     * enforcement (including unbounded generic Core runs when no broker or
+     * budget is present).
      *
      * @see ``NodeInput`` and ``NodeOutput`` above.
      *
