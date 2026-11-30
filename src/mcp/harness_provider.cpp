@@ -5,6 +5,7 @@
 #include <json/json.h>
 
 #include "harness_journal_internal.h"
+#include "provider_mediation.h"
 
 #include <asio/error.hpp>
 #include <asio/system_error.hpp>
@@ -255,10 +256,35 @@ HarnessWorkerExecutor make_provider_harness_executor(HarnessProviderExecutorConf
     }
 
     return [config = std::move(config)](const HarnessWorkerCall&                   call,
-                                        const std::shared_ptr<graph::CancelToken>& cancel) {
+                                        const std::shared_ptr<graph::CancelToken>& caller_cancel) {
         bool provider_effect_uncertain = false;
         const auto execute = [&]() -> HarnessWorkerResponse {
-        if (call.model_token_budget != 0 && !call.usage) {
+        const auto cancel = caller_cancel ? caller_cancel : std::make_shared<graph::CancelToken>();
+        const bool model_budget_enforced = model_token_ceiling_enforced(
+            call.model_token_budget, call.model_token_budget_bounded);
+        const auto mediation = ::neograph::detail::current_provider_mediation_policy();
+        if (mediation.requirement == ::neograph::detail::ProviderMediationRequirement::BrokerRequired) {
+            return HarnessWorkerResponse::tool_error(
+                "RuntimeInterpositionConsumer broker mediation required; Harness provider executor cannot bypass active broker");
+        }
+        if (mediation.requirement == ::neograph::detail::ProviderMediationRequirement::BudgetRequired) {
+            if (!call.usage || call.usage.get() != mediation.usage ||
+                call.model_token_budget != mediation.model_token_budget ||
+                call.model_token_budget_bounded != mediation.model_token_budget_bounded ||
+                call.budget_exhausted.get() != mediation.budget_exhausted ||
+                mediation.managed_budget_lease != nullptr || mediation.recorded_replay) {
+                return HarnessWorkerResponse::tool_error(
+                    "RuntimeInterpositionConsumer budget mediation mismatch on Harness provider executor");
+            }
+        }
+        if (model_budget_enforced && call.model_token_budget == 0) {
+            if (call.budget_exhausted)
+                call.budget_exhausted->store(true, std::memory_order_release);
+            cancel->cancel();
+            return HarnessWorkerResponse::cancelled(
+                "Program model-token budget exhausted before provider call");
+        }
+        if (model_budget_enforced && !call.usage) {
             return HarnessWorkerResponse::tool_error(
                 "bounded Harness provider execution requires a UsageAccumulator");
         }
@@ -300,14 +326,14 @@ HarnessWorkerExecutor make_provider_harness_executor(HarnessProviderExecutorConf
         const auto input_token_ceiling =
             budget.value("input_token_ceiling", std::uint64_t{0});
         const auto maximum_reservation = std::numeric_limits<std::uint64_t>::max();
-        if (call.model_token_budget != 0 &&
+        if (model_budget_enforced &&
             (!controls.max_output_tokens || input_token_ceiling == 0 ||
              *controls.max_output_tokens > maximum_reservation - input_token_ceiling)) {
             return HarnessWorkerResponse::tool_error(
                 "bounded Harness provider request requires representable input/output ceilings");
         }
         const auto request_token_reservation =
-            call.model_token_budget == 0
+            !model_budget_enforced
                 ? std::uint64_t{0}
                 : input_token_ceiling + *controls.max_output_tokens;
         const auto tools = chat_tools(call.tool_catalog);
@@ -319,7 +345,8 @@ HarnessWorkerExecutor make_provider_harness_executor(HarnessProviderExecutorConf
 
         std::size_t provider_round = 0, tool_rounds = 0;
         const auto model_budget_reached = [&] {
-            if (!call.usage || call.model_token_budget == 0) return false;
+            if (!call.usage || !model_budget_enforced) return false;
+            if (call.model_token_budget == 0) return true;
             const auto total_tokens = call.usage->total_tokens_wide();
             return total_tokens >= call.model_token_budget;
         };
@@ -363,7 +390,7 @@ HarnessWorkerExecutor make_provider_harness_executor(HarnessProviderExecutorConf
                 return HarnessWorkerResponse::tool_error(
                     error ? error->safe_message : "provider preparation is invalid");
             }
-            if (call.model_token_budget != 0) {
+            if (model_budget_enforced) {
                 const auto admitted_bound = Provider::conservative_token_upper_bound(prepared);
                 if (!admitted_bound || request_token_reservation < *admitted_bound) {
                     return HarnessWorkerResponse::tool_error(
@@ -377,7 +404,7 @@ HarnessWorkerExecutor make_provider_harness_executor(HarnessProviderExecutorConf
             if (std::chrono::steady_clock::now() >= absolute_deadline)
                 return HarnessWorkerResponse::timeout("provider request exceeded its timeout");
             TokenReservation reservation(call.usage);
-            if (call.model_token_budget != 0) {
+            if (model_budget_enforced) {
                 const auto reserved_tokens = request_token_reservation;
                 if (!call.usage->try_reserve(reserved_tokens, call.model_token_budget)) {
                     if (call.budget_exhausted)
@@ -443,7 +470,10 @@ HarnessWorkerExecutor make_provider_harness_executor(HarnessProviderExecutorConf
                     call.usage->remember_provider_effect(
                         call.run_id + ":" + provider_correlation + ":" + request_digest);
                 reservation.dispatched();
-                result = config.provider->dispatch(std::move(prepared));
+                result = ::neograph::detail::dispatch_pre_reserved_budget_sync(
+                    *config.provider, std::move(prepared), call.usage.get(),
+                    call.model_token_budget, call.model_token_budget_bounded,
+                    call.budget_exhausted.get());
             } catch (const graph::CancelledException& error) {
                 detail::append_current_harness_journal_event(
                     "provider.call.completed",
@@ -577,7 +607,7 @@ HarnessWorkerExecutor make_provider_harness_executor(HarnessProviderExecutorConf
                 call.usage ? call.usage->total_tokens_wide() : 0;
             const auto reported_usage = call.usage ? call.usage->snapshot() : sp::Usage{};
             const auto exceeds_reported_budget = [&](const sp::Usage& usage) {
-                return call.model_token_budget != 0 &&
+                return model_budget_enforced &&
                        usage.stage == sp::UsageStage::Final &&
                        usage.quality == sp::UsageQuality::Consistent &&
                        ((usage.total && usage.total->value > call.model_token_budget) ||
@@ -589,7 +619,7 @@ HarnessWorkerExecutor make_provider_harness_executor(HarnessProviderExecutorConf
             const bool reported_budget_overrun =
                 exceeds_reported_budget(reported_usage) ||
                 exceeds_reported_budget(completion->usage);
-            if (call.model_token_budget != 0 &&
+            if (model_budget_enforced &&
                 (reported_budget_overrun ||
                  model_tokens_committed > call.model_token_budget ||
                  (!tool_calls.empty() && model_budget_reached()) ||

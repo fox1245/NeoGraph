@@ -34,11 +34,14 @@ protected:
         if (broker && runtime_interposition_) {
             throw std::logic_error("Provider broker conflicts with Strict Runtime interposition");
         }
+        if (broker && (identity.thread_id.empty() || identity.task_id.empty() ||
+                       identity.node_name.empty())) {
+            throw std::invalid_argument("Provider broker requires a Core task identity");
+        }
+        if (const auto refused = detail::check_provider_invocation_mediation(broker.get(), identity)) {
+            return detail::provider_mediation_refusal_async(*refused);
+        }
         if (broker) {
-            if (identity.thread_id.empty() || identity.task_id.empty() ||
-                identity.node_name.empty()) {
-                throw std::invalid_argument("Provider broker requires a Core task identity");
-            }
             return broker->invoke(std::move(identity), std::move(provider),
                                   std::move(request));
         }
@@ -53,6 +56,9 @@ protected:
         return [](std::shared_ptr<Provider> provider, ProviderRequest request,
                   graph::ProviderCallIdentity identity)
             -> asio::awaitable<sp::runtime::Result> {
+            if (const auto refused = detail::check_provider_invocation_mediation(nullptr, identity)) {
+                co_return detail::provider_mediation_refusal(*refused);
+            }
             auto prepared = provider->prepare(std::move(request));
             if (const auto* error = prepared.error()) {
                 co_return std::make_shared<const sp::Outcome>(sp::Failure{*error, {}});
@@ -73,7 +79,7 @@ protected:
             sp::runtime::Result outcome;
             std::exception_ptr dispatch_error;
             try {
-                outcome = co_await provider->dispatch_async(std::move(prepared));
+                outcome = co_await provider->dispatch_budgeted_async(std::move(prepared), claim);
             } catch (const ProviderOutcomeError& error) {
                 outcome = error.outcome();
                 dispatch_error = std::current_exception();

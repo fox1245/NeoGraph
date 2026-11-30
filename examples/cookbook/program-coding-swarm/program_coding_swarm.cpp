@@ -1081,6 +1081,50 @@ struct SwarmSession {
         if (broker) {
             outcome = co_await broker->invoke(
                 call_identity, provider, std::move(request));
+        } else if (ctx.model_tokens_enforced() || ctx.managed_budget_lease) {
+            auto prepared = provider->prepare(std::move(request));
+            if (const auto* error = prepared.error()) {
+                outcome = std::make_shared<const sp::Outcome>(sp::Failure{*error, {}});
+            } else {
+                neograph::ProviderBudgetClaim claim;
+                bool reserved = false;
+                try {
+                    claim = neograph::reserve_provider_dispatch(
+                        prepared,
+                        neograph::ProviderDispatchBudget{
+                            ctx.usage, ctx.model_token_budget, ctx.budget_exhausted,
+                            ctx.budget_cancel_token, ctx.managed_budget_lease,
+                            ctx.managed_budget_store, {}, ctx.model_token_budget_bounded});
+                    reserved = true;
+                } catch (const neograph::ProviderFailure& failure) {
+                    outcome = failure.outcome();
+                }
+                if (reserved) {
+                    co_await claim.begin_managed_effect(prepared, call_id);
+                    claim.mark_dispatched();
+                    std::exception_ptr dispatch_error;
+                    try {
+                        outcome = co_await provider->dispatch_budgeted_async(
+                            std::move(prepared), claim);
+                    } catch (const neograph::ProviderOutcomeError& error) {
+                        outcome = error.outcome();
+                        dispatch_error = std::current_exception();
+                    } catch (const neograph::ProviderFailure& error) {
+                        outcome = error.outcome();
+                        dispatch_error = std::current_exception();
+                    }
+                    try {
+                        co_await claim.settle_managed(outcome, dispatch_error);
+                    } catch (const neograph::ProviderOutcomeError&) {
+                        throw;
+                    } catch (...) {
+                        if (!outcome) throw;
+                        throw neograph::ProviderBudgetSettlementError(
+                            outcome, std::current_exception(), dispatch_error);
+                    }
+                    if (dispatch_error) std::rethrow_exception(dispatch_error);
+                }
+            }
         } else {
             outcome = co_await provider->invoke_async(std::move(request));
         }

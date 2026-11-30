@@ -6,6 +6,7 @@
 #include <asio/this_coro.hpp>
 
 #include "canonical_json.h"
+#include "provider_mediation.h"
 
 #include <map>
 #include <mutex>
@@ -359,28 +360,45 @@ ControlledProvider& ControlledProvider::operator=(ControlledProvider&&) noexcept
 
 asio::awaitable<sp::runtime::Result> ControlledProvider::dispatch_async(
     std::string dispatch_id, const ContextAssemblyReceipt& assembly, ProviderRequest request) {
+    if (const auto mediation = detail::current_provider_mediation();
+        mediation != detail::ProviderMediationRequirement::None) {
+        return detail::provider_mediation_refusal_async(mediation);
+    }
     return dispatch_impl(impl_, {}, std::move(dispatch_id), assembly,
                          impl_->provider->prepare(std::move(request)), {});
 }
 asio::awaitable<sp::runtime::Result> ControlledProvider::dispatch_async(
     std::string owner_scope, std::string dispatch_id, const ContextAssemblyReceipt& assembly,
     ProviderRequest request) {
+    if (const auto mediation = detail::current_provider_mediation();
+        mediation != detail::ProviderMediationRequirement::None) {
+        return detail::provider_mediation_refusal_async(mediation);
+    }
     return dispatch_impl(impl_, std::move(owner_scope), std::move(dispatch_id), assembly,
                          impl_->provider->prepare(std::move(request)), {});
 }
 asio::awaitable<sp::runtime::Result> ControlledProvider::dispatch_prepared_async(
     std::string dispatch_id, const ContextAssemblyReceipt& assembly, PreparedProviderRequest request,
     ProviderBudgetClaim claim) {
+    if (const auto refused = detail::check_prepared_claim_mediation(request, claim)) {
+        return detail::provider_mediation_refusal_async(*refused);
+    }
     return dispatch_impl(impl_, {}, std::move(dispatch_id), assembly, std::move(request), std::move(claim));
 }
 asio::awaitable<sp::runtime::Result> ControlledProvider::dispatch_prepared_async(
     std::string owner_scope, std::string dispatch_id, const ContextAssemblyReceipt& assembly,
     PreparedProviderRequest request, ProviderBudgetClaim claim) {
+    if (const auto refused = detail::check_prepared_claim_mediation(request, claim)) {
+        return detail::provider_mediation_refusal_async(*refused);
+    }
     return dispatch_impl(impl_, std::move(owner_scope), std::move(dispatch_id), assembly, std::move(request), std::move(claim));
 }
 asio::awaitable<sp::runtime::Result> ControlledProvider::dispatch_impl(
     std::shared_ptr<Impl> impl, std::string owner_scope, std::string dispatch_id,
     ContextAssemblyReceipt assembly, PreparedProviderRequest request, ProviderBudgetClaim claim) {
+    if (const auto refused = detail::check_prepared_claim_mediation(request, claim)) {
+        co_return detail::provider_mediation_refusal(*refused);
+    }
     detail::validate_token(dispatch_id, "Controlled provider dispatch_id");
     // Observable codec/admission errors precede *every* durable receipt effect.
     if (const auto* error = request.error())
@@ -420,7 +438,7 @@ asio::awaitable<sp::runtime::Result> ControlledProvider::dispatch_impl(
     try {
         co_await claim.begin_managed_effect(request);
         claim.mark_dispatched();
-        try { result = co_await impl->provider->dispatch_async(std::move(request)); }
+        try { result = co_await impl->provider->dispatch_budgeted_async(std::move(request), claim); }
         catch (const ProviderOutcomeError& error) {
             result = error.outcome();
             observer_error = std::current_exception();

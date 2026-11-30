@@ -97,6 +97,7 @@ struct RunContextRuntime {
     /// for a subgraph, or the engine's own. Null: no tool Hooks.
     std::shared_ptr<::neograph::HookRuntime> tool_hook_runtime;
     bool is_resume = false;
+    bool recorded_replay_observation_only = false;
     /// #364: the run-level retry ceiling, shared with subgraphs; may be null.
     std::shared_ptr<NodeRetryCeiling> node_retry_ceiling;
     /// #364: visit counters of this graph run; null without max_visits.

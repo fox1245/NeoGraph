@@ -205,6 +205,7 @@ protected:
         auto result = std::get<Result>(std::move(outcome));
         if constexpr (requires { result.usage; })
             if (ctx.usage && ctx.model_token_budget == 0 && !provider_call_broker(ctx) &&
+                !ctx.usage->is_observation_only() &&
                 result.usage.stage != sp::UsageStage::Missing)
                 ctx.usage->add(result.usage);
         return result;

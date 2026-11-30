@@ -252,6 +252,9 @@ asio::awaitable<sp::runtime::Result> RuntimeInterpositionController::invoke_asyn
     std::vector<sp::Message> host_instructions,
     std::vector<sp::Message> trusted_supplemental,
     graph::ProviderCallIdentity identity) {
+    if (const auto refused = detail::check_provider_invocation_mediation(nullptr, identity)) {
+        return detail::provider_mediation_refusal_async(*refused);
+    }
     // Capture ownership before returning a lazy awaitable; callers may destroy
     // or move the controller before the executor resumes the operation.
     return [](std::shared_ptr<Impl> impl, ProviderRequest request,
@@ -259,6 +262,9 @@ asio::awaitable<sp::runtime::Result> RuntimeInterpositionController::invoke_asyn
               std::vector<sp::Message> trusted_supplemental,
               graph::ProviderCallIdentity identity)
         -> asio::awaitable<sp::runtime::Result> {
+    if (const auto refused = detail::check_provider_invocation_mediation(nullptr, identity)) {
+        co_return detail::provider_mediation_refusal(*refused);
+    }
     std::string owner_id;
     std::uint64_t generation;
     std::shared_ptr<HookRuntime> hooks;

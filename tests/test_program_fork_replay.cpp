@@ -2,6 +2,7 @@
 #include <neograph/program/program.h>
 #include <neograph/program/store.h>
 #include <neograph/provider_outcome_codec.h>
+#include <neograph/runtime_interposition_consumer.h>
 
 #include <gtest/gtest.h>
 
@@ -123,6 +124,10 @@ ProgramPendingEffect failed_effect(const RecordedCapabilityCallReference& refere
 }
 
 
+std::shared_ptr<sp::runtime::Client> replay_client() {
+    return neograph::test::bounded_client("fixture-model", 100);
+}
+
 class ReplayProvider final : public neograph::test::LocalProvider {
 public:
     ReplayProvider(std::shared_ptr<std::atomic<unsigned>> calls, std::string content, bool fail)
@@ -132,10 +137,10 @@ public:
               ++*calls;
               if (fail) co_return neograph::test::failure(sp::ErrorKind::RemoteFailure);
               co_return neograph::test::success(content);
-          }, "recorded-provider") {}
+          }, "recorded-provider", replay_client()) {}
 };
 
-class ReplayProviderNode final : public GraphNode {
+class ReplayProviderNode final : public GraphNode, public neograph::RuntimeInterpositionConsumer {
 public:
     ReplayProviderNode(std::string name, std::shared_ptr<neograph::Provider> provider)
         : name_(std::move(name)), provider_(std::move(provider)) {
@@ -143,8 +148,15 @@ public:
     }
 
     asio::awaitable<NodeOutput> run(NodeInput in) override {
+        auto req = neograph::test::request();
+        if (auto* chat = std::get_if<sp::chat::Request>(&req.payload)) {
+            chat->max_output_tokens = 100;
+        }
         auto result = co_await observe_provider_result(
-            in.ctx, provider_->invoke_async(neograph::test::request()));
+            in.ctx,
+            invoke_provider(provider_, std::move(req), {}, {},
+                            provider_call_broker(in.ctx),
+                            make_provider_call_identity(in.ctx, name_)));
         if (!result) throw std::runtime_error("Provider returned no outcome");
         record_usage(in.ctx, result);
         NodeOutput output;
@@ -283,7 +295,7 @@ struct RecordedRuntimeFixture {
                         -> asio::awaitable<sp::runtime::Result> {
                         ++*calls;
                         co_return outcome;
-                    }, "recorded-provider");
+                    }, "recorded-provider", replay_client());
             return {std::move(evidence), std::move(captured_binding)};
         }
         throw std::invalid_argument("Source has no captured provider outcome");
@@ -689,7 +701,7 @@ TEST(ProgramRecordedReplayRuntimeTest,
             ++*effects;
             throw neograph::ProviderOutcomeError(
                 "actual post-response settlement fault", actual, original_cause);
-        }, "recorded-provider");
+        }, "recorded-provider", replay_client());
     auto document = replay_program_document();
     document["program_schema_version"] = 2U;
     document["declared_budget_requirements"][4]["maximum"] = 4U;

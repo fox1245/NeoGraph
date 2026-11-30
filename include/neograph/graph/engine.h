@@ -55,6 +55,7 @@ class ValidatedTopology;
 namespace detail {
 struct SubgraphWriteJournal;
 struct FailureRouting;
+struct RecordedReplayAuthority;
 }  // namespace detail
 
 /// Both execution evidence and the failed durable disposition remain visible.
@@ -201,6 +202,8 @@ struct RunResources {
     /// ToolExecutionContext::hook_runtime replaces llm::Agent's; checkpoint
     /// Hooks keep the engine's.
     std::shared_ptr<::neograph::HookRuntime> hook_runtime;
+    /// Host-internal marker for observation-only recorded replays; callers leave this null.
+    std::shared_ptr<const detail::RecordedReplayAuthority> recorded_replay_authority;
 };
 
 /// One edge in a nested checkpoint lookup. Task IDs are the engine's stable
@@ -1282,6 +1285,7 @@ private:
         std::shared_ptr<::neograph::HookRuntime> parent_hook_runtime;
         std::shared_ptr<detail::SubgraphWriteJournal> subgraph_write_journal;
         std::shared_ptr<GraphSafePointRequest> safe_point_request;
+        std::shared_ptr<const detail::RecordedReplayAuthority> recorded_replay_authority;
     };
 
     GraphEngine() = default;

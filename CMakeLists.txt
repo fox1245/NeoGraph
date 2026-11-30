@@ -668,7 +668,7 @@ target_include_directories(neograph_core
 # because downstream consumers (binding, tests, other neograph_*
 # libraries) must see dllimport — which is what they get when this
 # define is absent from their compile line.
-target_compile_definitions(neograph_core PRIVATE NEOGRAPH_BUILDING_LIBRARY)
+target_compile_definitions(neograph_core PRIVATE NEOGRAPH_BUILDING_LIBRARY NEOGRAPH_BUILDING_CORE)
 if(NOT BUILD_SHARED_LIBS)
     # Directory definitions do not propagate back to parent-directory consumers
     # or downstream find_package callers.
@@ -1238,6 +1238,8 @@ if(NEOGRAPH_BUILD_MCP_SERVER AND NEOGRAPH_BUILD_PROGRAM)
         PUBLIC
             $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include>
             $<INSTALL_INTERFACE:include>
+        PRIVATE
+            ${PROJECT_SOURCE_DIR}/src/core
     )
     target_compile_definitions(neograph_harness PRIVATE
         NEOGRAPH_BUILDING_LIBRARY NEOGRAPH_BUILDING_HARNESS)

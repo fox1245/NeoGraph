@@ -1,5 +1,6 @@
 #include "program_chat.h"
 
+#include <neograph/async/run_sync.h>
 #include <neograph/provider_outcome_codec.h>
 #include "../../provider_example_support.h"
 #include <neograph/neograph.h>
@@ -714,7 +715,7 @@ struct Tenant {
         const auto reserved = *bound;
         const auto outcome_binding = archive_binding(owner, call_id, request_hash, "outcome");
         auto account = [&](const sp::Outcome& outcome, bool known_delivery) {
-            if (!ctx.usage) return;
+            if (!ctx.usage || ctx.usage->is_observation_only()) return;
             const auto ceiling = ctx.model_token_budget ? ctx.model_token_budget :
                 std::numeric_limits<std::uint64_t>::max();
             if (!ctx.usage->try_reserve(reserved, ceiling))
@@ -760,6 +761,8 @@ struct Tenant {
             throw std::runtime_error("Cannot persist trusted role native history");
         };
         const auto input_reference = save_history(messages, "input");
+        bool claim_reserved = false;
+        neograph::ProviderBudgetClaim claim;
         {
             std::lock_guard lock(data_mutex);
             auto usage = data["usage"];
@@ -768,10 +771,23 @@ struct Tenant {
             if (usage.at("calls").get<unsigned>() >= data["limits"]["calls"].get<unsigned>() ||
                 consumed > limit || reserved > limit - consumed)
                 throw std::runtime_error("Session model budget exhausted");
-            if (ctx.usage && !ctx.usage->try_reserve(reserved,
-                    ctx.model_token_budget ? ctx.model_token_budget :
-                        std::numeric_limits<std::uint64_t>::max()))
+            if (ctx.model_tokens_enforced() || ctx.managed_budget_lease) {
+                try {
+                    claim = neograph::reserve_provider_dispatch(
+                        prepared,
+                        neograph::ProviderDispatchBudget{
+                            ctx.usage, ctx.model_token_budget, ctx.budget_exhausted,
+                            ctx.budget_cancel_token, ctx.managed_budget_lease,
+                            ctx.managed_budget_store, {}, ctx.model_token_budget_bounded});
+                    claim_reserved = true;
+                } catch (const neograph::ProviderFailure&) {
+                    throw std::runtime_error("Program model budget exhausted");
+                }
+            } else if (ctx.usage && !ctx.usage->is_observation_only() &&
+                       !ctx.usage->try_reserve(reserved,
+                           std::numeric_limits<std::uint64_t>::max())) {
                 throw std::runtime_error("Program model budget exhausted");
+            }
             usage["calls"] = usage["calls"].get<unsigned>() + 1;
             usage["tokens"] = consumed + reserved;
             data["calls"][call_id] = {{"schema", "neograph.program-chat-call/v6"},
@@ -782,21 +798,47 @@ struct Tenant {
             try {
                 save();  // Exact preparation and durable debit precede the external effect.
             } catch (...) {
-                if (ctx.usage) ctx.usage->release_reservation(reserved);
+                if (!claim_reserved && ctx.usage && !ctx.usage->is_observation_only())
+                    ctx.usage->release_reservation(reserved);
                 throw;
             }
         }
+        const auto call_ordinal = static_cast<std::uint64_t>(task.at("turn").get<unsigned>());
         bool reported = false;
         sp::runtime::Result outcome;
         std::exception_ptr observer_failure;
         try {
             try {
-                outcome = provider->dispatch(std::move(prepared));
-            } catch (const neograph::ProviderObserverError& error) {
+                if (claim_reserved) {
+                    neograph::async::run_sync(claim.begin_managed_effect(
+                        prepared,
+                        neograph::graph::managed_provider_effect_id(
+                            neograph::graph::make_provider_call_identity(ctx, role, call_ordinal))));
+                    claim.mark_dispatched();
+                    outcome = neograph::async::run_sync(
+                        provider->dispatch_budgeted_async(std::move(prepared), claim));
+                } else {
+                    outcome = provider->dispatch(std::move(prepared));
+                }
+            } catch (const neograph::ProviderOutcomeError& error) {
+                outcome = error.outcome();
+                observer_failure = std::current_exception();
+            } catch (const neograph::ProviderFailure& error) {
                 outcome = error.outcome();
                 observer_failure = std::current_exception();
             }
             if (!outcome) throw std::runtime_error("Provider returned no owned outcome");
+            if (claim_reserved) {
+                try {
+                    neograph::async::run_sync(claim.settle_managed(outcome, observer_failure));
+                } catch (const neograph::ProviderOutcomeError&) {
+                    throw;
+                } catch (...) {
+                    throw neograph::ProviderBudgetSettlementError(
+                        outcome, std::current_exception(), observer_failure);
+                }
+                reported = true;
+            }
             if (ctx.provider_outcomes) ctx.provider_outcomes->add(outcome);
             const auto encoded = neograph::provider_codec::encode_outcome(
                 *outcome, native_archive, outcome_binding);
@@ -811,14 +853,16 @@ struct Tenant {
             }
             const auto* completion = std::get_if<sp::Completion>(outcome.get());
             if (!completion) {
-                if (ctx.usage) ctx.usage->observe(neograph::outcome_usage(*outcome));
+                if (!claim_reserved && ctx.usage && !ctx.usage->is_observation_only())
+                    ctx.usage->observe(neograph::outcome_usage(*outcome));
                 reported = true;
                 if (observer_failure) std::rethrow_exception(observer_failure);
                 throw std::runtime_error("Provider failed; full partial outcome retained");
             }
             const auto text = neograph::outcome_text(*outcome);
             if (text.size() > 16384 || (text.empty() && role != "evolve")) {
-                if (ctx.usage) ctx.usage->observe(completion->usage);
+                if (!claim_reserved && ctx.usage && !ctx.usage->is_observation_only())
+                    ctx.usage->observe(completion->usage);
                 reported = true;
                 throw std::runtime_error("Provider answer violates bounded output contract");
             }
@@ -850,7 +894,7 @@ struct Tenant {
                         data["usage"]["uncertain_calls"].get<unsigned>() + 1;
                 save();
             }
-            if (ctx.usage) {
+            if (!claim_reserved && ctx.usage && !ctx.usage->is_observation_only()) {
                 if (charge) ctx.usage->settle_reservation(reserved, completion->usage);
                 else ctx.usage->observe(completion->usage);
             }
@@ -867,7 +911,7 @@ struct Tenant {
                 call["settlement"] = "UnknownHold";
                 data["usage"]["uncertain_calls"] = data["usage"]["uncertain_calls"].get<unsigned>() + 1;
             }
-            if (!reported && ctx.usage && outcome)
+            if (!reported && !claim_reserved && ctx.usage && !ctx.usage->is_observation_only() && outcome)
                 ctx.usage->observe(neograph::outcome_usage(*outcome));
             save();
             throw;

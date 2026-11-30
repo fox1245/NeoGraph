@@ -1257,6 +1257,43 @@ if(TARGET neograph_program_sqlite AND TARGET neograph_sqlite AND TARGET neograph
     neograph_discover_tests(neograph_program_root_lease_tests PROPERTIES LABELS "program" TIMEOUT 300)
 endif()
 
+if(NEOGRAPH_BUILD_PROGRAM AND TARGET neograph::program AND TARGET neograph::llm)
+    # Provider calls made by host-registered custom nodes directly or through
+    # RuntimeInterpositionConsumer::invoke_provider under a provider broker or an
+    # enforced model-token ceiling.
+    add_executable(neograph_custom_node_provider_accounting_tests
+        test_custom_node_provider_accounting.cpp)
+    target_include_directories(neograph_custom_node_provider_accounting_tests PRIVATE
+        ${PROJECT_SOURCE_DIR}/src/program)
+    target_link_libraries(neograph_custom_node_provider_accounting_tests PRIVATE
+        neograph::program neograph::llm GTest::gtest_main)
+    if(TARGET neograph_program_sqlite AND TARGET neograph_sqlite)
+        target_link_libraries(neograph_custom_node_provider_accounting_tests PRIVATE
+            neograph::program_sqlite neograph::sqlite SQLite::SQLite3)
+        target_compile_definitions(neograph_custom_node_provider_accounting_tests PRIVATE
+            NEOGRAPH_TESTS_HAVE_SQLITE)
+    endif()
+    if(TARGET SchemaProvider::transport AND TARGET httplib)
+        target_include_directories(neograph_custom_node_provider_accounting_tests PRIVATE
+            ${PROJECT_SOURCE_DIR}/deps)
+        target_link_libraries(neograph_custom_node_provider_accounting_tests PRIVATE
+            SchemaProvider::transport httplib)
+        if(TARGET OpenSSL::SSL)
+            target_link_libraries(neograph_custom_node_provider_accounting_tests PRIVATE
+                OpenSSL::SSL OpenSSL::Crypto)
+        endif()
+        target_compile_definitions(neograph_custom_node_provider_accounting_tests PRIVATE
+            NEOGRAPH_TESTS_HAVE_ENDPOINT_PEER)
+    endif()
+    if(TARGET neograph_harness)
+        target_link_libraries(neograph_custom_node_provider_accounting_tests PRIVATE
+            neograph::harness)
+        target_compile_definitions(neograph_custom_node_provider_accounting_tests PRIVATE
+            NEOGRAPH_TESTS_HAVE_HARNESS=1)
+    endif()
+    neograph_discover_tests(neograph_custom_node_provider_accounting_tests PROPERTIES LABELS "program;model-free")
+endif()
+
 if(NEOGRAPH_BUILD_SQLITE)
     add_executable(neograph_tool_effect_integration_tests test_tool_effects_standalone.cpp)
     target_link_libraries(neograph_tool_effect_integration_tests PRIVATE

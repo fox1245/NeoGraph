@@ -6,6 +6,7 @@
 #include "failure_routing.h"
 #include "graph_v2_keys.h"
 #include "managed_budget_journal.h"
+#include "provider_mediation.h"
 #include <neograph/graph/loader.h>
 #include <neograph/graph/validator.h>
 #include <neograph/graph/coordinator.h>
@@ -1267,6 +1268,7 @@ asio::awaitable<RunResult> GraphEngine::run_async(
     runtime_resources.tool_effect_broker = std::move(resources.tool_effect_broker);
     runtime_resources.tool_effect_grant = std::move(resources.tool_effect_grant);
     runtime_resources.hook_runtime = std::move(resources.hook_runtime);
+    runtime_resources.recorded_replay_authority = std::move(resources.recorded_replay_authority);
     co_return co_await run_async_with_runtime(
         std::move(config), nullptr, std::move(metadata),
         std::move(runtime_resources));
@@ -1376,6 +1378,7 @@ GraphEngine::run_stream_async(RunConfig config,
     runtime_resources.tool_effect_broker = std::move(resources.tool_effect_broker);
     runtime_resources.tool_effect_grant = std::move(resources.tool_effect_grant);
     runtime_resources.hook_runtime = std::move(resources.hook_runtime);
+    runtime_resources.recorded_replay_authority = std::move(resources.recorded_replay_authority);
     co_return co_await run_async_with_runtime(
         std::move(config), std::move(cb), std::move(metadata),
         std::move(runtime_resources));
@@ -1406,6 +1409,7 @@ asio::awaitable<RunResult> GraphEngine::run_until_safe_point_async(
     runtime_resources.tool_effect_broker = std::move(resources.tool_effect_broker);
     runtime_resources.tool_effect_grant = std::move(resources.tool_effect_grant);
     runtime_resources.hook_runtime = std::move(resources.hook_runtime);
+    runtime_resources.recorded_replay_authority = std::move(resources.recorded_replay_authority);
     runtime_resources.safe_point_request = std::move(request);
     co_return co_await run_async_with_runtime(
         std::move(config), std::move(cb), std::move(metadata),
@@ -1482,6 +1486,7 @@ asio::awaitable<RunResult> GraphEngine::resume_async(
     runtime_resources.tool_effect_broker = std::move(resources.tool_effect_broker);
     runtime_resources.tool_effect_grant = std::move(resources.tool_effect_grant);
     runtime_resources.hook_runtime = std::move(resources.hook_runtime);
+    runtime_resources.recorded_replay_authority = std::move(resources.recorded_replay_authority);
     co_return co_await resume_async_with_runtime(
         std::move(config), std::move(resume_value), std::move(cb),
         std::move(metadata), std::move(runtime_resources));
@@ -1527,6 +1532,7 @@ asio::awaitable<RunResult> GraphEngine::resume_from_async(
     runtime_resources.tool_effect_broker = std::move(resources.tool_effect_broker);
     runtime_resources.tool_effect_grant = std::move(resources.tool_effect_grant);
     runtime_resources.hook_runtime = std::move(resources.hook_runtime);
+    runtime_resources.recorded_replay_authority = std::move(resources.recorded_replay_authority);
     co_return co_await resume_async_with_runtime(
         std::move(config), std::move(resume_value), std::move(cb),
         std::move(metadata), std::move(runtime_resources),
@@ -1565,6 +1571,7 @@ asio::awaitable<RunResult> GraphEngine::resume_from_until_safe_point_async(
     runtime_resources.tool_effect_broker = std::move(resources.tool_effect_broker);
     runtime_resources.tool_effect_grant = std::move(resources.tool_effect_grant);
     runtime_resources.hook_runtime = std::move(resources.hook_runtime);
+    runtime_resources.recorded_replay_authority = std::move(resources.recorded_replay_authority);
     runtime_resources.safe_point_request = std::move(request);
     co_return co_await resume_async_with_runtime(
         std::move(config), std::move(resume_value), std::move(cb),
@@ -1778,6 +1785,10 @@ asio::awaitable<GraphEngine::SubgraphRunResult> GraphEngine::run_subgraph_async(
         // The parent run's tool Hooks bound the subgraph's tool calls too,
         // before this engine's own.
         resources.parent_hook_runtime = parent_runtime->tool_hook_runtime;
+        if (parent_runtime->recorded_replay_observation_only) {
+            resources.recorded_replay_authority =
+                ::neograph::detail::recorded_replay_authority_token();
+        }
     }
     if (persistence == SubgraphPersistence::Stateless) {
         if (!interrupt_before_.empty() || !interrupt_after_.empty())
@@ -2003,9 +2014,13 @@ GraphEngine::execute_graph_async(
     }
     runtime->checkpoint_store = checkpoint_store;
     if (resources) {
-        runtime->provider_call_broker = resources->provider_call_broker;
+        runtime->provider_call_broker =
+            ::neograph::detail::make_authorizing_provider_call_broker(resources->provider_call_broker);
         runtime->tool_effect_broker = resources->tool_effect_broker;
         runtime->tool_effect_grant = resources->tool_effect_grant;
+        runtime->recorded_replay_observation_only =
+            ::neograph::detail::is_authentic_recorded_replay_authority(
+                resources->recorded_replay_authority);
     }
     // RunResources::hook_runtime replaces the engine's for one run. Under a
     // parent run that has its own (a subgraph), both apply: the parent's
