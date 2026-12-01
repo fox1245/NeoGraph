@@ -3,15 +3,19 @@
 #include <neograph/graph/types.h>
 #include <neograph/hook_outbox.h>
 
+#include "server_stdio_internal.h"
 #include "../core/tool_failure.h"
 
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <cerrno>
 #include <condition_variable>
+#include <cstdio>
 #include <deque>
 #include <initializer_list>
 #include <iostream>
+#include <limits>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -23,6 +27,15 @@
 #include <unordered_map>
 #include <utility>
 #include <vector>
+
+#ifdef _WIN32
+#include <fcntl.h>
+#include <io.h>
+#else
+#include <fcntl.h>
+#include <poll.h>
+#include <unistd.h>
+#endif
 
 namespace neograph::mcp {
 namespace {
@@ -51,10 +64,170 @@ CallToolResult tool_error(std::string message) {
 
 // JSON-RPC error codes of the run control signals (reference, "Protocol
 // failure mapping"). They never become a tool result a model could read.
-constexpr int kServerError      = -32000;
-constexpr int kInternalError    = -32603;
-constexpr int kHookBlocked      = -32010;
-constexpr int kInterrupted      = -32011;
+constexpr int         kServerError          = -32000;
+constexpr int         kInvalidRequest       = -32600;
+constexpr int         kInternalError        = -32603;
+constexpr int         kParseError           = -32700;
+constexpr int         kHookBlocked          = -32010;
+constexpr int         kInterrupted          = -32011;
+constexpr std::size_t kStdioReadBufferBytes = 64 * 1024;
+
+thread_local const void* g_active_worker_impl = nullptr;
+
+enum class LineStatus {
+    Complete,
+    Oversized,
+};
+
+// Cuts a byte stream into '\n'-delimited frames without buffering more than
+// max_bytes + 1 bytes per frame (the +1 allows a trailing '\r' on exact-limit CRLF).
+class BoundedLineSplitter {
+  public:
+    explicit BoundedLineSplitter(std::size_t max_bytes) : max_bytes_(max_bytes) {}
+
+    template <class Callback>
+    void feed(std::string_view chunk, Callback&& on_line) {
+        while (!chunk.empty()) {
+            const std::size_t      nl    = chunk.find('\n');
+            const std::string_view piece = nl == std::string_view::npos ? chunk : chunk.substr(0, nl);
+            append_piece(piece);
+            if (nl == std::string_view::npos) return;
+            const bool keep_going = emit_line(on_line);
+            if (!keep_going) return;
+            chunk.remove_prefix(nl + 1);
+        }
+    }
+
+    template <class Callback>
+    void finish(Callback&& on_line) {
+        if (!buffer_.empty() || oversized_) {
+            (void)emit_line(on_line);
+        }
+    }
+
+  private:
+    void append_piece(std::string_view piece) {
+        if (oversized_ || piece.empty()) return;
+        constexpr std::size_t kMaxSize = (std::numeric_limits<std::size_t>::max)();
+        const std::size_t     cap      = max_bytes_ == kMaxSize ? kMaxSize : max_bytes_ + 1;
+        const std::size_t     room     = cap > buffer_.size() ? cap - buffer_.size() : 0;
+        if (piece.size() > room) {
+            oversized_ = true;
+            buffer_.clear();
+            return;
+        }
+        buffer_.append(piece.data(), piece.size());
+    }
+
+    template <class Callback>
+    bool emit_line(Callback&& on_line) {
+        if (oversized_) {
+            oversized_ = false;
+            buffer_.clear();
+            return on_line(std::string_view{}, LineStatus::Oversized);
+        }
+        if (!buffer_.empty() && buffer_.back() == '\r') {
+            buffer_.pop_back();
+        }
+        if (buffer_.size() > max_bytes_) {
+            buffer_.clear();
+            return on_line(std::string_view{}, LineStatus::Oversized);
+        }
+        if (buffer_.empty()) {
+            return true;
+        }
+        const bool keep_going = on_line(std::string_view(buffer_), LineStatus::Complete);
+        buffer_.clear();
+        return keep_going;
+    }
+
+    std::size_t max_bytes_;
+    std::string buffer_;
+    bool        oversized_ = false;
+};
+
+#ifdef _WIN32
+class BinaryModeGuard {
+  public:
+    explicit BinaryModeGuard(int fd) : fd_(fd), previous_(fd >= 0 ? ::_setmode(fd, _O_BINARY) : -1) {}
+    ~BinaryModeGuard() {
+        if (fd_ >= 0 && previous_ != -1) ::_setmode(fd_, previous_);
+    }
+    BinaryModeGuard(const BinaryModeGuard&)            = delete;
+    BinaryModeGuard& operator=(const BinaryModeGuard&) = delete;
+
+  private:
+    int fd_;
+    int previous_;
+};
+#else
+class FdWakePipeGuard {
+  public:
+    FdWakePipeGuard(std::mutex& wake_mu, int& stop_wake_fd)
+        : wake_mu_(wake_mu), stop_wake_fd_(stop_wake_fd) {
+        int ends[2] = {-1, -1};
+#ifdef __linux__
+        if (::pipe2(ends, O_CLOEXEC | O_NONBLOCK) != 0) return;
+#else
+        if (::pipe(ends) != 0) return;
+        for (const int end : ends) {
+            const int fd_flags = ::fcntl(end, F_GETFD);
+            if (fd_flags >= 0) ::fcntl(end, F_SETFD, fd_flags | FD_CLOEXEC);
+            const int fl_flags = ::fcntl(end, F_GETFL);
+            if (fl_flags >= 0) ::fcntl(end, F_SETFL, fl_flags | O_NONBLOCK);
+        }
+#endif
+        if (!relocate_above_stdio(ends[0]) || !relocate_above_stdio(ends[1])) {
+            ::close(ends[0]);
+            ::close(ends[1]);
+            return;
+        }
+        read_fd_  = ends[0];
+        write_fd_ = ends[1];
+        std::lock_guard lk(wake_mu_);
+        stop_wake_fd_ = write_fd_;
+    }
+
+    ~FdWakePipeGuard() {
+        {
+            std::lock_guard lk(wake_mu_);
+            if (stop_wake_fd_ == write_fd_) {
+                stop_wake_fd_ = -1;
+            }
+        }
+        if (read_fd_ >= 0) ::close(read_fd_);
+        if (write_fd_ >= 0) ::close(write_fd_);
+    }
+
+    FdWakePipeGuard(const FdWakePipeGuard&)            = delete;
+    FdWakePipeGuard& operator=(const FdWakePipeGuard&) = delete;
+
+    int read_fd() const noexcept { return read_fd_; }
+
+  private:
+    static bool relocate_above_stdio(int& fd) noexcept {
+        if (fd < 0 || fd > STDERR_FILENO) return true;
+#ifdef F_DUPFD_CLOEXEC
+        const int moved = ::fcntl(fd, F_DUPFD_CLOEXEC, STDERR_FILENO + 1);
+#else
+        const int moved = ::fcntl(fd, F_DUPFD, STDERR_FILENO + 1);
+        if (moved >= 0) {
+            const int flags = ::fcntl(moved, F_GETFD);
+            if (flags >= 0) ::fcntl(moved, F_SETFD, flags | FD_CLOEXEC);
+        }
+#endif
+        if (moved < 0) return false;
+        ::close(fd);
+        fd = moved;
+        return true;
+    }
+
+    std::mutex& wake_mu_;
+    int&        stop_wake_fd_;
+    int         read_fd_  = -1;
+    int         write_fd_ = -1;
+};
+#endif
 
 // The response to a tools/call whose handler failed. Run control signals are
 // JSON-RPC errors with distinct codes; every other failure is a tool result
@@ -309,6 +482,16 @@ struct MCPServer::Impl {
     std::unordered_map<std::string, std::shared_ptr<CallTask>> active;
     std::vector<std::thread> workers;
 
+#ifndef _WIN32
+    std::mutex run_wake_mu;
+    int        stop_wake_fd = -1;
+#endif
+    std::mutex              stop_mu;
+    std::condition_variable stop_cv;
+    bool                    stop_in_progress = false;
+    bool                    stop_done        = false;
+    std::thread::id         stop_owner{};
+
     std::string protocol_version() const {
         std::lock_guard lk(version_mu);
         return negotiated_version;
@@ -494,6 +677,14 @@ struct MCPServer::Impl {
     }
 
     void worker_loop() {
+        struct WorkerThreadScope {
+            const void* previous;
+            explicit WorkerThreadScope(const void* self) noexcept : previous(g_active_worker_impl) {
+                g_active_worker_impl = self;
+            }
+            ~WorkerThreadScope() { g_active_worker_impl = previous; }
+        } worker_scope{this};
+
         while (true) {
             std::shared_ptr<CallTask> task;
             {
@@ -711,6 +902,177 @@ struct MCPServer::Impl {
             task->cancel->cancel();
         }
     }
+
+    struct StdioOutputSink {
+        std::ostream& out;
+        std::mutex    mu;
+        void          write(const json& message) {
+            std::lock_guard lk(mu);
+            out << message.dump() << '\n';
+            out.flush();
+        }
+    };
+
+    void process_stdio_frame(MCPServer&       server,
+                             std::string_view line,
+                             LineStatus       status,
+                             StdioOutputSink& sink) const {
+        if (status == LineStatus::Oversized) {
+            std::cerr << "neograph MCP stdio frame limit exceeded (max " << config.max_frame_bytes << " bytes)\n";
+            sink.write(rpc_error(kInvalidRequest, "Invalid Request: frame exceeds max_frame_bytes", nullptr));
+            return;
+        }
+        json message;
+        try {
+            message = json::parse(line);
+        } catch (const json::parse_error& e) {
+            std::cerr << "neograph MCP stdio parse error: " << e.what() << '\n';
+            sink.write(rpc_error(kParseError, "Parse error", nullptr));
+            return;
+        }
+        // Every outcome is written as it comes: at once, or from a worker
+        // when a tool call (or a batch holding one) completes. stop() below
+        // waits for the workers, so none writes after this returns.
+        try {
+            server.handle_message(message, [&sink](std::optional<json> outcome) {
+                if (outcome) sink.write(*outcome);
+            });
+        } catch (const std::exception& e) {
+            std::cerr << "neograph MCP stdio internal error: " << e.what() << '\n';
+            sink.write(rpc_error(kInternalError, "Internal error", nullptr));
+        }
+    }
+
+    template <class PumpFn>
+    void run_stdio_loop(MCPServer& server, std::ostream& out, PumpFn&& pump) {
+        if (running.exchange(true, std::memory_order_acq_rel)) {
+            throw std::logic_error("MCP server run loop is already active");
+        }
+        // Output sink is declared before loop_guard so workers drained by server.stop()
+        // never reference a destroyed mutex or ostream during unwind.
+        StdioOutputSink sink{out, {}};
+
+        struct RunLoopGuard {
+            MCPServer&         server;
+            std::atomic<bool>& running_flag;
+            ~RunLoopGuard() noexcept {
+                try {
+                    server.stop();
+                } catch (...) {
+                }
+                running_flag.store(false, std::memory_order_release);
+            }
+        } loop_guard{server, running};
+
+        BoundedLineSplitter splitter(config.max_frame_bytes);
+        const auto          deliver = [&](std::string_view line, LineStatus status) -> bool {
+            process_stdio_frame(server, line, status, sink);
+            return !stopping.load(std::memory_order_acquire);
+        };
+        std::forward<PumpFn>(pump)(splitter, deliver);
+    }
+
+    void run_istream(MCPServer& server, std::istream& in, std::ostream& out) {
+        run_stdio_loop(server, out, [&](BoundedLineSplitter& splitter, const auto& deliver) {
+            std::streambuf* sb = in.rdbuf();
+            if (!sb || in.fail() || stopping.load(std::memory_order_acquire)) {
+                return;
+            }
+            std::vector<char> read_buf(kStdioReadBufferBytes);
+            while (!stopping.load(std::memory_order_acquire)) {
+                const std::streamsize avail = sb->in_avail();
+                if (avail < 0) {
+                    if (!stopping.load(std::memory_order_acquire)) {
+                        splitter.finish(deliver);
+                    }
+                    break;
+                }
+                if (avail > 0) {
+                    const std::size_t     want = (std::min)(static_cast<std::size_t>(avail), read_buf.size());
+                    const std::streamsize got =
+                        sb->sgetn(read_buf.data(), static_cast<std::streamsize>(want));
+                    if (got <= 0) {
+                        if (!stopping.load(std::memory_order_acquire)) {
+                            splitter.finish(deliver);
+                        }
+                        break;
+                    }
+                    splitter.feed(std::string_view(read_buf.data(), static_cast<std::size_t>(got)), deliver);
+                    continue;
+                }
+                const auto ch = sb->sbumpc();
+                if (std::char_traits<char>::eq_int_type(ch, std::char_traits<char>::eof())) {
+                    if (!stopping.load(std::memory_order_acquire)) {
+                        splitter.finish(deliver);
+                    }
+                    break;
+                }
+                const char byte = std::char_traits<char>::to_char_type(ch);
+                splitter.feed(std::string_view(&byte, 1), deliver);
+            }
+        });
+    }
+
+    void run_fd(MCPServer& server, int in_fd, std::ostream& out) {
+        run_stdio_loop(server, out, [&](BoundedLineSplitter& splitter, const auto& deliver) {
+            if (in_fd < 0) {
+                return;
+            }
+#ifdef _WIN32
+            BinaryModeGuard binary_mode(in_fd);
+            if (stopping.load(std::memory_order_acquire)) {
+                return;
+            }
+            std::vector<char> read_buf(kStdioReadBufferBytes);
+            while (!stopping.load(std::memory_order_acquire)) {
+                const int n = ::_read(in_fd, read_buf.data(), static_cast<unsigned int>(read_buf.size()));
+                if (n > 0) {
+                    splitter.feed(std::string_view(read_buf.data(), static_cast<std::size_t>(n)), deliver);
+                    continue;
+                }
+                if (n < 0 && errno == EINTR) continue;
+                if (n == 0 && !stopping.load(std::memory_order_acquire)) {
+                    splitter.finish(deliver);
+                }
+                break;
+            }
+#else
+            if (::fcntl(in_fd, F_GETFD) == -1 && errno == EBADF) {
+                return;
+            }
+            FdWakePipeGuard wake_pipe(run_wake_mu, stop_wake_fd);
+            if (stopping.load(std::memory_order_acquire)) {
+                return;
+            }
+            std::vector<char> read_buf(kStdioReadBufferBytes);
+            const int         wake_fd = wake_pipe.read_fd();
+            while (!stopping.load(std::memory_order_acquire)) {
+                pollfd       fds[2] = {{in_fd, POLLIN, 0}, {wake_fd, POLLIN, 0}};
+                const nfds_t nfds   = wake_fd >= 0 ? 2 : 1;
+                if (::poll(fds, nfds, -1) < 0) {
+                    if (errno == EINTR) continue;
+                    break;
+                }
+                if (nfds == 2 && (fds[1].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL)) != 0) {
+                    break;
+                }
+                if (fds[0].revents == 0) continue;
+                const ssize_t n = ::read(in_fd, read_buf.data(), read_buf.size());
+                if (n > 0) {
+                    splitter.feed(std::string_view(read_buf.data(), static_cast<std::size_t>(n)), deliver);
+                    continue;
+                }
+                if (n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) {
+                    continue;
+                }
+                if (n == 0 && !stopping.load(std::memory_order_acquire)) {
+                    splitter.finish(deliver);
+                }
+                break;
+            }
+#endif
+        });
+    }
 };
 
 MCPServer::MCPServer(MCPServerConfig config) : impl_(std::make_unique<Impl>(std::move(config))) {
@@ -722,6 +1084,9 @@ MCPServer::MCPServer(MCPServerConfig config) : impl_(std::make_unique<Impl>(std:
     }
     if (impl_->config.max_concurrent_calls == 0) {
         throw std::invalid_argument("MCP max_concurrent_calls must be positive");
+    }
+    if (impl_->config.max_frame_bytes == 0) {
+        throw std::invalid_argument("MCP max_frame_bytes must be positive");
     }
     impl_->start_workers();
 }
@@ -804,45 +1169,16 @@ void MCPServer::handle_message(const json& message, Reply reply) {
 }
 
 void MCPServer::run(std::istream& in, std::ostream& out) {
-    if (impl_->running.exchange(true, std::memory_order_acq_rel)) {
-        throw std::logic_error("MCP server run loop is already active");
-    }
-    std::mutex output_mu;
-    const auto write = [&out, &output_mu](const json& message) {
-        std::lock_guard lk(output_mu);
-        out << message.dump() << '\n';
-        out.flush();
-    };
-
-    std::string line;
-    while (!impl_->stopping.load(std::memory_order_acquire) && std::getline(in, line)) {
-        if (line.empty()) continue;
-        json message;
-        try {
-            message = json::parse(line);
-        } catch (const json::parse_error& e) {
-            std::cerr << "neograph MCP stdio parse error: " << e.what() << '\n';
-            write(rpc_error(-32700, "Parse error", nullptr));
-            continue;
-        }
-        // Every outcome is written as it comes: at once, or from a worker
-        // when a tool call (or a batch holding one) completes. stop() below
-        // waits for the workers, so none writes after this returns.
-        try {
-            handle_message(message, [&write](std::optional<json> outcome) {
-                if (outcome) write(*outcome);
-            });
-        } catch (const std::exception& e) {
-            std::cerr << "neograph MCP stdio internal error: " << e.what() << '\n';
-            write(rpc_error(-32603, "Internal error", nullptr));
-        }
-    }
-    stop();
-    impl_->running.store(false, std::memory_order_release);
+    impl_->run_istream(*this, in, out);
 }
 
 void MCPServer::run() {
-    run(std::cin, std::cout);
+#ifdef _WIN32
+    const int in_fd = ::_fileno(stdin);
+#else
+    const int in_fd = STDIN_FILENO;
+#endif
+    impl_->run_fd(*this, in_fd, std::cout);
 }
 
 void MCPServer::set_response_sink(ResponseSink sink) {
@@ -858,7 +1194,41 @@ void MCPServer::set_response_sink(ResponseSink sink, NoResponseSink no_response)
 }
 
 void MCPServer::stop() {
-    if (!impl_ || impl_->stopping.exchange(true, std::memory_order_acq_rel)) return;
+    if (!impl_) return;
+    impl_->stopping.store(true, std::memory_order_release);
+#ifndef _WIN32
+    {
+        std::lock_guard lk(impl_->run_wake_mu);
+        if (impl_->stop_wake_fd >= 0) {
+            const char byte    = 1;
+            ssize_t    written = 0;
+            do {
+                written = ::write(impl_->stop_wake_fd, &byte, 1);
+            } while (written < 0 && errno == EINTR);
+            (void)written;
+        }
+    }
+#endif
+    const bool on_worker = (g_active_worker_impl == static_cast<const void*>(impl_.get()));
+
+    bool do_join = false;
+    {
+        std::unique_lock lk(impl_->stop_mu);
+        if (impl_->stop_done) {
+            return;
+        }
+        if (impl_->stop_in_progress) {
+            if (on_worker || impl_->stop_owner == std::this_thread::get_id()) return;
+            impl_->stop_cv.wait(lk, [&] { return impl_->stop_done; });
+            return;
+        }
+        if (!on_worker) {
+            impl_->stop_in_progress = true;
+            impl_->stop_owner       = std::this_thread::get_id();
+            do_join                 = true;
+        }
+    }
+
     {
         std::lock_guard lk(impl_->calls_mu);
         for (auto& [key, task] : impl_->active) {
@@ -867,6 +1237,21 @@ void MCPServer::stop() {
         }
     }
     impl_->calls_cv.notify_all();
+
+    if (!do_join) {
+        return;
+    }
+
+    struct StopFinishGuard {
+        Impl& impl;
+        ~StopFinishGuard() {
+            std::lock_guard lk(impl.stop_mu);
+            impl.stop_in_progress = false;
+            impl.stop_done        = true;
+            impl.stop_cv.notify_all();
+        }
+    } finish_guard{*impl_};
+
     for (auto& worker : impl_->workers) {
         if (worker.joinable()) worker.join();
     }
@@ -884,5 +1269,13 @@ bool MCPServer::is_running() const {
 std::string MCPServer::protocol_version() const {
     return impl_->protocol_version();
 }
+
+namespace detail {
+
+void MCPServerStdioAccess::run_on_fd(MCPServer& server, int in_fd, std::ostream& out) {
+    server.impl_->run_fd(server, in_fd, out);
+}
+
+} // namespace detail
 
 } // namespace neograph::mcp

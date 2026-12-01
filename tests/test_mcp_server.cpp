@@ -8,20 +8,46 @@
 #include <neograph/hook_outbox.h>
 #include <neograph/provider.h>
 
+#include "server_stdio_internal.h"
+
 #include <asio/error.hpp>
 #include <asio/system_error.hpp>
 
 #include <chrono>
 #include <condition_variable>
+#include <cstdio>
+#include <cstring>
 #include <future>
+#include <ios>
+#include <limits>
 #include <mutex>
 #include <sstream>
 #include <streambuf>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <atomic>
 #include <tuple>
 #include <vector>
+
+#ifndef _WIN32
+#include <cerrno>
+#include <fcntl.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
+
+#if defined(__SANITIZE_THREAD__)
+#define NEOGRAPH_TEST_TSAN 1
+#elif defined(__has_feature)
+#if __has_feature(thread_sanitizer)
+#define NEOGRAPH_TEST_TSAN 1
+#else
+#define NEOGRAPH_TEST_TSAN 0
+#endif
+#else
+#define NEOGRAPH_TEST_TSAN 0
+#endif
 
 using namespace std::chrono_literals;
 
@@ -1055,9 +1081,11 @@ class FeedBuf final : public std::streambuf {
         std::unique_lock lock(mu_);
         cv_.wait(lock, [&] { return pos_ < data_.size() || closed_; });
         if (pos_ >= data_.size()) return traits_type::eof();
-        current_ = data_[pos_++];
-        setg(&current_, &current_, &current_ + 1);
-        return traits_type::to_int_type(current_);
+        const std::size_t n = (std::min)(data_.size() - pos_, chunk_.size());
+        std::memcpy(chunk_.data(), data_.data() + pos_, n);
+        pos_ += n;
+        setg(chunk_.data(), chunk_.data(), chunk_.data() + n);
+        return traits_type::to_int_type(chunk_[0]);
     }
 
   private:
@@ -1066,17 +1094,22 @@ class FeedBuf final : public std::streambuf {
     std::string data_;
     std::size_t pos_ = 0;
     bool closed_ = false;
-    char current_ = 0;
+    std::vector<char> chunk_ = std::vector<char>(65536);
 };
 
 // stdout whose lines the test can wait for while the run loop writes.
 class LineSink final : public std::streambuf {
   public:
-    std::vector<json> wait_for_lines(std::size_t count) {
-        std::unique_lock lock(mu_);
-        cv_.wait_for(lock, 5s, [&] { return lines_.size() >= count; });
+    std::vector<json> wait_for_lines(std::size_t count, std::chrono::milliseconds timeout = 5s) {
+        std::vector<std::string> snapshot;
+        {
+            std::unique_lock lock(mu_);
+            cv_.wait_for(lock, timeout, [&] { return lines_.size() >= count; });
+            snapshot = lines_;
+        }
         std::vector<json> out;
-        for (const auto& line : lines_) out.push_back(json::parse(line));
+        out.reserve(snapshot.size());
+        for (const auto& line : snapshot) out.push_back(json::parse(line));
         return out;
     }
 
@@ -1085,13 +1118,41 @@ class LineSink final : public std::streambuf {
         if (traits_type::eq_int_type(ch, traits_type::eof())) return traits_type::not_eof(ch);
         std::lock_guard lock(mu_);
         if (traits_type::to_char_type(ch) == '\n') {
-            if (!partial_.empty()) lines_.push_back(std::move(partial_));
-            partial_.clear();
-            cv_.notify_all();
+            if (!partial_.empty()) {
+                lines_.push_back(std::move(partial_));
+                partial_.clear();
+                cv_.notify_all();
+            }
         } else {
             partial_.push_back(traits_type::to_char_type(ch));
         }
         return ch;
+    }
+
+    std::streamsize xsputn(const char* s, std::streamsize count) override {
+        if (count <= 0) return 0;
+        const std::string_view chunk(s, static_cast<std::size_t>(count));
+        bool                   pushed = false;
+        {
+            std::lock_guard lock(mu_);
+            std::size_t     pos = 0;
+            while (pos < chunk.size()) {
+                const std::size_t nl = chunk.find('\n', pos);
+                if (nl == std::string_view::npos) {
+                    partial_.append(chunk.data() + pos, chunk.size() - pos);
+                    break;
+                }
+                partial_.append(chunk.data() + pos, nl - pos);
+                if (!partial_.empty()) {
+                    lines_.push_back(std::move(partial_));
+                    partial_.clear();
+                    pushed = true;
+                }
+                pos = nl + 1;
+            }
+        }
+        if (pushed) cv_.notify_all();
+        return count;
     }
 
   private:
@@ -1193,5 +1254,461 @@ TEST(MCPServerTest, InvalidEnvelopesEchoAReadableIdAndNeverANullOne) {
         EXPECT_FALSE(response.contains("id")) << response.dump();
     }
 }
+
+#ifndef _WIN32
+struct UniqueFd {
+    int fd = -1;
+    ~UniqueFd() { reset(); }
+    void reset(int next = -1) noexcept {
+        if (fd >= 0) ::close(fd);
+        fd = next;
+    }
+    int release() noexcept {
+        const int out = fd;
+        fd            = -1;
+        return out;
+    }
+};
+
+void write_all_fd(int fd, std::string_view data) {
+    while (!data.empty()) {
+        const ssize_t n = ::write(fd, data.data(), data.size());
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            ADD_FAILURE() << "pipe write failed with errno=" << errno;
+            return;
+        }
+        data.remove_prefix(static_cast<std::size_t>(n));
+    }
+}
+#endif
+
+TEST(MCPServerTest, StdioConfigRejectsZeroMaxFrameBytes) {
+    MCPServerConfig default_cfg;
+    EXPECT_EQ(default_cfg.max_frame_bytes, 16u * 1024u * 1024u);
+
+    auto bad            = config();
+    bad.max_frame_bytes = 0;
+    EXPECT_THROW(MCPServer{bad}, std::invalid_argument);
+}
+
+TEST(MCPServerTest, StdioIstreamEnforcesMaxFrameBytesAndRecovers) {
+    constexpr std::size_t kLimit = 256;
+    {
+        auto cfg            = config();
+        cfg.max_frame_bytes = kLimit;
+        MCPServer server(cfg);
+
+        const std::string base_ping = request(2, "ping").dump();
+        ASSERT_LT(base_ping.size(), kLimit);
+        const std::string exact_ping = std::string(kLimit - base_ping.size(), ' ') + base_ping;
+        ASSERT_EQ(exact_ping.size(), kLimit);
+
+        const std::string over_by_one_ping = " " + exact_ping;
+        ASSERT_EQ(over_by_one_ping.size(), kLimit + 1);
+
+        const std::string init_line = request(1, "initialize",
+                                              {{"protocolVersion", "2025-11-25"},
+                                               {"capabilities", json::object()},
+                                               {"clientInfo", {{"name", "c"}, {"version", "1"}}}})
+                                          .dump();
+        ASSERT_LE(init_line.size(), kLimit);
+
+        // Drive synchronous frames through a buffered istringstream (in_avail() > 0 -> sgetn).
+        std::string input_payload;
+        input_payload += init_line + "\r\n";
+        input_payload += notification("notifications/initialized").dump() + "\n";
+        // Exact limit with CRLF must pass after stripping '\r'.
+        input_payload += exact_ping + "\r\n";
+        // One byte past limit must return -32600 without corrupting subsequent frames.
+        input_payload += over_by_one_ping + "\r\n";
+        // Huge single-line garbage must remain memory-bounded and recover cleanly on '\n'.
+        input_payload.append(2u * 1024u * 1024u, 'x');
+        input_payload.push_back('\n');
+        input_payload += request(4, "ping").dump() + "\n";
+
+        std::istringstream in(std::move(input_payload));
+        std::ostringstream out;
+        server.run(in, out);
+
+        std::vector<json>  frames;
+        std::istringstream lines_in(out.str());
+        for (std::string line; std::getline(lines_in, line);) {
+            if (!line.empty()) frames.push_back(json::parse(line));
+        }
+        ASSERT_EQ(frames.size(), 5u);
+        EXPECT_EQ(frames[0]["id"], 1);
+        EXPECT_TRUE(frames[0].contains("result"));
+
+        EXPECT_EQ(frames[1]["id"], 2);
+        EXPECT_TRUE(frames[1].contains("result"));
+
+        EXPECT_FALSE(frames[2].contains("id"));
+        EXPECT_EQ(frames[2]["error"]["code"], -32600);
+
+        EXPECT_FALSE(frames[3].contains("id"));
+        EXPECT_EQ(frames[3]["error"]["code"], -32600);
+
+        EXPECT_EQ(frames[4]["id"], 4);
+        EXPECT_TRUE(frames[4].contains("result"));
+
+        // An unterminated oversized trailing line at EOF must also report -32600.
+        auto eof_cfg            = config();
+        eof_cfg.max_frame_bytes = 64;
+        MCPServer          eof_server(eof_cfg);
+        std::istringstream eof_in(std::string(128, 'z'));
+        std::ostringstream eof_out;
+        eof_server.run(eof_in, eof_out);
+        const json eof_err = json::parse(eof_out.str());
+        EXPECT_FALSE(eof_err.contains("id"));
+        EXPECT_EQ(eof_err["error"]["code"], -32600);
+    }
+
+    // Exercise async tools/call over FeedBuf awaiting exact-limit CRLF completion before closing input.
+    {
+        auto cfg            = config();
+        cfg.max_frame_bytes = kLimit;
+        MCPServer server(cfg);
+        server.register_tool(echo_definition(),
+                             [](const json& arguments, const auto&) { return echo_result(arguments); });
+
+        const std::string exact_template =
+            request(2, "tools/call", {{"name", "echo"}, {"arguments", {{"value", ""}}}}).dump();
+        ASSERT_LT(exact_template.size(), kLimit);
+        const std::string exact_value(kLimit - exact_template.size(), 'a');
+        const std::string exact_line =
+            request(2, "tools/call", {{"name", "echo"}, {"arguments", {{"value", exact_value}}}}).dump();
+        ASSERT_EQ(exact_line.size(), kLimit);
+
+        const std::string over_by_one_line =
+            request(3, "tools/call", {{"name", "echo"}, {"arguments", {{"value", exact_value + "b"}}}}).dump();
+        ASSERT_EQ(over_by_one_line.size(), kLimit + 1);
+
+        FeedBuf      input_buffer;
+        LineSink     output_buffer;
+        std::istream in(&input_buffer);
+        std::ostream out(&output_buffer);
+        struct FeedRunnerGuard {
+            FeedBuf&    in_buf;
+            MCPServer&  srv;
+            std::thread t;
+            ~FeedRunnerGuard() {
+                in_buf.close();
+                srv.stop();
+                if (t.joinable()) t.join();
+            }
+        } runner{input_buffer, server, std::thread([&] { server.run(in, out); })};
+
+        input_buffer.feed(request(1, "initialize",
+                                  {{"protocolVersion", "2025-11-25"},
+                                   {"capabilities", json::object()},
+                                   {"clientInfo", {{"name", "c"}, {"version", "1"}}}})
+                              .dump() +
+                          "\r\n" + notification("notifications/initialized").dump() + "\n" + exact_line + "\r\n");
+
+        auto lines = output_buffer.wait_for_lines(2, 30s);
+        ASSERT_EQ(lines.size(), 2u);
+        EXPECT_EQ(lines[0]["id"], 1);
+        EXPECT_EQ(lines[1]["id"], 2);
+        EXPECT_FALSE(lines[1]["result"].value("isError", false));
+        EXPECT_EQ(lines[1]["result"]["structuredContent"]["echoed"], exact_value);
+
+        input_buffer.feed(over_by_one_line + "\r\n");
+        lines = output_buffer.wait_for_lines(3, 30s);
+        ASSERT_EQ(lines.size(), 3u);
+        EXPECT_FALSE(lines[2].contains("id"));
+        EXPECT_EQ(lines[2]["error"]["code"], -32600);
+
+        input_buffer.close();
+        runner.t.join();
+    }
+}
+
+#ifndef _WIN32
+TEST(MCPServerTest, StdioFdReaderHandlesPipesCrlfMultiMegabyteAndOversizedFrames) {
+    {
+        MCPServer server(config());
+        server.register_tool(echo_definition(),
+                             [](const json& arguments, const auto&) { return echo_result(arguments); });
+
+        int pipefd[2] = {-1, -1};
+        ASSERT_EQ(::pipe(pipefd), 0);
+        UniqueFd read_fd{pipefd[0]};
+        UniqueFd write_fd{pipefd[1]};
+
+        LineSink           output_buffer;
+        std::ostream       out(&output_buffer);
+        std::promise<void> runner_done;
+        auto               runner_done_future = runner_done.get_future();
+        struct FdRunnerGuard {
+            MCPServer&  srv;
+            UniqueFd&   wfd;
+            std::thread t;
+            ~FdRunnerGuard() {
+                srv.stop();
+                wfd.reset();
+                if (t.joinable()) t.join();
+            }
+        } runner{server, write_fd, std::thread([&] {
+                     neograph::mcp::detail::MCPServerStdioAccess::run_on_fd(server, read_fd.fd, out);
+                     runner_done.set_value();
+                 })};
+
+        // Split CRLF across separate writes to verify stateful line splitting on pipes.
+        const std::string init_req = request(1, "initialize",
+                                             {{"protocolVersion", "2025-11-25"},
+                                              {"capabilities", json::object()},
+                                              {"clientInfo", {{"name", "c"}, {"version", "1"}}}})
+                                         .dump();
+        write_all_fd(write_fd.fd, init_req + "\r");
+        std::this_thread::sleep_for(5ms);
+        write_all_fd(write_fd.fd, "\n" + notification("notifications/initialized").dump() + "\r\n");
+
+        auto lines = output_buffer.wait_for_lines(1, 30s);
+        ASSERT_EQ(lines.size(), 1u);
+        EXPECT_EQ(lines[0]["id"], 1);
+        EXPECT_TRUE(lines[0].contains("result"));
+
+        const std::string big_payload(9u * 1024u * 1024u, 'm');
+        const std::string big_req =
+            request(2, "tools/call", {{"name", "echo"}, {"arguments", {{"value", big_payload}}}}).dump() + "\n";
+        write_all_fd(write_fd.fd, big_req);
+
+        lines = output_buffer.wait_for_lines(2, 30s);
+        ASSERT_EQ(lines.size(), 2u);
+        EXPECT_EQ(lines[1]["id"], 2);
+        EXPECT_FALSE(lines[1]["result"].value("isError", false));
+        EXPECT_EQ(lines[1]["result"]["structuredContent"]["echoed"], big_payload);
+
+        // stop() must wake poll() and let runner exit promptly even while write_fd stays open.
+        auto stopped = std::async(std::launch::async, [&] { server.stop(); });
+        ASSERT_EQ(stopped.wait_for(5s), std::future_status::ready);
+        stopped.get();
+        ASSERT_EQ(runner_done_future.wait_for(5s), std::future_status::ready);
+        runner.t.join();
+        write_fd.reset();
+        read_fd.reset();
+    }
+
+    {
+        auto cfg            = config();
+        cfg.max_frame_bytes = 4096;
+        MCPServer server(cfg);
+
+        int pipefd[2] = {-1, -1};
+        ASSERT_EQ(::pipe(pipefd), 0);
+        UniqueFd read_fd{pipefd[0]};
+        UniqueFd write_fd{pipefd[1]};
+
+        LineSink     output_buffer;
+        std::ostream out(&output_buffer);
+        struct FdRunnerGuard {
+            MCPServer&  srv;
+            UniqueFd&   wfd;
+            std::thread t;
+            ~FdRunnerGuard() {
+                srv.stop();
+                wfd.reset();
+                if (t.joinable()) t.join();
+            }
+        } runner{server, write_fd, std::thread([&] {
+                     neograph::mcp::detail::MCPServerStdioAccess::run_on_fd(server, read_fd.fd, out);
+                 })};
+
+        write_all_fd(write_fd.fd,
+                     request(1, "initialize",
+                             {{"protocolVersion", "2025-11-25"},
+                              {"capabilities", json::object()},
+                              {"clientInfo", {{"name", "c"}, {"version", "1"}}}})
+                             .dump() +
+                         "\n" + notification("notifications/initialized").dump() + "\n");
+        std::string oversized(4u * 1024u * 1024u, 'x');
+        oversized.push_back('\n');
+        write_all_fd(write_fd.fd, oversized);
+        write_all_fd(write_fd.fd, request(3, "ping").dump() + "\n");
+        write_fd.reset();
+        runner.t.join();
+
+        const auto lines = output_buffer.wait_for_lines(3, 30s);
+        ASSERT_EQ(lines.size(), 3u);
+        EXPECT_EQ(lines[0]["id"], 1);
+        EXPECT_EQ(lines[1]["error"]["code"], -32600);
+        EXPECT_FALSE(lines[1].contains("id"));
+        EXPECT_EQ(lines[2]["id"], 3);
+        EXPECT_TRUE(lines[2].contains("result"));
+    }
+
+    // Invalid (-1) and closed (EBADF) descriptors must unwind RunLoopGuard cleanly without hanging.
+    {
+        MCPServer          neg_server(config());
+        std::ostringstream out;
+        neograph::mcp::detail::MCPServerStdioAccess::run_on_fd(neg_server, -1, out);
+        neograph::mcp::detail::MCPServerStdioAccess::run_on_fd(neg_server, -1, out);
+        EXPECT_TRUE(out.str().empty());
+    }
+    {
+        int closed_fds[2] = {-1, -1};
+        ASSERT_EQ(::pipe(closed_fds), 0);
+        const int bad_fd = closed_fds[0];
+        ASSERT_EQ(::close(closed_fds[0]), 0);
+        ASSERT_EQ(::close(closed_fds[1]), 0);
+
+        MCPServer          bad_server(config());
+        std::ostringstream out;
+        neograph::mcp::detail::MCPServerStdioAccess::run_on_fd(bad_server, bad_fd, out);
+        neograph::mcp::detail::MCPServerStdioAccess::run_on_fd(bad_server, bad_fd, out);
+        EXPECT_TRUE(out.str().empty());
+    }
+}
+#endif
+
+#if !defined(_WIN32) && !NEOGRAPH_TEST_TSAN
+TEST(MCPServerTest, StdioRunUsesFdReaderWithoutDisablingSyncWithStdio) {
+    // Closing STDIN_FILENO before run() must return immediately rather than aliasing wake pipes onto FD 0.
+    {
+        std::fflush(nullptr);
+        const pid_t closed_pid = ::fork();
+        ASSERT_GE(closed_pid, 0);
+        if (closed_pid == 0) {
+            ::alarm(5);
+            ::close(STDIN_FILENO);
+            MCPServer server(config());
+            server.run();
+            ::_exit(0);
+        }
+        int closed_status = 0;
+        ASSERT_EQ(::waitpid(closed_pid, &closed_status, 0), closed_pid);
+        ASSERT_TRUE(WIFEXITED(closed_status));
+        EXPECT_EQ(WEXITSTATUS(closed_status), 0);
+    }
+
+    int in_fds[2]  = {-1, -1};
+    int out_fds[2] = {-1, -1};
+    ASSERT_EQ(::pipe(in_fds), 0);
+    ASSERT_EQ(::pipe(out_fds), 0);
+    UniqueFd in_read{in_fds[0]};
+    UniqueFd in_write{in_fds[1]};
+    UniqueFd out_read{out_fds[0]};
+    UniqueFd out_write{out_fds[1]};
+
+    std::fflush(nullptr);
+    const pid_t pid = ::fork();
+    ASSERT_GE(pid, 0);
+
+    if (pid == 0) {
+        in_write.reset();
+        out_read.reset();
+        const auto relocate_above_stdio = [](UniqueFd& handle) {
+            if (handle.fd >= 0 && handle.fd <= STDERR_FILENO) {
+#ifdef F_DUPFD_CLOEXEC
+                const int duped = ::fcntl(handle.fd, F_DUPFD_CLOEXEC, STDERR_FILENO + 1);
+#else
+                const int duped = ::fcntl(handle.fd, F_DUPFD, STDERR_FILENO + 1);
+#endif
+                if (duped < 0) {
+                    ::_exit(99);
+                }
+                handle.reset(duped);
+            }
+        };
+        relocate_above_stdio(in_read);
+        relocate_above_stdio(out_write);
+        if (::dup2(in_read.fd, STDIN_FILENO) < 0 || ::dup2(out_write.fd, STDOUT_FILENO) < 0) {
+            ::_exit(99);
+        }
+        in_read.reset();
+        out_write.reset();
+
+        {
+            MCPServer server(config());
+            server.register_tool(echo_definition(),
+                                 [](const json& arguments, const auto&) { return echo_result(arguments); });
+            server.run();
+        }
+
+        const bool was_synced = std::ios_base::sync_with_stdio(true);
+        ::_exit(was_synced ? 0 : 42);
+    }
+
+    in_read.reset();
+    out_write.reset();
+
+    std::string pending_stdout;
+    const auto  read_next_json = [&](json& out_frame) -> bool {
+        char buf[65536];
+        for (;;) {
+            const std::size_t nl = pending_stdout.find('\n');
+            if (nl != std::string::npos) {
+                std::string line = pending_stdout.substr(0, nl);
+                pending_stdout.erase(0, nl + 1);
+                if (line.empty()) continue;
+                out_frame = json::parse(line);
+                return true;
+            }
+            const ssize_t n = ::read(out_read.fd, buf, sizeof(buf));
+            if (n > 0) {
+                pending_stdout.append(buf, static_cast<std::size_t>(n));
+                continue;
+            }
+            if (n < 0 && errno == EINTR) continue;
+            return false;
+        }
+    };
+
+    write_all_fd(in_write.fd,
+                 request(1, "initialize",
+                         {{"protocolVersion", "2025-11-25"},
+                          {"capabilities", json::object()},
+                          {"clientInfo", {{"name", "c"}, {"version", "1"}}}})
+                         .dump() +
+                     "\n" + notification("notifications/initialized").dump() + "\n");
+    json init_frame;
+    ASSERT_TRUE(read_next_json(init_frame));
+    EXPECT_EQ(init_frame["id"], 1);
+    EXPECT_TRUE(init_frame.contains("result"));
+
+    const std::string payload(6300000u, 'p');
+    std::thread       writer([&] {
+        write_all_fd(
+            in_write.fd,
+            request(2, "tools/call", {{"name", "echo"}, {"arguments", {{"value", payload}}}}).dump() + "\n");
+    });
+
+    json echo_frame;
+    const bool got_echo = read_next_json(echo_frame);
+    writer.join();
+    ASSERT_TRUE(got_echo);
+    EXPECT_EQ(echo_frame["id"], 2);
+    EXPECT_FALSE(echo_frame["result"].value("isError", false));
+    EXPECT_EQ(echo_frame["result"]["structuredContent"]["echoed"], payload);
+
+    write_all_fd(in_write.fd, request(3, "ping").dump() + "\n");
+    json ping_frame;
+    ASSERT_TRUE(read_next_json(ping_frame));
+    EXPECT_EQ(ping_frame["id"], 3);
+    EXPECT_TRUE(ping_frame.contains("result"));
+
+    // Only close stdin after all 3 responses arrive so EOF never races async tool completion.
+    in_write.reset();
+
+    char leftover[1024];
+    for (;;) {
+        const ssize_t n = ::read(out_read.fd, leftover, sizeof(leftover));
+        if (n > 0) {
+            pending_stdout.append(leftover, static_cast<std::size_t>(n));
+            continue;
+        }
+        if (n < 0 && errno == EINTR) continue;
+        break;
+    }
+    EXPECT_TRUE(pending_stdout.empty());
+    out_read.reset();
+
+    int status = 0;
+    ASSERT_EQ(::waitpid(pid, &status, 0), pid);
+    ASSERT_TRUE(WIFEXITED(status));
+    EXPECT_EQ(WEXITSTATUS(status), 0);
+}
+#endif
 
 } // namespace
