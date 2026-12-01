@@ -21,6 +21,10 @@
 
 namespace neograph::mcp {
 
+namespace detail {
+struct MCPServerStdioAccess;
+} // namespace detail
+
 /// The newest revision the server negotiates. It also answers the older
 /// revisions in MCP_SUPPORTED_PROTOCOL_VERSIONS (types.h) when a client asks
 /// for one of them.
@@ -31,6 +35,9 @@ struct NEOGRAPH_API MCPServerConfig {
     std::string instructions;
     std::size_t max_concurrent_calls = 4;
     std::size_t max_pending_calls = 64;
+    /// Maximum length in bytes of a single newline-delimited JSON-RPC frame
+    /// accepted by MCPServer::run(). Frames longer than this receive -32600.
+    std::size_t max_frame_bytes = 16 * 1024 * 1024;
 };
 
 /**
@@ -110,7 +117,11 @@ class NEOGRAPH_API MCPServer {
     void handle_message(const json& message, Reply reply);
 
     /// Drive newline-delimited MCP stdio until EOF or a message-boundary stop.
+    /// Reads bounded lines up to @c max_frame_bytes (returning JSON-RPC -32600 on oversized frames).
     void run(std::istream& in, std::ostream& out);
+
+    /// Drive newline-delimited MCP stdio from standard input (via direct descriptor I/O) to
+    /// std::cout without altering global iostream stdio synchronization.
     void run();
 
     /// Set the destination for asynchronously completed tool-call responses.
@@ -133,6 +144,7 @@ class NEOGRAPH_API MCPServer {
     std::string protocol_version() const;
 
   private:
+    friend struct detail::MCPServerStdioAccess;
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };

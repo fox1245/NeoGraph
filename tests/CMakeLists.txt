@@ -340,6 +340,7 @@ endif()
 
 if(NEOGRAPH_BUILD_MCP_SERVER)
     target_sources(neograph_tests PRIVATE test_mcp_server.cpp test_mcp_json_schema.cpp)
+    target_include_directories(neograph_tests PRIVATE ${PROJECT_SOURCE_DIR}/src/mcp)
 endif()
 
 if(TARGET neograph_harness)
