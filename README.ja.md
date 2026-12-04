@@ -1,4 +1,4 @@
-<!-- neograph-i18n: source=README.md locale=ja source_sha256=3e4d00f4c3cb224f99ad77630ec5493524e94655927fee5f65d904d3a07d3648 -->
+<!-- neograph-i18n: source=README.md locale=ja source_sha256=edad85ec57d64f367a29b3e12ef5fb5ad7000c1fcc97f1774e609fcaa09c6f68 -->
 <div align="center">
 
 <img src="docs/images/logo.svg" alt="NeoGraph" width="160">
@@ -355,7 +355,7 @@ NeoGraph は、状態遷移が明示されていて、分岐やループ、並�
 | `NEOGRAPH_BUILD_QUICKJS_CONTROL` | 組み込みの QuickJS による Program 記述。既定はオフ。 |
 | `NEOGRAPH_BUILD_PYBIND` | Python 拡張。既定はオフ。 |
 | `NEOGRAPH_BUILD_LLM` | NeoGraph のモデル呼び出しアダプター。オフにしても SDK への依存はなくなりません。 |
-| `NEOGRAPH_BUILD_SQLITE` / `NEOGRAPH_BUILD_POSTGRES` | オプションの永続ストア。どちらも既定はオン。 |
+| `NEOGRAPH_BUILD_SQLITE` / `NEOGRAPH_BUILD_POSTGRES` | オプションの永続ストア。どちらも既定はオン。SQLite ストアには SQLite 3.35.0 以降が必要です。 |
 | `NEOGRAPH_BUILD_MCP_CLIENT` / `NEOGRAPH_BUILD_MCP_SERVER` | MCP クライアントと stdio サーバーのコンポーネント。どちらも既定はオン(`NEOGRAPH_BUILD_MCP` が既定値を決めます)。 |
 | `NEOGRAPH_BUILD_MCP_HTTP_SERVER` | MCP の Streamable HTTP サーバートランスポート。既定はオフ。 |
 | `NEOGRAPH_BUILD_ACP_HTTP_SERVER` | 実験的な ACP の Streamable HTTP と WebSocket のトランスポート(プロトコルのドラフトに従う)。既定はオフ。 |

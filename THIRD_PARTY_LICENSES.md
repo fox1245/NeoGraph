@@ -45,7 +45,8 @@ linking alone does not determine whether it is distributed.
 | zlib | [LICENSE](https://github.com/madler/zlib/blob/v1.3.1/LICENSE) | zlib | Compression support selected by external library builds |
 
 The Linux wheel configuration builds curl 8.22.0 with OpenSSL, system
-nghttp2 and zlib. Windows resolves dependencies through vcpkg; macOS uses
+nghttp2 and zlib, and builds SQLite 3.54.1 from the pinned upstream
+amalgamation (`cmake/sqlite-amalgamation.json`). Windows resolves dependencies through vcpkg; macOS uses
 Homebrew. Package versions and transitive libraries vary across those
 platforms. The tables identify the declared components, not a complete
 inventory of every repaired wheel. Keep the actual artifact's dependency
@@ -92,8 +93,10 @@ consistent with this table; the other rows were already installed in the build i
 so their versions are not in the log. Since 0.14.1 the `manylinux_2_34` images are
 pinned by digest in `pyproject.toml` (the images that built 0.14.0); packages that
 `before-all` installs with `dnf` still come from the current AlmaLinux 9
-repositories. libcurl is built from source by `before-all`, not
-installed from an RPM. The table does not describe the macOS or Windows closure
+repositories. libcurl (`cmake/wheel-curl.sh`) has always been built from source by
+`before-all`, and current Linux wheel builds also build SQLite 3.54.1 from the pinned
+upstream amalgamation (`cmake/sqlite-amalgamation.json`, via
+`cmake/build-wheel-sqlite.sh`) instead of installing `sqlite-devel`. The table below records the historical AlmaLinux RPM baseline (including `sqlite-libs 3.34.1-11.el9_8` from 0.14.x/0.15.1); the source-built SQLite 3.54.1 input sits immediately below it. The table does not describe the macOS or Windows closure
 (see the two sections below).
 
 | Observed binary RPM | Matching AlmaLinux source RPM | Library scope / notices |
@@ -110,7 +113,13 @@ installed from an RPM. The table does not describe the macOS or Windows closure
 | `openldap 2.6.8-4.el9` | [openldap-2.6.8-4.el9.src.rpm](https://repo.almalinux.org/vault/9.8/BaseOS/Source/Packages/openldap-2.6.8-4.el9.src.rpm) | `ldap`/`lber` and library support code; full `COPYRIGHT`, OpenLDAP Public License 2.8 and file-specific 2.0.1/permissive notices |
 | `openssl-libs 3.5.8-2.el9_8` | [openssl-3.5.8-2.el9_8.src.rpm](https://repo.almalinux.org/vault/9.8/BaseOS/Source/Packages/openssl-3.5.8-2.el9_8.src.rpm) | SSL/Crypto: full Apache 2.0 `LICENSE.txt`; the inspected source tarball/SRPM has no upstream `NOTICE`/`NOTICE.txt` |
 | `pcre2 10.40-6.el9` | [pcre2-10.40-6.el9.src.rpm](https://repo.almalinux.org/vault/9.8/BaseOS/Source/Packages/pcre2-10.40-6.el9.src.rpm) | Full PCRE2 BSD `LICENCE`, JIT attribution and generated Unicode **14.0.0** table-header/data notices |
-| `sqlite-libs 3.34.1-11.el9_8` | [sqlite-3.34.1-11.el9_8.src.rpm](https://repo.almalinux.org/vault/9.8/BaseOS/Source/Packages/sqlite-3.34.1-11.el9_8.src.rpm) | SQLite 3.34.1 core amalgamation's public-domain dedication |
+| `sqlite-libs 3.34.1-11.el9_8` (0.14.0–0.15.1 historical RPM; replaced by source-built SQLite 3.54.1 below) | [sqlite-3.34.1-11.el9_8.src.rpm](https://repo.almalinux.org/vault/9.8/BaseOS/Source/Packages/sqlite-3.34.1-11.el9_8.src.rpm) | SQLite 3.34.1 core amalgamation's public-domain dedication |
+
+### Source-built Linux wheel SQLite
+
+| Source component | Pinned upstream archive | License / notices |
+|---|---|---|
+| `sqlite 3.54.1` (`cmake/sqlite-amalgamation.json`, built by `cmake/build-wheel-sqlite.sh`) | [sqlite-amalgamation-3540100.zip](https://www.sqlite.org/2026/sqlite-amalgamation-3540100.zip) | SQLite 3.54.1 core amalgamation public-domain dedication (`THIRD_PARTY_LICENSES` Sections 13 and 21) |
 
 PCRE2's `src/pcre2_ucd.c` and the inspected binary identify Unicode 14.0.0.
 Section 21 preserves the actual [Unicode 14.0.0 data attribution](https://www.unicode.org/Public/14.0.0/ucd/ReadMe.txt)
@@ -149,9 +158,7 @@ NeoGraph 0.16.0 ships this asset unchanged: its name and digest are those
 published with 0.13.0. The Linux wheel gate replaces the bundled libraries
 from it and runs the installed-wheel tests, and the bundled LGPL libraries
 of the 0.16.0 wheels are compared with the 0.15.1 wheels before publication.
-For the x86_64 CPython 3.12 wheel built from the pinned image, all nineteen
-bundled libraries, including the LGPL `keyutils-libs` and `libxcrypt`, are
-byte-identical to the 0.15.1 wheel's, so the table above applies unchanged.
+For the x86_64 CPython 3.12 wheel built from the pinned image before switching Linux SQLite from system `sqlite-libs` (`3.34.1-11.el9_8`) to source-built SQLite `3.54.1`, all nineteen bundled libraries, including the LGPL `keyutils-libs` and `libxcrypt`, were byte-identical to the 0.15.1 wheel's; the source-built SQLite change replaces only `libsqlite3.so.0` (public domain) and leaves the bundled LGPL `keyutils-libs` and `libxcrypt` libraries and source archive unchanged.
 The CPython 3.12 macOS 14 arm64 and Windows AMD64 wheels were compared the
 same way: all twenty-two dylibs in `neograph_engine/.dylibs` and all ten DLLs
 in `neograph_engine.libs` are byte-identical to the 0.15.1 wheels', so what this

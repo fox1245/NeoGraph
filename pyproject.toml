@@ -118,7 +118,9 @@ test-skip = ""
 
 [tool.cibuildwheel.linux]
 # OpenSSL 3 requires the AlmaLinux 9 image (glibc >=2.34). Its system curl
-# predates the SDK's minimum version, so before-all builds a pinned HTTP/2 curl.
+# (7.76) and SQLite (3.34.1) predate NeoGraph's minimum contracts, so
+# before-all builds pinned HTTP/2 curl and upstream SQLite (3.54.1) into
+# /opt/neograph-wheel-deps.
 # The images are pinned by digest (the ones that built 0.14.0): the wheels bundle
 # LGPL libraries from the image, and their published source must keep matching.
 # Refresh both digests deliberately, together with THIRD_PARTY_LICENSES.md.

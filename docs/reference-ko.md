@@ -1,4 +1,4 @@
-<!-- neograph-i18n: source=docs/reference-en.md locale=ko source_sha256=d276ab30960726450ab11521160f2937a7dcd2a9a239abbc444910c581779882 -->
+<!-- neograph-i18n: source=docs/reference-en.md locale=ko source_sha256=35ed1b4f714742a5963ad410dd88bbbfc40bbed427c22a86aa1b9728481dbe99 -->
 # NeoGraph API — 내러티브 투어
 
 **Languages:** [English](reference-en.md) | [한국어](reference-ko.md) | [日本語](reference-ja.md) | [简体中文](reference-zh-CN.md)
@@ -3819,7 +3819,7 @@ positive `connect_timeout` written directly in the connection string (minimum
 values are not available before initial connection setup and use that default.
 Synchronous libpq connection timeout behavior is unchanged.
 `SqliteCheckpointStore` — same shape, single-file backend, fits the
-edge / single-host deployments.
+edge / single-host deployments. SQLite 3.35.0 이상이 필요하며, CMake 구성·설치 패키지 메타데이터 및 런타임 생성자(`SqliteLibraryTooOld`)에서 이를 검사합니다.
 **공개 헤더:**
 [`PostgresCheckpointStore`](../include/neograph/graph/postgres_checkpoint.h) ·
 [`SqliteCheckpointStore`](../include/neograph/graph/sqlite_checkpoint.h).

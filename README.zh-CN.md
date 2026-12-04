@@ -1,4 +1,4 @@
-<!-- neograph-i18n: source=README.md locale=zh-CN source_sha256=3e4d00f4c3cb224f99ad77630ec5493524e94655927fee5f65d904d3a07d3648 -->
+<!-- neograph-i18n: source=README.md locale=zh-CN source_sha256=edad85ec57d64f367a29b3e12ef5fb5ad7000c1fcc97f1774e609fcaa09c6f68 -->
 <div align="center">
 
 <img src="docs/images/logo.svg" alt="NeoGraph" width="160">
@@ -355,7 +355,7 @@ NeoGraph 适合状态转换明确、含分支或循环、并行任务、检查�
 | `NEOGRAPH_BUILD_QUICKJS_CONTROL` | 内嵌的 QuickJS Program 编写。默认关闭。 |
 | `NEOGRAPH_BUILD_PYBIND` | Python 扩展。默认关闭。 |
 | `NEOGRAPH_BUILD_LLM` | NeoGraph 的模型调用适配器。关闭它并不会去掉对 SDK 的依赖。 |
-| `NEOGRAPH_BUILD_SQLITE` / `NEOGRAPH_BUILD_POSTGRES` | 可选的持久化存储。两者默认都开启。 |
+| `NEOGRAPH_BUILD_SQLITE` / `NEOGRAPH_BUILD_POSTGRES` | 可选的持久化存储。两者默认都开启。SQLite 存储需要 SQLite 3.35.0 或更高版本。 |
 | `NEOGRAPH_BUILD_MCP_CLIENT` / `NEOGRAPH_BUILD_MCP_SERVER` | MCP 客户端和 stdio 服务器组件。两者默认都开启（默认值由 `NEOGRAPH_BUILD_MCP` 决定）。 |
 | `NEOGRAPH_BUILD_MCP_HTTP_SERVER` | MCP Streamable HTTP 服务器传输。默认关闭。 |
 | `NEOGRAPH_BUILD_ACP_HTTP_SERVER` | 实验性的 ACP Streamable HTTP 和 WebSocket 传输（遵循协议草案）。默认关闭。 |

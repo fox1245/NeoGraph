@@ -544,8 +544,13 @@ endif()
 # SQLite3 — required by neograph::sqlite (SqliteCheckpointStore).
 # Available as a system package on every Linux distro; on macOS comes
 # with the system. find_package(SQLite3) is provided by CMake itself.
+# The oldest SQLite the checkpoint store runs on (matches the runtime floor
+# enforced by SqliteCheckpointStore). The same floor goes to the installed
+# package's find_dependency and, as a version number, to the store, which
+# refuses an older library loaded at run time.
+set(NEOGRAPH_SQLITE_MIN_VERSION "3.35.0")
 if(NEOGRAPH_BUILD_SQLITE)
-    find_package(SQLite3 REQUIRED)
+    find_package(SQLite3 ${NEOGRAPH_SQLITE_MIN_VERSION} REQUIRED)
 endif()
 
 # libpq — required by neograph::postgres (PostgresCheckpointStore).
@@ -1066,6 +1071,20 @@ if(NEOGRAPH_BUILD_SQLITE)
     )
 
     target_compile_definitions(neograph_sqlite PRIVATE NEOGRAPH_BUILDING_LIBRARY)
+    # NEOGRAPH_SQLITE_MIN_VERSION as SQLite numbers its versions (sqlite3_libversion_number).
+    string(REPLACE "." ";" _neograph_sqlite_floor "${NEOGRAPH_SQLITE_MIN_VERSION}")
+    list(GET _neograph_sqlite_floor 0 _neograph_sqlite_floor_major)
+    list(GET _neograph_sqlite_floor 1 _neograph_sqlite_floor_minor)
+    list(GET _neograph_sqlite_floor 2 _neograph_sqlite_floor_patch)
+    math(EXPR _neograph_sqlite_floor_number
+        "${_neograph_sqlite_floor_major} * 1000000 + ${_neograph_sqlite_floor_minor} * 1000 + ${_neograph_sqlite_floor_patch}")
+    target_compile_definitions(neograph_sqlite PRIVATE
+        NEOGRAPH_SQLITE_MIN_VERSION_NUMBER=${_neograph_sqlite_floor_number})
+    unset(_neograph_sqlite_floor)
+    unset(_neograph_sqlite_floor_major)
+    unset(_neograph_sqlite_floor_minor)
+    unset(_neograph_sqlite_floor_patch)
+    unset(_neograph_sqlite_floor_number)
     target_link_libraries(neograph_sqlite
         PUBLIC  neograph_core
         PRIVATE SQLite::SQLite3
@@ -2699,8 +2718,8 @@ if(NEOGRAPH_INSTALL_EXPORT)
     if(TARGET neograph_postgres OR TARGET neograph_program_postgres)
         string(APPEND NEOGRAPH_CONFIG_DEPENDENCIES "\nfind_dependency(PostgreSQL)")
     endif()
-    if(TARGET neograph_sqlite OR TARGET neograph_program_sqlite)
-        string(APPEND NEOGRAPH_CONFIG_DEPENDENCIES "\nfind_dependency(SQLite3)")
+    if(TARGET neograph_sqlite OR TARGET neograph_program_sqlite OR TARGET neograph_mcp_sqlite)
+        string(APPEND NEOGRAPH_CONFIG_DEPENDENCIES "\nfind_dependency(SQLite3 ${NEOGRAPH_SQLITE_MIN_VERSION})")
     endif()
     if(NEOGRAPH_USE_LIBCURL AND CURL_FOUND)
         string(APPEND NEOGRAPH_CONFIG_DEPENDENCIES "\nfind_dependency(CURL)")

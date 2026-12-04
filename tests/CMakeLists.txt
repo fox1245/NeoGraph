@@ -1026,6 +1026,13 @@ add_test(NAME host_timer_guard_selftest
     COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/test_host_timer_guard.py)
 set_tests_properties(host_timer_guard host_timer_guard_selftest PROPERTIES LABELS "hygiene" TIMEOUT 120)
 
+if(NEOGRAPH_BUILD_SQLITE)
+    add_test(NAME sqlite_floor_selftest
+        COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/test_sqlite_floor.py)
+    set_tests_properties(sqlite_floor_selftest
+        PROPERTIES LABELS "hygiene;sqlite" TIMEOUT 120)
+endif()
+
 if(TARGET neograph_program_tests)
     if(NEOGRAPH_BUILD_POSTGRES)
         # Keep the Program PostgreSQL store integration cases off the shared
