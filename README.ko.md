@@ -1,4 +1,4 @@
-<!-- neograph-i18n: source=README.md locale=ko source_sha256=3e4d00f4c3cb224f99ad77630ec5493524e94655927fee5f65d904d3a07d3648 -->
+<!-- neograph-i18n: source=README.md locale=ko source_sha256=edad85ec57d64f367a29b3e12ef5fb5ad7000c1fcc97f1774e609fcaa09c6f68 -->
 <div align="center">
 
 <img src="docs/images/logo.svg" alt="NeoGraph" width="160">
@@ -355,7 +355,7 @@ NeoGraph는 상태 전이가 분명하고, 분기나 루프, 병렬 작업, 체�
 | `NEOGRAPH_BUILD_QUICKJS_CONTROL` | 내장 QuickJS Program 작성. 기본값은 꺼짐. |
 | `NEOGRAPH_BUILD_PYBIND` | Python 확장. 기본값은 꺼짐. |
 | `NEOGRAPH_BUILD_LLM` | NeoGraph의 모델 호출 어댑터. 끄더라도 SDK 의존성은 사라지지 않습니다. |
-| `NEOGRAPH_BUILD_SQLITE` / `NEOGRAPH_BUILD_POSTGRES` | 선택 사항인 영속 저장소. 둘 다 기본값은 켜짐. |
+| `NEOGRAPH_BUILD_SQLITE` / `NEOGRAPH_BUILD_POSTGRES` | 선택 사항인 영속 저장소. 둘 다 기본값은 켜짐. SQLite 저장소는 SQLite 3.35.0 이상이 필요합니다. |
 | `NEOGRAPH_BUILD_MCP_CLIENT` / `NEOGRAPH_BUILD_MCP_SERVER` | MCP 클라이언트와 stdio 서버 구성 요소. 둘 다 기본값은 켜짐(`NEOGRAPH_BUILD_MCP`가 기본값을 정함). |
 | `NEOGRAPH_BUILD_MCP_HTTP_SERVER` | MCP Streamable HTTP 서버 전송. 기본값은 꺼짐. |
 | `NEOGRAPH_BUILD_ACP_HTTP_SERVER` | 실험적인 ACP Streamable HTTP·WebSocket 전송(프로토콜 초안을 따름). 기본값은 꺼짐. |

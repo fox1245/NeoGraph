@@ -1,0 +1,19 @@
+{
+  "version": "3.54.1",
+  "url": "https://www.sqlite.org/2026/sqlite-amalgamation-3540100.zip",
+  "sha3_256": "92281c86e2957f9b9305890f9ac04204caa7b677cc868dc326d942689df28e30",
+  "compile_definitions": {
+    "common": [
+      "SQLITE_OMIT_LOAD_EXTENSION=1",
+      "SQLITE_DQS=0",
+      "SQLITE_DEFAULT_MEMSTATUS=0",
+      "SQLITE_USE_URI=0"
+    ],
+    "single_thread": [
+      "SQLITE_THREADSAFE=0"
+    ],
+    "multi_thread": [
+      "SQLITE_THREADSAFE=1"
+    ]
+  }
+}

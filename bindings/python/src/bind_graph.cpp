@@ -807,7 +807,13 @@ void init_graph(py::module_& m) {
             &SqliteCheckpointStore::blob_count,
             "Number of distinct channel-value blobs currently held. "
             "Mirrors InMemory/Postgres blob_count() so dedup tests can "
-            "be written uniformly against the abstract interface.");
+            "be written uniformly against the abstract interface.")
+        .def_static("required_library_version",
+            &SqliteCheckpointStore::required_library_version,
+            "Minimum SQLite version number required by SqliteCheckpointStore.")
+        .def_static("loaded_library_version",
+            &SqliteCheckpointStore::loaded_library_version,
+            "SQLite library version number loaded at run time by SqliteCheckpointStore.");
 #endif
 
     // ── Host-owned tool execution policy ─────────────────────────────────

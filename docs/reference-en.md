@@ -3899,7 +3899,7 @@ positive `connect_timeout` written directly in the connection string (minimum
 values are not available before initial connection setup and use that default.
 Synchronous libpq connection timeout behavior is unchanged.
 `SqliteCheckpointStore` — same shape, single-file backend, fits the
-edge / single-host deployments.
+edge / single-host deployments. Requires SQLite 3.35.0 or later (enforced by CMake configure, installed package metadata, and the runtime constructor check throwing `SqliteLibraryTooOld`).
 **Public headers:**
 [`PostgresCheckpointStore`](../include/neograph/graph/postgres_checkpoint.h) ·
 [`SqliteCheckpointStore`](../include/neograph/graph/sqlite_checkpoint.h).

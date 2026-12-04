@@ -1,4 +1,4 @@
-<!-- neograph-i18n: source=docs/reference-en.md locale=ja source_sha256=d276ab30960726450ab11521160f2937a7dcd2a9a239abbc444910c581779882 -->
+<!-- neograph-i18n: source=docs/reference-en.md locale=ja source_sha256=35ed1b4f714742a5963ad410dd88bbbfc40bbed427c22a86aa1b9728481dbe99 -->
 # NeoGraph API — ナラティブツアー
 **Languages:** [English](reference-en.md) | [한국어](reference-ko.md) | [日本語](reference-ja.md) | [简体中文](reference-zh-CN.md)
 この文書は NeoGraph の公開 API を順に案内する **ナラティブツアー** であり、
@@ -3351,7 +3351,7 @@ stdio 上の改行区切り JSON によるエディター↔エージェント J
 正の `connect_timeout` は接続文字列へ直接書き込まれ (最小 2 秒)、それ以外は 30 秒の安全なデフォルトになります。
 環境変数とサービスファイルのタイムアウト値は初回接続確立前には利用できず、そのデフォルトが使われます。
 `SqliteCheckpointStore` — 同じ形の単一ファイルバックエンドで、
-エッジ / 単一ホスト配置に適しています。
+エッジ / 単一ホスト配置に適しています。SQLite 3.35.0 以降が必要であり、CMake 構成・インストールパッケージメタデータおよび実行時コンストラクタ（`SqliteLibraryTooOld`）で検査されます。
 **公開ヘッダー:**
 [`PostgresCheckpointStore`](../include/neograph/graph/postgres_checkpoint.h) ·
 [`SqliteCheckpointStore`](../include/neograph/graph/sqlite_checkpoint.h)。

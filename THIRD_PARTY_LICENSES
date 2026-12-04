@@ -10488,10 +10488,12 @@ Exhibit B - "Incompatible With Secondary Licenses" Notice
 ================================================
 
 These notices supplement, not replace, the Ubuntu provenance in section 19.
-The Linux wheel dependency inventories identify the thirteen RPM versions
+The 0.14.x/0.15.1 Linux wheel dependency inventories identify the thirteen RPM versions
 listed below. Their matching AlmaLinux source RPMs were retrieved and their
-SHA-256 values checked against repository primary metadata. The upstream
-legal documents and file notices below are taken from those source inputs,
+SHA-256 values checked against repository primary metadata. Current Linux wheel builds
+keep the twelve non-SQLite AlmaLinux RPMs and replace `sqlite-libs` with source-built
+SQLite 3.54.1 (`cmake/sqlite-amalgamation.json`), recorded right below `sqlite-libs`.
+The upstream legal documents and file notices below are taken from those source inputs,
 including applicable downstream additions, not from Ubuntu package metadata.
 
 A source-file scope is not a claim that every conditional source file, tool,
@@ -17451,14 +17453,21 @@ File: openssl-3.5.8/crypto/cryptlib.c
  * https://www.openssl.org/source/license.html
  */
 
-sqlite-libs
------------
+sqlite-libs (0.14.0-0.15.1 historical RPM; replaced in current Linux wheels by SQLite 3.54.1 below)
+------------------------------------------------------------------------------------------------
 Package provenance: 3.34.1-11.el9_8 (AlmaLinux 9.8)
 Source RPM: https://repo.almalinux.org/vault/9.8/BaseOS/Source/Packages/sqlite-3.34.1-11.el9_8.src.rpm
 Source RPM SHA-256: b2f49029c08a5d1f4c64a07df330eac8adad7f46731fc620247e41b11c1d756a
 Scope: SQLite 3.34.1 amalgamated core shared library; public-domain dedication, not package build/test scripts.
 
-File: sqlite-autoconf-3340100/sqlite3.c (ctime.c dedication, lines 26-40)
+sqlite (current Linux wheel source-built shared library)
+--------------------------------------------------------
+Package provenance: 3.54.1 (upstream SQLite amalgamation, cmake/sqlite-amalgamation.json)
+Source archive: https://www.sqlite.org/2026/sqlite-amalgamation-3540100.zip
+Source archive SHA3-256: 92281c86e2957f9b9305890f9ac04204caa7b677cc868dc326d942689df28e30
+Scope: SQLite 3.54.1 amalgamated core shared library; public-domain dedication, not build/test scripts.
+
+File: sqlite3.c (public-domain dedication)
 
 /*
 ** 2010 February 23

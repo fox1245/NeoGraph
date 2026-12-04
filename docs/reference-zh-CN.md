@@ -1,4 +1,4 @@
-<!-- neograph-i18n: source=docs/reference-en.md locale=zh-CN source_sha256=d276ab30960726450ab11521160f2937a7dcd2a9a239abbc444910c581779882 -->
+<!-- neograph-i18n: source=docs/reference-en.md locale=zh-CN source_sha256=35ed1b4f714742a5963ad410dd88bbbfc40bbed427c22a86aa1b9728481dbe99 -->
 # NeoGraph API — 叙述式导览
 
 **Languages:** [English](reference-en.md) | [한국어](reference-ko.md) | [日本語](reference-ja.md) | [简体中文](reference-zh-CN.md)
@@ -3748,7 +3748,7 @@ Python 的 `neograph_engine.a2a` 导出 `WireDialect`、`AgentInterface`、`Agen
 正数 `connect_timeout` 直接写入连接字符串（最小 2 秒），否则使用 30 秒安全默认值。
 初始连接建立前无法取得环境变量和 service 文件中的超时值，因此使用该默认值。
 同步 libpq 连接的超时行为不变。
-`SqliteCheckpointStore` — 形态相同的单文件后端，适合边缘设备/单主机部署。
+`SqliteCheckpointStore` — 形态相同的单文件后端，适合边缘设备/单主机部署。需要 SQLite 3.35.0 或更高版本（由 CMake 配置、安装包元数据以及运行时构造函数校验并抛出 `SqliteLibraryTooOld`）。
 **公共头文件：**
 [`PostgresCheckpointStore`](../include/neograph/graph/postgres_checkpoint.h) ·
 [`SqliteCheckpointStore`](../include/neograph/graph/sqlite_checkpoint.h)。

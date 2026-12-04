@@ -351,7 +351,7 @@ Measure a workload with its actual nodes, provider, stores, concurrency, and bui
 | `NEOGRAPH_BUILD_QUICKJS_CONTROL` | Embedded QuickJS Program authoring; default off. |
 | `NEOGRAPH_BUILD_PYBIND` | Python extension; default off. |
 | `NEOGRAPH_BUILD_LLM` | NeoGraph model-call adapters; disabling them does not remove the SDK dependency. |
-| `NEOGRAPH_BUILD_SQLITE` / `NEOGRAPH_BUILD_POSTGRES` | Optional persistent stores; both default on. |
+| `NEOGRAPH_BUILD_SQLITE` / `NEOGRAPH_BUILD_POSTGRES` | Optional persistent stores; both default on. The SQLite store needs SQLite 3.35.0 or later. |
 | `NEOGRAPH_BUILD_MCP_CLIENT` / `NEOGRAPH_BUILD_MCP_SERVER` | MCP client and stdio server components; both default on (`NEOGRAPH_BUILD_MCP` sets their default). |
 | `NEOGRAPH_BUILD_MCP_HTTP_SERVER` | MCP Streamable HTTP server transport; default off. |
 | `NEOGRAPH_BUILD_ACP_HTTP_SERVER` | Experimental ACP Streamable HTTP and WebSocket transports (they follow a draft of the protocol); default off. |

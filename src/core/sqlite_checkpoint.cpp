@@ -9,7 +9,7 @@
 //   TEXT    → TEXT
 //
 // Same `INSERT ... ON CONFLICT DO NOTHING` upsert pattern for blob
-// dedup (SQLite ≥ 3.24, well below the 3.45 we link against).
+// dedup (enforced SQLite >= 3.35.0 floor at configure and open time).
 //
 // Why raw sqlite3 C API instead of a wrapper: zero new dependencies
 // (libsqlite3 is already on every Linux distro), the API surface we
@@ -24,6 +24,7 @@
 #include <sqlite3.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <limits>
 #include <stdexcept>
@@ -450,6 +451,17 @@ constexpr const char* kSelectCols =
     "interrupt_phase, barrier_state, channel_versions, global_version, "
     "metadata, step, timestamp_ms, schema_version, checkpoint_shape";
 
+// The SQLite version the open's check sees: the loaded library's, unless a test set another.
+std::atomic<int>& library_version_override() {
+    static std::atomic<int> version{0};
+    return version;
+}
+
+int library_version_seen() {
+    const int set = library_version_override().load(std::memory_order_relaxed);
+    return set != 0 ? set : sqlite3_libversion_number();
+}
+
 } // namespace
 
 // ── Construction / lifetime ───────────────────────────────────────────
@@ -471,6 +483,10 @@ SqliteCheckpointStore::SqliteCheckpointStore(
     WriteGuard write_guard, RaiseGuard raise_guard)
     : write_guard_(std::move(write_guard)),
       raise_guard_(std::move(raise_guard)) {
+    // Reject libraries older than the build's floor before opening anything; a library loaded at run time can be
+    // older than the headers built against.
+    if (const int loaded = library_version_seen(); loaded < required_library_version())
+        throw SqliteLibraryTooOld(loaded, required_library_version());
     if (busy_timeout.count() < 0 ||
         busy_timeout.count() > std::numeric_limits<int>::max()) {
         throw std::invalid_argument("SqliteCheckpointStore: busy timeout is out of range");
@@ -1296,6 +1312,21 @@ void SqliteCheckpointStore::clear_writes(
         throw_sqlite_error(db_, "clear_writes delete failed");
     }
     transaction.commit();
+}
+
+SqliteLibraryTooOld::SqliteLibraryTooOld(int loaded_version, int required_version)
+    : CheckpointException("SqliteCheckpointStore: the loaded SQLite library is version " +
+                          std::to_string(loaded_version) + "; the store needs " + std::to_string(required_version) +
+                          " or later"),
+      loaded_(loaded_version),
+      required_(required_version) {}
+
+int SqliteCheckpointStore::required_library_version() noexcept { return NEOGRAPH_SQLITE_MIN_VERSION_NUMBER; }
+
+int SqliteCheckpointStore::loaded_library_version() noexcept { return sqlite3_libversion_number(); }
+
+void SqliteCheckpointStore::set_library_version_seen_for_test(int version) noexcept {
+    library_version_override().store(version, std::memory_order_relaxed);
 }
 
 size_t SqliteCheckpointStore::blob_count() {

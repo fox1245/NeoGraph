@@ -1819,3 +1819,53 @@ TEST(SqliteCheckpointFenceConcurrency, T3b_RaiseGuardBeforeCommitRefusesConcurre
         }
     }
 }
+
+// ── The SQLite library a store opens on ────────────────────────────────────
+
+namespace {
+
+// Makes the stores opened in its scope see `version` as the loaded SQLite library.
+class SeenLibraryVersion {
+public:
+    explicit SeenLibraryVersion(int version) {
+        test_access::SqliteCheckpointStoreTestAccess::set_library_version_seen(version);
+    }
+    ~SeenLibraryVersion() { test_access::SqliteCheckpointStoreTestAccess::set_library_version_seen(0); }
+    SeenLibraryVersion(const SeenLibraryVersion&)            = delete;
+    SeenLibraryVersion& operator=(const SeenLibraryVersion&) = delete;
+};
+
+}  // namespace
+
+TEST(SqliteCheckpointLibraryVersion, ALoadedLibraryOlderThanTheFloorIsRefusedWithBothNumbersAndNothingIsOpened) {
+    const neograph::graph::test_support::UniqueTempDir dir("neograph-sqlite-library-old-");
+    const auto path     = dir.file("old.sqlite");
+    const int  required = SqliteCheckpointStore::required_library_version();
+    ASSERT_GT(required, 0);
+    {
+        SeenLibraryVersion older(required - 1);
+        try {
+            SqliteCheckpointStore store(path);
+            ADD_FAILURE() << "a store opened on a library older than the floor";
+        } catch (const SqliteLibraryTooOld& error) {
+            EXPECT_EQ(error.loaded_version(), required - 1);
+            EXPECT_EQ(error.required_version(), required);
+        }
+        EXPECT_THROW(SqliteCheckpointStore(path, std::chrono::seconds(5)), SqliteLibraryTooOld);
+    }
+    EXPECT_FALSE(std::filesystem::exists(path)) << "the refused store created its database";
+}
+
+TEST(SqliteCheckpointLibraryVersion, AStoreOpensOnALibraryAtExactlyTheFloorAndOnTheLoadedOne) {
+    const neograph::graph::test_support::UniqueTempDir dir("neograph-sqlite-library-floor-");
+    {
+        SeenLibraryVersion at_floor(SqliteCheckpointStore::required_library_version());
+        SqliteCheckpointStore store(dir.file("floor.sqlite"));
+        EXPECT_EQ(store.blob_count(), 0u);
+    }
+    EXPECT_EQ(SqliteCheckpointStore::loaded_library_version(), sqlite3_libversion_number());
+    EXPECT_GE(SqliteCheckpointStore::loaded_library_version(), SqliteCheckpointStore::required_library_version())
+        << "the library this test links is older than the floor the build checked";
+    SqliteCheckpointStore loaded(dir.file("loaded.sqlite"));
+    EXPECT_EQ(loaded.blob_count(), 0u);
+}

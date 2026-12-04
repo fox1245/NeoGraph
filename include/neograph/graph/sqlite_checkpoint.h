@@ -18,6 +18,9 @@
  * version) triple via `INSERT ... ON CONFLICT DO NOTHING`. The schema
  * uses the same `neograph_*` table prefix so a sqlite_dump → psql
  * import migration path is conceivable (though not implemented).
+ * The store needs SQLite 3.35.0 or later: an older SQLite fails the
+ * build's configure, and an older library loaded at run time makes
+ * the constructor throw `SqliteLibraryTooOld` before anything is opened.
  *
  * ## When to pick SQLite over Postgres
  *
@@ -58,6 +61,23 @@ struct sqlite3;
 
 namespace neograph::graph {
 
+namespace test_access {
+class SqliteCheckpointStoreTestAccess;
+} // namespace test_access
+
+/// The SQLite library loaded at run time is older than the one the store needs, so the store does not open. Both
+/// numbers are SQLite version numbers (`sqlite3_libversion_number()`: major * 1000000 + minor * 1000 + patch).
+class NEOGRAPH_API SqliteLibraryTooOld final : public CheckpointException {
+public:
+    SqliteLibraryTooOld(int loaded_version, int required_version);
+    int loaded_version() const noexcept { return loaded_; }
+    int required_version() const noexcept { return required_; }
+
+private:
+    int loaded_;
+    int required_;
+};
+
 /**
  * @brief Persistent CheckpointStore backed by a SQLite database file.
  *
@@ -84,6 +104,8 @@ public:
                                                const CheckpointWriteFence& fence)>;
     /// @param db_path Filesystem path or ":memory:". Anything sqlite3_open accepts.
     /// @throws std::runtime_error on open or DDL failure.
+    /// @throws SqliteLibraryTooOld when the SQLite library loaded at run time is older than
+    ///         required_library_version(); nothing is opened.
     explicit SqliteCheckpointStore(const std::string& db_path);
     /// Configure how long writes wait for a competing SQLite writer, and how
     /// long opening waits for another store or process opening or migrating
@@ -99,6 +121,11 @@ public:
                           RaiseGuard raise_guard);
 
     ~SqliteCheckpointStore() override;
+
+    /// The oldest SQLite library the store opens on, as SQLite numbers its versions (the build's floor).
+    static int required_library_version() noexcept;
+    /// The SQLite library version loaded at run time (`sqlite3_libversion_number()`).
+    static int loaded_library_version() noexcept;
 
     // sqlite3* is a unique resource — no copying or moving.
     SqliteCheckpointStore(const SqliteCheckpointStore&) = delete;
@@ -221,6 +248,9 @@ public:
     size_t blob_count();
 
 private:
+    friend class test_access::SqliteCheckpointStoreTestAccess;
+    static void set_library_version_seen_for_test(int version) noexcept;
+
     void ensure_schema();
     void exec_ddl(const char* sql);
     /// Caller holds db_mutex_ and the guarded writer transaction.
@@ -240,5 +270,17 @@ private:
     RaiseGuard raise_guard_;
     BeforeWriteHook before_write_hook_;
 };
+
+namespace test_access {
+
+class SqliteCheckpointStoreTestAccess {
+public:
+    /// Makes every store opened from now on see `version` as the loaded SQLite library; 0 restores the loaded one.
+    static void set_library_version_seen(int version) noexcept {
+        SqliteCheckpointStore::set_library_version_seen_for_test(version);
+    }
+};
+
+} // namespace test_access
 
 } // namespace neograph::graph
