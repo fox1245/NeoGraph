@@ -1,4 +1,4 @@
-<!-- neograph-i18n: source=README.md locale=zh-CN source_sha256=edad85ec57d64f367a29b3e12ef5fb5ad7000c1fcc97f1774e609fcaa09c6f68 -->
+<!-- neograph-i18n: source=README.md locale=zh-CN source_sha256=2e603ab47da37f91761cc2888b40c1f72dcceeff6f60aad43f49635ea6edec79 -->
 <div align="center">
 
 <img src="docs/images/logo.svg" alt="NeoGraph" width="160">
@@ -432,6 +432,19 @@ python scripts/verify_ci.py quickjs-performance --work-dir build/local-quickjs-0
 - [Harness MCP](docs/HARNESS_MCP.md)
 - [迁移指南](docs/migration-v0.4-to-v1.0.md)和[故障排除](docs/troubleshooting.md)
 - [C++ 示例](examples/README.md)、[Python 示例](bindings/python/examples/README.md)和[基准测试方法](benchmarks/README.md)
+
+## 免责声明
+
+**使用本项目的全部风险由用户自行承担。** NeoGraph 严格按 **“现状（AS IS）”** 及 **“现有可用状态（AS AVAILABLE）”** 提供，包含其可能存在的全部缺陷。下载、编译、安装、嵌入、配置、运行、修改、分发或部署 NeoGraph（包括任何内置或第三方依赖），即表示您确认并同意**由您独自承担因使用本项目所产生的一切风险与后果**：
+
+- **不提供任何担保**: 明确排除一切明示、默示或法定担保，包括但不限于适销性、特定用途适用性、所有权、不侵权、准确性、可靠性、安全性、持续可用性以及无缺陷或无漏洞的担保。
+- **全面免除责任**: 在适用法律允许的最大范围内，无论基于合同、侵权、过失、严格责任或任何其他法律理论，即使事先已被告知可能发生此类损害，作者、版权持有人及贡献者均不对任何直接、间接、附带、特殊、惩戒性、惩罚性或后果性损害承担责任，包括但不限于数据丢失或损坏、检查点或数据库丢失、服务中断、安全漏洞或入侵、未授权操作、经济损失、利润损失或第三方索赔。
+- **AI 工作流、嵌入式执行与外部集成**: 您对所有模型或大语言模型输出、幻觉或非预期行为、提示词注入风险、自主工具调用（包括 MCP、A2A、ACP、gRPC、HTTP 及宿主回调）、嵌入式代码或脚本执行（Program 源码、QuickJS、WebAssembly）、沙箱隔离、密钥与凭据管理、数据备份以及网络暴露承担全部责任。
+- **第三方费用与尽力而为限制**: 运行 NeoGraph 期间产生的任何 API、Token、算力、存储、带宽或云服务费用均由您自行承担。运行时预算、步数限制、超时及保护机制仅为尽力而为的工程控制措施，并非计费上限或安全保证。
+- **排除高风险用途**: NeoGraph 为 1.0 之前（pre-1.0）的软件，未针对安全关键型、医疗、生命维持、航空、核能、自主物理控制、金融交易或结算、法律或其他一旦故障可能导致死亡、人身伤害、严重财产或环境损害或监管责任的高风险或受监管环境进行设计、审计或认证。
+- **无支持义务与合规责任**: 作者与贡献者无义务提供维护、技术支持、更新、补丁或安全修复。使用前的独立测试、安全审计以及遵守所有适用法律、法规与第三方服务条款均由您自行负责。
+
+本免责声明中的任何内容均不排除或限制根据强制性适用法律不得排除的责任。本声明是对 [LICENSE](LICENSE) 中 MIT 许可证的补充，不修改或限制该许可证授予的权利。若翻译版本与英文原文或 [LICENSE](LICENSE) 存在任何差异，以英文原文和 [LICENSE](LICENSE) 为准。
 
 ## 许可证
 

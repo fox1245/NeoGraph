@@ -451,6 +451,19 @@ and Windows (AMD64), with glibc 2.34 and macOS 15 as the minimum platform versio
 - [Migration guide](docs/migration-v0.4-to-v1.0.md) and [troubleshooting](docs/troubleshooting.md)
 - [C++ examples](examples/README.md), [Python examples](bindings/python/examples/README.md), and [benchmark methodology](benchmarks/README.md)
 
+## Disclaimer
+
+**USE AT YOUR OWN RISK.** NeoGraph is provided strictly **"AS IS"** and **"AS AVAILABLE"**, with all faults. By downloading, compiling, installing, embedding, configuring, executing, modifying, distributing, or deploying NeoGraph (including any vendored or third-party dependencies), you acknowledge and agree that **you assume sole and exclusive responsibility for every risk and consequence arising from its use**:
+
+- **No warranties**: All express, implied, and statutory warranties are disclaimed, including any warranties of merchantability, fitness for a particular purpose, title, non-infringement, accuracy, reliability, security, continuous availability, or freedom from defects or vulnerabilities.
+- **Exclusion of liability**: To the maximum extent permitted by applicable law, in no event shall the authors, copyright holders, or contributors be liable for any direct, indirect, incidental, special, exemplary, punitive, or consequential damages — including data loss or corruption, checkpoint or database loss, service downtime, security breaches, unauthorized actions, financial loss, lost profits, or third-party claims — under any theory of liability (contract, tort, negligence, strict liability, or otherwise), even if advised of the possibility of such damages.
+- **AI workflows, embedded execution, and integrations**: You are solely responsible for all model or LLM outputs, hallucinated or unintended actions, prompt-injection exposure, autonomous tool calls (including MCP, A2A, ACP, gRPC, HTTP, and host callbacks), embedded code or script execution (Program sources, QuickJS, WebAssembly), sandboxing, secrets and credential management, backups, and network exposure.
+- **Third-party charges and best-effort limits**: Any API, token, compute, storage, bandwidth, or cloud-provider costs incurred while running NeoGraph are borne solely by you. Runtime budgets, step limits, timeouts, and guards are best-effort engineering controls, not billing caps or security guarantees.
+- **High-risk uses excluded**: NeoGraph is pre-1.0 software and is not designed, audited, or certified for safety-critical, medical, life-support, aviation, nuclear, autonomous physical control, financial trading or settlement, legal, or other high-risk or regulated environments where failure could lead to death, personal injury, severe property or environmental damage, or regulatory liability.
+- **No support obligation; compliance**: The authors and contributors have no obligation to provide maintenance, support, updates, patches, or security fixes. You are solely responsible for independent testing, security auditing, and compliance with all applicable laws, regulations, and third-party terms of service.
+
+Nothing in this disclaimer excludes or limits liability that cannot be excluded under mandatory applicable law. This notice supplements, and does not alter or restrict the rights granted under, the MIT License in [LICENSE](LICENSE). In the event of any discrepancy between translated versions and this English text or [LICENSE](LICENSE), this English text and [LICENSE](LICENSE) govern.
+
 ## License
 
 MIT; see [LICENSE](LICENSE). Third-party notices are in [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md).
