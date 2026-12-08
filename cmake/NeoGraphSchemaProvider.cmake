@@ -5,7 +5,7 @@ option(NEOGRAPH_FETCH_SCHEMAPROVIDER
 
 # Pin the SDK source, not a moving branch or release tag.
 set(NEOGRAPH_SCHEMAPROVIDER_REVISION
-    "c13f6994d31830dcaed030d947e67fbb054ca949")
+    "a27a3deb406589d3fcf0f2cd5a89ba0397661238")
 
 # What NeoGraph needs of the SDK: the runtime, and the libcurl transport wherever the SDK can have one. The
 # transport runs its own I/O threads, so a single-thread build has none, and neither has a WebAssembly host.
