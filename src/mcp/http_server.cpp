@@ -2,11 +2,11 @@
 
 #include "../core/http_request_guard.h"
 
-// cpp-httplib v0.61.0 uses blocking Server handlers, bounded below with its
+// cpp-httplib v0.67.0 uses blocking Server handlers, bounded below with its
 // runtime ThreadPool. Keep the TLS macro consistent with every NeoGraph TU that
 // instantiates httplib types to avoid the macro-gated layout ODR trap.
-// Source: https://github.com/yhirose/cpp-httplib/blob/v0.61.0/README.md
-// Verified against the vendored header on 2026-10-16.
+// Source: https://github.com/yhirose/cpp-httplib/blob/v0.67.0/README.md
+// Verified against the vendored header on 2026-11-26.
 #ifndef CPPHTTPLIB_OPENSSL_SUPPORT
 #define CPPHTTPLIB_OPENSSL_SUPPORT
 #endif

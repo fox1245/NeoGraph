@@ -357,6 +357,10 @@ endif()
 
 # cpp-httplib (header-only) — used by llm and mcp (PRIVATE)
 add_library(httplib INTERFACE)
+add_library(neomcp_httplib ALIAS httplib)
+if(NEOGRAPH_THREADS)
+    target_link_libraries(httplib INTERFACE Threads::Threads)
+endif()
 target_include_directories(httplib INTERFACE
     $<BUILD_INTERFACE:${DEPS_DIR}>
     $<INSTALL_INTERFACE:${NEOGRAPH_VENDOR_INSTALL_INCLUDEDIR}>)
@@ -396,6 +400,7 @@ target_include_directories(cppdotenv INTERFACE
 # turns off the Boost.System coupling. Any TU linking this must also
 # link a threads lib (std::thread backend).
 add_library(asio INTERFACE)
+add_library(asio::asio ALIAS asio)
 target_include_directories(asio INTERFACE
     $<BUILD_INTERFACE:${DEPS_DIR}/asio/include>
     $<BUILD_INTERFACE:${NEOGRAPH_GENERATED_INCLUDE_DIR}>
