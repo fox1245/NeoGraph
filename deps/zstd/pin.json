@@ -1,0 +1,308 @@
+{
+  "version": "1.6.0",
+  "archive_url": "https://github.com/meta/zstd/releases/download/v1.6.0/zstd-1.6.0.tar.gz",
+  "archive_sha256": "2ba599ae2a257976278e7e71e998433a387bfd18aa7b78678229fd5d84f5e9b8",
+  "archive_size": 2564432,
+  "signature_url": "https://github.com/meta/zstd/releases/download/v1.6.0/zstd-1.6.0.tar.gz.sig",
+  "signing_key_file": "zstd-release-signing-key.asc",
+  "signing_key_fingerprint": "4EF4AC63455FC9F4545D9B7DEF8FE99528B52FFD",
+  "signing_key_sha256": "f4b18ba6b4fe81a412fdcc2b5fc0558f5162149006763c11ff2ba2229b7bcdd3",
+  "files": [
+    {
+      "path": "COPYING",
+      "sha256": "f9c375a1be4a41f7b70301dd83c91cb89e41567478859b77eef375a52d782505"
+    },
+    {
+      "path": "LICENSE",
+      "sha256": "7055266497633c9025b777c78eb7235af13922117480ed5c674677adc381c9d8"
+    },
+    {
+      "path": "lib/common/allocations.h",
+      "sha256": "9db82e1df59c57301c3671b27cea881190822827064cd82ac81ef04bcbdd3149"
+    },
+    {
+      "path": "lib/common/bits.h",
+      "sha256": "a7c538410d152df8a7ec6ecca194804f6d9fb998a92765513b38aa6f00226448"
+    },
+    {
+      "path": "lib/common/bitstream.h",
+      "sha256": "4cea5346c901cbcd6107b54af281d3b347a9abac1ba8bf4944eb7cc7b172cfd7"
+    },
+    {
+      "path": "lib/common/bmi2.h",
+      "sha256": "ff6ba7c8ce34edf8babbd258fccb8bf1924030b06e958fa75a5aa94cec0b886c"
+    },
+    {
+      "path": "lib/common/compiler.h",
+      "sha256": "6b20c4078f999648cb3b7361ebf9606884934f23472aae75ca3c61e8d829c971"
+    },
+    {
+      "path": "lib/common/cpu.h",
+      "sha256": "23d520b536a6f23114e66549d03a967b1f24b15560c5b1ebd47ee392ccee4a1c"
+    },
+    {
+      "path": "lib/common/debug.c",
+      "sha256": "7ab1ea104acf3243fc1cd4e6d2514046f1dfc1101c7c676145c8da080e8c24ca"
+    },
+    {
+      "path": "lib/common/debug.h",
+      "sha256": "8260cd5087b8309679c61b772b535688993c61a675a30481b8ae55b45740ba15"
+    },
+    {
+      "path": "lib/common/entropy_common.c",
+      "sha256": "602ae4bcfc9c7504cd65c33ae97856a9b47a59c60360a2e60fcf68cc67d9e69c"
+    },
+    {
+      "path": "lib/common/error_private.c",
+      "sha256": "3f5873b2626ca1cdf554b7ec7b04ea0ef296fd0f6882d7fad42448b7e2dbb41c"
+    },
+    {
+      "path": "lib/common/error_private.h",
+      "sha256": "ae077bb433eb150ee247410a0357f910b9c07be839c6a9abe0b2e6b18ceb716d"
+    },
+    {
+      "path": "lib/common/fse.h",
+      "sha256": "5235ce1e512bf80204d013b1f4cecd776fdaa9effddb48308bce08f6d0b84499"
+    },
+    {
+      "path": "lib/common/fse_decompress.c",
+      "sha256": "3adf254e218a70440e154cc175e27916baa360e3f034f47cbc59f04a905ed2d6"
+    },
+    {
+      "path": "lib/common/huf.h",
+      "sha256": "9a83d899c8c9bf03389d482562090ec2443bc0f87f27864a2b891b180333f2d4"
+    },
+    {
+      "path": "lib/common/mem.h",
+      "sha256": "4dd5fe76fa30a020cd4b3af3134ae143920300a1fe54baac1a5da73297e66783"
+    },
+    {
+      "path": "lib/common/pool.c",
+      "sha256": "2dae8ea945604cb641cb5e8215c9590d184e59c273a5d8ccf373f2b6ed368bd1"
+    },
+    {
+      "path": "lib/common/pool.h",
+      "sha256": "bca19a2408e85f31bad3a13f205de92ac26ecda0c5af96fdd7f213ce03d9fc78"
+    },
+    {
+      "path": "lib/common/portability_macros.h",
+      "sha256": "6b6d7bb5b0b37339245511ea6e5b4d7bd0c7011902b766913b522d7b12ce1911"
+    },
+    {
+      "path": "lib/common/threading.c",
+      "sha256": "43aa0866672a557b6edc457398d4611d9dd1773d71b88eca6a04495c72d9ac31"
+    },
+    {
+      "path": "lib/common/threading.h",
+      "sha256": "9ca63027ea64046acacccbe056a414d37ea7ea428ce299fe08abe53c204c5c65"
+    },
+    {
+      "path": "lib/common/xxhash.c",
+      "sha256": "8444d064922f434b67b708a987981aa21dfeece735b48c82d31f7027d0ccef03"
+    },
+    {
+      "path": "lib/common/xxhash.h",
+      "sha256": "8cb837b21a8fe9a6b9dbcd0961ab16e733bfcbfa9e003f3a496ce07ae80aa8ee"
+    },
+    {
+      "path": "lib/common/zstd_common.c",
+      "sha256": "e85829d25434d841c96491bc9d8bb2d73c0ee80319e3d59e9ca6e2951d9592cf"
+    },
+    {
+      "path": "lib/common/zstd_deps.h",
+      "sha256": "9c77ea7d0afa8d5c868a7839e178a446a82d88eb75fd56f2fd7d9d96c5ab7c11"
+    },
+    {
+      "path": "lib/common/zstd_internal.h",
+      "sha256": "ddf2dfe9067ebf16e155a976afdb41d7ed2c2c6e2f2d52993792db9e71bd8f06"
+    },
+    {
+      "path": "lib/common/zstd_trace.h",
+      "sha256": "17f6daa4c7e97055cd1ed7bcf4d9241a4e79b465f083c5d732fda1df2f0be11e"
+    },
+    {
+      "path": "lib/compress/clevels.h",
+      "sha256": "d764daa89b7a636d26fe96ff3536c5075e9867fb5dddbf8c9d57023a8ff4a155"
+    },
+    {
+      "path": "lib/compress/fse_compress.c",
+      "sha256": "5070807a489757b87c1e1f50332b099e8ffe22971228218111eef64d3321ae82"
+    },
+    {
+      "path": "lib/compress/hist.c",
+      "sha256": "19eea5e5c6a472ccf18631c7c71515e6a5f826a0c1a3bf3e491bd2e9f6fcb25b"
+    },
+    {
+      "path": "lib/compress/hist.h",
+      "sha256": "1c1a7a020df310d4ac8ee0729acb21bfa6d6a107e07d4036bb193a70570e5d48"
+    },
+    {
+      "path": "lib/compress/huf_compress.c",
+      "sha256": "ef6f50af115f85be81921a83c27694f572cfcf2db83dc0ac4c698990f02a67b9"
+    },
+    {
+      "path": "lib/compress/zstd_compress.c",
+      "sha256": "2631112b3d7ae2112af9342f649a25b8ece326967ac26c1290bb74fb6474a413"
+    },
+    {
+      "path": "lib/compress/zstd_compress_internal.h",
+      "sha256": "4295346c3651a1e3c0cf31e027e644406c67eabb8a58aa9bbb82a6003149732c"
+    },
+    {
+      "path": "lib/compress/zstd_compress_literals.c",
+      "sha256": "a8f25f1bd4c0d2d9dda3355d2103c9dfbd0b7056bfd373e29e923662bfea5596"
+    },
+    {
+      "path": "lib/compress/zstd_compress_literals.h",
+      "sha256": "02270cd6bc060279217861776a53adb67f8d7e54f47f59d2a4ddcef2e705fe2d"
+    },
+    {
+      "path": "lib/compress/zstd_compress_sequences.c",
+      "sha256": "b8b998b03358ad0d9eafe62f5e738d7726ccef463c539e201f77f6a8ac2264bd"
+    },
+    {
+      "path": "lib/compress/zstd_compress_sequences.h",
+      "sha256": "361d108d7d452ed26f0ae4b39964f8e62166ed91d03347a5229e5d228734efc8"
+    },
+    {
+      "path": "lib/compress/zstd_compress_superblock.c",
+      "sha256": "03e652b60ab660fd01e1dddd6efed6a735abd71ca51d5538fa54fae3a8cc3fd8"
+    },
+    {
+      "path": "lib/compress/zstd_compress_superblock.h",
+      "sha256": "6b097999ea1d91776ca5a12e5ee02c1ed15edfcd31ba07b9ada94b0955195677"
+    },
+    {
+      "path": "lib/compress/zstd_cwksp.h",
+      "sha256": "ed77c2739b18b9800b97785262526a1dd4f385311ca5c2caa20b6f2a35f3735d"
+    },
+    {
+      "path": "lib/compress/zstd_double_fast.c",
+      "sha256": "3b9388d751904bacbe20e542c3141e6c527ec832dbb94c866ff7f42711a526f4"
+    },
+    {
+      "path": "lib/compress/zstd_double_fast.h",
+      "sha256": "d9c29c9c004f572532265e12af78d5949c0908f4ef0bb0158977bcf80e1cf92b"
+    },
+    {
+      "path": "lib/compress/zstd_fast.c",
+      "sha256": "82a03aaf5c97346493cafc19bababa0e20005d48cb61a4e19ae21b796f3c2c7d"
+    },
+    {
+      "path": "lib/compress/zstd_fast.h",
+      "sha256": "dffdf43fae7ee10a2acc04e6a5eaaf03f7d3572898117a06c330d647eed5591d"
+    },
+    {
+      "path": "lib/compress/zstd_lazy.c",
+      "sha256": "4ba1d6e84eeee14324e48c25517e4ff442176e0e95fe553cc3aa0012472f2e9a"
+    },
+    {
+      "path": "lib/compress/zstd_lazy.h",
+      "sha256": "6f13007fbd6824058a73b097960446defe265e33b22c7c6dc2304dcf53998bbf"
+    },
+    {
+      "path": "lib/compress/zstd_ldm.c",
+      "sha256": "f82d6377ad6199b54b3baae39938023a5a9d979f0c60ef1d9ff491c4a17a69c6"
+    },
+    {
+      "path": "lib/compress/zstd_ldm.h",
+      "sha256": "40730143cd6dba14481e291f959cc7ba70f833a04ffb9541c7bf8a3416de0d5d"
+    },
+    {
+      "path": "lib/compress/zstd_ldm_geartab.h",
+      "sha256": "7285ac8ba1f0fa57a8cd8158bd427ded4e70e32a58e73b57c420b83a76e5e6e3"
+    },
+    {
+      "path": "lib/compress/zstd_opt.c",
+      "sha256": "9ec48a7a04d478db10fad2f7abd2ce9c5af299e92f82f5d9e27db2810ba0309a"
+    },
+    {
+      "path": "lib/compress/zstd_opt.h",
+      "sha256": "9b677efbae28909034d3c24f37dc5c4295d267cf477bf04e14653579f90d8b6e"
+    },
+    {
+      "path": "lib/compress/zstd_preSplit.c",
+      "sha256": "56de9d2d2d58621438ecfbe4463288ea5167235996baf38992e61844e77de235"
+    },
+    {
+      "path": "lib/compress/zstd_preSplit.h",
+      "sha256": "910facb2e3442e42a6952c514223c4502d95ed957bf7dc73982b3b03785b361b"
+    },
+    {
+      "path": "lib/compress/zstdmt_compress.c",
+      "sha256": "bd391e96a7f58085d52441a60c1e6f6e45ddf870013ddaf8cb05148d8e09054f"
+    },
+    {
+      "path": "lib/compress/zstdmt_compress.h",
+      "sha256": "b843dd14248f91e51f13c2e433f9b6f5c1ea0c0acc628b1be7f1a36e529ab064"
+    },
+    {
+      "path": "lib/decompress/huf_decompress.c",
+      "sha256": "eca96e0d94af5e74a9df09b97b5ed8e3d7120d746ff90d0d5c46693073754d04"
+    },
+    {
+      "path": "lib/decompress/huf_decompress_amd64.S",
+      "sha256": "9c430fa95e7ff8bda568efd2bdadb16d17cc02e476bc8daa7cc0d87c28504279"
+    },
+    {
+      "path": "lib/decompress/zstd_ddict.c",
+      "sha256": "c83ffd9fbfcd6f3d130f5e009893cb56f41526343cf3a4f6cac01002ba3f9276"
+    },
+    {
+      "path": "lib/decompress/zstd_ddict.h",
+      "sha256": "1b11207b61ec75f51b4fed5d527ecb0a465c60ff0e54920e20e212d37cd9992a"
+    },
+    {
+      "path": "lib/decompress/zstd_decompress.c",
+      "sha256": "8d3072cf468d418526dec2c4f7628100f6b92cf1ad01d3cb0971de588dc28889"
+    },
+    {
+      "path": "lib/decompress/zstd_decompress_block.c",
+      "sha256": "c6e34030f071f774a9a5a319603e1ad5b6090bc42c2bdec21dc376cb8d99c647"
+    },
+    {
+      "path": "lib/decompress/zstd_decompress_block.h",
+      "sha256": "62ee0c6ae3f7353020538397f436b59743da8acb922068841b346f480f7078ac"
+    },
+    {
+      "path": "lib/decompress/zstd_decompress_internal.h",
+      "sha256": "2f04069139f96d8f0b0684b4efc346ac1156c618b628920c1d7134b1ebae2f39"
+    },
+    {
+      "path": "lib/dictBuilder/cover.c",
+      "sha256": "4b04411beb19e9ca52ff5c8037aa2098859908497a32a1a3b4165c28d19dbdf4"
+    },
+    {
+      "path": "lib/dictBuilder/cover.h",
+      "sha256": "6e2906e7e5c486a5b7f479f60210ff67d068b2c58744ad6a936ba5a9f4a23755"
+    },
+    {
+      "path": "lib/dictBuilder/divsufsort.c",
+      "sha256": "ecd9b662bb0393d596a97cd35faebbd91cd6efc1c9ce0027ad41f5d73a69cb57"
+    },
+    {
+      "path": "lib/dictBuilder/divsufsort.h",
+      "sha256": "14c16c2f67019875a2ea6cd07a4e803adfadce448e0b80351c51e5f910230d38"
+    },
+    {
+      "path": "lib/dictBuilder/fastcover.c",
+      "sha256": "34115e60697164ee15d5d06346365f1af87f3cbc9666b337d8681e1f818f4abc"
+    },
+    {
+      "path": "lib/dictBuilder/zdict.c",
+      "sha256": "742e8731194eeb39313a13831df16f41cc766991479e12e3fabe16ff7b1d6f90"
+    },
+    {
+      "path": "lib/zdict.h",
+      "sha256": "abacadb94e3f79e591f4b1648e839b0160fbf4291211fd01bdba1380269b245c"
+    },
+    {
+      "path": "lib/zstd.h",
+      "sha256": "cad5fadfeea9087daa99d72e9533810dc2dd7b96c6cf5efc4b4be0b49a307af2"
+    },
+    {
+      "path": "lib/zstd_errors.h",
+      "sha256": "66a8c3f71d12ea6e797e4f622f31f3f8f81c41b36f48cad4f5de7d8bfb6aac0a"
+    }
+  ]
+}
