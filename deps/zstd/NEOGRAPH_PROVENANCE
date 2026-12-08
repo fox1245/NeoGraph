@@ -1,0 +1,40 @@
+Zstandard (zstd) vendor provenance for NeoGraph
+
+Upstream project: https://github.com/facebook/zstd
+Release: 1.5.7
+Archive: https://github.com/facebook/zstd/releases/download/v1.5.7/zstd-1.5.7.tar.gz
+Archive SHA-256: eb33e51f49a15e023950cd7825ca74a4a2b43db8354825ac24fc1b7ee09e6fa3
+Archive size: 2434947
+Signature: https://github.com/facebook/zstd/releases/download/v1.5.7/zstd-1.5.7.tar.gz.sig
+Signing key: Zstandard Release Signing Key (zstd-release-signing-key.asc)
+Signing key fingerprint: 4EF4AC63455FC9F4545D9B7DEF8FE99528B52FFD
+Signing key SHA-256: f4b18ba6b4fe81a412fdcc2b5fc0558f5162149006763c11ff2ba2229b7bcdd3
+Signing key sources: upstream 1.5.0 release notes (key ID EF8FE99528B52FFD); Arch Linux validpgpkeys and Gentoo openpgp-keys-zstd (full fingerprint)
+License: BSD (offered under BSD or GPLv2; NeoGraph selects BSD; full text: LICENSE, GPLv2 text: COPYING)
+Retrieved: 2026-11-11
+
+This directory contains the Zstandard 1.5.7 library sources and licence texts
+from the upstream release archive, together with the release signing public key
+(zstd-release-signing-key.asc), the file and release pin (pin.json), and this
+provenance record:
+- lib/common, lib/compress, lib/decompress, lib/dictBuilder;
+- lib/zstd.h, lib/zdict.h, lib/zstd_errors.h;
+- LICENSE (BSD) and COPYING (GPLv2).
+
+The x86-64 assembly Huffman decoder (lib/decompress/huf_decompress_amd64.S) is
+present in lib/decompress as shipped in the archive, but it is not built
+(ZSTD_DISABLE_ASM is defined on the CMake target and the .S file is omitted from
+its compiled sources).
+
+This directory leaves out of the upstream release archive:
+- legacy format decoders (lib/legacy);
+- deprecated wrappers (lib/deprecated);
+- command-line programs (programs);
+- upstream tests, fuzzers, benchmarks and examples (tests, examples, contrib);
+- upstream build files and documentation (build, Makefiles, lib/Makefile,
+  lib/README.md, doc, top-level metadata).
+
+Local patches
+
+No local patches. Every vendored library and licence file is byte-for-byte
+identical to its member in zstd-1.5.7.tar.gz and pinned by SHA-256 in pin.json.
