@@ -1,4 +1,4 @@
-<!-- neograph-i18n: source=CHANGELOG.md locale=ko source_sha256=51b950d5cea75102da4c8b1eeae0f9cb40a929587dbbb59ef18127a2bfafb868 -->
+<!-- neograph-i18n: source=CHANGELOG.md locale=ko source_sha256=680e0aea7714c821c5704d6e37c30a888dce4ec508c5a7f66c6f47b366afcb50 -->
 # 변경 로그
 
 **Languages:** [English](CHANGELOG.md) | [한국어](CHANGELOG.ko.md) | [日本語](CHANGELOG.ja.md) | [简体中文](CHANGELOG.zh-CN.md)
@@ -1360,7 +1360,7 @@ v1.0 정밀화 트랙의 첫 릴리스입니다. 8개의 가상 `GraphNode` 교�
 
 ### 변경됨
 
-- README: "10K-worker 측정 스트레스 테스트" 섹션 — neoclaw에서 RTX 4070 Ti + Gemma 4 E2B Q4, N=10000 완료 @ 0 err / 424s / 2572 MB 피크 / ~1 KB 한계 워커 비용 / p99 648 ms (`7840b81`).
+- README: "10K-worker 측정 스트레스 테스트" 섹션 — 별도 로컬 모델 하네스에서 단일 외장 GPU + Gemma 4 E2B Q4, N=10000 완료 @ 0 err / 424s / 2572 MB 피크 / ~1 KB 한계 워커 비용 / p99 648 ms (`7840b81`).
 - README: "프로덕션 경제성" 섹션 — 플릿 안전성 + RAM 델타 프레이밍 (`b82b15a`).
 - README: LangGraph 델타 목록의 "Docker 불필요" + "의존성 드리프트 면역" 불릿 (`333b482`, `a6061d7`).
 

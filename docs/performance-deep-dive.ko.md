@@ -1,4 +1,4 @@
-<!-- neograph-i18n: source=docs/performance-deep-dive.md locale=ko source_sha256=1441793955b212960f5bb907b65dda7705de92ccfbfa4877fb40810066ac2ea7 -->
+<!-- neograph-i18n: source=docs/performance-deep-dive.md locale=ko source_sha256=49ed692877027dcc09d7c156d9c0483d7b498e7158595872dd00362f65501340 -->
 # 성능 심층 분석
 
 **Languages:** [English](performance-deep-dive.md) | [한국어](performance-deep-dive.ko.md) | [日本語](performance-deep-dive.ja.md) | [简体中文](performance-deep-dive.zh-CN.md)
@@ -33,7 +33,7 @@ Cachegrind로 Ryzen 7 5800X의 캐시 계층을 시뮬레이션했습니다. 32 
 
 ## 과거 로컬 모델 워크로드
 
-별도의 neoclaw 실험은 RTX 4070 Ti 한 장과 Gemma 4 E2B Q4 GGUF 모델 하나(가중치 약 1.5 GB)를 사용했습니다. 공유 LocalProvider가 추론을 직렬화했고, 그래프는 `llm_call` 노드 하나로 구성했습니다. 기록된 wall time은 모든 워커가 끝날 때까지 걸린 시간입니다. 표에 나온 요청 백분위수만으로는 대기열 지연이 사라졌다고 볼 수 없습니다.
+별도의 외부 로컬 모델 실험은 단일 외장 GPU 한 장과 Gemma 4 E2B Q4 GGUF 모델 하나(가중치 약 1.5 GB)를 사용했습니다. 공유 LocalProvider가 추론을 직렬화했고, 그래프는 `llm_call` 노드 하나로 구성했습니다. 기록된 wall time은 모든 워커가 끝날 때까지 걸린 시간입니다. 표에 나온 요청 백분위수만으로는 대기열 지연이 사라졌다고 볼 수 없습니다.
 
 | N | Wall s | 처리량 rps | p50 ms | p99 ms | 최대 RSS MB |
 |---|---:|---:|---:|---:|---:|
@@ -44,7 +44,7 @@ Cachegrind로 Ryzen 7 5800X의 캐시 계층을 시뮬레이션했습니다. 32 
 | 5000 | 213.7 | 23.4 | 338 | 657 | 2570 |
 | 10000 | 424 | 23.6 | 337 | 648 | 2572 |
 
-출처: [neoclaw 벤치마크](https://github.com/fox1245/neoclaw/blob/main/benchmarks/bench_concurrent_workers_local_llm.cpp). CUDA 벤치마크 구성은 그 저장소의 것이며, NeoGraph의 현재 provider 빌드와는 무관합니다. 관측된 추가 메모리 증가분을 측정하지 않은 세션 상한까지 외삽해서는 안 됩니다.
+출처: 보관된 외부 로컬 LLM 하네스 벤치마크. CUDA 벤치마크 구성은 해당 외부 하네스의 것이며, NeoGraph의 현재 provider 빌드와는 무관합니다. 관측된 추가 메모리 증가분을 측정하지 않은 세션 상한까지 외삽해서는 안 됩니다.
 
 또 다른 과거 실험은 HTTP 엔드포인트 뒤에 로컬 Gemma-4 E2B Q4_K_M 모델(파라미터 4.65 B, GGUF 2.9 GB)을 두고 진행했습니다.
 
@@ -56,7 +56,7 @@ Cachegrind로 Ryzen 7 5800X의 캐시 계층을 시뮬레이션했습니다. 32 
 | TTFT | — | 25–27 ms |
 | 전체 요청 시간 | — | 146–213 ms |
 | 별도 모델 서버 RSS | — | 2.45 GB |
-| RTX 4070 Ti VRAM | — | 3.06 GB |
+| 외장 GPU VRAM | — | 3.06 GB |
 
 이 실험은 요청 5개를 1.58 s에 처리했고, 겹쳐 실행해서 얻은 속도 향상은 2.65×였습니다. 기존 OpenAIProvider 구성과 httplib 전송 계층 집계는 이 실험에만 해당합니다. 현재는 검증된 descriptor와 SDK 런타임 옵션으로 로컬 엔드포인트를 설정합니다. [예제 31](../examples/31_local_transformer.cpp)을 참고하세요. 추론 프로세스를 따로 두면 모델이 쓰는 메모리가 에이전트 프로세스 바깥에 잡히지만, 캐시에 계속 남아 있다는 보장은 없습니다.
 

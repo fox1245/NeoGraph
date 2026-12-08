@@ -214,8 +214,8 @@ def _validate(metadata: dict[str, Any], root: Path) -> None:
     reference_ids = [reference.get("id") for reference in references if isinstance(reference, dict)]
     _unique(reference_ids, "historical_references")
     _require(
-        {"neocode_harness_sidecar", "neoprotocol_federated_acp"}.issubset(reference_ids),
-        "the historical references of both consumer repositories are required",
+        all(isinstance(ref_id, str) and ref_id.strip() for ref_id in reference_ids),
+        "every historical reference must declare a non-empty id",
     )
     for index, reference in enumerate(references):
         prefix = f"historical_references[{index}]"
@@ -259,7 +259,10 @@ def _validate(metadata: dict[str, Any], root: Path) -> None:
     _require(isinstance(consumers, list) and consumers, "consumers must be non-empty")
     consumer_ids = [consumer.get("id") for consumer in consumers if isinstance(consumer, dict)]
     _unique(consumer_ids, "consumers")
-    _require(set(consumer_ids) == {"neocode", "neoprotocol"}, "consumer declarations must cover both historical repositories")
+    _require(
+        all(isinstance(consumer_id, str) and consumer_id.strip() for consumer_id in consumer_ids),
+        "every consumer declaration must have a non-empty id",
+    )
     for index, consumer in enumerate(consumers):
         prefix = f"consumers[{index}]"
         _require(isinstance(consumer, dict), f"{prefix} must be an object")

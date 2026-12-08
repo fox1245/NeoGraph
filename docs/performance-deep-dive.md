@@ -32,7 +32,7 @@ Multiplying roughly 4330 misses by 64 bytes gives a 277 KB line-count estimate. 
 
 ## Historical local-model workloads
 
-A separate neoclaw experiment used one RTX 4070 Ti and one Gemma 4 E2B Q4 GGUF (~1.5 GB weights), with a shared LocalProvider serializing inference and a one-node `llm_call` graph. The recorded wall time covers draining all workers; the listed request percentiles do not establish that queueing disappears.
+A separate external local-model experiment used a single discrete GPU and one Gemma 4 E2B Q4 GGUF (~1.5 GB weights), with a shared LocalProvider serializing inference and a one-node `llm_call` graph. The recorded wall time covers draining all workers; the listed request percentiles do not establish that queueing disappears.
 
 | N | Wall s | Throughput rps | p50 ms | p99 ms | Peak RSS MB |
 |---|---:|---:|---:|---:|---:|
@@ -43,7 +43,7 @@ A separate neoclaw experiment used one RTX 4070 Ti and one Gemma 4 E2B Q4 GGUF (
 | 5000 | 213.7 | 23.4 | 338 | 657 | 2570 |
 | 10000 | 424 | 23.6 | 337 | 648 | 2572 |
 
-Source: [neoclaw benchmark](https://github.com/fox1245/neoclaw/blob/main/benchmarks/bench_concurrent_workers_local_llm.cpp). Its CUDA benchmark configuration belongs to that repository, not NeoGraph's current provider build. Do not extrapolate the observed marginal memory to an unmeasured session ceiling.
+Source: an archived external local-LLM harness benchmark. Its CUDA benchmark configuration belongs to that external harness, not NeoGraph's current provider build. Do not extrapolate the observed marginal memory to an unmeasured session ceiling.
 
 A different historical experiment used a local Gemma-4 E2B Q4_K_M model (4.65 B parameters, 2.9 GB GGUF) behind an HTTP endpoint:
 
@@ -55,7 +55,7 @@ A different historical experiment used a local Gemma-4 E2B Q4_K_M model (4.65 B 
 | TTFT | — | 25–27 ms |
 | Total request time | — | 146–213 ms |
 | Separate model-server RSS | — | 2.45 GB |
-| RTX 4070 Ti VRAM | — | 3.06 GB |
+| Discrete GPU VRAM | — | 3.06 GB |
 
 It reported five requests in 1.58 s, a 2.65× overlap speedup. The old OpenAIProvider configuration and httplib transport accounting belong to that experiment. Current local-endpoint setup uses a validated descriptor and SDK runtime options; see [example 31](../examples/31_local_transformer.cpp). A separate inference process keeps model allocations outside the agent process, but does not guarantee cache residency.
 

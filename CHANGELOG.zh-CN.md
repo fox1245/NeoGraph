@@ -1,4 +1,4 @@
-<!-- neograph-i18n: source=CHANGELOG.md locale=zh-CN source_sha256=51b950d5cea75102da4c8b1eeae0f9cb40a929587dbbb59ef18127a2bfafb868 -->
+<!-- neograph-i18n: source=CHANGELOG.md locale=zh-CN source_sha256=680e0aea7714c821c5704d6e37c30a888dce4ec508c5a7f66c6f47b366afcb50 -->
 # 变更日志
 
 **Languages:** [English](CHANGELOG.md) | [한국어](CHANGELOG.ko.md) | [日本語](CHANGELOG.ja.md) | [简体中文](CHANGELOG.zh-CN.md)
@@ -1354,7 +1354,7 @@ v1.0 打磨轨道的开篇版本。8 个虚拟 `GraphNode` 交叉乘积（`execu
 
 ### Revised translation: 变更
 
-- README：“10K 工作进程实测压力测试”部分 — RTX 4070 Ti + Gemma 4 E2B Q4 在 neoclaw 上，N=10000 完成 @ 0 错误 / 424 秒 / 2572 MB 峰值 / 约 1 KB 边际工作进程成本 / p99 648 毫秒（`7840b81`）。
+- README：“10K 工作进程实测压力测试”部分 — 在独立本地模型测试套件中基于单块独立 GPU + Gemma 4 E2B Q4，N=10000 完成 @ 0 错误 / 424 秒 / 2572 MB 峰值 / 约 1 KB 边际工作进程成本 / p99 648 毫秒（`7840b81`）。
 - README：“生产经济学”部分 — 舰队安全 + RAM 增量框架（`b82b15a`）。
 - README：“无需 Docker”+“依赖漂移免疫”要点，位于 LangGraph 增量列表中（`333b482`、`a6061d7`）。
 

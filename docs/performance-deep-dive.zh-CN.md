@@ -1,4 +1,4 @@
-<!-- neograph-i18n: source=docs/performance-deep-dive.md locale=zh-CN source_sha256=1441793955b212960f5bb907b65dda7705de92ccfbfa4877fb40810066ac2ea7 -->
+<!-- neograph-i18n: source=docs/performance-deep-dive.md locale=zh-CN source_sha256=49ed692877027dcc09d7c156d9c0483d7b498e7158595872dd00362f65501340 -->
 # 性能深度剖析
 
 **Languages:** [English](performance-deep-dive.md) | [한국어](performance-deep-dive.ko.md) | [日本語](performance-deep-dive.ja.md) | [简体中文](performance-deep-dive.zh-CN.md)
@@ -33,7 +33,7 @@ Cachegrind 模拟了 Ryzen 7 5800X 的缓存层级：32 KB 的 L1 指令/数据�
 
 ## 历史上的本地模型工作负载
 
-另一个 neoclaw 实验使用一块 RTX 4070 Ti 和一个 Gemma 4 E2B Q4 GGUF 模型（权重约 1.5 GB），由共享的 LocalProvider 串行化推理，图只有一个 `llm_call` 节点。记录的总耗时包含把所有 worker 排空的时间；表中列出的请求分位数，并不能说明排队消失了。
+另一个外部本地模型实验使用一块独立 GPU 和一个 Gemma 4 E2B Q4 GGUF 模型（权重约 1.5 GB），由共享的 LocalProvider 串行化推理，图只有一个 `llm_call` 节点。记录的总耗时包含把所有 worker 排空的时间；表中列出的请求分位数，并不能说明排队消失了。
 
 | N | 总耗时 s | 吞吐量 rps | p50 ms | p99 ms | 峰值 RSS MB |
 |---|---:|---:|---:|---:|---:|
@@ -44,7 +44,7 @@ Cachegrind 模拟了 Ryzen 7 5800X 的缓存层级：32 KB 的 L1 指令/数据�
 | 5000 | 213.7 | 23.4 | 338 | 657 | 2570 |
 | 10000 | 424 | 23.6 | 337 | 648 | 2572 |
 
-来源：[neoclaw 基准测试](https://github.com/fox1245/neoclaw/blob/main/benchmarks/bench_concurrent_workers_local_llm.cpp)。其中的 CUDA 基准配置属于那个仓库，不是 NeoGraph 当前 provider 构建的一部分。不要把观察到的边际内存外推到没有测过的会话数上限。
+来源：归档的外部本地 LLM 测试套件基准测试。其中的 CUDA 基准配置属于该外部测试套件，不是 NeoGraph 当前 provider 构建的一部分。不要把观察到的边际内存外推到没有测过的会话数上限。
 
 另一个历史实验，在 HTTP endpoint 后面使用了本地的 Gemma-4 E2B Q4_K_M 模型（4.65 B 参数，2.9 GB 的 GGUF）：
 
@@ -56,7 +56,7 @@ Cachegrind 模拟了 Ryzen 7 5800X 的缓存层级：32 KB 的 L1 指令/数据�
 | 首 token 延迟（TTFT） | — | 25–27 ms |
 | 请求总耗时 | — | 146–213 ms |
 | 独立的模型服务进程 RSS | — | 2.45 GB |
-| RTX 4070 Ti 显存 | — | 3.06 GB |
+| 独立 GPU 显存 | — | 3.06 GB |
 
 实验报告 5 个请求用了 1.58 秒，并发重叠带来 2.65 倍的加速。旧的 OpenAIProvider 配置和 httplib 传输层的统计，都属于那次实验。当前本地 endpoint 的配置方式，是使用经过校验的描述符和 SDK 运行时选项；参见[示例 31](../examples/31_local_transformer.cpp)。把推理放在独立进程里，可以让模型占用的内存留在 agent 进程之外，但并不保证缓存常驻。
 

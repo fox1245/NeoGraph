@@ -2217,8 +2217,8 @@ private signal that the parent's `cancel()` cascades to.
 
 ### Changed
 
-- README: "10K-worker measured stress test" section — RTX 4070 Ti +
-  Gemma 4 E2B Q4 on neoclaw, N=10000 done @ 0 err / 424s / 2572 MB
+- README: "10K-worker measured stress test" section — single discrete GPU +
+  Gemma 4 E2B Q4 in a separate local-model harness, N=10000 done @ 0 err / 424s / 2572 MB
   peak / ~1 KB marginal worker cost / p99 648 ms (`7840b81`).
 - README: "Production economics" section — fleet safety + RAM delta
   framing (`b82b15a`).

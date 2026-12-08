@@ -1,4 +1,4 @@
-<!-- neograph-i18n: source=CHANGELOG.md locale=ja source_sha256=51b950d5cea75102da4c8b1eeae0f9cb40a929587dbbb59ef18127a2bfafb868 -->
+<!-- neograph-i18n: source=CHANGELOG.md locale=ja source_sha256=680e0aea7714c821c5704d6e37c30a888dce4ec508c5a7f66c6f47b366afcb50 -->
 # 変更履歴
 
 **Languages:** [English](CHANGELOG.md) | [한국어](CHANGELOG.ko.md) | [日本語](CHANGELOG.ja.md) | [简体中文](CHANGELOG.zh-CN.md)
@@ -1368,7 +1368,7 @@ v1.0シャープニングトラックの最初のリリース。8つの仮想`Gr
 
 ### 変更
 
-- README：「10Kワーカー測定ストレステスト」セクション — neoclaw上のRTX 4070 Ti + Gemma 4 E2B Q4、N=10000完了 @ 0エラー / 424秒 / 2572 MBピーク / ~1 KB追加ワーカーコスト / p99 648 ms（`7840b81`）。
+- README：「10Kワーカー測定ストレステスト」セクション — 別のローカルモデル・ハーネス上の単体ディスクリートGPU + Gemma 4 E2B Q4、N=10000完了 @ 0エラー / 424秒 / 2572 MBピーク / ~1 KB追加ワーカーコスト / p99 648 ms（`7840b81`）。
 - README: 「本番経済性」セクション — フリート安全性 + RAM デルタの枠組み (`b82b15a`)。
 - README: LangGraph デルタリスト内の「Docker 不要」+「依存関係ドリフト耐性」の箇条書き (`333b482`、`a6061d7`)。
 
