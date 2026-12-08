@@ -74,6 +74,16 @@ else()
     endif()
 endif()
 
+# Keep source-built SchemaProvider::transport aligned with NeoGraph's Windows Asio strand ABI
+# (ASIO_DISABLE_STD_ATOMIC_WAIT) even if a future SDK revision raises _WIN32_WINNT >= 0x0602.
+if(WIN32 AND TARGET sp_transport)
+    get_target_property(_neograph_sp_transport_imported sp_transport IMPORTED)
+    if(NOT _neograph_sp_transport_imported)
+        target_compile_definitions(sp_transport PRIVATE ASIO_DISABLE_STD_ATOMIC_WAIT)
+    endif()
+    unset(_neograph_sp_transport_imported)
+endif()
+
 foreach(_component IN LISTS _neograph_sp_required_components)
     if(NOT TARGET SchemaProvider::${_component})
         message(FATAL_ERROR "SchemaProvider does not provide its required ${_component} target")

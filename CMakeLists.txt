@@ -357,6 +357,10 @@ endif()
 
 # cpp-httplib (header-only) — used by llm and mcp (PRIVATE)
 add_library(httplib INTERFACE)
+add_library(neomcp_httplib ALIAS httplib)
+if(NEOGRAPH_THREADS)
+    target_link_libraries(httplib INTERFACE Threads::Threads)
+endif()
 target_include_directories(httplib INTERFACE
     $<BUILD_INTERFACE:${DEPS_DIR}>
     $<INSTALL_INTERFACE:${NEOGRAPH_VENDOR_INSTALL_INCLUDEDIR}>)
@@ -396,6 +400,7 @@ target_include_directories(cppdotenv INTERFACE
 # turns off the Boost.System coupling. Any TU linking this must also
 # link a threads lib (std::thread backend).
 add_library(asio INTERFACE)
+add_library(asio::asio ALIAS asio)
 target_include_directories(asio INTERFACE
     $<BUILD_INTERFACE:${DEPS_DIR}/asio/include>
     $<BUILD_INTERFACE:${NEOGRAPH_GENERATED_INCLUDE_DIR}>
@@ -403,12 +408,16 @@ target_include_directories(asio INTERFACE
 target_compile_definitions(asio INTERFACE ASIO_STANDALONE ASIO_NO_DEPRECATED)
 # Windows: target Windows 10+ so httplib compiles (it hard-errors on
 # _WIN32_WINNT < 0x0A00) and asio's newer overlapped/pipe paths light up.
-# Also scrub min/max macros from <windows.h> that clobber std::min/max.
+# Also scrub min/max macros from <windows.h> that clobber std::min/max,
+# and disable ASIO_HAS_STD_ATOMIC_WAIT so Asio 1.38.2+ keeps the same
+# strand_executor_service / strand_impl layout as SchemaProvider::transport
+# (which compiles at _WIN32_WINNT=0x0601 < 0x0602 on MSVC C++20).
 if(WIN32)
     target_compile_definitions(asio INTERFACE
         _WIN32_WINNT=0x0A00
         WIN32_LEAN_AND_MEAN
-        NOMINMAX)
+        NOMINMAX
+        ASIO_DISABLE_STD_ATOMIC_WAIT)
 endif()
 if(NEOGRAPH_THREADS)
     target_link_libraries(asio INTERFACE Threads::Threads)
