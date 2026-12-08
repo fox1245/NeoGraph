@@ -1,4 +1,4 @@
-<!-- neograph-i18n: source=CHANGELOG.md locale=zh-CN source_sha256=680e0aea7714c821c5704d6e37c30a888dce4ec508c5a7f66c6f47b366afcb50 -->
+<!-- neograph-i18n: source=CHANGELOG.md locale=zh-CN source_sha256=671b4c68c3cc5f117f731765f41187a52748f4ed8950b96e6158bbd384186239 -->
 # 变更日志
 
 **Languages:** [English](CHANGELOG.md) | [한국어](CHANGELOG.ko.md) | [日本語](CHANGELOG.ja.md) | [简体中文](CHANGELOG.zh-CN.md)
@@ -928,7 +928,7 @@ NeoGraph SDK4 验证范围为初次与修正后限定运行合计的 Core 1261 c
 - **A2A Agent Card 兼容性候选。** 添加了一个单请求、未认证、无重定向的 well-known 卡片收集器，以及一个仅工厂的不可变候选编译器。候选仅保留摘要固定的来源、有界协议事实和安全技能 ID；自由格式卡片文本、广告的 RPC 端点、提供商/安全配置和凭据被排除。Copy Ninja PoC 额外要求独立观察到的行为固定到该摘要，并且绝不派发源智能体。
 
 - **SQLite Harness 记录存储（issue #147 后续）。** 为 WAL 支持、模式版本化的工件/运行持久化添加了可选的 `neograph::mcp_sqlite` 目标和 `SqliteHarnessRecordStore`，具有不可变工件和运行到工件绑定。Harness MCP 二进制 现在将记录存储在 `runs.db` 中，而检查点仍保留在 `checkpoints.db` 中。
-- **AMD OpenMP 目标卸载概念验证。** 添加了可选加入的 `bench_openmp_offload` 基准测试，它在相同的数值 fan-out 工作负载上比较串行 CPU 执行、OpenMP 自动线程化、每迭代 GPU 映射和持久 GPU 数据。它报告真实设备与主机回退执行、正确性、包含传输的延迟、仅内核延迟和加速比。`NEOGRAPH_OPENMP_OFFLOAD_ARCH=gfx1201` 为 Radeon AI PRO R9700 启用 ROCm/Clang 设备镜像。
+- **AMD OpenMP 目标卸载概念验证。** 添加了可选加入的 `bench_openmp_offload` 基准测试，它在相同的数值 fan-out 工作负载上比较串行 CPU 执行、OpenMP 自动线程化、每迭代 GPU 映射和持久 GPU 数据。它报告真实设备与主机回退执行、正确性、包含传输的延迟、仅内核延迟和加速比。`NEOGRAPH_OPENMP_OFFLOAD_ARCH=<gfx-arch>` 为目标 AMD GPU 架构启用 ROCm/Clang 设备镜像。
 
 
 ### Revised translation: 变更
@@ -1473,7 +1473,7 @@ v1.0 打磨轨道的开篇版本。8 个虚拟 `GraphNode` 交叉乘积（`execu
 
 - **ARM64兼容性（docker buildx --platform linux/arm64）：** 仓库根目录下的`Dockerfile.arm64-smoke`。ubuntu:24.04-arm64 + core+llm+async+sqlite+tests在QEMU仿真下构建完成约需15分钟；**306/306 ctest在ARM64上通过**。剥离后的二进制大小为0.81-0.88 MB（与x86_64几乎相同）。示例27在仿真下运行时间为65毫秒（原生x86_64：53毫秒）。确认Linux/ARM64与macOS beta（Apple Silicon）一起作为受支持的平台。
 
-- **缓存局部性（Ryzen 5800X / Zen 3，Valgrind cachegrind，32 KB L1i/d 8路，32 MB L3 16路）：** `bench_concurrent_neograph`扫描N=1 → 10,000。
+- **缓存局部性（8 核 x86_64 CPU，Valgrind cachegrind，32 KB L1i/d 8路，32 MB L3 16路）：** `bench_concurrent_neograph`扫描N=1 → 10,000。
 
     | N | I refs | LLi 未命中 | LLi 未命中率 | 原生 p50 |
   |---:|---:|---:|---:|---:|

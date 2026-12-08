@@ -1,4 +1,4 @@
-<!-- neograph-i18n: source=docs/performance-deep-dive.md locale=zh-CN source_sha256=49ed692877027dcc09d7c156d9c0483d7b498e7158595872dd00362f65501340 -->
+<!-- neograph-i18n: source=docs/performance-deep-dive.md locale=zh-CN source_sha256=4c4ff598729cb4cae11bc654999f8c222bbbdc4b79d69cbc2ea51d160e5633b1 -->
 # 性能深度剖析
 
 **Languages:** [English](performance-deep-dive.md) | [한국어](performance-deep-dive.ko.md) | [日本語](performance-deep-dive.ja.md) | [简体中文](performance-deep-dive.zh-CN.md)
@@ -19,7 +19,7 @@
 
 ## 历史上的缓存模拟
 
-Cachegrind 模拟了 Ryzen 7 5800X 的缓存层级：32 KB 的 L1 指令/数据缓存，8 路组相联；32 MB 的末级缓存，16 路组相联；缓存行 64 字节。历史上的并发基准测试报告了：
+Cachegrind 模拟了桌面级 x86_64 CPU 的缓存层级：32 KB 的 L1 指令/数据缓存，8 路组相联；32 MB 的末级缓存，16 路组相联；缓存行 64 字节。历史上的并发基准测试报告了：
 
 | N | 指令引用数 | 末级缓存指令未命中数 | 原生 p50（工作线程内的服务时间） |
 |---|---:|---:|---:|

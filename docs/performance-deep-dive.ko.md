@@ -1,4 +1,4 @@
-<!-- neograph-i18n: source=docs/performance-deep-dive.md locale=ko source_sha256=49ed692877027dcc09d7c156d9c0483d7b498e7158595872dd00362f65501340 -->
+<!-- neograph-i18n: source=docs/performance-deep-dive.md locale=ko source_sha256=4c4ff598729cb4cae11bc654999f8c222bbbdc4b79d69cbc2ea51d160e5633b1 -->
 # 성능 심층 분석
 
 **Languages:** [English](performance-deep-dive.md) | [한국어](performance-deep-dive.ko.md) | [日本語](performance-deep-dive.ja.md) | [简体中文](performance-deep-dive.zh-CN.md)
@@ -19,7 +19,7 @@
 
 ## 과거 캐시 시뮬레이션
 
-Cachegrind로 Ryzen 7 5800X의 캐시 계층을 시뮬레이션했습니다. 32 KB L1 명령어/데이터 캐시(8-way), 32 MB 마지막 레벨 캐시(16-way), 64바이트 라인입니다. 과거 동시성 벤치마크는 다음 결과를 보고했습니다.
+Cachegrind로 데스크톱 x86_64 CPU의 캐시 계층을 시뮬레이션했습니다. 32 KB L1 명령어/데이터 캐시(8-way), 32 MB 마지막 레벨 캐시(16-way), 64바이트 라인입니다. 과거 동시성 벤치마크는 다음 결과를 보고했습니다.
 
 | N | 명령어 참조 수 | 마지막 레벨 명령어 미스 | 네이티브 p50(워커 안의 서비스 시간) |
 |---|---:|---:|---:|

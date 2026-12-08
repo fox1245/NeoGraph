@@ -1,4 +1,4 @@
-<!-- neograph-i18n: source=docs/performance-deep-dive.md locale=ja source_sha256=49ed692877027dcc09d7c156d9c0483d7b498e7158595872dd00362f65501340 -->
+<!-- neograph-i18n: source=docs/performance-deep-dive.md locale=ja source_sha256=4c4ff598729cb4cae11bc654999f8c222bbbdc4b79d69cbc2ea51d160e5633b1 -->
 # 性能の詳細解説
 
 **Languages:** [English](performance-deep-dive.md) | [한국어](performance-deep-dive.ko.md) | [日本語](performance-deep-dive.ja.md) | [简体中文](performance-deep-dive.zh-CN.md)
@@ -19,7 +19,7 @@
 
 ## 過去のキャッシュシミュレーション
 
-Cachegrindで、Ryzen 7 5800Xのキャッシュ階層をシミュレートしました。L1の命令キャッシュとデータキャッシュは32 KBで8ウェイ、ラストレベルキャッシュは32 MBで16ウェイ、ラインは64バイトです。過去の並行実行ベンチマークの報告は、次のとおりです。
+Cachegrindで、デスクトップ向けx86_64 CPUのキャッシュ階層をシミュレートしました。L1の命令キャッシュとデータキャッシュは32 KBで8ウェイ、ラストレベルキャッシュは32 MBで16ウェイ、ラインは64バイトです。過去の並行実行ベンチマークの報告は、次のとおりです。
 
 | N | 命令参照数 | ラストレベルの命令ミス数 | ネイティブ p50（ワーカー内のサービス時間） |
 |---|---:|---:|---:|

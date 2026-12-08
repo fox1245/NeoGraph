@@ -18,7 +18,7 @@ Ten thousand requests submitted together (a closed, single burst) inside a Docke
 
 ## Historical cache simulation
 
-Cachegrind simulated a Ryzen 7 5800X cache hierarchy: 32 KB L1 instruction/data caches, eight-way; 32 MB last-level cache, sixteen-way; 64-byte lines. The historical concurrent benchmark reported:
+Cachegrind simulated a desktop x86_64 cache hierarchy: 32 KB L1 instruction/data caches, eight-way; 32 MB last-level cache, sixteen-way; 64-byte lines. The historical concurrent benchmark reported:
 
 | N | Instruction references | Last-level instruction misses | Native p50 (service time in the worker) |
 |---|---:|---:|---:|

@@ -1,4 +1,4 @@
-<!-- neograph-i18n: source=benchmarks/stress/README.md locale=ja source_sha256=1a76a83bcdf3d5b42a5b54ff3a5aa4b35b0cb6d2501d699f7fe6dd12172d054e -->
+<!-- neograph-i18n: source=benchmarks/stress/README.md locale=ja source_sha256=f7a15aaca1baeb2b351db5d8ddc6d21ee72900eb1f2b8f705eca3b09c0011c72 -->
 # NeoGraphの持続的な並行実行のストレスベンチマーク
 
 **Languages:** [English](README.md) | [한국어](README.ko.md) | [日本語](README.ja.md) | [简体中文](README.zh-CN.md)
@@ -40,7 +40,7 @@ cmake --build build-stress --parallel --target bench_sustained_concurrent
 
 ## 保存してある過去の観測結果
 
-日付不明の、以前のRyzen 7 5800Xでの実行です。条件はconcurrency=100、duration=15 sで、実行数は15.3 M回（約1.0 M回/s）、レイテンシーの平均は約55 µs、ウォーム時のRSSは9.3 MB、最後のRSSは7.4 MB（約−20%、終了コード0）です。日付もSDKのリビジョンも記録されていません。過去の観測として残しているもので、スループットの保証ではありません。下の出力の抜粋は、この観測のものです。省略記号はJSONではありません。
+日付不明の、以前の8コアx86_64デスクトップCPUでの実行です。条件はconcurrency=100、duration=15 sで、実行数は15.3 M回（約1.0 M回/s）、レイテンシーの平均は約55 µs、ウォーム時のRSSは9.3 MB、最後のRSSは7.4 MB（約−20%、終了コード0）です。日付もSDKのリビジョンも記録されていません。過去の観測として残しているもので、スループットの保証ではありません。下の出力の抜粋は、この観測のものです。省略記号はJSONではありません。
 
 ```json
 {"sample":1,"elapsed_s":5,"window_ok":5012514,"err_total":0,"inflight":100,

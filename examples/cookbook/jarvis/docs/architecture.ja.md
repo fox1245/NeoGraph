@@ -1,4 +1,4 @@
-<!-- neograph-i18n: source=examples/cookbook/jarvis/docs/architecture.md locale=ja source_sha256=ed7f628ae6ae172e9e2cbd3d681d4880b503f251e10b745e7be089fbcdc42200 -->
+<!-- neograph-i18n: source=examples/cookbook/jarvis/docs/architecture.md locale=ja source_sha256=070d78782229681592c84910b3931694bb48762dc988ce574dce29272bd553f4 -->
 # JARVISグラフ — ノードごとの詳細
 
 **Languages:** [English](architecture.md) | [한국어](architecture.ko.md) | [日本語](architecture.ja.md) | [简体中文](architecture.zh-CN.md)
@@ -50,7 +50,7 @@ T0→T8は、JARVISの応答時間としてユーザーが感じる時間です�
 - 出力は、`user_text`（単一の文字列）と `user_lang`（ISOコード）です。
 - 認識の信頼度が低すぎる場合は、空の文字列になります。そのターンは、ルーターの段階でスキップされます。
 
-**GPUによる高速化（whisper.cpp ROCm/HIP）**：同梱のwhisper.cppはCPU専用なので、whisper-large-v3-turboは、CPUで約32秒かかります（jfkでは11秒）。ライブでの利用には向きません。AMD GPU（gfx1201＝R9700、ROCm 7.2以上）では、`bash scripts/build_whisper_hip.sh` を実行してGGML_HIPビルドを作り、whisper_installを置き換えると、**約7秒（4.5倍）**になります。run_jarvis.shは、ROCmランタイムとWSLのdxgブリッジ（HSA_ENABLE_DXG_DETECTION）を自動で読み込みます。GPUがあれば、設定をlargeのままリアルタイムで使えます。GPUがない場合は、whisper-small（CPUで約8秒）に切り替えます。
+**GPUによる高速化（whisper.cpp ROCm/HIP）**：同梱のwhisper.cppはCPU専用なので、whisper-large-v3-turboは、CPUで約32秒かかります（jfkでは11秒）。ライブでの利用には向きません。AMD GPU（ROCm 7.2以上）では、`bash scripts/build_whisper_hip.sh [gfx_target]` を実行してGGML_HIPビルドを作り、whisper_installを置き換えると、**約7秒（4.5倍）**になります。run_jarvis.shは、ROCmランタイムとWSLのdxgブリッジ（HSA_ENABLE_DXG_DETECTION）を自動で読み込みます。GPUがあれば、設定をlargeのままリアルタイムで使えます。GPUがない場合は、whisper-small（CPUで約8秒）に切り替えます。
 
 **代替の選択肢 `moonshine_stt`**（Moonshine-tiny ONNX）：27Mの超軽量モデルで、入力はメルスペクトログラムではなく、16 kHzの生の波形です。構成はseq2seq（エンコーダー、2つに分かれたデコーダーモデル、KVキャッシュ）です。supertonicのTTSとONNX Runtimeを共有します。言語ごとのモデルなので、`user_lang` は設定で固定します（tiny-koなら "ko"）。トークナイザーは、tokenizer.jsonのSentencePiece BPEから直接デコードします（▁→スペース、ByteFallback、Fuse）。設定のstt.typeを切り替えるだけで差し替えられます。Pythonのoptimumのリファレンスとは、55トークンの文字レベルで一致することを確認済みです。int8（約28 MB）には、フルビルドのORTが必要です（同梱の縮小ビルドにはConvIntegerがありません）。そのため、デフォルトはfp32（約183 MB）です。
 

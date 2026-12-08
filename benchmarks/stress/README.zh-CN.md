@@ -1,4 +1,4 @@
-<!-- neograph-i18n: source=benchmarks/stress/README.md locale=zh-CN source_sha256=1a76a83bcdf3d5b42a5b54ff3a5aa4b35b0cb6d2501d699f7fe6dd12172d054e -->
+<!-- neograph-i18n: source=benchmarks/stress/README.md locale=zh-CN source_sha256=f7a15aaca1baeb2b351db5d8ddc6d21ee72900eb1f2b8f705eca3b09c0011c72 -->
 # NeoGraph 持续并发压力基准测试
 
 **Languages:** [English](README.md) | [한국어](README.ko.md) | [日本語](README.ja.md) | [简体中文](README.zh-CN.md)
@@ -41,7 +41,7 @@ cmake --build build-stress --parallel --target bench_sustained_concurrent
 
 ## 保留的旧观测结果
 
-早先有一次没有标明日期的 Ryzen 7 5800X 运行：并发 100、持续 15 s，共运行 15.3 M 次（约 1.0 M 次/秒），平均延迟约 55 µs，预热后 RSS 为 9.3 MB，最终 RSS 为 7.4 MB（约 −20%，退出码 0）。它的日期和 SDK 修订版本没有记录。保留它只是作为一次旧的观测，不是吞吐量保证。下面的输出节选属于那次观测；其中的省略号不是 JSON 的一部分。
+早先有一次没有标明日期的 8 核 x86_64 桌面 CPU 运行：并发 100、持续 15 s，共运行 15.3 M 次（约 1.0 M 次/秒），平均延迟约 55 µs，预热后 RSS 为 9.3 MB，最终 RSS 为 7.4 MB（约 −20%，退出码 0）。它的日期和 SDK 修订版本没有记录。保留它只是作为一次旧的观测，不是吞吐量保证。下面的输出节选属于那次观测；其中的省略号不是 JSON 的一部分。
 
 ```json
 {"sample":1,"elapsed_s":5,"window_ok":5012514,"err_total":0,"inflight":100,

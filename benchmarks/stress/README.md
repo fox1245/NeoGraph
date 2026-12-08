@@ -40,7 +40,7 @@ cmake --build build-stress --parallel --target bench_sustained_concurrent
 
 ## Preserved legacy observation
 
-An earlier undated run on a Ryzen 7 5800X, with concurrency=100 and duration=15 s, recorded 15.3 M runs (about 1.0 M runs/s), mean latency about 55 µs, warm RSS 9.3 MB and final RSS 7.4 MB (about −20%, exit 0). Its date and SDK revision were not recorded. It is kept as a legacy observation, not a throughput guarantee. The output excerpt below belongs to that observation; the ellipsis is not JSON.
+An earlier undated run on an 8-core x86_64 desktop CPU, with concurrency=100 and duration=15 s, recorded 15.3 M runs (about 1.0 M runs/s), mean latency about 55 µs, warm RSS 9.3 MB and final RSS 7.4 MB (about −20%, exit 0). Its date and SDK revision were not recorded. It is kept as a legacy observation, not a throughput guarantee. The output excerpt below belongs to that observation; the ellipsis is not JSON.
 
 ```json
 {"sample":1,"elapsed_s":5,"window_ok":5012514,"err_total":0,"inflight":100,

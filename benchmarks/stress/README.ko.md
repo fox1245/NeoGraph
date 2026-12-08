@@ -1,4 +1,4 @@
-<!-- neograph-i18n: source=benchmarks/stress/README.md locale=ko source_sha256=1a76a83bcdf3d5b42a5b54ff3a5aa4b35b0cb6d2501d699f7fe6dd12172d054e -->
+<!-- neograph-i18n: source=benchmarks/stress/README.md locale=ko source_sha256=f7a15aaca1baeb2b351db5d8ddc6d21ee72900eb1f2b8f705eca3b09c0011c72 -->
 # NeoGraph 지속 동시 실행 스트레스 벤치마크
 
 **Languages:** [English](README.md) | [한국어](README.ko.md) | [日本語](README.ja.md) | [简体中文](README.zh-CN.md)
@@ -40,7 +40,7 @@ cmake --build build-stress --parallel --target bench_sustained_concurrent
 
 ## 보존한 과거 관측
 
-날짜가 기록되지 않은 이전 Ryzen 7 5800X 실행은 동시성 100, 실행 시간 15초 조건에서 15.3 M회 실행(초당 약 1.0 M회), 평균 지연 약 55 µs, 워밍업 후 RSS 9.3 MB, 최종 RSS 7.4 MB(약 −20%, 종료 코드 0)였습니다. 날짜와 SDK 리비전은 기록되어 있지 않습니다. 이 값은 과거 관측으로만 남겨 두며, 처리량 보장이 아닙니다. 아래 출력 발췌는 이 관측에 속하며, 줄임표(…)는 JSON이 아닙니다.
+날짜가 기록되지 않은 이전 8코어 x86_64 데스크톱 CPU 실행은 동시성 100, 실행 시간 15초 조건에서 15.3 M회 실행(초당 약 1.0 M회), 평균 지연 약 55 µs, 워밍업 후 RSS 9.3 MB, 최종 RSS 7.4 MB(약 −20%, 종료 코드 0)였습니다. 날짜와 SDK 리비전은 기록되어 있지 않습니다. 이 값은 과거 관측으로만 남겨 두며, 처리량 보장이 아닙니다. 아래 출력 발췌는 이 관측에 속하며, 줄임표(…)는 JSON이 아닙니다.
 
 ```json
 {"sample":1,"elapsed_s":5,"window_ok":5012514,"err_total":0,"inflight":100,
