@@ -1,0 +1,131 @@
+{
+  "checks": [
+    {
+      "name": "gc_pass",
+      "spec": "FormatV3Gc.tla",
+      "cfg": "GC_pass.cfg",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "NoDanglingRef",
+        "NoDanglingEdge",
+        "RefOnlyDurable",
+        "NoGcWithLiveV2Writer",
+        "FrameDeletedWhole",
+        "GcFenceMonotone"
+      ]
+    },
+    {
+      "name": "gc_p_clean_collect",
+      "spec": "FormatV3Gc.tla",
+      "cfg": "GC_p_clean_collect.cfg",
+      "expect": "violation",
+      "invariant": "P_NoCollect",
+      "probe": true
+    },
+    {
+      "name": "gc_p_writer_collected",
+      "spec": "FormatV3Gc.tla",
+      "cfg": "GC_p_writer_collected.cfg",
+      "expect": "violation",
+      "invariant": "P_NoCollectedVerdict",
+      "probe": true
+    },
+    {
+      "name": "gc_p_commit_collected",
+      "spec": "FormatV3Gc.tla",
+      "cfg": "GC_p_commit_collected.cfg",
+      "expect": "violation",
+      "invariant": "P_NoCommitCollected",
+      "probe": true
+    },
+    {
+      "name": "gc_p_retryable_conflict",
+      "spec": "FormatV3Gc.tla",
+      "cfg": "GC_p_retryable_conflict.cfg",
+      "expect": "violation",
+      "invariant": "P_NoRetryableConflict",
+      "probe": true
+    },
+    {
+      "name": "gc_p_mark_to_sweep_conflict",
+      "spec": "FormatV3Gc.tla",
+      "cfg": "GC_p_mark_to_sweep_conflict.cfg",
+      "expect": "violation",
+      "invariant": "P_NoMarkToSweepConflict",
+      "probe": true
+    },
+    {
+      "name": "gc_m_frame_deleted_in_part",
+      "spec": "FormatV3Gc.tla",
+      "cfg": "GC_m_FrameDeletedInPart.cfg",
+      "expect": "violation",
+      "invariant": "FrameDeletedWhole",
+      "mutant": "FrameDeletedInPart"
+    },
+    {
+      "name": "gc_m_no_fk_concurrent_reref",
+      "spec": "FormatV3Gc.tla",
+      "cfg": "GC_m_NoFkConcurrentReref.cfg",
+      "expect": "violation",
+      "invariant": "NoDanglingRef",
+      "mutant": "NoFkConcurrentReref"
+    },
+    {
+      "name": "gc_m_no_delete_recheck",
+      "spec": "FormatV3Gc.tla",
+      "cfg": "GC_m_NoDeleteRecheck.cfg",
+      "expect": "violation",
+      "invariant": "NoDanglingRef",
+      "mutant": "NoDeleteRecheck"
+    },
+    {
+      "name": "gc_m_gc_with_live_v2_writer",
+      "spec": "FormatV3Gc.tla",
+      "cfg": "GC_m_GcWithLiveV2Writer.cfg",
+      "expect": "violation",
+      "invariant": "NoGcWithLiveV2Writer",
+      "mutant": "GcWithLiveV2Writer"
+    },
+    {
+      "name": "gc_m_stale_gc_deletes",
+      "spec": "FormatV3Gc.tla",
+      "cfg": "GC_m_StaleGcDeletes.cfg",
+      "expect": "violation",
+      "invariant": "GcFenceMonotone",
+      "mutant": "StaleGcDeletes"
+    },
+    {
+      "name": "gc_m_missing_gen_index_edge",
+      "spec": "FormatV3Gc.tla",
+      "cfg": "GC_m_MissingGenIndexEdge.cfg",
+      "expect": "violation",
+      "invariant": "NoDanglingEdge",
+      "mutant": "MissingGenIndexEdge"
+    },
+    {
+      "name": "gc_m_missing_cross_tx_edge",
+      "spec": "FormatV3Gc.tla",
+      "cfg": "GC_m_MissingCrossTxEdge.cfg",
+      "expect": "violation",
+      "invariant": "NoDanglingEdge",
+      "mutant": "MissingCrossTxEdge"
+    },
+    {
+      "name": "gc_m_delete_without_quarantine",
+      "spec": "FormatV3Gc.tla",
+      "cfg": "GC_m_DeleteWithoutQuarantine.cfg",
+      "expect": "violation",
+      "invariant": "RefOnlyDurable",
+      "mutant": "DeleteWithoutQuarantine"
+    },
+    {
+      "name": "gc_m_writer_ignores_collected",
+      "spec": "FormatV3Gc.tla",
+      "cfg": "GC_m_WriterIgnoresCollected.cfg",
+      "expect": "violation",
+      "invariant": "NoDanglingRef",
+      "mutant": "WriterIgnoresCollected"
+    }
+  ]
+}

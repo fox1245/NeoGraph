@@ -1,0 +1,59 @@
+{
+  "spec": "FormatV3SharedBlobGc.tla",
+  "checks": [
+    {
+      "name": "pass",
+      "cfg": "SBGC_pass.cfg",
+      "expect": "pass",
+      "expected_exit_code": 0
+    },
+    {
+      "name": "probe_clean_collect",
+      "cfg": "SBGC_p_clean_collect.cfg",
+      "expect": "fail",
+      "expected_exit_code": 12
+    },
+    {
+      "name": "probe_reref_retry_succeeds",
+      "cfg": "SBGC_p_reref_retry_succeeds.cfg",
+      "expect": "fail",
+      "expected_exit_code": 12
+    },
+    {
+      "name": "probe_pg_savepoint_skips_live",
+      "cfg": "SBGC_p_pg_savepoint_skips_live.cfg",
+      "expect": "fail",
+      "expected_exit_code": 12
+    },
+    {
+      "name": "mutant_no_blob_fk_concurrent_reref",
+      "cfg": "SBGC_m_NoBlobFkConcurrentReref.cfg",
+      "expect": "fail",
+      "expected_exit_code": 12
+    },
+    {
+      "name": "mutant_gc_delete_no_recheck",
+      "cfg": "SBGC_m_GcDeleteNoRecheck.cfg",
+      "expect": "fail",
+      "expected_exit_code": 12
+    },
+    {
+      "name": "mutant_insert_edge_before_blob",
+      "cfg": "SBGC_m_InsertEdgeBeforeBlob.cfg",
+      "expect": "fail",
+      "expected_exit_code": 12
+    },
+    {
+      "name": "mutant_delete_blob_while_segment_live",
+      "cfg": "SBGC_m_DeleteBlobWhileSegmentLive.cfg",
+      "expect": "fail",
+      "expected_exit_code": 12
+    },
+    {
+      "name": "mutant_no_savepoint_on_gc_fk_conflict",
+      "cfg": "SBGC_m_NoSavepointOnGcFkConflict.cfg",
+      "expect": "fail",
+      "expected_exit_code": 12
+    }
+  ]
+}

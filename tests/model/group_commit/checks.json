@@ -1,0 +1,575 @@
+{
+  "checks": [
+    {
+      "name": "C_m_ContextPromotedBeforeCommit",
+      "spec": "GroupCommitContext.tla",
+      "cfg": "C_m_ContextPromotedBeforeCommit.cfg",
+      "expect": "violation",
+      "invariant": "NoContextAdvancesOverUncommittedSegment",
+      "mutant": "ContextPromotedBeforeCommit"
+    },
+    {
+      "name": "C_m_KeepEndedFrame",
+      "spec": "GroupCommitContext.tla",
+      "cfg": "C_m_KeepEndedFrame.cfg",
+      "expect": "violation",
+      "invariant": "EndedFrameNeverCached",
+      "mutant": "KeepEndedFrame"
+    },
+    {
+      "name": "C_m_PromoteOnFailedCommit",
+      "spec": "GroupCommitContext.tla",
+      "cfg": "C_m_PromoteOnFailedCommit.cfg",
+      "expect": "violation",
+      "invariant": "NoContextAdvancesOverUncommittedSegment",
+      "mutant": "PromoteOnFailedCommit"
+    },
+    {
+      "name": "C_m_ReuseStaleAfterExternalWrite",
+      "spec": "GroupCommitContext.tla",
+      "cfg": "C_m_ReuseStaleAfterExternalWrite.cfg",
+      "expect": "violation",
+      "invariant": "DurableFrameBytesExact",
+      "mutant": "ReuseStaleAfterExternalWrite"
+    },
+    {
+      "name": "C_m_SkipRehydrateOnEvict",
+      "spec": "GroupCommitContext.tla",
+      "cfg": "C_m_SkipRehydrateOnEvict.cfg",
+      "expect": "violation",
+      "invariant": "DurableFrameBytesExact",
+      "mutant": "SkipRehydrateOnEvict"
+    },
+    {
+      "name": "C_pass_context",
+      "spec": "GroupCommitContext.tla",
+      "cfg": "C_pass_context.cfg",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "NoContextAdvancesOverUncommittedSegment",
+        "EndedFrameNeverCached",
+        "CacheRespectsBudget",
+        "DurableFrameBytesExact"
+      ]
+    },
+    {
+      "name": "D_m_BatchErrorKeepsReleased_D11",
+      "spec": "GroupCommitCore.tla",
+      "cfg": "D_m_BatchErrorKeepsReleased_D11.cfg",
+      "expect": "violation",
+      "invariant": "D11_BatchErrorUndoesAll",
+      "mutant": "BatchErrorKeepsReleased"
+    },
+    {
+      "name": "D_m_DeliverAtRelease_D5a",
+      "spec": "GroupCommitCore.tla",
+      "cfg": "D_m_DeliverAtRelease_D5a.cfg",
+      "expect": "violation",
+      "invariant": "D5a_NoVerdictBeforeDurableCommit",
+      "mutant": "DeliverAtRelease"
+    },
+    {
+      "name": "D_m_DrainWaitsForSecond_D6",
+      "spec": "GroupCommitCore.tla",
+      "cfg": "D_m_DrainWaitsForSecond_D6.cfg",
+      "expect": "violation",
+      "property": "D6_DrainLiveness",
+      "mutant": "DrainWaitsForSecond"
+    },
+    {
+      "name": "D_m_DrainWaitsForSecond_D6b",
+      "spec": "GroupCommitCore.tla",
+      "cfg": "D_m_DrainWaitsForSecond_D6b.cfg",
+      "expect": "violation",
+      "invariant": "D6b_DrainEnabled",
+      "mutant": "DrainWaitsForSecond"
+    },
+    {
+      "name": "D_m_DurableAtRelease_D10",
+      "spec": "GroupCommitCore.tla",
+      "cfg": "D_m_DurableAtRelease_D10.cfg",
+      "expect": "violation",
+      "invariant": "D10_CrashLeavesPreOrPost",
+      "mutant": "DurableAtRelease"
+    },
+    {
+      "name": "D_m_FenceOncePerBatch_D7",
+      "spec": "GroupCommitCore.tla",
+      "cfg": "D_m_FenceOncePerBatch_D7.cfg",
+      "expect": "violation",
+      "invariant": "D7_NoAdmitBelowStoredFence",
+      "mutant": "FenceOncePerBatch"
+    },
+    {
+      "name": "D_m_FenceUpsertBumps_D8",
+      "spec": "GroupCommitCore.tla",
+      "cfg": "D_m_FenceUpsertBumps_D8.cfg",
+      "expect": "violation",
+      "invariant": "D8_SameFenceAdmitted",
+      "mutant": "FenceUpsertBumps"
+    },
+    {
+      "name": "D_m_NoRollbackTo_D2",
+      "spec": "GroupCommitCore.tla",
+      "cfg": "D_m_NoRollbackTo_D2.cfg",
+      "expect": "violation",
+      "invariant": "D2_RefusedWritesNothing",
+      "mutant": "NoRollbackTo"
+    },
+    {
+      "name": "D_m_NoRollbackTo_D9",
+      "spec": "GroupCommitCore.tla",
+      "cfg": "D_m_NoRollbackTo_D9.cfg",
+      "expect": "violation",
+      "invariant": "D9_DurableFenceIsMaxAdmitted",
+      "mutant": "NoRollbackTo"
+    },
+    {
+      "name": "D_m_NonPrefixBatch_D12",
+      "spec": "GroupCommitCore.tla",
+      "cfg": "D_m_NonPrefixBatch_D12.cfg",
+      "expect": "violation",
+      "invariant": "D12_FifoPerThread",
+      "mutant": "NonPrefixBatch"
+    },
+    {
+      "name": "D_m_NonPrefixBatch_D3",
+      "spec": "GroupCommitCore.tla",
+      "cfg": "D_m_NonPrefixBatch_D3.cfg",
+      "expect": "violation",
+      "invariant": "D3_TaskWritesInEnqueueOrder",
+      "mutant": "NonPrefixBatch"
+    },
+    {
+      "name": "D_m_RefusalBeforeCommit_D5a",
+      "spec": "GroupCommitCore.tla",
+      "cfg": "D_m_RefusalBeforeCommit_D5a.cfg",
+      "expect": "violation",
+      "invariant": "D5a_NoVerdictBeforeDurableCommit",
+      "mutant": "RefusalBeforeCommit"
+    },
+    {
+      "name": "D_m_RetryCommitReportOk_D5b",
+      "spec": "GroupCommitCore.tla",
+      "cfg": "D_m_RetryCommitReportOk_D5b.cfg",
+      "expect": "violation",
+      "invariant": "D5b_OkIffDurableAtAnswer",
+      "mutant": "RetryCommitReportOk"
+    },
+    {
+      "name": "D_m_SeqFromPreBatch_D3",
+      "spec": "GroupCommitCore.tla",
+      "cfg": "D_m_SeqFromPreBatch_D3.cfg",
+      "expect": "violation",
+      "invariant": "D3_TaskWritesInEnqueueOrder",
+      "mutant": "SeqFromPreBatch"
+    },
+    {
+      "name": "D_m_StepCommitWithWrites_D1",
+      "spec": "GroupCommitCore.tla",
+      "cfg": "D_m_StepCommitWithWrites_D1.cfg",
+      "expect": "violation",
+      "invariant": "D1_ResultUsedOnlyWhenDurable",
+      "mutant": "StepCommitWithWrites"
+    },
+    {
+      "name": "D_m_StepCommitWithWrites_D4",
+      "spec": "GroupCommitCore.tla",
+      "cfg": "D_m_StepCommitWithWrites_D4.cfg",
+      "expect": "violation",
+      "invariant": "D4_StepCommitImpliesBranchWrites",
+      "mutant": "StepCommitWithWrites"
+    },
+    {
+      "name": "D_pass_fence",
+      "spec": "GroupCommitCore.tla",
+      "cfg": "D_pass_fence.cfg",
+      "expect": "pass",
+      "invariants": [
+        "D1_ResultUsedOnlyWhenDurable",
+        "D2_RefusedWritesNothing",
+        "D3_TaskWritesInEnqueueOrder",
+        "D4_StepCommitImpliesBranchWrites",
+        "D5a_NoVerdictBeforeDurableCommit",
+        "D5b_OkIffDurableAtAnswer",
+        "D5c_FailedBatchNoTypedVerdict",
+        "D6a_DrainOwed",
+        "D6b_DrainEnabled",
+        "D7_NoAdmitBelowStoredFence",
+        "D8_SameFenceAdmitted",
+        "D9_DurableFenceIsMaxAdmitted",
+        "D10_CrashLeavesPreOrPost",
+        "D11_BatchErrorUndoesAll",
+        "D12_FifoPerThread"
+      ]
+    },
+    {
+      "name": "D_pass_full",
+      "spec": "GroupCommitCore.tla",
+      "cfg": "D_pass_full.cfg",
+      "expect": "pass",
+      "invariants": [
+        "D1_ResultUsedOnlyWhenDurable",
+        "D2_RefusedWritesNothing",
+        "D3_TaskWritesInEnqueueOrder",
+        "D4_StepCommitImpliesBranchWrites",
+        "D5a_NoVerdictBeforeDurableCommit",
+        "D5b_OkIffDurableAtAnswer",
+        "D5c_FailedBatchNoTypedVerdict",
+        "D6a_DrainOwed",
+        "D6b_DrainEnabled",
+        "D7_NoAdmitBelowStoredFence",
+        "D8_SameFenceAdmitted",
+        "D9_DurableFenceIsMaxAdmitted",
+        "D10_CrashLeavesPreOrPost",
+        "D11_BatchErrorUndoesAll",
+        "D12_FifoPerThread"
+      ]
+    },
+    {
+      "name": "D_pass_live",
+      "spec": "GroupCommitCore.tla",
+      "cfg": "D_pass_live.cfg",
+      "expect": "pass",
+      "properties": [
+        "D6_DrainLiveness"
+      ]
+    },
+    {
+      "name": "D_pass_live_fence",
+      "spec": "GroupCommitCore.tla",
+      "cfg": "D_pass_live_fence.cfg",
+      "expect": "pass",
+      "properties": [
+        "D6_DrainLiveness"
+      ]
+    },
+    {
+      "name": "D_pass_step",
+      "spec": "GroupCommitCore.tla",
+      "cfg": "D_pass_step.cfg",
+      "expect": "pass",
+      "invariants": [
+        "D1_ResultUsedOnlyWhenDurable",
+        "D2_RefusedWritesNothing",
+        "D3_TaskWritesInEnqueueOrder",
+        "D4_StepCommitImpliesBranchWrites",
+        "D5a_NoVerdictBeforeDurableCommit",
+        "D5b_OkIffDurableAtAnswer",
+        "D5c_FailedBatchNoTypedVerdict",
+        "D6a_DrainOwed",
+        "D6b_DrainEnabled",
+        "D7_NoAdmitBelowStoredFence",
+        "D8_SameFenceAdmitted",
+        "D9_DurableFenceIsMaxAdmitted",
+        "D10_CrashLeavesPreOrPost",
+        "D11_BatchErrorUndoesAll",
+        "D12_FifoPerThread"
+      ]
+    },
+    {
+      "name": "D_pass_steps2",
+      "spec": "GroupCommitCore.tla",
+      "cfg": "D_pass_steps2.cfg",
+      "expect": "pass",
+      "invariants": [
+        "D1_ResultUsedOnlyWhenDurable",
+        "D2_RefusedWritesNothing",
+        "D3_TaskWritesInEnqueueOrder",
+        "D4_StepCommitImpliesBranchWrites",
+        "D5a_NoVerdictBeforeDurableCommit",
+        "D5b_OkIffDurableAtAnswer",
+        "D5c_FailedBatchNoTypedVerdict",
+        "D6a_DrainOwed",
+        "D6b_DrainEnabled",
+        "D7_NoAdmitBelowStoredFence",
+        "D8_SameFenceAdmitted",
+        "D9_DurableFenceIsMaxAdmitted",
+        "D10_CrashLeavesPreOrPost",
+        "D11_BatchErrorUndoesAll",
+        "D12_FifoPerThread"
+      ]
+    },
+    {
+      "name": "D_pass_threads",
+      "spec": "GroupCommitCore.tla",
+      "cfg": "D_pass_threads.cfg",
+      "expect": "pass",
+      "invariants": [
+        "D1_ResultUsedOnlyWhenDurable",
+        "D2_RefusedWritesNothing",
+        "D3_TaskWritesInEnqueueOrder",
+        "D4_StepCommitImpliesBranchWrites",
+        "D5a_NoVerdictBeforeDurableCommit",
+        "D5b_OkIffDurableAtAnswer",
+        "D5c_FailedBatchNoTypedVerdict",
+        "D6a_DrainOwed",
+        "D6b_DrainEnabled",
+        "D7_NoAdmitBelowStoredFence",
+        "D8_SameFenceAdmitted",
+        "D9_DurableFenceIsMaxAdmitted",
+        "D10_CrashLeavesPreOrPost",
+        "D11_BatchErrorUndoesAll",
+        "D12_FifoPerThread"
+      ]
+    },
+    {
+      "name": "P_m_AbortWholeBatch_P1",
+      "spec": "GroupCommitProgram.tla",
+      "cfg": "P_m_AbortWholeBatch_P1.cfg",
+      "expect": "violation",
+      "invariant": "P1_SerialEquivalence",
+      "mutant": "AbortWholeBatch"
+    },
+    {
+      "name": "P_m_BatchErrorAsMemberScoped_P2b",
+      "spec": "GroupCommitProgram.tla",
+      "cfg": "P_m_BatchErrorAsMemberScoped_P2b.cfg",
+      "expect": "violation",
+      "invariant": "P2b_PublishedIffDurableAtAnswer",
+      "mutant": "BatchErrorAsMemberScoped"
+    },
+    {
+      "name": "P_m_BatchErrorKeepsReleased_P10",
+      "spec": "GroupCommitProgram.tla",
+      "cfg": "P_m_BatchErrorKeepsReleased_P10.cfg",
+      "expect": "violation",
+      "invariant": "P10_BatchErrorUndoesAll",
+      "mutant": "BatchErrorKeepsReleased"
+    },
+    {
+      "name": "P_m_BlindPreBatch_P4_green",
+      "spec": "GroupCommitProgram.tla",
+      "cfg": "P_m_BlindPreBatch_P4_green.cfg",
+      "expect": "pass",
+      "invariants": [
+        "P4_BudgetWithinAllocation"
+      ]
+    },
+    {
+      "name": "P_m_BlindPreBatch_P4x",
+      "spec": "GroupCommitProgram.tla",
+      "cfg": "P_m_BlindPreBatch_P4x.cfg",
+      "expect": "violation",
+      "invariant": "P4x_BudgetIsSumOfGrants",
+      "mutant": "BlindPreBatch"
+    },
+    {
+      "name": "P_m_BlindPreBatch_P5",
+      "spec": "GroupCommitProgram.tla",
+      "cfg": "P_m_BlindPreBatch_P5.cfg",
+      "expect": "violation",
+      "invariant": "P5_EpochChainGapless",
+      "mutant": "BlindPreBatch"
+    },
+    {
+      "name": "P_m_BlindPreBatch_P5x",
+      "spec": "GroupCommitProgram.tla",
+      "cfg": "P_m_BlindPreBatch_P5x.cfg",
+      "expect": "violation",
+      "invariant": "P5x_OpenCountIsOpenRows",
+      "mutant": "BlindPreBatch"
+    },
+    {
+      "name": "P_m_BudgetFromPreBatch_P4",
+      "spec": "GroupCommitProgram.tla",
+      "cfg": "P_m_BudgetFromPreBatch_P4.cfg",
+      "expect": "violation",
+      "invariant": "P4_BudgetWithinAllocation",
+      "mutant": "BudgetFromPreBatch"
+    },
+    {
+      "name": "P_m_ClearOutsideLock_P9",
+      "spec": "GroupCommitProgram.tla",
+      "cfg": "P_m_ClearOutsideLock_P9.cfg",
+      "expect": "violation",
+      "property": "P9_DrainLiveness",
+      "mutant": "ClearOutsideLock"
+    },
+    {
+      "name": "P_m_ClearOutsideLock_P9a",
+      "spec": "GroupCommitProgram.tla",
+      "cfg": "P_m_ClearOutsideLock_P9a.cfg",
+      "expect": "violation",
+      "invariant": "P9a_DrainOwed",
+      "mutant": "ClearOutsideLock"
+    },
+    {
+      "name": "P_m_DeliverAtRelease_P2a",
+      "spec": "GroupCommitProgram.tla",
+      "cfg": "P_m_DeliverAtRelease_P2a.cfg",
+      "expect": "violation",
+      "invariant": "P2a_NoVerdictBeforeDurableCommit",
+      "mutant": "DeliverAtRelease"
+    },
+    {
+      "name": "P_m_DeliverRefusalsAfterFailedCommit_P2c",
+      "spec": "GroupCommitProgram.tla",
+      "cfg": "P_m_DeliverRefusalsAfterFailedCommit_P2c.cfg",
+      "expect": "violation",
+      "invariant": "P2c_FailedBatchNoTypedVerdict",
+      "mutant": "DeliverRefusalsAfterFailedCommit"
+    },
+    {
+      "name": "P_m_DrainWaitsForSecond_P9",
+      "spec": "GroupCommitProgram.tla",
+      "cfg": "P_m_DrainWaitsForSecond_P9.cfg",
+      "expect": "violation",
+      "property": "P9_DrainLiveness",
+      "mutant": "DrainWaitsForSecond"
+    },
+    {
+      "name": "P_m_DrainWaitsForSecond_P9b",
+      "spec": "GroupCommitProgram.tla",
+      "cfg": "P_m_DrainWaitsForSecond_P9b.cfg",
+      "expect": "violation",
+      "invariant": "P9b_DrainEnabled",
+      "mutant": "DrainWaitsForSecond"
+    },
+    {
+      "name": "P_m_DurableAtRelease_P7",
+      "spec": "GroupCommitProgram.tla",
+      "cfg": "P_m_DurableAtRelease_P7.cfg",
+      "expect": "violation",
+      "invariant": "P7_CrashLeavesPreOrPost",
+      "mutant": "DurableAtRelease"
+    },
+    {
+      "name": "P_m_FenceAtEnqueue_P6",
+      "spec": "GroupCommitProgram.tla",
+      "cfg": "P_m_FenceAtEnqueue_P6.cfg",
+      "expect": "violation",
+      "invariant": "P6_NoSpawnUnderLowerFence",
+      "mutant": "FenceAtEnqueue"
+    },
+    {
+      "name": "P_m_NoRollbackTo_P3",
+      "spec": "GroupCommitProgram.tla",
+      "cfg": "P_m_NoRollbackTo_P3.cfg",
+      "expect": "violation",
+      "invariant": "P3_RefusedWritesNothing",
+      "mutant": "NoRollbackTo"
+    },
+    {
+      "name": "P_m_NonPrefixBatch_P8",
+      "spec": "GroupCommitProgram.tla",
+      "cfg": "P_m_NonPrefixBatch_P8.cfg",
+      "expect": "violation",
+      "invariant": "P8_FifoPerStream",
+      "mutant": "NonPrefixBatch"
+    },
+    {
+      "name": "P_m_PlanFromPreBatch_P1",
+      "spec": "GroupCommitProgram.tla",
+      "cfg": "P_m_PlanFromPreBatch_P1.cfg",
+      "expect": "violation",
+      "invariant": "P1_SerialEquivalence",
+      "mutant": "PlanFromPreBatch"
+    },
+    {
+      "name": "P_m_RetryCommitReportPublished_P2b",
+      "spec": "GroupCommitProgram.tla",
+      "cfg": "P_m_RetryCommitReportPublished_P2b.cfg",
+      "expect": "violation",
+      "invariant": "P2b_PublishedIffDurableAtAnswer",
+      "mutant": "RetryCommitReportPublished"
+    },
+    {
+      "name": "P_pass_info_wave",
+      "spec": "GroupCommitProgram.tla",
+      "cfg": "P_pass_info_wave.cfg",
+      "expect": "pass",
+      "invariants": [
+        "N1_SpawnNeverStale"
+      ]
+    },
+    {
+      "name": "P_pass_live",
+      "spec": "GroupCommitProgram.tla",
+      "cfg": "P_pass_live.cfg",
+      "expect": "pass",
+      "properties": [
+        "P9_DrainLiveness"
+      ]
+    },
+    {
+      "name": "P_pass_live_mixed",
+      "spec": "GroupCommitProgram.tla",
+      "cfg": "P_pass_live_mixed.cfg",
+      "expect": "pass",
+      "properties": [
+        "P9_DrainLiveness"
+      ]
+    },
+    {
+      "name": "P_pass_mixed",
+      "spec": "GroupCommitProgram.tla",
+      "cfg": "P_pass_mixed.cfg",
+      "expect": "pass",
+      "invariants": [
+        "P1_SerialEquivalence",
+        "P2a_NoVerdictBeforeDurableCommit",
+        "P2b_PublishedIffDurableAtAnswer",
+        "P2c_FailedBatchNoTypedVerdict",
+        "P3_RefusedWritesNothing",
+        "P4_BudgetWithinAllocation",
+        "P4x_BudgetIsSumOfGrants",
+        "P5_EpochChainGapless",
+        "P5x_OpenCountIsOpenRows",
+        "P6_NoSpawnUnderLowerFence",
+        "P7_CrashLeavesPreOrPost",
+        "P8_FifoPerStream",
+        "P9a_DrainOwed",
+        "P9b_DrainEnabled",
+        "P10_BatchErrorUndoesAll"
+      ]
+    },
+    {
+      "name": "P_pass_two",
+      "spec": "GroupCommitProgram.tla",
+      "cfg": "P_pass_two.cfg",
+      "expect": "pass",
+      "invariants": [
+        "P1_SerialEquivalence",
+        "P2a_NoVerdictBeforeDurableCommit",
+        "P2b_PublishedIffDurableAtAnswer",
+        "P2c_FailedBatchNoTypedVerdict",
+        "P3_RefusedWritesNothing",
+        "P4_BudgetWithinAllocation",
+        "P4x_BudgetIsSumOfGrants",
+        "P5_EpochChainGapless",
+        "P5x_OpenCountIsOpenRows",
+        "P6_NoSpawnUnderLowerFence",
+        "P7_CrashLeavesPreOrPost",
+        "P8_FifoPerStream",
+        "P9a_DrainOwed",
+        "P9b_DrainEnabled",
+        "P10_BatchErrorUndoesAll"
+      ]
+    },
+    {
+      "name": "P_pass_wave",
+      "spec": "GroupCommitProgram.tla",
+      "cfg": "P_pass_wave.cfg",
+      "expect": "pass",
+      "invariants": [
+        "P1_SerialEquivalence",
+        "P2a_NoVerdictBeforeDurableCommit",
+        "P2b_PublishedIffDurableAtAnswer",
+        "P2c_FailedBatchNoTypedVerdict",
+        "P3_RefusedWritesNothing",
+        "P4_BudgetWithinAllocation",
+        "P4x_BudgetIsSumOfGrants",
+        "P5_EpochChainGapless",
+        "P5x_OpenCountIsOpenRows",
+        "P6_NoSpawnUnderLowerFence",
+        "P7_CrashLeavesPreOrPost",
+        "P8_FifoPerStream",
+        "P9a_DrainOwed",
+        "P9b_DrainEnabled",
+        "P10_BatchErrorUndoesAll"
+      ]
+    }
+  ]
+}
