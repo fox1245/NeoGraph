@@ -1,4 +1,4 @@
-<!-- neograph-i18n: source=CHANGELOG.md locale=ko source_sha256=51b950d5cea75102da4c8b1eeae0f9cb40a929587dbbb59ef18127a2bfafb868 -->
+<!-- neograph-i18n: source=CHANGELOG.md locale=ko source_sha256=671b4c68c3cc5f117f731765f41187a52748f4ed8950b96e6158bbd384186239 -->
 # 변경 로그
 
 **Languages:** [English](CHANGELOG.md) | [한국어](CHANGELOG.ko.md) | [日本語](CHANGELOG.ja.md) | [简体中文](CHANGELOG.zh-CN.md)
@@ -934,7 +934,7 @@ NeoGraph SDK4 검증 범위는 첫 실행과 수정 후 집중 실행을 합친 
 - **A2A Agent Card 호환성 후보.** 단일 요청, 인증 없음, 리디렉션 없음 well-known-card 수집기와 팩토리 전용 불변 후보 컴파일러를 추가했습니다. 후보는 다이제스트 고정 출처, 경계 있는 프로토콜 사실, 안전한 Skill ID만 유지하며, 자유 형식 카드 텍스트, 광고된 RPC 엔드포인트, 공급자/보안 구성, 자격 증명은 제외됩니다. Copy Ninja PoC는 추가로 해당 다이제스트에 고정된 독립적으로 관찰된 동작을 요구하며 소스 에이전트를 절대 디스패치하지 않습니다.
 
 - **SQLite Harness 레코드 저장소(이슈 #147 후속 조치).** WAL 기반, 스키마 버전 지정 아티팩트/실행 지속성을 위한 선택적 `neograph::mcp_sqlite` 대상과 `SqliteHarnessRecordStore`를 불변 아티팩트 및 실행-아티팩트 바인딩과 함께 추가했습니다. Harness MCP 바이너리는 이제 `runs.db`에 레코드를 저장하며, 체크포인트는 `checkpoints.db`에 유지됩니다.
-- **AMD OpenMP 대상 오프로드 개념 증명.** 선택적 `bench_openmp_offload` 벤치마크가 추가되었으며, 동일한 숫자 fan-out 워크로드에서 직렬 CPU 실행, OpenMP 자동 스레딩, 반복별 GPU 매핑, 지속적 GPU 데이터를 비교합니다. 실제 디바이스 대비 호스트 폴백 실행, 정확성, 전송 포함 대기 시간, 커널 전용 대기 시간, 속도 향상을 보고합니다. `NEOGRAPH_OPENMP_OFFLOAD_ARCH=gfx1201`는 Radeon AI PRO R9700용 ROCm/Clang 디바이스 이미지를 활성화합니다.
+- **AMD OpenMP 대상 오프로드 개념 증명.** 선택적 `bench_openmp_offload` 벤치마크가 추가되었으며, 동일한 숫자 fan-out 워크로드에서 직렬 CPU 실행, OpenMP 자동 스레딩, 반복별 GPU 매핑, 지속적 GPU 데이터를 비교합니다. 실제 디바이스 대비 호스트 폴백 실행, 정확성, 전송 포함 대기 시간, 커널 전용 대기 시간, 속도 향상을 보고합니다. `NEOGRAPH_OPENMP_OFFLOAD_ARCH=<gfx-arch>`는 대상 AMD GPU 아키텍처용 ROCm/Clang 디바이스 이미지를 활성화합니다.
 
 
 ### 변경됨
@@ -1360,7 +1360,7 @@ v1.0 정밀화 트랙의 첫 릴리스입니다. 8개의 가상 `GraphNode` 교�
 
 ### 변경됨
 
-- README: "10K-worker 측정 스트레스 테스트" 섹션 — neoclaw에서 RTX 4070 Ti + Gemma 4 E2B Q4, N=10000 완료 @ 0 err / 424s / 2572 MB 피크 / ~1 KB 한계 워커 비용 / p99 648 ms (`7840b81`).
+- README: "10K-worker 측정 스트레스 테스트" 섹션 — 별도 로컬 모델 하네스에서 단일 외장 GPU + Gemma 4 E2B Q4, N=10000 완료 @ 0 err / 424s / 2572 MB 피크 / ~1 KB 한계 워커 비용 / p99 648 ms (`7840b81`).
 - README: "프로덕션 경제성" 섹션 — 플릿 안전성 + RAM 델타 프레이밍 (`b82b15a`).
 - README: LangGraph 델타 목록의 "Docker 불필요" + "의존성 드리프트 면역" 불릿 (`333b482`, `a6061d7`).
 
@@ -1479,7 +1479,7 @@ Stage 4는 비동기 경로의 마지막 `run_sync` 홉을 닫습니다. `run_as
 
 - **ARM64 호환성 (docker buildx --platform linux/arm64):** 저장소 루트의 `Dockerfile.arm64-smoke`. ubuntu:24.04-arm64 + core+llm+async+sqlite+tests 빌드가 QEMU 에뮬레이션에서 ~15분 만에 완료됨; **ARM64에서 306/306 ctest 통과.** 스트립된 바이너리 크기 0.81-0.88 MB (x86_64와 거의 동일). 예제 27은 에뮬레이션에서 65ms로 실행됨 (네이티브 x86_64: 53ms). Linux/ARM64가 macOS 베타(Apple Silicon)와 함께 지원 대상임을 확인.
 
-- **캐시 지역성 (Ryzen 5800X / Zen 3, Valgrind cachegrind, 32 KB L1i/d 8-way, 32 MB L3 16-way):** `bench_concurrent_neograph` 스윕 N=1 → 10,000.
+- **캐시 지역성 (8코어 x86_64 CPU, Valgrind cachegrind, 32 KB L1i/d 8-way, 32 MB L3 16-way):** `bench_concurrent_neograph` 스윕 N=1 → 10,000.
 
     | N | I refs | LLi 미스 | LLi 미스% | 네이티브 p50 |
   |---:|---:|---:|---:|---:|

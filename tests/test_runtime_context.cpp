@@ -23,7 +23,7 @@ RuntimeHistoryRecord first_history_record() {
     data.message_id = "msg_1";
     data.trust = RuntimeTrustClass::UntrustedInput;
     data.message = test::message("ship the change", sp::Role::User);
-    data.source_media_type = "application/vnd.neocode.message+json";
+    data.source_media_type = "application/vnd.example.message+json";
     data.source_payload = json{{"role", "user"}, {"parts", json::array({"ship the change"})}};
     return RuntimeHistoryRecord::create(std::move(data));
 }

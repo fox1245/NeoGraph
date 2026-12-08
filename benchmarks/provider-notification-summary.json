@@ -11,7 +11,7 @@
   "effective_parser": "vendored yyjson0.12.0 NeoGraph -O2 object shadows SDK -O3; before/after objectSHA256 identical",
   "parser_object_sha256": "bcc0db1eb4bf4f2c0c4e01ad3ac86525053603d0af301740da12cbe4590e1e2d",
   "paid_calls": 0,
-  "cpu_model": "AMD Ryzen7 5800X underWSL2",
+  "cpu_model": "x86_64 desktop CPU under WSL2",
   "shared_workload_controls": {
     "version": 1,
     "family": "openai.chat",

@@ -1154,8 +1154,8 @@ mode, plan replay, changed C++ helpers and 11 Python applications were exercised
   OpenMP auto-threading, per-iteration GPU mapping, and persistent GPU data on
   the same numeric fan-out workload. It reports real-device versus host
   fallback execution, correctness, transfer-inclusive latency, kernel-only
-  latency, and speedup. `NEOGRAPH_OPENMP_OFFLOAD_ARCH=gfx1201` enables the
-  ROCm/Clang device image for Radeon AI PRO R9700.
+  latency, and speedup. `NEOGRAPH_OPENMP_OFFLOAD_ARCH=<gfx-arch>` enables the
+  ROCm/Clang device image for the target AMD GPU architecture.
 
 
 ### Changed
@@ -2217,8 +2217,8 @@ private signal that the parent's `cancel()` cascades to.
 
 ### Changed
 
-- README: "10K-worker measured stress test" section — RTX 4070 Ti +
-  Gemma 4 E2B Q4 on neoclaw, N=10000 done @ 0 err / 424s / 2572 MB
+- README: "10K-worker measured stress test" section — single discrete GPU +
+  Gemma 4 E2B Q4 in a separate local-model harness, N=10000 done @ 0 err / 424s / 2572 MB
   peak / ~1 KB marginal worker cost / p99 648 ms (`7840b81`).
 - README: "Production economics" section — fleet safety + RAM delta
   framing (`b82b15a`).
@@ -2447,7 +2447,7 @@ on one `io_context` thread drop from ~150 ms (serial) to ~50 ms
   65 ms under emulation (native x86_64: 53 ms). Confirms Linux/ARM64
   as a supported target alongside macOS beta (Apple Silicon).
 
-- **Cache locality (Ryzen 5800X / Zen 3, Valgrind cachegrind,
+- **Cache locality (8-core x86_64 CPU, Valgrind cachegrind,
   32 KB L1i/d 8-way, 32 MB L3 16-way):**
   `bench_concurrent_neograph` sweep N=1 → 10,000.
 

@@ -55,7 +55,7 @@ T0→T8 is JARVIS's perceived response time. Target distribution:
 
 **GPU acceleration (whisper.cpp ROCm/HIP)**: Bundled whisper.cpp is CPU-only so
 whisper-large-v3-turbo takes ~32s on CPU (jfk 11s) — unsuitable for live. AMD GPU
-(gfx1201=R9700, ROCm≥7.2) run `bash scripts/build_whisper_hip.sh` for GGML_HIP
+(ROCm≥7.2) run `bash scripts/build_whisper_hip.sh [gfx_target]` for GGML_HIP
 build → replace whisper_install → **~7s (4.5×)**. run_jarvis.sh automatically loads ROCm
 runtime and WSL dxg bridge (HSA_ENABLE_DXG_DETECTION). With GPU, config can stay large for real-time;
 without, switch to whisper-small (CPU ~8s).

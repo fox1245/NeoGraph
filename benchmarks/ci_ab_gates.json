@@ -18,7 +18,7 @@
       "note": "bench-ab on CI extended: two dispatches of the build against itself (bench_ab_base=head, three and five rounds) and one comparison of this branch with its merge base on master, which differs in no benchmark; three host CPU models"
     },
     "local": {
-      "machine": "AMD Ryzen 7 5800X, 16 logical CPUs, Linux on WSL2, with unrelated builds running (load average 6 to 17)",
+      "machine": "16 logical CPUs (x86_64 desktop workstation), Linux on WSL2, with unrelated builds running (load average 6 to 17)",
       "date": "2026-10-20",
       "runs": 12,
       "note": "two A/A calibrations of six rounds each; the largest distance from 1 per case, shown for comparison and not used for a tolerance",

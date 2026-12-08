@@ -1,4 +1,4 @@
-<!-- neograph-i18n: source=CHANGELOG.md locale=ja source_sha256=51b950d5cea75102da4c8b1eeae0f9cb40a929587dbbb59ef18127a2bfafb868 -->
+<!-- neograph-i18n: source=CHANGELOG.md locale=ja source_sha256=671b4c68c3cc5f117f731765f41187a52748f4ed8950b96e6158bbd384186239 -->
 # 変更履歴
 
 **Languages:** [English](CHANGELOG.md) | [한국어](CHANGELOG.ko.md) | [日本語](CHANGELOG.ja.md) | [简体中文](CHANGELOG.zh-CN.md)
@@ -942,7 +942,7 @@ NeoGraph SDK4 の検証範囲は初回と修正後の限定実行を合わせた
 - **A2A Agent Card 互換性候補。** ワンリクエスト、未認証、リダイレクトなしのwell-known-cardコレクタと、ファクトリー専用の不変候補コンパイラを追加した。候補は、ダイジェストピン留めされた来歴、有界なプロトコルファクト、安全なスキルIDのみを保持し、自由形式のカードテキスト、アドバタイズされたRPCエンドポイント、プロバイダー/セキュリティ設定、資格情報は除外される。Copy名PoCはさらに、そのダイジェストに固定された独立して観察された挙動を必要とし、ソースエージェントをディスパッチすることは決してない。
 
 - **SQLite Harness レコードストア (issue #147 フォローアップ).** オプションの`neograph::mcp_sqlite`ターゲットと、WAL裏付け、スキーマバージョン管理されたアーティファクト/ラン永続化のための`SqliteHarnessRecordStore`を追加した。不変のアーティファクトとアーティファクトへのアーティファクト・バインドを追加した。Harness MCP バイナリは、現在、`runs.db`にレコードを格納し、チェックポイントは`checkpoints.db`に残る。
-- **AMD OpenMP ターゲット・オフロードの概念実証。** 同一の数値 fan-out ワークロードで、シリアル CPU 実行、OpenMP 自動スレッド化、反復毎の GPU マッピング、永続 GPU データを比較する、オプトインの`bench_openmp_offload`ベンチマークを追加した。実デバイスとホストフォールバック実行、正確性、転送を含むレイテンシ、カーネルのみのレイテンシ、そしてスピードアップをレポートする。`NEOGRAPH_OPENMP_OFFLOAD_ARCH=gfx1201`は、Radeon AI PRO R9700のROCم/Clangデバイスイメージを可能にする。
+- **AMD OpenMP ターゲット・オフロードの概念実証。** 同一の数値 fan-out ワークロードで、シリアル CPU 実行、OpenMP 自動スレッド化、反復毎の GPU マッピング、永続 GPU データを比較する、オプトインの`bench_openmp_offload`ベンチマークを追加した。実デバイスとホストフォールバック実行、正確性、転送を含むレイテンシ、カーネルのみのレイテンシ、そしてスピードアップをレポートする。`NEOGRAPH_OPENMP_OFFLOAD_ARCH=<gfx-arch>`は、対象AMD GPUアーキテクチャ向けのROCm/Clangデバイスイメージを有効にします。
 
 
 ### 変更
@@ -1368,7 +1368,7 @@ v1.0シャープニングトラックの最初のリリース。8つの仮想`Gr
 
 ### 変更
 
-- README：「10Kワーカー測定ストレステスト」セクション — neoclaw上のRTX 4070 Ti + Gemma 4 E2B Q4、N=10000完了 @ 0エラー / 424秒 / 2572 MBピーク / ~1 KB追加ワーカーコスト / p99 648 ms（`7840b81`）。
+- README：「10Kワーカー測定ストレステスト」セクション — 別のローカルモデル・ハーネス上の単体ディスクリートGPU + Gemma 4 E2B Q4、N=10000完了 @ 0エラー / 424秒 / 2572 MBピーク / ~1 KB追加ワーカーコスト / p99 648 ms（`7840b81`）。
 - README: 「本番経済性」セクション — フリート安全性 + RAM デルタの枠組み (`b82b15a`)。
 - README: LangGraph デルタリスト内の「Docker 不要」+「依存関係ドリフト耐性」の箇条書き (`333b482`、`a6061d7`)。
 
@@ -1487,7 +1487,7 @@ FastAPI SSEチャットデモ評価中に報告された本番コスト漏れの
 
 - **ARM64互換性(docker buildx --platform linux/arm64):** リポジトリルートの`Dockerfile.arm64-smoke`。ubuntu:24.04-arm64 + core+llm+async+sqlite+testsビルドはQEMUエミュレーション下で約15分で完了; **ARM64上で306/306 ctest green**。ストリップされたバイナリサイズは0.81〜0.88 MB(x86_64とほぼ同一)。例27はエミュレーション下で65 msで実行(ネイティブx86_64: 53 ms)。macOSベータ(Apple Silicon)に加えて、Linux/ARM64がサポート対象として確認された。
 
-- **キャッシュ局所性(Ryzen 5800X / Zen 3、Valgrind cachegrind、32 KB L1i/d 8-way、32 MB L3 16-way):** `bench_concurrent_neograph`スイープN=1 → 10,000。
+- **キャッシュ局所性(8コア x86_64 CPU、Valgrind cachegrind、32 KB L1i/d 8-way、32 MB L3 16-way):** `bench_concurrent_neograph`スイープN=1 → 10,000。
 
     | N | I refs | LLiミス | LLiミス率 | ネイティブp50 |
   |---:|---:|---:|---:|---:|

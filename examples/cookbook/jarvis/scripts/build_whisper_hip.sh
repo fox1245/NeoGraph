@@ -4,7 +4,7 @@
 # Why: the default bundled whisper.cpp is CPU-only, so whisper-large-v3-turbo on CPU takes
 # ~32s (11s jfk clip), too slow for live mic input. With a ROCm build on GPU: ~7s(4.5×).
 #
-# Requires: ROCm (≥7.2 for the default gfx1201=R9700 target), hipcc/amdclang++, rocBLAS/hipBLAS.
+# Requires: ROCm (≥7.2 for the default gfx1201 target), hipcc/amdclang++, rocBLAS/hipBLAS.
 #       On WSL2: /dev/dxg + librocdxg + HSA_ENABLE_DXG_DETECTION=1 (set by run_jarvis.sh).
 # Verify: rocminfo must list your target GPU architecture (default: gfx1201; pass another gfx target as $1 for other GPUs).
 #
@@ -50,4 +50,4 @@ cp -a "$SRC/include/"*.h "$SRC/ggml/include/"*.h "$DEST/include/" 2>/dev/null ||
 
 echo "[whisper-hip] 완료. libggml-hip 배치: $(ls "$DEST/lib/libggml-hip.so" 2>/dev/null && echo OK)"
 echo "  → run_jarvis.sh 가 ROCm 런타임+dxg 를 자동 로드. 실행 시 로그에"
-echo "    'found 1 ROCm devices ... gfx1201' + 'using ROCm0 backend' 확인."
+echo "    'found 1 ROCm devices ... ${GPU_TARGET}' + 'using ROCm0 backend' 확인."

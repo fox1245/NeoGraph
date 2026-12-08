@@ -1,4 +1,4 @@
-<!-- neograph-i18n: source=examples/cookbook/jarvis/docs/architecture.md locale=zh-CN source_sha256=ed7f628ae6ae172e9e2cbd3d681d4880b503f251e10b745e7be089fbcdc42200 -->
+<!-- neograph-i18n: source=examples/cookbook/jarvis/docs/architecture.md locale=zh-CN source_sha256=070d78782229681592c84910b3931694bb48762dc988ce574dce29272bd553f4 -->
 # JARVIS Graph：逐节点详解
 
 **Languages:** [English](architecture.md) | [한국어](architecture.ko.md) | [日本語](architecture.ja.md) | [简体中文](architecture.zh-CN.md)
@@ -56,7 +56,7 @@ T0→T8 就是 JARVIS 给人的响应时间。目标分布：
 
 **GPU 加速（whisper.cpp ROCm/HIP）**：自带的 whisper.cpp 只支持 CPU，
 whisper-large-v3-turbo 在 CPU 上要跑约 32 秒（jfk 样例 11 秒），不适合实时使用。
-如果是 AMD GPU（gfx1201=R9700，ROCm≥7.2），运行 `bash scripts/build_whisper_hip.sh`
+如果是 AMD GPU（ROCm≥7.2），运行 `bash scripts/build_whisper_hip.sh [gfx_target]`
 构建 GGML_HIP 版本，替换 whisper_install 后，耗时降到 **约 7 秒（快 4.5 倍）**。
 run_jarvis.sh 会自动加载 ROCm 运行时和 WSL 的 dxg 桥（HSA_ENABLE_DXG_DETECTION）。
 有 GPU 时，config 里可以继续用大模型来保证实时性；

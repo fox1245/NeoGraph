@@ -1,4 +1,4 @@
-<!-- neograph-i18n: source=examples/cookbook/jarvis/docs/architecture.md locale=ko source_sha256=ed7f628ae6ae172e9e2cbd3d681d4880b503f251e10b745e7be089fbcdc42200 -->
+<!-- neograph-i18n: source=examples/cookbook/jarvis/docs/architecture.md locale=ko source_sha256=070d78782229681592c84910b3931694bb48762dc988ce574dce29272bd553f4 -->
 # JARVIS 그래프 — 노드별 상세 설명
 
 **Languages:** [English](architecture.md) | [한국어](architecture.ko.md) | [日本語](architecture.ja.md) | [简体中文](architecture.zh-CN.md)
@@ -56,7 +56,7 @@ T0→T8이 JARVIS의 체감 응답 시간입니다. 목표 분포는 다음과 �
 
 **GPU 가속(whisper.cpp ROCm/HIP)**: 번들된 whisper.cpp는 CPU 전용이라
 whisper-large-v3-turbo가 CPU에서 약 32초(jfk는 11초) 걸리므로 실시간 사용에는 맞지 않습니다. AMD GPU
-(gfx1201=R9700, ROCm 7.2 이상)가 있으면 `bash scripts/build_whisper_hip.sh`를 실행해 GGML_HIP
+(ROCm 7.2 이상)가 있으면 `bash scripts/build_whisper_hip.sh [gfx_target]`를 실행해 GGML_HIP
 빌드를 만들고 whisper_install을 교체합니다. 그러면 **약 7초(4.5배)**로 줄어듭니다. run_jarvis.sh는 ROCm
 런타임과 WSL dxg 브리지(HSA_ENABLE_DXG_DETECTION)를 자동으로 불러옵니다. GPU가 있으면 설정을 large 모델로 그대로 두어도 실시간으로 쓸 수 있고,
 없으면 whisper-small(CPU에서 약 8초)로 바꿉니다.
