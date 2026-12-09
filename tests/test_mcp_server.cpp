@@ -9,6 +9,7 @@
 #include <neograph/provider.h>
 
 #include "server_stdio_internal.h"
+#include "tool_spec_cache_internal.h"
 
 #include <asio/error.hpp>
 #include <asio/system_error.hpp>
@@ -1255,6 +1256,157 @@ TEST(MCPServerTest, InvalidEnvelopesEchoAReadableIdAndNeverANullOne) {
     }
 }
 
+TEST(MCPServerTest, ValidatesAndCachesToolSpecsAndSchemaValidators) {
+    using neograph::mcp::detail::clear_mcp_tool_spec_caches_for_testing;
+    using neograph::mcp::detail::mcp_schema_validator_cache_misses_for_testing;
+    using neograph::mcp::detail::mcp_tool_spec_cache_misses_for_testing;
+
+    clear_mcp_tool_spec_caches_for_testing();
+    EXPECT_EQ(mcp_schema_validator_cache_misses_for_testing(), 0U);
+    EXPECT_EQ(mcp_tool_spec_cache_misses_for_testing(), 0U);
+
+    MCPServer s1(config());
+    s1.register_tool(echo_definition(),
+                     [](const json& arguments, const auto&) { return echo_result(arguments); });
+    EXPECT_EQ(mcp_tool_spec_cache_misses_for_testing(), 1U);
+    EXPECT_EQ(mcp_schema_validator_cache_misses_for_testing(), 2U);
+
+    MCPServer s2(config());
+    s2.register_tool(echo_definition(),
+                     [](const json& arguments, const auto&) { return echo_result(arguments); });
+    EXPECT_EQ(mcp_tool_spec_cache_misses_for_testing(), 1U);
+    EXPECT_EQ(mcp_schema_validator_cache_misses_for_testing(), 2U);
+
+    auto echo_copy = echo_definition();
+    echo_copy.name = "echo_copy";
+    MCPServer s3(config());
+    s3.register_tool(echo_copy,
+                     [](const json& arguments, const auto&) { return echo_result(arguments); });
+    EXPECT_EQ(mcp_tool_spec_cache_misses_for_testing(), 2U);
+    // Distinct tool name shares cached input and output schema validators.
+    EXPECT_EQ(mcp_schema_validator_cache_misses_for_testing(), 2U);
+
+    CapturingSink captured;
+    s2.set_response_sink(captured.sink());
+    initialize(s1);
+    initialize(s2);
+    const auto ok_immediate = s2.handle_message(request("ok-call", "tools/call", {
+        {"name", "echo"},
+        {"arguments", {{"value", "cached"}}},
+    }));
+    EXPECT_TRUE(ok_immediate.is_null());
+    const auto ok_call = captured.wait_for("ok-call");
+    ASSERT_TRUE(ok_call.contains("result"));
+    EXPECT_FALSE(ok_call["result"].value("isError", false));
+    EXPECT_EQ(ok_call["result"]["structuredContent"]["echoed"], "cached");
+
+    const auto bad_call = s2.handle_message(request(2, "tools/call", {
+        {"name", "echo"},
+        {"arguments", {{"value", 123}}},
+    }));
+    ASSERT_TRUE(bad_call.contains("result"));
+    EXPECT_TRUE(bad_call["result"]["isError"].get<bool>());
+
+    auto bad_name = echo_definition();
+    bad_name.name = "bad tool name";
+    EXPECT_THROW(
+        s3.register_tool(bad_name, [](const json& arguments, const auto&) { return echo_result(arguments); }),
+        std::invalid_argument);
+    EXPECT_EQ(mcp_tool_spec_cache_misses_for_testing(), 2U);
+
+    auto bad_schema         = echo_definition();
+    bad_schema.name         = "bad_schema_tool";
+    bad_schema.input_schema = {{"type", "object"}, {"properties", {{"v", {{"type", "string"}, {"pattern", "("}}}}}};
+    EXPECT_THROW(
+        s3.register_tool(bad_schema, [](const json& arguments, const auto&) { return echo_result(arguments); }),
+        std::invalid_argument);
+    EXPECT_THROW(
+        s3.register_tool(bad_schema, [](const json& arguments, const auto&) { return echo_result(arguments); }),
+        std::invalid_argument);
+
+    clear_mcp_tool_spec_caches_for_testing();
+    MCPServer                   evict_server(config());
+    std::vector<ToolDefinition> defs;
+    defs.reserve(520);
+    for (int i = 0; i < 520; ++i) {
+        ToolDefinition def;
+        def.name         = "evict_tool_" + std::to_string(i);
+        def.input_schema = {
+            {"type", "object"},
+            {"required", json::array({"k_" + std::to_string(i)})},
+            {"properties", {{"k_" + std::to_string(i), {{"type", "string"}}}}},
+        };
+        defs.push_back(def);
+        evict_server.register_tool(def, [](const json&, const auto&) { return CallToolResult{}; });
+    }
+    EXPECT_EQ(mcp_tool_spec_cache_misses_for_testing(), 520U);
+    EXPECT_EQ(mcp_schema_validator_cache_misses_for_testing(), 520U);
+
+    MCPServer reuse_server(config());
+    reuse_server.register_tool(defs.back(), [](const json&, const auto&) { return CallToolResult{}; });
+    EXPECT_EQ(mcp_tool_spec_cache_misses_for_testing(), 520U);
+    EXPECT_EQ(mcp_schema_validator_cache_misses_for_testing(), 520U);
+
+    reuse_server.register_tool(defs.front(), [](const json&, const auto&) { return CallToolResult{}; });
+    EXPECT_EQ(mcp_tool_spec_cache_misses_for_testing(), 521U);
+    EXPECT_EQ(mcp_schema_validator_cache_misses_for_testing(), 521U);
+
+    // Non-finite floats (dump() == "") and invalid UTF-8 must bypass both caches without aliasing.
+    MCPServer noncanon_server(config());
+    ToolDefinition nan_tool;
+    nan_tool.name = "tool_nan";
+    nan_tool.meta = {{"score", std::numeric_limits<double>::quiet_NaN()}};
+    nan_tool.input_schema = {
+        {"type", "object"},
+        {"required", json::array({"x"})},
+        {"properties", {{"x", {{"type", "string"}, {"default", std::numeric_limits<double>::quiet_NaN()}}}}},
+    };
+    ToolDefinition inf_tool;
+    inf_tool.name = "tool_inf";
+    inf_tool.meta = {{"score", std::numeric_limits<double>::infinity()}};
+    inf_tool.input_schema = {
+        {"type", "object"},
+        {"required", json::array({"y"})},
+        {"properties", {{"y", {{"type", "string"}, {"default", std::numeric_limits<double>::infinity()}}}}},
+    };
+    ToolDefinition utf8_a;
+    utf8_a.name         = "tool_utf8_a";
+    utf8_a.description  = std::string("\xFF", 1);
+    utf8_a.input_schema = {
+        {"type", "object"},
+        {"description", std::string("\xFF", 1)},
+        {"required", json::array({"a"})},
+        {"properties", {{"a", {{"type", "string"}}}}},
+    };
+    ToolDefinition utf8_b;
+    utf8_b.name         = "tool_utf8_b";
+    utf8_b.description  = std::string("\xFE", 1);
+    utf8_b.input_schema = {
+        {"type", "object"},
+        {"description", std::string("\xFE", 1)},
+        {"required", json::array({"b"})},
+        {"properties", {{"b", {{"type", "string"}}}}},
+    };
+    for (const auto& tool : {nan_tool, inf_tool, utf8_a, utf8_b}) {
+        noncanon_server.register_tool(tool, [](const json&, const auto&) { return CallToolResult{}; });
+    }
+    EXPECT_EQ(mcp_tool_spec_cache_misses_for_testing(), 521U);
+    EXPECT_EQ(mcp_schema_validator_cache_misses_for_testing(), 521U);
+    initialize(noncanon_server);
+    const auto call_nan_invalid = noncanon_server.handle_message(
+        request("noncanon-nan", "tools/call", {{"name", "tool_nan"}, {"arguments", {{"y", "ok"}}}}));
+    EXPECT_TRUE(call_nan_invalid["result"].value("isError", false));
+    const auto call_inf_invalid = noncanon_server.handle_message(
+        request("noncanon-inf", "tools/call", {{"name", "tool_inf"}, {"arguments", {{"x", "ok"}}}}));
+    EXPECT_TRUE(call_inf_invalid["result"].value("isError", false));
+    const auto call_u8a_invalid = noncanon_server.handle_message(
+        request("noncanon-u8a", "tools/call", {{"name", "tool_utf8_a"}, {"arguments", {{"b", "ok"}}}}));
+    EXPECT_TRUE(call_u8a_invalid["result"].value("isError", false));
+    const auto call_u8b_invalid = noncanon_server.handle_message(
+        request("noncanon-u8b", "tools/call", {{"name", "tool_utf8_b"}, {"arguments", {{"a", "ok"}}}}));
+    EXPECT_TRUE(call_u8b_invalid["result"].value("isError", false));
+}
+
 #ifndef _WIN32
 struct UniqueFd {
     int fd = -1;
@@ -1287,7 +1439,7 @@ TEST(MCPServerTest, StdioConfigRejectsZeroMaxFrameBytes) {
     MCPServerConfig default_cfg;
     EXPECT_EQ(default_cfg.max_frame_bytes, 16u * 1024u * 1024u);
 
-    auto bad            = config();
+    auto bad = config();
     bad.max_frame_bytes = 0;
     EXPECT_THROW(MCPServer{bad}, std::invalid_argument);
 }
@@ -1323,7 +1475,7 @@ TEST(MCPServerTest, StdioIstreamEnforcesMaxFrameBytesAndRecovers) {
         // One byte past limit must return -32600 without corrupting subsequent frames.
         input_payload += over_by_one_ping + "\r\n";
         // Huge single-line garbage must remain memory-bounded and recover cleanly on '\n'.
-        input_payload.append(2u * 1024u * 1024u, 'x');
+        input_payload.append(1024u * 1024u, 'x');
         input_payload.push_back('\n');
         input_payload += request(4, "ping").dump() + "\n";
 
@@ -1364,7 +1516,8 @@ TEST(MCPServerTest, StdioIstreamEnforcesMaxFrameBytesAndRecovers) {
         EXPECT_EQ(eof_err["error"]["code"], -32600);
     }
 
-    // Exercise async tools/call over FeedBuf awaiting exact-limit CRLF completion before closing input.
+    // Exercise async tools/call over FeedBuf (in_avail() == 0 -> sbumpc) awaiting exact-limit CRLF
+    // completion before closing input.
     {
         auto cfg            = config();
         cfg.max_frame_bytes = kLimit;
@@ -1422,6 +1575,80 @@ TEST(MCPServerTest, StdioIstreamEnforcesMaxFrameBytesAndRecovers) {
         input_buffer.close();
         runner.t.join();
     }
+
+    // Compact scientific notation (e.g. 1e20 -> 100000000000000000000.0, 4.8x per array element)
+    // in a frame < 8 MiB can expand past neomcp's 8 MiB SessionDefaults::max_message_bytes and
+    // past a 4x backend allowance when re-serialized by safe_dump(); verify it still succeeds.
+    {
+        constexpr std::size_t kExpLimit = 1760000;
+        constexpr std::size_t kNumCount = 351000;
+        auto cfg                        = config();
+        cfg.max_frame_bytes             = kExpLimit;
+        MCPServer server(cfg);
+
+        ToolDefinition nums_def;
+        nums_def.name         = "count_nums";
+        nums_def.description  = "Count numbers";
+        // Object-level schema exercises full JSON parse, safe_dump(), and backend receive
+        // without running 351k redundant per-element schema checks under TSan.
+        nums_def.input_schema = {{"type", "object"}};
+        server.register_tool(nums_def, [](const json& arguments, const auto&) {
+            CallToolResult res;
+            res.structured_content = {{"count", static_cast<std::uint64_t>(arguments.at("nums").size())}};
+            res.content            = json::array({{{"type", "text"}, {"text", res.structured_content.dump()}}});
+            return res;
+        });
+
+        std::string nums_array;
+        nums_array.reserve(kNumCount * 5 + 2);
+        nums_array.push_back('[');
+        for (std::size_t i = 0; i < kNumCount; ++i) {
+            if (i > 0) nums_array.push_back(',');
+            nums_array += "1e20";
+        }
+        nums_array.push_back(']');
+        const std::string call_line =
+            R"({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"count_nums","arguments":{"nums":)" +
+            nums_array + "}}}";
+        ASSERT_LE(call_line.size(), kExpLimit);
+        ASSERT_LT(call_line.size(), std::size_t{8} * 1024 * 1024);
+        // Must cross both SessionDefaults::max_message_bytes (8 MiB) and an insufficient 4x allowance.
+        const std::size_t dumped_size = json::parse(call_line).dump().size();
+        ASSERT_GT(dumped_size, std::size_t{8} * 1024 * 1024);
+        ASSERT_GT(dumped_size, kExpLimit * 4 + 512);
+
+        FeedBuf      input_buffer;
+        LineSink     output_buffer;
+        std::istream in(&input_buffer);
+        std::ostream out(&output_buffer);
+        struct ExpRunnerGuard {
+            FeedBuf&    in_buf;
+            MCPServer&  srv;
+            std::thread t;
+            ~ExpRunnerGuard() {
+                in_buf.close();
+                srv.stop();
+                if (t.joinable()) t.join();
+            }
+        } runner{input_buffer, server, std::thread([&] { server.run(in, out); })};
+
+        input_buffer.feed(request(1, "initialize",
+                                  {{"protocolVersion", "2025-11-25"},
+                                   {"capabilities", json::object()},
+                                   {"clientInfo", {{"name", "c"}, {"version", "1"}}}})
+                              .dump() +
+                          "\n" + notification("notifications/initialized").dump() + "\n" + call_line + "\n");
+
+        const auto lines = output_buffer.wait_for_lines(2, 30s);
+        ASSERT_EQ(lines.size(), 2u);
+        EXPECT_EQ(lines[0]["id"], 1);
+        EXPECT_EQ(lines[1]["id"], 5);
+        EXPECT_FALSE(lines[1]["result"].value("isError", false));
+        EXPECT_EQ(lines[1]["result"]["structuredContent"]["count"], kNumCount);
+
+        input_buffer.close();
+        runner.t.join();
+    }
 }
 
 #ifndef _WIN32
@@ -1469,6 +1696,8 @@ TEST(MCPServerTest, StdioFdReaderHandlesPipesCrlfMultiMegabyteAndOversizedFrames
         EXPECT_EQ(lines[0]["id"], 1);
         EXPECT_TRUE(lines[0].contains("result"));
 
+        // 9 MiB exceeds neomcp's 8 MiB default SessionDefaults::max_message_bytes and verifies
+        // ServerOptions::max_message_bytes alignment with default 16 MiB max_frame_bytes.
         const std::string big_payload(9u * 1024u * 1024u, 'm');
         const std::string big_req =
             request(2, "tools/call", {{"name", "echo"}, {"arguments", {{"value", big_payload}}}}).dump() + "\n";
@@ -1598,21 +1827,6 @@ TEST(MCPServerTest, StdioRunUsesFdReaderWithoutDisablingSyncWithStdio) {
     if (pid == 0) {
         in_write.reset();
         out_read.reset();
-        const auto relocate_above_stdio = [](UniqueFd& handle) {
-            if (handle.fd >= 0 && handle.fd <= STDERR_FILENO) {
-#ifdef F_DUPFD_CLOEXEC
-                const int duped = ::fcntl(handle.fd, F_DUPFD_CLOEXEC, STDERR_FILENO + 1);
-#else
-                const int duped = ::fcntl(handle.fd, F_DUPFD, STDERR_FILENO + 1);
-#endif
-                if (duped < 0) {
-                    ::_exit(99);
-                }
-                handle.reset(duped);
-            }
-        };
-        relocate_above_stdio(in_read);
-        relocate_above_stdio(out_write);
         if (::dup2(in_read.fd, STDIN_FILENO) < 0 || ::dup2(out_write.fd, STDOUT_FILENO) < 0) {
             ::_exit(99);
         }

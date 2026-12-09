@@ -7,7 +7,7 @@
 #include <neograph/api.h>
 #include <neograph/mcp/harness.h>
 #include <neograph/mcp/harness_program_store.h>
-#include <neograph/store_opened_in_another_process.h>
+#include <neograph/program/transition_store.h>
 
 #include <chrono>
 #include <cstdint>
@@ -22,6 +22,10 @@ struct sqlite3;
 #endif
 
 namespace neograph::mcp {
+
+namespace detail {
+struct SqliteHarnessV3Access;
+}
 
 enum class HarnessJournalPayloadMode {
     REDACTED,
@@ -41,7 +45,9 @@ struct SqliteHarnessJournalConfig {
  * @brief One-shot failure points for durable Program transition tests.
  *
  * These hooks are intentionally test-only in name and semantics. They let a
- * test abort a transaction after each durable row family is written and then
+ * test abort a transaction after each durable row family is written on the
+ * legacy v2 path, or after each v3 commit boundary (`AfterBegin`,
+ * `AfterSegment`, `AfterIndexRows`, `AfterRefMove`, `BeforeCommit`), and then
  * verify that reconnecting observes the previous complete publication.
  */
 enum class SqliteHarnessProgramFaultPoint : std::uint8_t {
@@ -53,6 +59,9 @@ enum class SqliteHarnessProgramFaultPoint : std::uint8_t {
     AfterContextWrite,
     AfterHookWrite,
     BeforeCommit,
+    AfterSegment,
+    AfterIndexRows,
+    AfterRefMove,
 };
 
 /**
@@ -71,8 +80,20 @@ class NEOGRAPH_API SqliteHarnessRecordStore final : public HarnessRecordStore,
                                                     public HarnessProgramAdapterStore,
                                                     public HarnessContractRunStore {
 public:
+    /// Default record storage layout format written by this store.
+    static std::int64_t default_write_format() noexcept;
+
+    /// Store-level configuration options.
+    struct Options {
+        std::chrono::milliseconds  busy_timeout   = std::chrono::seconds(5);
+        SqliteHarnessJournalConfig journal_config = {};
+        std::int64_t               write_format   = default_write_format();
+    };
+
     /// Open or create a store with a five-second SQLite busy timeout.
     explicit SqliteHarnessRecordStore(const std::string& db_path);
+    /// Open or create a store with explicit configuration options.
+    SqliteHarnessRecordStore(const std::string& db_path, Options options);
     /// Open or create a store with an explicit competing-writer wait budget.
     SqliteHarnessRecordStore(const std::string& db_path, std::chrono::milliseconds busy_timeout);
     /// Open or create a store with explicit journal payload handling.
@@ -118,9 +139,16 @@ public:
     std::optional<HarnessProgramRunRecord>
     resolve_program_run(std::string_view owner_scope, std::string_view run_id) const override;
 
+    /// Collects unreferenced segment frames and orphaned segments under `owner_scope` after applying any requested
+    /// stream retirements, guarded by durable `gc_epoch` fencing and legacy-writer / checked-edge gates.
+    [[nodiscard]] program::ProgramTransitionGcResult collect_program_garbage(
+        std::string_view                          owner_scope,
+        const program::ProgramTransitionGcOptions& options = {});
+
 private:
     struct Impl;
     friend class SqliteHarnessProgramTransitionStore;
+    friend struct detail::SqliteHarnessV3Access;
     std::shared_ptr<Impl> impl_;
 };
 

@@ -1,5 +1,7 @@
 #include <neograph/program/program.h>
 
+#include "canonical_json.h"
+
 #include <gtest/gtest.h>
 
 #include <cstdint>
@@ -896,6 +898,262 @@ TEST(ProgramModuleTest, ResolverRejectsDeprecatedPinnedModule) {
     EXPECT_THROW(ModuleResolver(store).resolve(fixture.parent.coordinate(),
                                                 std::move(builder).build()),
                  std::invalid_argument);
+}
+
+TEST(ProgramModuleTest, CompositionAndReceiptScale128ChildrenWithZeroExtraHash) {
+    constexpr std::size_t kChildren = 128;
+    const auto            module_root = ModuleResolution{}.dependency_merkle_root();
+    const ContractRecord  contract{1, json{{"type", "object"}}};
+    const auto            registry  = make_registry();
+    const auto            admission = make_admission(registry);
+    const BudgetLimits    child_budget{10, 10, 10, 1, 10, 10, 1, 1, 1};
+    const BudgetLimits    parent_allocation{2000, 2000, 2000, 256, 2000, 2000, 256, 2, 256};
+
+    const auto child_policy = [&] {
+        PolicySnapshotBuilder builder;
+        builder.id("scale-child-policy")
+            .semantic_version("1.0.0")
+            .owner_scope("tenant:module")
+            .admission_profile(admission)
+            .allow_capability("read")
+            .allow_effect("tool")
+            .budget_ceiling(child_budget);
+        return std::move(builder).build();
+    }();
+
+    std::vector<ProgramBundle>  child_bundles;
+    std::vector<ProgramVersion> child_versions;
+    child_bundles.reserve(kChildren);
+    child_versions.reserve(kChildren);
+
+    ProgramModuleData parent_data;
+    parent_data.owner_scope          = "tenant:module";
+    parent_data.coordinate           = ModuleCoordinate{"test", "scale-parent", "1.0.0", ""};
+    parent_data.attestation_id       = "attestation:module";
+    parent_data.allowed_capabilities = {"read"};
+    parent_data.declared_effects     = {"tool"};
+
+    auto children_ids = json::array();
+    std::vector<json> spawn_ops;
+    spawn_ops.reserve(kChildren);
+    for (std::size_t i = 0; i < kChildren; ++i) {
+        const std::string name = "child-" + std::to_string(i);
+        auto              cb   = make_bundle(module_root, registry.fingerprint(), contract, contract,
+                                             "leaf-" + std::to_string(i), 0, 1, 1, 1, 10, 1,
+                                             ExecutionGuarantee::Strict, child_budget);
+        ProgramVersion cv(ProgramVersionData{
+            cb.id(),
+            admission,
+            child_policy,
+            {},
+            "tenant:module",
+            CoreMaterializationReceipt{
+                "compiler:module", registry.fingerprint(), {CorePlanIdentity{"main", digest('c')}}},
+            ExecutionGuarantee::Strict});
+        parent_data.children.push_back(ChildProgramDescriptor{
+            name, cv.id(), {ModulePort{"input", contract}}, {ModulePort{"output", contract}},
+            {"read"}, {"tool"}, child_budget, ExecutionGuarantee::Strict});
+        const std::string spawn_id = "spawn-" + std::to_string(i);
+        children_ids.push_back(spawn_id);
+        spawn_ops.push_back(json{{"id", spawn_id},
+                                 {"op", "spawn"},
+                                 {"source_pointer", "/root/children/" + std::to_string(i)},
+                                 {"child_binding", name}});
+        child_bundles.push_back(std::move(cb));
+        child_versions.push_back(std::move(cv));
+    }
+    auto operations = json::array({json{{"id", "root"},
+                                        {"op", "sequence"},
+                                        {"source_pointer", "/root"},
+                                        {"children", std::move(children_ids)}}});
+    for (auto& op : spawn_ops) operations.push_back(std::move(op));
+
+    const auto parent = ProgramModule::create(std::move(parent_data));
+    ModuleResolution resolution;
+    resolution.root = parent.coordinate();
+    resolution.modules.push_back(parent);
+
+    ProgramBundleData parent_bundle_data;
+    {
+        const json definition = json{{"schema_version", SealedCoreDefinition::STORAGE_SCHEMA_VERSION},
+                                     {"nodes", json{{"main", json{{"type", "module-node"}}}}}};
+        parent_bundle_data.source_kind                   = SourceKind::CppBuilder;
+        parent_bundle_data.source_hash                   = digest('8');
+        parent_bundle_data.canonical_program_hash        = digest('9');
+        parent_bundle_data.compiler_build_id             = "compiler:module-scale";
+        parent_bundle_data.program_schema_version        = PROGRAM_SCHEMA_VERSION_V2;
+        parent_bundle_data.registry_snapshot_fingerprint = registry.fingerprint();
+        parent_bundle_data.module_dependency_merkle_root = module_root;
+        parent_bundle_data.input_contract                = contract;
+        parent_bundle_data.output_contract               = contract;
+        parent_bundle_data.orchestration_plan =
+            OrchestrationPlanRecord{1, json{{"root", "root"}, {"operations", std::move(operations)}}};
+        parent_bundle_data.sealed_core_definitions = {
+            SealedCoreDefinition{"main", sealed_core_definition_hash(definition), definition}};
+        parent_bundle_data.core_plan_identities = {CorePlanIdentity{"main", digest('c')}};
+        parent_bundle_data.executable_registry_identities = {
+            ExecutableIdentity{ExecutableKind::Node, "module-node", "1.0.0", digest('5')}};
+        parent_bundle_data.capability_effect_closure = CapabilityEffectClosure{{"read"}, {"tool"}};
+        parent_bundle_data.execution_guarantee       = ExecutionGuarantee::Strict;
+        parent_bundle_data.declared_budget_requirements = {
+            BudgetRequirement{"wall_time_ms", 1, parent_allocation.wall_time_ms},
+            BudgetRequirement{"model_tokens", 1, parent_allocation.model_tokens},
+            BudgetRequirement{"monetary_microunits", 1, parent_allocation.monetary_microunits},
+            BudgetRequirement{"max_concurrency", 1, parent_allocation.max_concurrency},
+            BudgetRequirement{"max_program_operations", 1, parent_allocation.max_program_operations},
+            BudgetRequirement{"max_core_steps", 1, parent_allocation.max_core_steps},
+            BudgetRequirement{"max_dynamic_compiles", 1, parent_allocation.max_dynamic_compiles},
+            BudgetRequirement{"max_child_depth", 1, parent_allocation.max_child_depth},
+            BudgetRequirement{"max_total_children", 1, parent_allocation.max_total_children},
+        };
+    }
+    const ProgramBundle parent_bundle(std::move(parent_bundle_data));
+
+    ProgramComposition composition{parent, resolution, {}};
+    composition.children.reserve(kChildren);
+    for (std::size_t i = 0; i < kChildren; ++i) {
+        composition.children.push_back(ChildProgramBinding{
+            "child-" + std::to_string(i), child_bundles[i], child_versions[i]});
+    }
+
+    EXPECT_NO_THROW(validate_program_composition(parent_bundle, composition));
+
+    for (const std::size_t idx : {std::size_t{0}, std::size_t{64}, kChildren - 1}) {
+        const auto receipt = link_module_child(resolution, parent, "child-" + std::to_string(idx),
+                                               child_bundles[idx], child_versions[idx]);
+        const auto encoded = receipt.serialize_canonical();
+        const auto reparsed = ModuleLinkReceipt::parse(encoded);
+        EXPECT_EQ(reparsed.id(), receipt.id());
+        EXPECT_EQ(reparsed.serialize_canonical(), encoded);
+
+#if defined(NEOGRAPH_PROGRAM_TESTING)
+        const auto before = detail::v3_work_counts();
+#endif
+        std::size_t len = 0;
+        for (int pass = 0; pass < 50; ++pass) len += receipt.serialize_canonical().size();
+        EXPECT_GT(len, 0U);
+#if defined(NEOGRAPH_PROGRAM_TESTING)
+        const auto after = detail::v3_work_counts();
+        EXPECT_EQ(after.canonicalisations, before.canonicalisations);
+        EXPECT_EQ(after.identity_hashes, before.identity_hashes);
+#endif
+    }
+
+    auto store = std::make_shared<InMemoryModuleStore>();
+    std::vector<ProgramModule> deps;
+    std::vector<ModuleCoordinate> dep_coords;
+    for (std::size_t i = 0; i < 15; ++i) {
+        ProgramModuleData d;
+        d.owner_scope          = "tenant:module";
+        d.coordinate           = ModuleCoordinate{"test", "dep-" + std::to_string(i), "1.0.0", ""};
+        d.attestation_id       = "attestation:module";
+        d.allowed_capabilities = {"read"};
+        d.declared_effects     = {"tool"};
+        auto dep               = ProgramModule::create(std::move(d));
+        store->publish_sync(dep);
+        dep_coords.push_back(dep.coordinate());
+        deps.push_back(std::move(dep));
+    }
+    ProgramModuleData root_d;
+    root_d.owner_scope          = "tenant:module";
+    root_d.coordinate           = ModuleCoordinate{"test", "dag-root", "1.0.0", ""};
+    root_d.attestation_id       = "attestation:module";
+    root_d.dependencies         = dep_coords;
+    root_d.allowed_capabilities = {"read"};
+    root_d.declared_effects     = {"tool"};
+    const auto dag_root         = ProgramModule::create(std::move(root_d));
+    store->publish_sync(dag_root);
+
+    PolicySnapshotBuilder dag_policy_builder;
+    dag_policy_builder.id("dag-policy")
+        .semantic_version("1.0.0")
+        .owner_scope("tenant:module")
+        .admission_profile(admission)
+        .allow_module_digest(dag_root.id())
+        .allow_capability("read")
+        .allow_effect("tool")
+        .budget_ceiling(BudgetLimits{10, 10, 10, 1, 10, 10, 1, 1, 1});
+    for (const auto& dep : deps) dag_policy_builder.allow_module_digest(dep.id());
+    const auto dag_policy = std::move(dag_policy_builder).build();
+
+    const auto dag_res = ModuleResolver(store).resolve(dag_root.coordinate(), dag_policy);
+    EXPECT_EQ(dag_res.modules.size(), 16U);
+    const VerifiedModuleResolver verified(dag_res);
+    EXPECT_TRUE(verified.resolve(dag_root.coordinate().qualified_name()).has_value());
+    for (const auto& dep : deps) {
+        const auto got = verified.resolve(dep.coordinate().qualified_name());
+        ASSERT_TRUE(got.has_value());
+        EXPECT_EQ(got->content_identity, dep.id());
+    }
+    EXPECT_FALSE(verified.resolve("test:missing@1.0.0").has_value());
+}
+
+TEST(ProgramModuleTest, ModuleLinkReceiptDirectCanonicalMatchesExplicitJsonWithEscaping) {
+    ModuleLinkReceiptData data;
+    data.owner_scope                       = R"(tenant:"quoted"\café)";
+    data.parent_module_id                  = digest('a');
+    data.dependency_merkle_root            = digest('b');
+    data.child_name                        = R"(child\"name"\α)";
+    data.child_program_version_id          = digest('c');
+    data.child_bundle_id                   = digest('d');
+    data.child_input_contract_fingerprint  = digest('e');
+    data.child_output_contract_fingerprint = digest('f');
+    data.granted_capabilities              = {R"(cap:"quoted")", R"(cap\slash\café)"};
+    data.granted_effects                   = {R"(eff:"quoted"\β)"};
+    data.budget                            = BudgetLimits{100, 200, 300, 4, 500, 600, 7, 2, 16};
+    data.minimum_execution_guarantee       = ExecutionGuarantee::Recorded;
+
+    const auto receipt  = ModuleLinkReceipt::create(data);
+    const auto reparsed = ModuleLinkReceipt::parse(receipt.serialize_canonical());
+    EXPECT_EQ(reparsed.id(), receipt.id());
+    EXPECT_EQ(reparsed.serialize_canonical(), receipt.serialize_canonical());
+
+    // Granted capability/effect lists are sorted by ModuleLinkReceipt::create().
+    auto sorted_caps = data.granted_capabilities;
+    auto sorted_effs = data.granted_effects;
+    std::sort(sorted_caps.begin(), sorted_caps.end());
+    std::sort(sorted_effs.begin(), sorted_effs.end());
+
+    json budget_json{
+        {"wall_time_ms", data.budget.wall_time_ms},
+        {"model_tokens", data.budget.model_tokens},
+        {"monetary_microunits", data.budget.monetary_microunits},
+        {"max_concurrency", data.budget.max_concurrency},
+        {"max_program_operations", data.budget.max_program_operations},
+        {"max_core_steps", data.budget.max_core_steps},
+        {"max_dynamic_compiles", data.budget.max_dynamic_compiles},
+        {"max_child_depth", data.budget.max_child_depth},
+        {"max_total_children", data.budget.max_total_children},
+    };
+    auto build_explicit_body = [&](std::string_view id_value) {
+        return json{
+            {"format", "neograph-program-module-link"},
+            {"storage_schema_version", ModuleLinkReceipt::STORAGE_SCHEMA_VERSION},
+            {"id", std::string(id_value)},
+            {"owner_scope", data.owner_scope},
+            {"parent_module_id", data.parent_module_id},
+            {"dependency_merkle_root", data.dependency_merkle_root},
+            {"child_name", data.child_name},
+            {"child_program_version_id", data.child_program_version_id},
+            {"child_bundle_id", data.child_bundle_id},
+            {"child_input_contract_fingerprint", data.child_input_contract_fingerprint},
+            {"child_output_contract_fingerprint", data.child_output_contract_fingerprint},
+            {"granted_capabilities", sorted_caps},
+            {"granted_effects", sorted_effs},
+            {"budget", budget_json},
+            {"minimum_execution_guarantee", std::string(to_string(data.minimum_execution_guarantee))},
+        };
+    };
+
+    const auto expected_id = detail::sha256_identity(
+        "program-module-link/v1", detail::canonical_json_bytes(build_explicit_body("")));
+    const auto expected_canonical = detail::canonical_json_bytes(build_explicit_body(expected_id));
+    EXPECT_EQ(receipt.id(), expected_id);
+    EXPECT_EQ(receipt.serialize_canonical(), expected_canonical);
+
+    ModuleLinkReceiptData bad_control = data;
+    bad_control.child_name            = "bad\nline";
+    EXPECT_THROW(ModuleLinkReceipt::create(bad_control), std::invalid_argument);
 }
 
 }  // namespace

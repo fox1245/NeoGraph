@@ -20,6 +20,10 @@
 
 namespace neograph::program {
 
+namespace detail {
+class RunRecordAccess;
+}  // namespace detail
+
 struct ProgramPersistedInvocation {
     json        input = json::object();
     RunBudget   granted_budget;
@@ -114,18 +118,27 @@ struct ProgramRunRecordData {
     std::optional<json> settled_branches;
 };
 
+/** Rule computing a snapshot's content-addressed identity. */
+enum class IdentityRule : std::uint8_t {
+    Text,
+    Shallow,
+};
+
 /** Deep-owned, content-addressed run snapshot used for reconnect and CAS publication. */
 class NEOGRAPH_PROGRAM_API ProgramRunRecord {
 public:
-    /// Version 5 adds attempt_resume, version 6 settled_branches, and version 7
-    /// continuation.fence. A record keeps the lowest version that can hold it, so
-    /// version 7 is written only for a run that was taken over (fence other than 1);
-    /// versions 2 through 6 carry no fence and read as fence = 1. No version writes
-    /// the children of a run: they are relation rows (child_relation.h). A stored
+    /// Version 5 adds attempt_resume, version 6 settled_branches, version 7
+    /// continuation.fence for taken-over records under IdentityRule::Text (fence
+    /// other than 1; versions 2 through 6 carry no fence and read as fence = 1),
+    /// and version 8 shallow identity for any fence >= 1. Default creation keeps
+    /// IdentityRule::Text across versions 3 through 7. No version writes the
+    /// children of a run: they are relation rows (child_relation.h). A stored
     /// record of an earlier version that has `children` still parses, with the same id.
-    static constexpr std::uint32_t STORAGE_SCHEMA_VERSION = 7;
+    static constexpr std::uint32_t MIN_STORAGE_SCHEMA_VERSION = 2;
+    static constexpr std::uint32_t STORAGE_SCHEMA_VERSION     = 8;
 
-    static ProgramRunRecord create(ProgramRunRecordData data);
+    static ProgramRunRecord create(ProgramRunRecordData data,
+                                   IdentityRule         rule = IdentityRule::Text);
     static ProgramRunRecord parse(std::string_view stored_bytes);
 
     const std::string& owner_scope() const noexcept;
@@ -183,6 +196,14 @@ public:
 private:
     struct Impl;
     explicit ProgramRunRecord(std::shared_ptr<const Impl> impl);
+    static ProgramRunRecord seal_parsed(std::uint32_t                   storage_schema_version,
+                                        ProgramRunRecordData            data,
+                                        std::vector<ProgramChildRecord> legacy_children,
+                                        std::optional<std::string_view> stored_id,
+                                        std::string                     canonical_bytes);
+    friend class detail::RunRecordAccess;
+    /// Reads the stored run body of @p value.
+    static ProgramRunRecord parse_json(const json& value);
     std::shared_ptr<const Impl> impl_;
     // Runtime-only typed custody overlay; canonical identity stays unchanged.
     std::optional<ProgramResult> hydrated_terminal_;

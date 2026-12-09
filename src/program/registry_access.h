@@ -16,6 +16,12 @@ struct RegistryNativeControlBinding {
 
 class RegistrySnapshotAccess {
 public:
+    NEOGRAPH_PROGRAM_API static const ExecutableManifest* find_manifest(const RegistrySnapshot& snapshot,
+                                                                        ExecutableKind          kind,
+                                                                        std::string_view        name) noexcept;
+    NEOGRAPH_PROGRAM_API static const json*               find_metadata(const RegistrySnapshot& snapshot,
+                                                                        ExecutableKind          kind,
+                                                                        std::string_view        name) noexcept;
     static const ExecutableManifest& require_manifest(const RegistrySnapshot& snapshot,
                                                       ExecutableKind          kind,
                                                       std::string_view        name);

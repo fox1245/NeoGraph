@@ -56,6 +56,7 @@ namespace detail {
 struct SubgraphWriteJournal;
 struct FailureRouting;
 struct RecordedReplayAuthority;
+struct StepDurabilityBarrier;
 }  // namespace detail
 
 /// Both execution evidence and the failed durable disposition remain visible.
@@ -149,6 +150,7 @@ struct EngineConfig {
     /// Controlled provider dispatch for built-in LLMCallNode instances.
     std::shared_ptr<::neograph::RuntimeInterpositionController> runtime_interposition;
     std::shared_ptr<sp::NativeArchive> native_history_archive;
+    bool portable_provider_history_without_archive = false;
 
     /// #364: the free text a failure record may carry, for nodes whose retry
     /// policy opts in with `error_text: true`. Empty writes no text. See
@@ -233,6 +235,7 @@ struct RunConfig {
     /// Full history input; when set, replaces only the messages channel.
     std::optional<std::vector<sp::Message>> provider_messages;
     std::shared_ptr<sp::NativeArchive> native_history_archive;
+    bool portable_provider_history_without_archive = false;
     std::function<void(const sp::Event&)> on_provider_event;
     std::shared_ptr<ProviderOutcomes> provider_outcomes;
     std::shared_ptr<ProviderLoopHistory> provider_loop_history;
@@ -666,6 +669,9 @@ public:
 
     void set_native_history_archive(std::shared_ptr<sp::NativeArchive> archive) {
         native_history_archive_ = std::move(archive);
+    }
+    void set_portable_provider_history_without_archive(bool enabled) noexcept {
+        portable_provider_history_without_archive_ = enabled;
     }
     /**
      * @brief Link an already compiled graph into a configured runtime.
@@ -1284,12 +1290,16 @@ private:
         /// this engine's own (HookRuntime::compose).
         std::shared_ptr<::neograph::HookRuntime> parent_hook_runtime;
         std::shared_ptr<detail::SubgraphWriteJournal> subgraph_write_journal;
+        std::shared_ptr<detail::StepDurabilityBarrier> parent_step_durability_barrier;
         std::shared_ptr<GraphSafePointRequest> safe_point_request;
+        std::string loaded_checkpoint_id;
+        std::uint64_t loaded_checkpoint_token = 0;
         std::shared_ptr<const detail::RecordedReplayAuthority> recorded_replay_authority;
     };
 
     GraphEngine() = default;
     std::shared_ptr<sp::NativeArchive> native_history_archive_;
+    bool portable_provider_history_without_archive_ = false;
 
     static std::unique_ptr<GraphEngine> link_impl(CompiledGraph graph,
                                                    EngineConfig config,
@@ -1394,6 +1404,9 @@ private:
     std::map<std::string, std::unique_ptr<GraphNode>> nodes_;
     /// Opt-in stateful children need stable parent identity across resumes.
     bool has_stateful_subgraph_ = false;
+    /// A stateless subgraph cannot be entered by a resumed run: its step records its
+    /// result before the step commits.
+    bool has_stateless_subgraph_ = false;
     std::vector<Edge>            edges_;
     std::vector<ConditionalEdge> conditional_edges_;
 

@@ -30,7 +30,10 @@ void open(sqlite3*& db, const std::string& path) {
         if (neograph::detail::sqlite_enable_wal(db, std::chrono::milliseconds(5000)) != SQLITE_OK)
             fail(db, "journal mode");
         exec(db, "PRAGMA synchronous=FULL");
-        exec(db, "PRAGMA foreign_keys=ON");
+        if (std::string fk_error;
+            !neograph::detail::sqlite_enable_and_verify_foreign_keys(db, &fk_error)) {
+            throw std::runtime_error("SQLite runtime store: " + fk_error);
+        }
         Tx tx(db);
         exec(db, "CREATE TABLE IF NOT EXISTS ng_runtime_store_schema(version INTEGER NOT NULL)");
         // The statement ends before the migration: SQLite refuses to drop a table

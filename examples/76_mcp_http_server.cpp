@@ -56,7 +56,9 @@ void try_connect(const std::string& label, const std::string& url, mcp::HeaderLi
         mcp::MCPClient client(url, std::move(config));
         client.initialize("example-mcp-http-server");
         std::cout << label << ": accepted\n";
-    } catch (const mcp::MCPError& error) {  // the server's HTTP error response, with its status
+    } catch (const mcp::MCPTransportError& error) {  // HTTP 401 auth challenge / status error
+        std::cout << label << ": refused, HTTP status " << error.http_status() << "\n";
+    } catch (const mcp::MCPError& error) {  // the server's JSON-RPC error response, with its status
         std::cout << label << ": refused, HTTP status " << error.http_status() << "\n";
     }
 }

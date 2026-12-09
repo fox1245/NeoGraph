@@ -3,6 +3,7 @@
 
 #include "../js_stores.h"
 #include "../memory_stores.h"
+#include "../../tests/fixtures/memory_store_shadow.h"
 
 #include <neograph/program/store.h>
 
@@ -17,16 +18,33 @@ EM_JS(int, ng_test_register_stores, (int set), {
   if (typeof Module.ngTestRegisterStores !== 'function') return 0;
   return Module.ngTestRegisterStores(set);
 });
+EM_JS(int, ng_test_register_v3_stores, (int set), {
+  if (typeof Module.ngTestRegisterV3Stores !== 'function') return 0;
+  return Module.ngTestRegisterV3Stores(set);
+});
 EM_JS(void, ng_test_release_stores, (int handle), {
   if (typeof Module.ngTestReleaseStores === 'function') Module.ngTestReleaseStores(handle);
+});
+EM_JS(void, ng_test_set_v3_fault, (int handle, const char* point), {
+  if (typeof Module.ngTestSetV3Fault === 'function') {
+    Module.ngTestSetV3Fault(handle, point ? UTF8ToString(point) : null);
+  }
 });
 
 }  // namespace
 
 namespace neograph::wasm::testing {
 
-ReferenceStores::ReferenceStores() : set_(create_memory_stores()) {
-    handle_ = ng_test_register_stores(set_);
+ReferenceStores::ReferenceStores(bool with_layout, bool v3) : set_(create_memory_stores()), v3_(v3) {
+    if (with_layout && !v3) {
+        // The reference transition store writes a v3 layout beside its typed one; after every write the suites make, the
+        // two layouts are compared and any difference fails the running test.
+        auto& transitions = find_memory_stores(set_)->transitions;
+        transitions       = program::detail::InMemoryStoreShadowAccess::make_shared_store(
+            program::detail::InMemoryStoreShadowAccess::InternalOptions{true});
+        program::detail::InMemoryStoreShadowAccess::install(*transitions, program::test_support::default_shadow_observer());
+    }
+    handle_ = v3 ? ng_test_register_v3_stores(set_) : ng_test_register_stores(set_);
     if (handle_ == 0) {
         release_memory_stores(set_);
         throw std::runtime_error("the test driver did not register the reference stores (Module.ngTestRegisterStores)");
@@ -41,6 +59,13 @@ ReferenceStores::~ReferenceStores() {
 void ReferenceStores::fail_next_publication(program::ProgramTransitionFaultPoint point) {
     find_memory_stores(set_)->transitions->fail_next_publication_for_testing(point);
 }
+
+void ReferenceStores::arm_v3_fault(std::string_view point) {
+    std::string text(point);
+    ng_test_set_v3_fault(handle_, text.c_str());
+}
+
+void ReferenceStores::clear_v3_fault() { ng_test_set_v3_fault(handle_, nullptr); }
 
 }  // namespace neograph::wasm::testing
 

@@ -1,4 +1,4 @@
-<!-- neograph-i18n: source=docs/HARNESS_MCP.md locale=zh-CN source_sha256=e9328cd59eabfb0a4baf54342699e02c75b0ec404887f0a10725942727e50d4f -->
+<!-- neograph-i18n: source=docs/HARNESS_MCP.md locale=zh-CN source_sha256=769599c04e755425ff8fa073ac4f93a2f8ab0a6fb0823dac681502183f89ddfd -->
 # NeoGraph Harness MCP
 
 **Languages:** [English](HARNESS_MCP.md) | [한국어](HARNESS_MCP.ko.md) | [日本語](HARNESS_MCP.ja.md) | [简体中文](HARNESS_MCP.zh-CN.md)
@@ -278,7 +278,7 @@ provider 的报告、已知的计费、不确定的预留，以及副作用的�
 
 ## Streamable HTTP
 
-远程传输需要主动开启，这样现有的、只支持 stdio 的目标仍然小巧，也不会悄悄多出对 HTTP/OpenSSL 的依赖：
+远程传输需要主动开启，这样现有的、只支持 stdio 的目标仍然小巧，也不会悄悄多出对 HTTP 服务器的依赖：
 
 ```bash
 cmake -S . -B build-harness-http \

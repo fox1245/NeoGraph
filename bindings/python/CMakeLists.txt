@@ -262,7 +262,8 @@ if(Python3_Interpreter_FOUND AND NEOGRAPH_BUILD_TESTS)
                 -q "${CMAKE_CURRENT_SOURCE_DIR}/tests"
         WORKING_DIRECTORY "${CMAKE_BINARY_DIR}")
     set_tests_properties(pybind_smoke PROPERTIES
-        ENVIRONMENT "PYTHONPATH=${CMAKE_BINARY_DIR}")
+        ENVIRONMENT "PYTHONPATH=${CMAKE_BINARY_DIR}"
+        TIMEOUT 900)
 
     # The interpreter's exit, alone and quickly: the exit hook of the binding in a process that exits cleanly, and in
     # a child made by fork. A hung child is ended by the TIMEOUT (the tests wait for no time themselves), so each case

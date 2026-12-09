@@ -18,6 +18,7 @@
 #pragma once
 
 #include <neograph/api.h>
+#include <neograph/graph/configuration_failure.h>
 #include <neograph/host_admission.h>
 #include <neograph/json.h>
 #include <asio/awaitable.hpp>
@@ -42,7 +43,8 @@ class CancelToken;
 enum class ToolExecutionImplementation : std::uint8_t {
     /// Call Tool::execute_async. The base implementation offloads sync work.
     NativeAsync,
-    /// Invoke Tool::execute on the bounded blocking executor explicitly.
+    /// Invoke Tool::execute on the bounded blocking executor explicitly. A
+    /// build without threads refuses it with SynchronousToolUnavailable.
     BlockingThread,
     /// Launch a ProcessTool in its own process group on the blocking bridge.
     BlockingProcess,
@@ -149,6 +151,25 @@ public:
 
 private:
     bool retryable_;
+};
+
+/**
+ * The default Tool::execute_async and the BlockingThread policy run a synchronous Tool::execute on a pool of worker
+ * threads and resume the caller on its executor. A build without threads (NEOGRAPH_THREADS=OFF, the default on
+ * WebAssembly) has no workers, so the call is refused with this type before anything is queued, instead of waiting
+ * for a thread that never starts. Override Tool::execute_async, or derive from AsyncTool, to use the tool there.
+ *
+ * The tool did not run: it is a ToolRequestRefusal that is not retryable, so the ToolExecutionController reports a
+ * `failed` result that is refused and whose effect is not uncertain. It is also a graph::ConfigurationFailure:
+ * running it again reproduces it.
+ */
+class NEOGRAPH_API SynchronousToolUnavailable final : public std::runtime_error,
+                                                      public graph::ConfigurationFailure,
+                                                      public ToolRequestRefusal {
+public:
+    SynchronousToolUnavailable();
+    ~SynchronousToolUnavailable() override;
+    [[nodiscard]] bool retryable() const noexcept override { return false; }
 };
 
 /** Explicit effect classification used to decide retry and recovery behavior. */

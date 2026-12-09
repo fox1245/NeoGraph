@@ -42,6 +42,16 @@ protected:
             return detail::provider_mediation_refusal_async(*refused);
         }
         if (broker) {
+            if (detail::has_active_effect_durability_barrier()) {
+                return [](std::shared_ptr<graph::ProviderCallBroker> broker,
+                          graph::ProviderCallIdentity identity,
+                          std::shared_ptr<Provider> provider,
+                          ProviderRequest request) -> asio::awaitable<sp::runtime::Result> {
+                    co_await detail::ensure_effect_durability_barrier_async(nullptr);
+                    co_return co_await broker->invoke(
+                        std::move(identity), std::move(provider), std::move(request));
+                }(std::move(broker), std::move(identity), std::move(provider), std::move(request));
+            }
             return broker->invoke(std::move(identity), std::move(provider),
                                   std::move(request));
         }
@@ -73,6 +83,8 @@ protected:
             } catch (const ProviderFailure& failure) {
                 co_return failure.outcome();
             }
+            co_await detail::ensure_effect_durability_barrier_async(
+                identity.managed_budget_lease ? identity.managed_budget_store.get() : nullptr);
             co_await claim.begin_managed_effect(
                 prepared, graph::managed_provider_effect_id(identity));
             claim.mark_dispatched();

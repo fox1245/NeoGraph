@@ -5,10 +5,12 @@
 #pragma once
 
 #include <neograph/program/transition_store.h>
+#include <neograph/store_opened_in_another_process.h>
 
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <optional>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -17,17 +19,9 @@
 
 namespace neograph::program {
 
-/**
- * A publication that began sending its COMMIT lost its connection, or failed while sending or flushing without a
- * server statement error, before the answer was read, and the single outcome check on a new session could not decide
- * whether the server committed the publication.
- */
-class NEOGRAPH_PROGRAM_API ProgramTransitionOutcomeUnknown : public std::runtime_error {
-public:
-    using std::runtime_error::runtime_error;
-};
-
 namespace detail {
+
+struct PostgresStoreTestAccess;
 
 /**
  * Points in a publication at which a test runs code, and faults it makes. For tests only: no product code
@@ -54,10 +48,32 @@ struct PublicationTestHooks {
     bool fail_pipeline_leave = false;
     /// The publication does not take the owner-scope lock: the writer a peer process without it would be.
     bool skip_owner_lock = false;
+    /// A write of the binary layout takes the owner-scope lock after its transaction's snapshot (the older layout's
+    /// order) instead of before it.
+    bool owner_lock_after_snapshot = false;
     /// The outcome check after a lost COMMIT treats the old session's identity as unknown.
     bool unknown_session_identity = false;
     /// The outcome check after a lost COMMIT sends a terminate statement the server refuses.
     bool fail_recheck_terminate = false;
+    /// The outcome check of a write of the binary layout after a lost COMMIT does not end the old session (as when it
+    /// has not ended yet): only the owner scope's lock tells it the old transaction is over.
+    bool recheck_skip_terminate = false;
+    /// The same check does not wait for the owner scope's lock either (the status may then be read while the old
+    /// transaction is still at work).
+    bool recheck_skip_lock = false;
+    /// The same check sees the old session as waiting for a synchronous standby to acknowledge its COMMIT.
+    bool recheck_old_session_waits_for_sync_replication = false;
+    /// The status the check after a lost COMMIT of a write of the binary layout reads for the old transaction,
+    /// replaced by this value.
+    std::optional<std::string> recheck_transaction_status;
+#if defined(NEOGRAPH_PROGRAM_TESTING)
+    /// Statements a write of the binary layout sends in its first batch right after the session-level hold of the
+    /// owner's lock and before its transaction begins. Only in a testing build.
+    std::vector<std::string> first_batch_after_session_hold;
+#endif
+    /// A write of the binary layout runs this after its rows were sent (without a pipeline) or queued (with one) and
+    /// before its COMMIT is.
+    std::function<void()> before_commit_statement;
 };
 
 }  // namespace detail
@@ -69,10 +85,29 @@ struct PublicationTestHooks {
  * affected run/lineage heads before validating their compare-and-swap state.
  * Exact retries are idempotent and a failed validation or SQL operation leaves
  * every prior head, log, generation, capsule, and lease unchanged.
+ *
+ * Roles. A role that writes the older record format needs SELECT, INSERT, UPDATE and DELETE on the tables of that
+ * format and creates them when they are missing (so it needs CREATE on the schema the first time only). Opening such a
+ * store never creates a table of the newer layout, but when the database already holds those tables the role needs
+ * SELECT on the newer layout's header and codec-profile tables too: without it the open is refused with a typed error
+ * that names the privilege, instead of a raw server message. A role that writes the newer format also needs
+ * CREATE on the schema the first time, to create the tables, and DML on every one of them.
+ *
+ * Connection. A store of the newer write format holds a session-level advisory lock from just before its write's
+ * transaction begins until the transaction has taken the same lock at transaction level, so that the transaction's
+ * snapshot is taken after the lock is granted; both must reach one server session. The connection string must name
+ * a server session of the store's own: a direct connection, or a pooler in session mode. A pooler in transaction mode
+ * (or statement mode) may send the two to different server sessions and is not supported for that format.
+ *
+ * A child made by fork opens a store of its own: the copy it inherited refuses
+ * every operation, synchronous or awaitable, with StoreOpenedInAnotherProcess,
+ * and destroying or assigning to the copy leaves the parent's connection alone.
  */
 class NEOGRAPH_PROGRAM_API PostgreSQLProgramTransitionStore final
     : public SyncProgramTransitionStore {
 public:
+    static std::int64_t default_write_format() noexcept;
+
     /** Store-level configuration options. */
     struct Options {
         /**
@@ -129,6 +164,11 @@ public:
          * returns Conflict at the first loss.
          */
         std::size_t lost_race_replans = 1;
+
+        /**
+         * Record storage layout format written by this store instance. Defaults to `default_write_format()`.
+         */
+        std::int64_t write_format = default_write_format();
     };
 
     explicit PostgreSQLProgramTransitionStore(std::string connection_string);
@@ -144,6 +184,8 @@ public:
 
     /// The number of statements this store has sent on its connection, one per statement.
     std::uint64_t statements_sent() const noexcept;
+    /// The number of pipeline synchronization points this store has flushed on its connection.
+    std::uint64_t pipeline_syncs_sent() const noexcept;
     /// The number of reads that took a row lock the publication's read groups had not taken: the lock order of
     /// batched_publication was not the whole order of that publication.
     std::uint64_t late_lock_count() const noexcept;
@@ -256,10 +298,21 @@ public:
         std::string_view expected_journal_head,
         std::uint64_t expected_fence,
         ProgramExecutionLease expected_lease) override;
+    std::vector<ProgramPublicationMemberResult> compare_publish_batch_sync(
+        std::vector<ProgramPublicationCall> calls) override;
+    [[nodiscard]] ProgramTransitionGcResult collect_garbage_sync(
+        std::string_view owner_scope, const ProgramTransitionGcOptions& options = {});
+
+    /// Optionally re-encodes finished legacy-format runs, lineages, and closed child-relation streams under
+    /// `owner_scope` into current binary-format segments and atomically deletes their migrated legacy rows, leaving
+    /// live/leased/seeded streams intact.
+    [[nodiscard]] ProgramTransitionLegacyReencodeResult reencode_finished_legacy_sync(
+        std::string_view                        owner_scope,
+        const ProgramTransitionLegacyReencodeOptions& options = {});
 
 protected:
     /** libpq blocks for long: an awaited operation runs on a thread of the bounded pool (#556). */
-    bool offloads() const noexcept override { return true; }
+    bool offloads() const noexcept override;
 
 private:
     ProgramTransitionPublishResult compare_publish_takeover_impl(
@@ -280,6 +333,7 @@ private:
 
     struct Impl;
     std::unique_ptr<Impl> impl_;
+    friend struct detail::PostgresStoreTestAccess;
 };
 
 }  // namespace neograph::program

@@ -20,6 +20,9 @@
 #include <string_view>
 
 namespace neograph::program {
+namespace detail {
+class CommandJournalEntryAccess;
+}  // namespace detail
 
 /** One append-only journal entry for one yielded JavaScript command. */
 struct ProgramJavaScriptCommandJournalEntryData {
@@ -62,7 +65,8 @@ public:
     /// Version 2 adds settled_members and version 3 await_started_at; an
     /// entry uses the lowest version that holds its fields, so entries without
     /// them keep version 1 and their bytes and ids.
-    static constexpr std::uint32_t STORAGE_SCHEMA_VERSION = 3;
+    static constexpr std::uint32_t MIN_STORAGE_SCHEMA_VERSION = 1;
+    static constexpr std::uint32_t STORAGE_SCHEMA_VERSION     = 3;
 
     explicit ProgramJavaScriptCommandJournalEntry(
         ProgramJavaScriptCommandJournalEntryData data);
@@ -85,6 +89,15 @@ public:
     std::string                serialize_canonical() const;
 
 private:
+    friend class detail::CommandJournalEntryAccess;
+
+    static ProgramJavaScriptCommandJournalEntry seal_parsed(
+        std::uint32_t                            storage_schema_version,
+        ProgramJavaScriptCommandJournalEntryData data,
+        bool                                     check_stored_id,
+        std::optional<std::string_view>          stored_id,
+        std::string                              canonical_bytes);
+
     struct Impl;
     explicit ProgramJavaScriptCommandJournalEntry(std::shared_ptr<const Impl> impl);
     std::shared_ptr<const Impl> impl_;

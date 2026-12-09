@@ -515,4 +515,127 @@ TEST(HarnessProgramTranslator, JavaScriptModeRequiresExplicitSourceEnvelope) {
     }
 }
 
+TEST(HarnessProgramTranslator, LargeToolCatalogUsesIndexedMetadataAndCachedRequestSchema) {
+    const auto provider = manifest(ExecutableKind::Provider, "provider.complete", '3',
+                                   {"provider.complete"}, {"model.invoke"});
+    std::atomic<int>             factory_calls{0};
+    HarnessProgramSnapshotConfig config;
+    config.registry.worker = {
+        manifest(ExecutableKind::Node, std::string(HARNESS_WORKER_NODE_TYPE), '1'),
+        counted_factory(factory_calls),
+        worker_schema(),
+        {{"reads", json::array({"task"})}, {"writes", json::array({"worker_results"})}},
+        {}};
+    config.registry.judge = {
+        manifest(ExecutableKind::Node, std::string(HARNESS_JUDGE_NODE_TYPE), '2'),
+        counted_factory(factory_calls),
+        worker_schema(),
+        {{"reads", json::array({"worker_results"})},
+         {"writes", json::array({"final_result"})},
+         {"exports", json::array({"final_result"})}},
+        {}};
+    config.registry.provider =
+        HarnessProviderRegistration{provider, {{{"type", "object"}}, {{"type", "object"}}}};
+    config.registry.conditions.push_back({manifest(ExecutableKind::Condition, "always", '5'),
+                                          [](const GraphState&) { return std::string("yes"); },
+                                          ConditionSpec{{"yes"}, false}});
+
+    constexpr int kToolCount = 128;
+    for (int i = 0; i < kToolCount; ++i) {
+        const std::string id = "tool." + std::to_string(i);
+        const std::vector<std::string> effects =
+            (i == 0) ? std::vector<std::string>{"filesystem.write"}
+                     : std::vector<std::string>{"filesystem.read"};
+        config.registry.tools.push_back(
+            {manifest(ExecutableKind::Tool, id, '4', {"tool.invoke"}, effects),
+             {{{"type", "object"}, {"additionalProperties", false}},
+              {{"type", "object"}, {"additionalProperties", true}}}});
+    }
+    config.owner_scope          = "owner:test";
+    config.allowed_capabilities = {"provider.complete", "tool.invoke"};
+    config.allowed_effects      = {"model.invoke", "filesystem.read", "filesystem.write"};
+    config.budget_ceiling       = ceiling();
+
+    HarnessTranslationDefaults defaults;
+    defaults.provider                      = provider.identity;
+    defaults.read_only_effects             = {"filesystem.read"};
+    defaults.timeout_seconds               = 5;
+    defaults.max_core_steps                = 10;
+    defaults.max_parallel_workers          = 2;
+    defaults.max_program_operations        = 12;
+    defaults.max_worker_retries            = 1;
+    defaults.provider_timeout_seconds      = 30;
+    defaults.max_output_tokens             = 100;
+    defaults.input_token_ceiling_per_round = 200;
+    defaults.max_provider_tool_rounds      = 2;
+    defaults.monetary_microunits           = 1000;
+    const auto snapshots = build_harness_program_snapshots(std::move(config));
+
+    auto valid_req = request();
+    valid_req["tool_catalog"] = json::array();
+    std::vector<std::string> worker_tools;
+    for (int i = 1; i < kToolCount; ++i) {
+        const std::string id = "tool." + std::to_string(i);
+        worker_tools.push_back(id);
+        valid_req["tool_catalog"].push_back({
+            {"id", id},
+            {"description", "tool " + std::to_string(i)},
+            {"input_schema", {{"type", "object"}, {"additionalProperties", false}}},
+            {"output_schema", {{"type", "object"}, {"additionalProperties", true}}},
+            {"executor", {{"kind", "host_brokered"}}},
+        });
+    }
+    valid_req["workers"] = json::array({worker(worker_tools)});
+
+    const auto translated =
+        HarnessRequestTranslator::translate(valid_req, snapshots.registry, defaults);
+    EXPECT_EQ(translated.wire.tool_ids.size(), static_cast<std::size_t>(kToolCount - 1));
+    EXPECT_EQ(translated.bindings.tools.size(), static_cast<std::size_t>(kToolCount - 1));
+
+    // Read-only effect mismatch still fails deterministically.
+    auto bad_effect = valid_req;
+    bad_effect["tool_catalog"][0] = {
+        {"id", "tool.0"},
+        {"description", "write tool"},
+        {"input_schema", {{"type", "object"}, {"additionalProperties", false}}},
+        {"executor", {{"kind", "host_brokered"}}},
+    };
+    try {
+        (void)HarnessRequestTranslator::translate(bad_effect, snapshots.registry, defaults);
+        FAIL() << "expected H_EFFECT_UNDECLARED";
+    } catch (const HarnessTranslationError& error) {
+        EXPECT_EQ(error.code(), "H_EFFECT_UNDECLARED");
+    }
+
+    // Schema mismatch against pinned metadata still fails deterministically.
+    auto bad_tool_schema = valid_req;
+    bad_tool_schema["tool_catalog"][0]["input_schema"] = {{"type", "object"},
+                                                          {"additionalProperties", true}};
+    try {
+        (void)HarnessRequestTranslator::translate(bad_tool_schema, snapshots.registry, defaults);
+        FAIL() << "expected H_TOOL_SCHEMA_MISMATCH";
+    } catch (const HarnessTranslationError& error) {
+        EXPECT_EQ(error.code(), "H_TOOL_SCHEMA_MISMATCH");
+    }
+
+    // Cached request schema validator produces identical deterministic diagnostics across repeated calls.
+    auto invalid_req = request();
+    invalid_req["unexpected_field"] = true;
+    std::string first_msg;
+    std::string second_msg;
+    for (int round = 0; round < 2; ++round) {
+        try {
+            (void)HarnessRequestTranslator::translate(invalid_req, snapshots.registry, defaults);
+            FAIL() << "expected H_REQUEST_SCHEMA";
+        } catch (const HarnessTranslationError& error) {
+            EXPECT_EQ(error.code(), "H_REQUEST_SCHEMA");
+            if (round == 0) first_msg = error.what();
+            else second_msg = error.what();
+        }
+    }
+    EXPECT_FALSE(first_msg.empty());
+    EXPECT_EQ(first_msg, second_msg);
+    EXPECT_EQ(factory_calls.load(), 0);
+}
+
 }  // namespace

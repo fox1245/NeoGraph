@@ -1,4 +1,4 @@
-<!-- neograph-i18n: source=README.md locale=ko source_sha256=2e603ab47da37f91761cc2888b40c1f72dcceeff6f60aad43f49635ea6edec79 -->
+<!-- neograph-i18n: source=README.md locale=ko source_sha256=369e5d2adda07d5640c7a21bf10589be5a812f18272df7f605497e51da51809a -->
 <div align="center">
 
 <img src="docs/images/logo.svg" alt="NeoGraph" width="160">
@@ -84,7 +84,7 @@ PyPI의 휠은 0.16.0 릴리스로 빌드한 것입니다. [변경 이력](CHANG
 
 ### C++
 
-C++20 컴파일러, CMake 3.20 이상, git, libcurl 개발 파일(libcurl 7.88 이상, Debian·Ubuntu에서는 `libcurl4-openssl-dev`)이 필요합니다. 처음 configure할 때 고정된 버전의 SchemaProvider SDK를 내려받습니다. 모델 호출을 하지 않더라도 Core에는 이 SDK가 필요합니다. 오프라인 환경에서는 아래의 [빌드와 실행](#build-and-run)을 보세요.
+C++20 컴파일러, CMake 3.20 이상, git, libcurl 개발 파일(SchemaProvider에는 libcurl 7.88 이상, `NEOGRAPH_BUILD_MCP_CLIENT`가 켜진 경우 8.5.0 이상; Debian·Ubuntu에서는 `libcurl4-openssl-dev`)이 필요합니다. 처음 configure할 때 고정된 버전의 SchemaProvider SDK를 내려받습니다. 모델 호출을 하지 않더라도 Core에는 이 SDK가 필요합니다. 오프라인 환경에서는 아래의 [빌드와 실행](#build-and-run)을 보세요.
 
 이 문서와 맞는 태그 릴리스가 아직 없으므로, 아래 프로젝트는 `master` 브랜치를 가져옵니다. 빌드를 재현할 수 있게 하려면 `master`를 커밋 해시로 바꾸세요.
 
@@ -241,7 +241,7 @@ Output channel:  text = "HELLO"
 
 `NEOGRAPH_BUILD_LLM=OFF`일 때도 SchemaProvider는 꼭 필요한 외부 SDK입니다. Core가 타입이 지정된 provider 계약을 내보내기 때문입니다. 아래 명령은 설치된 [SchemaProvider 런타임 패키지](https://github.com/fox1245/SchemaProvider)를 사용하며, `SCHEMAPROVIDER_PREFIX`를 그 설치 경로로 지정합니다. `-DNEOGRAPH_SCHEMAPROVIDER_SOURCE_DIR=../SchemaProvider`로 지정한 체크아웃이 가장 우선합니다. 그렇지 않으면 CMake는 설치된 패키지를 먼저 찾고, 없으면 고정된 공개 SDK 아카이브를 내려받습니다. 설치된 패키지나 지정한 체크아웃으로 오프라인 빌드를 하려면 `NEOGRAPH_FETCH_SCHEMAPROVIDER=OFF`로 지정하세요. CMake는 이웃 디렉터리의 체크아웃을 추측하지 않으며, 제거된 번들 인터프리터도 쓰지 않습니다.
 
-필요한 것은 C++20 컴파일러, CMake 3.20 이상, 그리고 SDK의 런타임 의존성인 libcurl 7.88 이상입니다. SDK의 TLS는 libcurl 백엔드를 쓰므로 SDK 자체에는 OpenSSL이 필요 없습니다. NeoGraph의 HTTPS 구성 요소를 포함한 전체 빌드에는 OpenSSL 3이 필요합니다. 기본 빌드는 SQLite와 PostgreSQL 연동도 켜므로, 아래 명령은 필요 없는 NeoGraph 구성 요소를 끕니다. SDK의 의존성은 그대로 남습니다. 플랫폼과 빌드 제약은 [문제 해결](docs/troubleshooting.md)을 보세요.
+필요한 것은 C++20 컴파일러, CMake 3.20 이상, 그리고 libcurl 개발 파일(SchemaProvider용 7.88 이상, `NEOGRAPH_BUILD_MCP_CLIENT`가 켜진 경우 8.5.0 이상)입니다. SDK의 TLS는 libcurl 백엔드를 쓰므로 SDK 자체에는 OpenSSL이 필요 없습니다. OpenSSL 기반 HTTPS 구성 요소를 포함한 전체 빌드에는 OpenSSL 3이 필요합니다. MCP 빌드는 기본값으로 고정된 `neomcp`를 내려받습니다(오프라인에서는 `NEOGRAPH_NEOMCP_SOURCE_DIR`과 `NEOGRAPH_FETCH_NEOMCP=OFF`를 지정하거나 MCP를 끄세요). 기본 빌드는 SQLite와 PostgreSQL 연동도 켜므로, 아래 명령은 필요 없는 NeoGraph 구성 요소를 끕니다. SDK의 의존성은 그대로 남습니다. 플랫폼과 빌드 제약은 [문제 해결](docs/troubleshooting.md)을 보세요.
 
 ```bash
 git clone https://github.com/fox1245/NeoGraph.git
@@ -351,6 +351,8 @@ NeoGraph는 상태 전이가 분명하고, 분기나 루프, 병렬 작업, 체�
 |---|---|
 | `NEOGRAPH_SCHEMAPROVIDER_SOURCE_DIR` | 지정한 SDK 체크아웃. 설치된 패키지 탐색과 내려받기보다 우선합니다. |
 | `NEOGRAPH_FETCH_SCHEMAPROVIDER` | 설치된 패키지가 없을 때 고정된 공개 SDK 아카이브를 내려받습니다. 기본값은 켜짐이며, 오프라인 빌드에서는 끄세요. |
+| `NEOGRAPH_NEOMCP_SOURCE_DIR` | MCP가 켜졌을 때 사용할 명시적 `neomcp` 체크아웃. 내려받기보다 우선합니다. |
+| `NEOGRAPH_FETCH_NEOMCP` | 지정한 체크아웃이 없을 때 고정된 `neomcp` 아카이브를 내려받습니다. 기본값은 켜짐이며, 오프라인 빌드에서는 끄세요. |
 | `NEOGRAPH_BUILD_PROGRAM` | Program 런타임, 카탈로그, 계보, 이전. 기본값은 꺼짐. |
 | `NEOGRAPH_BUILD_QUICKJS_CONTROL` | 내장 QuickJS Program 작성. 기본값은 꺼짐. |
 | `NEOGRAPH_BUILD_PYBIND` | Python 확장. 기본값은 꺼짐. |

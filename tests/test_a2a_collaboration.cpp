@@ -19,10 +19,11 @@
 #include <functional>
 #include <memory>
 #include <optional>
-#include <string>
-#include <utility>
-#include <thread>
 #include <stdexcept>
+#include <string>
+#include <thread>
+#include <utility>
+#include <vector>
 namespace {
 
 using namespace neograph::a2a;
@@ -972,6 +973,187 @@ TEST(A2ACollaboration, StrictAuthenticationAlsoGatesOrdinaryProgramTasks) {
     EXPECT_THROW(client.cancel_task(completed.id), std::runtime_error);
     client.set_authorization_header("Bearer supervisor");
     EXPECT_EQ(client.get_task(completed.id).status.state, TaskState::Completed);
+    server.stop();
+}
+
+TEST(A2ACollaboration, ListTasksProgramAdapterSnapshotsUnderConcurrentUpdates) {
+    ProgramAdapterFixture fixture;
+    const auto accepted = make_link().accept("executor-b", "consent-secret");
+    auto mailbox = std::make_shared<CollaborationMailbox>("owner-b", "executor-b");
+    mailbox->accept_link(accepted, "consent-secret");
+
+    auto adapter = std::make_shared<ProgramAgentAdapter>(
+        fixture.runtime, fixture.admitted_version(), "owner-b", mailbox);
+    AgentCard card;
+    card.name = "concurrent-list-tasks";
+    card.description = "Concurrent Program ListTasks snapshot consistency test";
+    card.url = "http://127.0.0.1:0/";
+    card.version = "1.0.0";
+    card.protocol_version = "1.0.0";
+    card.preferred_transport = "JSONRPC";
+    card.default_input_modes = {"text/plain"};
+    card.default_output_modes = {"text/plain"};
+    A2AServer server(
+        adapter, card,
+        [](std::string_view authorization) -> std::optional<CollaborationPeerIdentity> {
+            if (authorization == "Bearer coordinator-a") {
+                return CollaborationPeerIdentity{"owner-a", "coordinator-a"};
+            }
+            if (authorization == "Bearer outsider-c") {
+                return CollaborationPeerIdentity{"owner-c", "outsider-c"};
+            }
+            return std::nullopt;
+        },
+        true);
+    ASSERT_TRUE(server.start_async("127.0.0.1", 0));
+
+    const int port = server.port();
+    const auto call_rpc = [port](const std::string& token, const std::string& method,
+                                 const json& params, int id) -> json {
+        httplib::Client peer("127.0.0.1", port);
+        httplib::Headers headers{{"A2A-Version", "1.0"}, {"Authorization", "Bearer " + token}};
+        const json req{{"jsonrpc", "2.0"}, {"id", id}, {"method", method}, {"params", params}};
+        auto res = peer.Post("/", headers, req.dump(), "application/json");
+        EXPECT_TRUE(res);
+        return res ? json::parse(res->body) : json::object();
+    };
+
+    // Seed one collaboration-scoped task (hidden from outsider-c, visible to coordinator-a).
+    const auto collab_env = CollaborationEnvelope::bind_program(
+        CollaborationEnvelope::create(accepted, "run-a", "collab-task-1", "collab-task-1",
+                                      "ctx-collab", "msg-c1", "corr-c1", 1, "request",
+                                      "idem-list-collab-1", json{{"prompt", "collab"}}),
+        fixture.admitted_version());
+    A2AClient collab_client("http://127.0.0.1:" + std::to_string(port));
+    collab_client.set_authorization_header("Bearer coordinator-a");
+    MessageSendParams collab_req;
+    collab_req.message = collaboration_to_message(collab_env);
+    ASSERT_EQ(collab_client.send_message_sync(collab_req).status.state, TaskState::Completed);
+
+    constexpr int kTaskCount = 24;
+    std::atomic<bool> writers_done{false};
+    std::atomic<int>  rpc_id{100};
+
+    std::thread writer([&] {
+        struct DoneGuard {
+            std::atomic<bool>& flag;
+            ~DoneGuard() { flag.store(true, std::memory_order_release); }
+        } done_guard{writers_done};
+        for (int i = 0; i < kTaskCount; ++i) {
+            const json sent = call_rpc(
+                "coordinator-a", "SendMessage",
+                {{"message", {{"messageId", "m-conc-" + std::to_string(i)},
+                              {"contextId", (i % 2 == 0) ? "ctx-even" : "ctx-odd"},
+                              {"role", "ROLE_USER"},
+                              {"parts", json::array({json{{"text", "run"}}})}}},
+                 {"configuration", {{"returnImmediately", true}}}},
+                rpc_id.fetch_add(1, std::memory_order_relaxed));
+            ASSERT_TRUE(sent.contains("result")) << sent.dump();
+        }
+    });
+
+    auto key_of = [](const json& t) {
+        return std::make_pair(t["status"].value("timestamp", std::string{}),
+                              t["id"].get<std::string>());
+    };
+
+    std::thread reader([&] {
+        int iter = 0;
+        while (!writers_done.load(std::memory_order_acquire) || iter < 12) {
+            ++iter;
+            for (const char* state : {"TASK_STATE_WORKING", "TASK_STATE_COMPLETED"}) {
+                std::string page_token;
+                for (int page_idx = 0; page_idx < 4; ++page_idx) {
+                    json params{{"status", state}, {"pageSize", 1}};
+                    if (!page_token.empty()) params["pageToken"] = page_token;
+                    const json resp = call_rpc("coordinator-a", "ListTasks", params,
+                                               rpc_id.fetch_add(1, std::memory_order_relaxed));
+                    ASSERT_TRUE(resp.contains("result")) << resp.dump();
+                    const auto& res = resp["result"];
+                    const auto& tasks = res["tasks"];
+                    const auto total_size = res["totalSize"].get<std::size_t>();
+                    const std::string next_tok = res["nextPageToken"].get<std::string>();
+                    EXPECT_GE(total_size, tasks.size()) << res.dump();
+                    EXPECT_LE(tasks.size(), 1u) << res.dump();
+                    if (page_token.empty()) {
+                        EXPECT_EQ(total_size > 1u, !next_tok.empty()) << res.dump();
+                        EXPECT_EQ(total_size == 0u, tasks.empty()) << res.dump();
+                    }
+                    if (!next_tok.empty()) {
+                        EXPECT_EQ(tasks.size(), 1u) << res.dump();
+                        EXPECT_GT(total_size, tasks.size()) << res.dump();
+                    }
+                    for (const auto& t : tasks) {
+                        EXPECT_EQ(t["status"]["state"], state) << res.dump();
+                    }
+                    if (next_tok.empty()) break;
+                    page_token = next_tok;
+                }
+            }
+            const json outsider = call_rpc("outsider-c", "ListTasks", {{"pageSize", 50}},
+                                           rpc_id.fetch_add(1, std::memory_order_relaxed));
+            ASSERT_TRUE(outsider.contains("result")) << outsider.dump();
+            const auto& outsider_res = outsider["result"];
+            EXPECT_GE(outsider_res["totalSize"].get<std::size_t>(), outsider_res["tasks"].size())
+                << outsider.dump();
+            for (const auto& t : outsider_res["tasks"]) {
+                EXPECT_NE(t["id"], "collab-task-1") << outsider.dump();
+            }
+        }
+    });
+
+    writer.join();
+    reader.join();
+
+    // Wait for all submitted tasks to reach terminal completion and verify full paged traversal.
+    for (int attempt = 0; attempt < 6000; ++attempt) {
+        const json done_check = call_rpc("coordinator-a", "ListTasks",
+                                         {{"status", "TASK_STATE_COMPLETED"}, {"pageSize", 50}}, 1);
+        ASSERT_TRUE(done_check.contains("result")) << done_check.dump();
+        if (done_check["result"]["totalSize"].get<int>() == kTaskCount + 1) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+
+    const json full = call_rpc("coordinator-a", "ListTasks",
+                               {{"status", "TASK_STATE_COMPLETED"}, {"pageSize", 50}}, 2);
+    ASSERT_EQ(full["result"]["totalSize"], kTaskCount + 1) << full.dump();
+    ASSERT_EQ(full["result"]["tasks"].size(), static_cast<std::size_t>(kTaskCount + 1));
+
+    const json outsider_full = call_rpc(
+        "outsider-c", "ListTasks", {{"status", "TASK_STATE_COMPLETED"}, {"pageSize", 50}}, 3);
+    ASSERT_TRUE(outsider_full.contains("result")) << outsider_full.dump();
+    EXPECT_EQ(outsider_full["result"]["totalSize"], kTaskCount) << outsider_full.dump();
+    EXPECT_EQ(outsider_full["result"]["tasks"].size(), static_cast<std::size_t>(kTaskCount))
+        << outsider_full.dump();
+    for (const auto& t : outsider_full["result"]["tasks"]) {
+        EXPECT_NE(t["id"], "collab-task-1") << outsider_full.dump();
+    }
+
+    std::vector<std::string> expected_ids;
+    for (std::size_t i = 0; i < full["result"]["tasks"].size(); ++i) {
+        expected_ids.push_back(full["result"]["tasks"][i]["id"].get<std::string>());
+        if (i > 0) {
+            EXPECT_GT(key_of(full["result"]["tasks"][i - 1]),
+                      key_of(full["result"]["tasks"][i]));
+        }
+    }
+
+    std::vector<std::string> paged_ids;
+    std::string token;
+    for (int p = 0; p < kTaskCount + 2; ++p) {
+        json params{{"status", "TASK_STATE_COMPLETED"}, {"pageSize", 3}};
+        if (!token.empty()) params["pageToken"] = token;
+        const json page = call_rpc("coordinator-a", "ListTasks", params, 10 + p);
+        ASSERT_TRUE(page.contains("result")) << page.dump();
+        for (const auto& t : page["result"]["tasks"]) {
+            paged_ids.push_back(t["id"].get<std::string>());
+        }
+        token = page["result"]["nextPageToken"].get<std::string>();
+        if (token.empty()) break;
+    }
+    EXPECT_TRUE(token.empty());
+    EXPECT_EQ(paged_ids, expected_ids);
+
     server.stop();
 }
 

@@ -1,6 +1,7 @@
 #include <neograph/controlled_provider.h>
 
 #include <neograph/graph/cancel.h>
+#include <neograph/provider.h>
 
 #include <neograph/async/run_sync.h>
 #include <asio/this_coro.hpp>
@@ -423,6 +424,7 @@ asio::awaitable<sp::runtime::Result> ControlledProvider::dispatch_impl(
     ProviderDispatchReceipt receipt = ProviderDispatchReceipt::create(
         {std::move(dispatch_id), impl->provider_binding_identity, assembly.id(),
          assembly.normalized_request_digest(), std::string(request.model()), request.mode()});
+    co_await detail::ensure_effect_durability_barrier_async(nullptr);
     const auto persisted = impl->receipts->persist(owner_scope, receipt);
     if (persisted != ProviderDispatchReceiptPutResult::Stored) {
         if (persisted == ProviderDispatchReceiptPutResult::AlreadyPresent)

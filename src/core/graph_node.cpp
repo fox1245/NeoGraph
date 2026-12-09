@@ -355,6 +355,8 @@ asio::awaitable<NodeOutput> SubgraphNode::run(NodeInput in) {
     config.on_provider_event = in.ctx.on_provider_event;
     config.provider_outcomes = in.ctx.provider_outcomes;
     config.native_history_archive = in.ctx.native_history_archive;
+    config.portable_provider_history_without_archive =
+        in.ctx.portable_provider_history_without_archive;
     config.stream_mode = in.ctx.stream_mode;
     config.cancel_token = in.ctx.cancel_token;
     config.model_token_budget = in.ctx.model_token_budget;

@@ -146,12 +146,45 @@ void require_effects_object(const json& effects) {
 }
 
 struct SnapshotEntry {
-    ExecutableManifest            manifest;
-    json                          metadata;
-    ExecutableRequirementResolver requirement_resolver;
+    ExecutableManifest                  manifest;
+    json                                metadata;
+    ExecutableRequirementResolver       requirement_resolver;
     std::optional<NativeControlBinding> native_binding;
     std::optional<std::uint32_t>        native_import_slot;
 };
+
+bool entry_less(const SnapshotEntry& lhs, const SnapshotEntry& rhs) noexcept {
+    const std::string_view lhs_kind = to_string(lhs.manifest.identity.kind);
+    const std::string_view rhs_kind = to_string(rhs.manifest.identity.kind);
+    if (lhs_kind != rhs_kind) return lhs_kind < rhs_kind;
+    return std::string_view(lhs.manifest.identity.name) <
+           std::string_view(rhs.manifest.identity.name);
+}
+
+const SnapshotEntry* find_entry(const std::vector<SnapshotEntry>& entries,
+                                ExecutableKind                    kind,
+                                std::string_view                  name) noexcept {
+    const std::string_view kind_str = to_string(kind);
+    const auto             it       = std::lower_bound(
+        entries.begin(), entries.end(), std::pair{kind_str, name},
+        [](const SnapshotEntry& entry, const std::pair<std::string_view, std::string_view>& key) {
+            const std::string_view entry_kind = to_string(entry.manifest.identity.kind);
+            if (entry_kind != key.first) return entry_kind < key.first;
+            return std::string_view(entry.manifest.identity.name) < key.second;
+        });
+    if (it == entries.end() || it->manifest.identity.kind != kind ||
+        it->manifest.identity.name != name) {
+        return nullptr;
+    }
+    return &*it;
+}
+
+SnapshotEntry* find_entry(std::vector<SnapshotEntry>& entries,
+                          ExecutableKind              kind,
+                          std::string_view            name) noexcept {
+    return const_cast<SnapshotEntry*>(
+        find_entry(static_cast<const std::vector<SnapshotEntry>&>(entries), kind, name));
+}
 
 json encode_identity(const ExecutableIdentity& identity) {
     return json{{"kind", std::string(to_string(identity.kind))},
@@ -247,48 +280,46 @@ std::vector<ExecutableIdentity> RegistrySnapshot::identities() const {
 
 std::optional<ExecutableManifest> RegistrySnapshot::find(ExecutableKind   kind,
                                                          std::string_view name) const {
-    const auto it = std::find_if(
-        impl_->entries.begin(), impl_->entries.end(), [kind, name](const SnapshotEntry& entry) {
-            return entry.manifest.identity.kind == kind && entry.manifest.identity.name == name;
-        });
-    if (it == impl_->entries.end()) return std::nullopt;
-    return it->manifest;
+    const auto* entry = find_entry(impl_->entries, kind, name);
+    if (!entry) return std::nullopt;
+    return entry->manifest;
 }
 
 std::optional<NativeControlBinding> RegistrySnapshot::find_native(std::string_view name) const {
-    const auto entry = std::find_if(
-        impl_->entries.begin(), impl_->entries.end(), [name](const SnapshotEntry& candidate) {
-            return candidate.manifest.identity.kind == ExecutableKind::Imported &&
-                   candidate.manifest.identity.name == name && candidate.native_binding.has_value();
-        });
-    if (entry == impl_->entries.end()) return std::nullopt;
+    const auto* entry = find_entry(impl_->entries, ExecutableKind::Imported, name);
+    if (!entry || !entry->native_binding.has_value()) return std::nullopt;
     return entry->native_binding;
+}
+
+const ExecutableManifest* detail::RegistrySnapshotAccess::find_manifest(
+    const RegistrySnapshot& snapshot, ExecutableKind kind, std::string_view name) noexcept {
+    if (!snapshot.impl_) return nullptr;
+    const auto* entry = find_entry(snapshot.impl_->entries, kind, name);
+    return entry ? &entry->manifest : nullptr;
+}
+
+const json* detail::RegistrySnapshotAccess::find_metadata(
+    const RegistrySnapshot& snapshot, ExecutableKind kind, std::string_view name) noexcept {
+    if (!snapshot.impl_) return nullptr;
+    const auto* entry = find_entry(snapshot.impl_->entries, kind, name);
+    return entry ? &entry->metadata : nullptr;
 }
 
 const ExecutableManifest& detail::RegistrySnapshotAccess::require_manifest(
     const RegistrySnapshot& snapshot, ExecutableKind kind, std::string_view name) {
-    const auto manifest = std::find_if(
-        snapshot.impl_->entries.begin(), snapshot.impl_->entries.end(),
-        [kind, name](const SnapshotEntry& entry) {
-            return entry.manifest.identity.kind == kind && entry.manifest.identity.name == name;
-        });
-    if (manifest == snapshot.impl_->entries.end()) {
+    const auto* entry = find_entry(snapshot.impl_->entries, kind, name);
+    if (!entry) {
         throw std::out_of_range("Executable manifest is absent from the RegistrySnapshot");
     }
-    return manifest->manifest;
+    return entry->manifest;
 }
 
 std::vector<ExecutableIdentity> detail::RegistrySnapshotAccess::resolve_node_requirements(
     const RegistrySnapshot& snapshot,
     std::string_view        name,
     const json&             node_config) {
-    const auto entry = std::find_if(
-        snapshot.impl_->entries.begin(), snapshot.impl_->entries.end(),
-        [name](const SnapshotEntry& candidate) {
-            return candidate.manifest.identity.kind == ExecutableKind::Node &&
-                   candidate.manifest.identity.name == name;
-        });
-    if (entry == snapshot.impl_->entries.end()) {
+    const auto* entry = find_entry(snapshot.impl_->entries, ExecutableKind::Node, name);
+    if (!entry) {
         throw std::out_of_range("Node manifest is absent from the RegistrySnapshot");
     }
     if (!entry->requirement_resolver) return {};
@@ -624,12 +655,7 @@ RegistrySnapshotBuilder&& RegistrySnapshotBuilder::add_native(std::uint32_t     
 
 RegistrySnapshot RegistrySnapshotBuilder::build() && {
     if (!impl_) throw std::logic_error("RegistrySnapshotBuilder was already consumed");
-    std::sort(
-        impl_->entries.begin(), impl_->entries.end(),
-        [](const SnapshotEntry& lhs, const SnapshotEntry& rhs) {
-            return std::tuple{to_string(lhs.manifest.identity.kind), lhs.manifest.identity.name} <
-                   std::tuple{to_string(rhs.manifest.identity.kind), rhs.manifest.identity.name};
-        });
+    std::sort(impl_->entries.begin(), impl_->entries.end(), entry_less);
     const auto duplicate =
         std::adjacent_find(impl_->entries.begin(), impl_->entries.end(),
                            [](const SnapshotEntry& lhs, const SnapshotEntry& rhs) {
@@ -649,20 +675,13 @@ RegistrySnapshot RegistrySnapshotBuilder::build() && {
         throw std::invalid_argument("Duplicate native control import_slot registration");
     }
     for (const auto& binding : impl_->imported_targets) {
-        const auto local = std::find_if(impl_->entries.begin(), impl_->entries.end(),
-                                        [&binding](const SnapshotEntry& entry) {
-                                            return entry.manifest.identity == binding.target;
-                                        });
-        if (local == impl_->entries.end()) {
+        const auto* local = find_entry(impl_->entries, binding.target.kind, binding.target.name);
+        if (!local || local->manifest.identity != binding.target) {
             throw std::invalid_argument(
                 "Imported executable target is absent from the RegistrySnapshot");
         }
-        const auto alias = std::find_if(
-            impl_->entries.begin(), impl_->entries.end(), [&binding](const SnapshotEntry& entry) {
-                return entry.manifest.identity.kind == ExecutableKind::Imported &&
-                       entry.manifest.identity.name == binding.alias;
-            });
-        if (alias == impl_->entries.end()) {
+        auto* alias = find_entry(impl_->entries, ExecutableKind::Imported, binding.alias);
+        if (!alias) {
             throw std::logic_error("Imported executable alias is absent during snapshot sealing");
         }
         alias->manifest.effect_mode           = local->manifest.effect_mode;
@@ -673,11 +692,8 @@ RegistrySnapshot RegistrySnapshotBuilder::build() && {
     }
     for (const auto& entry : impl_->entries) {
         for (const auto& dependency : entry.manifest.required_executables) {
-            const auto local = std::find_if(impl_->entries.begin(), impl_->entries.end(),
-                                            [&dependency](const SnapshotEntry& candidate) {
-                                                return candidate.manifest.identity == dependency;
-                                            });
-            if (local == impl_->entries.end()) {
+            const auto* local = find_entry(impl_->entries, dependency.kind, dependency.name);
+            if (!local || local->manifest.identity != dependency) {
                 throw std::invalid_argument(
                     "Required executable is absent or has a mismatched exact identity: " +
                     dependency.name);

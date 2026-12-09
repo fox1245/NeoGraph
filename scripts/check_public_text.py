@@ -78,7 +78,7 @@ DEFAULT_BASE = "origin/master"
 
 # Repositories under the project's GitHub handle that readers can open.
 PUBLIC_REPOS = frozenset(
-    name.lower() for name in ("NeoGraph", "SchemaProvider", "cppdotenv")
+    name.lower() for name in ("NeoGraph", "SchemaProvider", "neojson", "neomcp", "cppdotenv")
 )
 
 MAX_FILE_BYTES = 8 * 1024 * 1024

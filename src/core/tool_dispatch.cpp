@@ -2,6 +2,7 @@
 #include <neograph/tool_effect_broker.h>
 #include <neograph/hook_outbox.h>
 #include <neograph/hook_runtime.h>
+#include <neograph/provider.h>
 #include <neograph/graph/cancel.h>
 #include <neograph/graph/types.h>   // NodeInterrupt — the gate's Interrupt verdict
 
@@ -101,6 +102,17 @@ dispatch_tool_calls(std::vector<ToolCall> calls, std::vector<Tool*> tools,
     // lookup) becomes the call's tool message; a run control signal (Hook
     // block, interrupt, cancellation) leaves the worker and stops the batch.
     throw_if_cancelled("before tool dispatch");
+
+    bool any_allowed = decisions.size() < calls.size();
+    for (const auto& d : decisions) {
+        if (d.kind != ToolDecision::Kind::Deny) {
+            any_allowed = true;
+            break;
+        }
+    }
+    if (any_allowed) {
+        co_await detail::ensure_effect_durability_barrier_async(nullptr);
+    }
 
     auto worker = [tools, execution](std::size_t call_index, ToolCall tc,
                                      std::optional<ToolDecision> decision)

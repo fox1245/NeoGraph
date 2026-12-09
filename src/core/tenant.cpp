@@ -433,4 +433,86 @@ void ScopedCheckpointStore::clear_writes(const std::string& thread_id,
     backend_->clear_writes(private_id(thread_id), private_id(parent_checkpoint_id));
 }
 
+void ScopedCheckpointStore::commit_step(
+    const graph::Checkpoint& checkpoint,
+    const std::shared_ptr<graph::OwnedManagedBudgetLease>& managed_budget_lease,
+    const std::string& clear_writes_parent_id) {
+    backend_->commit_step(private_checkpoint(checkpoint), managed_budget_lease,
+                          clear_writes_parent_id.empty() ? std::string{}
+                                                         : private_id(clear_writes_parent_id));
+}
+
+asio::awaitable<void> ScopedCheckpointStore::commit_step_async(
+    graph::Checkpoint checkpoint,
+    std::shared_ptr<graph::OwnedManagedBudgetLease> managed_budget_lease,
+    std::string clear_writes_parent_id) {
+    auto mapped_parent = clear_writes_parent_id.empty() ? std::string{}
+                                                        : private_id(clear_writes_parent_id);
+    co_await backend_->commit_step_async(private_checkpoint(checkpoint),
+                                         std::move(managed_budget_lease),
+                                         std::move(mapped_parent));
+}
+
+bool ScopedCheckpointStore::commits_step_atomically() const noexcept {
+    return backend_->commits_step_atomically();
+}
+
+graph::CheckpointDurability ScopedCheckpointStore::durability() const noexcept {
+    return backend_->durability();
+}
+
+void ScopedCheckpointStore::commit_step_interior(
+    const graph::Checkpoint& checkpoint,
+    const std::shared_ptr<graph::OwnedManagedBudgetLease>& managed_budget_lease,
+    const std::string& clear_writes_parent_id) {
+    backend_->commit_step_interior(
+        private_checkpoint(checkpoint), managed_budget_lease,
+        clear_writes_parent_id.empty() ? std::string{}
+                                       : private_id(clear_writes_parent_id));
+}
+
+void ScopedCheckpointStore::commit_step_interior(
+    const graph::Checkpoint& checkpoint,
+    const std::shared_ptr<graph::OwnedManagedBudgetLease>& managed_budget_lease,
+    const std::string& clear_writes_parent_id,
+    const graph::CheckpointWriteFence& fence) {
+    backend_->commit_step_interior(
+        private_checkpoint(checkpoint), managed_budget_lease,
+        clear_writes_parent_id.empty() ? std::string{}
+                                       : private_id(clear_writes_parent_id),
+        fence);
+}
+
+asio::awaitable<void> ScopedCheckpointStore::commit_step_interior_async(
+    graph::Checkpoint checkpoint,
+    std::shared_ptr<graph::OwnedManagedBudgetLease> managed_budget_lease,
+    std::string clear_writes_parent_id) {
+    auto mapped_parent = clear_writes_parent_id.empty() ? std::string{}
+                                                        : private_id(clear_writes_parent_id);
+    co_await backend_->commit_step_interior_async(private_checkpoint(checkpoint),
+                                                  std::move(managed_budget_lease),
+                                                  std::move(mapped_parent));
+}
+
+asio::awaitable<void> ScopedCheckpointStore::commit_step_interior_async(
+    graph::Checkpoint checkpoint,
+    std::shared_ptr<graph::OwnedManagedBudgetLease> managed_budget_lease,
+    std::string clear_writes_parent_id,
+    graph::CheckpointWriteFence fence) {
+    auto mapped_parent = clear_writes_parent_id.empty() ? std::string{}
+                                                        : private_id(clear_writes_parent_id);
+    co_await backend_->commit_step_interior_async(private_checkpoint(checkpoint),
+                                                  std::move(managed_budget_lease),
+                                                  std::move(mapped_parent),
+                                                  std::move(fence));
+}
+
+void ScopedCheckpointStore::sync_barrier() {
+    backend_->sync_barrier();
+}
+
+asio::awaitable<void> ScopedCheckpointStore::sync_barrier_async() {
+    co_await backend_->sync_barrier_async();
+}
+
 }  // namespace neograph::tenant

@@ -9,10 +9,12 @@
 #include <neograph/program/transition_store.h>
 #include <neograph/program/version.h>
 
+#include "bundle_access.h"
 #include "canonical_json.h"
 #include "../core/json_walk.h"
 #include "../core/runtime_clock.h"
 #include "node_retry_budget.h"
+#include "record_v3_typed.h"
 
 #include <algorithm>
 #include <chrono>
@@ -701,15 +703,15 @@ json receipt_body(const ProgramGraphMigrationReceiptData& data,
                   std::uint32_t                          storage_schema_version) {
     json result{{"format", std::string(RECEIPT_FORMAT)},
                 {"storage_schema_version", storage_schema_version},
-            {"capsule", detail::parse_json_strict(
+            {"capsule", neograph::detail::parse_json_strict(
                             data.capsule.serialize_canonical())},
-            {"source_bundle", detail::parse_json_strict(
+            {"source_bundle", neograph::detail::parse_json_strict(
                                   data.source_bundle.serialize_canonical())},
-            {"source_version", detail::parse_json_strict(
+            {"source_version", neograph::detail::parse_json_strict(
                                    data.source_version.serialize_canonical())},
-            {"target_bundle", detail::parse_json_strict(
+            {"target_bundle", neograph::detail::parse_json_strict(
                                   data.target_bundle.serialize_canonical())},
-            {"target_version", detail::parse_json_strict(
+            {"target_version", neograph::detail::parse_json_strict(
                                     data.target_version.serialize_canonical())},
             {"migration_plan_id", data.migration_plan_id},
             {"target_generation", data.target_generation},
@@ -725,7 +727,7 @@ json receipt_body(const ProgramGraphMigrationReceiptData& data,
             {"target_checkpoint", encode_checkpoint(data.target_checkpoint)}};
     if (storage_schema_version >= ProgramGraphMigrationReceipt::STORAGE_SCHEMA_VERSION) {
         result["semantic_adapter"] = data.semantic_adapter
-            ? detail::parse_json_strict(data.semantic_adapter->serialize_canonical())
+            ? neograph::detail::parse_json_strict(data.semantic_adapter->serialize_canonical())
             : json(nullptr);
     }
     return result;
@@ -869,6 +871,8 @@ ProgramExecutionLease::ProgramExecutionLease(ProgramExecutionLeaseData data) {
 }
 ProgramExecutionLease::ProgramExecutionLease(std::shared_ptr<const Impl> impl)
     : impl_(std::move(impl)) {}
+std::string_view ProgramExecutionLease::format_name() noexcept { return EXECUTION_LEASE_FORMAT; }
+
 ProgramExecutionLease ProgramExecutionLease::parse(std::string_view stored_bytes) {
     const auto value = detail::parse_json_strict(stored_bytes);
     if (!value.is_object() || require_string(value, "format") != EXECUTION_LEASE_FORMAT) {
@@ -879,7 +883,9 @@ ProgramExecutionLease ProgramExecutionLease::parse(std::string_view stored_bytes
         {"format", "storage_schema_version", "id", "owner_scope", "run_id", "attempt",
          "program_version_id", "bundle_id", "core_name", "core_generation_id",
          "core_thread_id", "holder_id", "acquired_at_ms", "expires_at_ms"});
-    if (require_uint32(value, "storage_schema_version") != STORAGE_SCHEMA_VERSION) {
+    const auto schema_version = require_uint32(value, "storage_schema_version");
+    if (schema_version < MIN_STORAGE_SCHEMA_VERSION ||
+        schema_version > STORAGE_SCHEMA_VERSION) {
         throw std::invalid_argument("Stored Program execution lease schema is unsupported");
     }
     ProgramExecutionLease lease(ProgramExecutionLeaseData{
@@ -1099,8 +1105,7 @@ GraphMigrationCapsule GraphMigrationCapsule::seal(
         std::make_shared<const Impl>(std::move(data)));
 }
 
-GraphMigrationCapsule GraphMigrationCapsule::parse(std::string_view stored_bytes) {
-    const auto value = detail::parse_json_strict(stored_bytes);
+GraphMigrationCapsule detail::GraphMigrationAccess::parse_capsule_json(const json& value) {
     if (!value.is_object() || require_string(value, "format") != CAPSULE_FORMAT) {
         throw std::invalid_argument("Stored Graph migration capsule has unknown format");
     }
@@ -1110,7 +1115,9 @@ GraphMigrationCapsule GraphMigrationCapsule::parse(std::string_view stored_bytes
          "source_generation", "source_generation_id", "source_lineage_head_id",
          "source_run_id", "source_program_version_id", "source_bundle_id",
          "core_checkpoint", "checkpoint"});
-    if (require_uint32(value, "storage_schema_version") != STORAGE_SCHEMA_VERSION) {
+    const auto schema_version = require_uint32(value, "storage_schema_version");
+    if (schema_version < GraphMigrationCapsule::MIN_STORAGE_SCHEMA_VERSION ||
+        schema_version > GraphMigrationCapsule::STORAGE_SCHEMA_VERSION) {
         throw std::invalid_argument("Stored Graph migration capsule schema is unsupported");
     }
     if (!value.contains("core_checkpoint") || !value.at("core_checkpoint").is_object() ||
@@ -1129,12 +1136,19 @@ GraphMigrationCapsule GraphMigrationCapsule::parse(std::string_view stored_bytes
                      parse_checkpoint(value.at("checkpoint"))};
     validate(data);
     GraphMigrationCapsule result(
-        std::make_shared<const Impl>(std::move(data)));
+        std::make_shared<const GraphMigrationCapsule::Impl>(std::move(data)));
     if (result.id() != require_string(value, "id")) {
         throw std::invalid_argument(
             "Stored Graph migration capsule id does not match content");
     }
     return result;
+}
+
+std::string_view GraphMigrationCapsule::format_name() noexcept { return CAPSULE_FORMAT; }
+
+GraphMigrationCapsule GraphMigrationCapsule::parse(std::string_view stored_bytes) {
+    const auto value = detail::parse_json_strict(stored_bytes);
+    return detail::GraphMigrationAccess::parse_capsule_json(value);
 }
 
 const std::string& GraphMigrationCapsule::id() const noexcept { return impl_->id; }
@@ -1268,8 +1282,8 @@ const std::vector<GraphMetadataChange>& GraphSemanticMigrationAdapter::metadata_
     return impl_->metadata_changes;
 }
 
-GraphSemanticMigrationAdapter GraphSemanticMigrationAdapter::parse(std::string_view stored_bytes) {
-    const auto value = detail::parse_json_strict(stored_bytes);
+GraphSemanticMigrationAdapter detail::GraphMigrationAccess::parse_semantic_adapter_json(
+    const json& value) {
     if (!value.is_object() || require_string(value, "format") != ADAPTER_FORMAT) {
         throw std::invalid_argument("Stored Graph semantic migration adapter has unknown format");
     }
@@ -1279,7 +1293,8 @@ GraphSemanticMigrationAdapter GraphSemanticMigrationAdapter::parse(std::string_v
          "source_bundle_id", "target_program_version_id", "target_bundle_id", "source_core_name",
          "target_core_name", "source_core_generation_id", "target_core_generation_id",
          "topology_shape_id", "node_names", "checkpoint_channel_names", "barrier_names"});
-    if (require_uint32(value, "storage_schema_version") != STORAGE_SCHEMA_VERSION) {
+    if (require_uint32(value, "storage_schema_version") !=
+        GraphSemanticMigrationAdapter::STORAGE_SCHEMA_VERSION) {
         throw std::invalid_argument("Stored Graph semantic migration adapter schema is unsupported");
     }
     const auto require_array = [&](std::string_view field) -> json {
@@ -1304,11 +1319,17 @@ GraphSemanticMigrationAdapter GraphSemanticMigrationAdapter::parse(std::string_v
                                                "checkpoint_channel_names"),
                              parse_token_array(require_array("barrier_names"), "barrier_names")};
     validate_semantic_adapter_data(data);
-    GraphSemanticMigrationAdapter result(std::make_shared<const Impl>(std::move(data)));
+    GraphSemanticMigrationAdapter result(
+        std::make_shared<const GraphSemanticMigrationAdapter::Impl>(std::move(data)));
     if (result.id() != require_string(value, "id")) {
         throw std::invalid_argument("Stored Graph semantic migration adapter identity is invalid");
     }
     return result;
+}
+
+GraphSemanticMigrationAdapter GraphSemanticMigrationAdapter::parse(std::string_view stored_bytes) {
+    const auto value = detail::parse_json_strict(stored_bytes);
+    return detail::GraphMigrationAccess::parse_semantic_adapter_json(value);
 }
 
 #define NEOGRAPH_SEMANTIC_ADAPTER_STRING_ACCESSOR(name)                 \
@@ -1449,9 +1470,8 @@ ProgramGraphMigrationReceipt::ProgramGraphMigrationReceipt(
     std::shared_ptr<const Impl> impl)
     : impl_(std::move(impl)) {}
 
-ProgramGraphMigrationReceipt ProgramGraphMigrationReceipt::parse(
-    std::string_view stored_bytes) {
-    const auto value = detail::parse_json_strict(stored_bytes);
+ProgramGraphMigrationReceipt detail::GraphMigrationAccess::parse_receipt_json(
+    const json& value) {
     if (!value.is_object() || require_string(value, "format") != RECEIPT_FORMAT) {
         throw std::invalid_argument(
             "Stored Program Graph migration receipt has unknown format");
@@ -1467,9 +1487,9 @@ ProgramGraphMigrationReceipt ProgramGraphMigrationReceipt::parse(
          "target_initial_run_record_id", "target_initial_journal_head",
          "target_core_checkpoint", "target_checkpoint"});
     const auto schema_version = require_uint32(value, "storage_schema_version");
-    if ((schema_version != STORAGE_SCHEMA_VERSION &&
-         schema_version != PREVIOUS_STORAGE_SCHEMA_VERSION) || !value.contains("capsule") ||
-        !value.at("capsule").is_object() ||
+    if ((schema_version != ProgramGraphMigrationReceipt::STORAGE_SCHEMA_VERSION &&
+         schema_version != ProgramGraphMigrationReceipt::PREVIOUS_STORAGE_SCHEMA_VERSION) ||
+        !value.contains("capsule") || !value.at("capsule").is_object() ||
         !value.contains("source_bundle") || !value.at("source_bundle").is_object() ||
         !value.contains("source_version") || !value.at("source_version").is_object() ||
         !value.contains("target_bundle") || !value.at("target_bundle").is_object() ||
@@ -1481,27 +1501,22 @@ ProgramGraphMigrationReceipt ProgramGraphMigrationReceipt::parse(
         throw std::invalid_argument(
             "Stored Program Graph migration receipt is unsupported or incomplete");
     }
-    if (schema_version == STORAGE_SCHEMA_VERSION && !value.contains("semantic_adapter")) {
+    if (schema_version == ProgramGraphMigrationReceipt::STORAGE_SCHEMA_VERSION &&
+        !value.contains("semantic_adapter")) {
         throw std::invalid_argument(
             "Stored Program Graph migration receipt is missing its semantic adapter marker");
     }
     std::optional<GraphSemanticMigrationAdapter> semantic_adapter;
-    if (schema_version != PREVIOUS_STORAGE_SCHEMA_VERSION &&
+    if (schema_version != ProgramGraphMigrationReceipt::PREVIOUS_STORAGE_SCHEMA_VERSION &&
         !value.at("semantic_adapter").is_null()) {
-        semantic_adapter.emplace(GraphSemanticMigrationAdapter::parse(
-            detail::canonical_json_bytes(value.at("semantic_adapter"))));
+        semantic_adapter.emplace(parse_semantic_adapter_json(value.at("semantic_adapter")));
     }
     ProgramGraphMigrationReceiptData data{
-        GraphMigrationCapsule::parse(
-            detail::canonical_json_bytes(value.at("capsule"))),
-        ProgramBundle::parse(
-            detail::canonical_json_bytes(value.at("source_bundle"))),
-        ProgramVersion::parse(
-            detail::canonical_json_bytes(value.at("source_version"))),
-        ProgramBundle::parse(
-            detail::canonical_json_bytes(value.at("target_bundle"))),
-        ProgramVersion::parse(
-            detail::canonical_json_bytes(value.at("target_version"))),
+        parse_capsule_json(value.at("capsule")),
+        detail::ProgramBundleAccess::parse_json(value.at("source_bundle")),
+        detail::ProgramVersionAccess::parse_json(value.at("source_version")),
+        detail::ProgramBundleAccess::parse_json(value.at("target_bundle")),
+        detail::ProgramVersionAccess::parse_json(value.at("target_version")),
         require_string(value, "migration_plan_id"),
         require_uint64(value, "target_generation"),
         require_string(value, "target_run_id"),
@@ -1516,12 +1531,19 @@ ProgramGraphMigrationReceipt ProgramGraphMigrationReceipt::parse(
         std::move(semantic_adapter)};
     validate_receipt(data);
     ProgramGraphMigrationReceipt result(
-        std::make_shared<const Impl>(std::move(data), schema_version));
+        std::make_shared<const ProgramGraphMigrationReceipt::Impl>(
+            std::move(data), schema_version));
     if (result.id() != require_string(value, "id")) {
         throw std::invalid_argument(
             "Stored Program Graph migration receipt id does not match content");
     }
     return result;
+}
+
+ProgramGraphMigrationReceipt ProgramGraphMigrationReceipt::parse(
+    std::string_view stored_bytes) {
+    const auto value = detail::parse_json_strict(stored_bytes);
+    return detail::GraphMigrationAccess::parse_receipt_json(value);
 }
 
 const std::string& ProgramGraphMigrationReceipt::id() const noexcept {
@@ -1582,6 +1604,15 @@ std::string ProgramGraphMigrationReceipt::serialize_canonical() const {
     return impl_->canonical_bytes;
 }
 
+std::string_view detail::GraphMigrationAccess::canonical_bytes(
+    const GraphMigrationCapsule& value) noexcept {
+    return value.impl_->canonical_bytes;
+}
+std::string_view detail::GraphMigrationAccess::canonical_bytes(
+    const ProgramGraphMigrationReceipt& value) noexcept {
+    return value.impl_->canonical_bytes;
+}
+
 bool is_valid_program_graph_migration_transition(
     const ProgramRunGeneration& predecessor,
     const ProgramRunLineage& previous_lineage,
@@ -1609,7 +1640,8 @@ bool is_valid_program_graph_migration_transition(
             : MigrationPlan::between(receipt->source_version(), receipt->source_bundle(),
                                      receipt->target_version(), receipt->target_bundle());
         return durable_capsule.id() == capsule.id() &&
-               durable_capsule.serialize_canonical() == capsule.serialize_canonical() &&
+               detail::GraphMigrationAccess::canonical_bytes(durable_capsule) ==
+                   detail::GraphMigrationAccess::canonical_bytes(capsule) &&
                migration_plan.is_compatible() &&
                expected_plan.is_compatible() &&
                migration_plan.id() == expected_plan.id() &&

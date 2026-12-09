@@ -15,6 +15,10 @@
 
 namespace neograph::program {
 
+namespace detail {
+class ProgramJournalRecordAccess;
+}  // namespace detail
+
 enum class ContinuationState : std::uint8_t {
     Running,
     Interrupted,
@@ -66,7 +70,8 @@ struct ProgramJournalRecordData {
 struct NEOGRAPH_PROGRAM_API ProgramJournalRecord {
     /// Version 2 carries continuation.fence and is written only for a run that was taken
     /// over (fence other than 1); version 1 has no fence and reads as fence = 1.
-    static constexpr std::uint32_t STORAGE_SCHEMA_VERSION = 2;
+    static constexpr std::uint32_t MIN_STORAGE_SCHEMA_VERSION = 1;
+    static constexpr std::uint32_t STORAGE_SCHEMA_VERSION     = 2;
 
     std::string                           id;
     std::string                           previous_id;
@@ -85,6 +90,12 @@ struct NEOGRAPH_PROGRAM_API ProgramJournalRecord {
 
     /** Canonical stored representation, including id. Throws if the public value was mutated. */
     std::string serialize_canonical() const;
+
+private:
+    static ProgramJournalRecord seal_parsed(std::uint32_t                   storage_schema_version,
+                                            ProgramJournalRecord            record,
+                                            std::optional<std::string_view> stored_id);
+    friend class detail::ProgramJournalRecordAccess;
 };
 
 enum class JournalAppendResult : std::uint8_t { Appended, AlreadyPresent, Conflict };

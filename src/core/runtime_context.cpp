@@ -2,6 +2,7 @@
 #include <neograph/provider_outcome_codec.h>
 
 #include "canonical_json.h"
+#include "context_json_access.h"
 
 #include <algorithm>
 #include <limits>
@@ -622,7 +623,10 @@ ContextArtifact ContextArtifact::create(ContextArtifactData data) {
 }
 
 ContextArtifact ContextArtifact::parse(std::string_view stored_bytes) {
-    const auto value = detail::parse_json_strict(stored_bytes);
+    return parse_json(detail::parse_json_strict(stored_bytes));
+}
+
+ContextArtifact ContextArtifact::parse_json(const json& value) {
     require_object(value, "Stored ContextArtifact");
     detail::reject_unknown_fields(
         value, "Stored ContextArtifact",
@@ -662,6 +666,10 @@ ContextArtifact ContextArtifact::parse(std::string_view stored_bytes) {
         throw std::invalid_argument("Stored ContextArtifact version does not match its fields");
     }
     return result;
+}
+
+ContextArtifact detail::ContextArtifactAccess::parse_json(const json& value) {
+    return ContextArtifact::parse_json(value);
 }
 
 ContextArtifactKind ContextArtifact::kind() const noexcept { return impl_->data.kind; }
@@ -765,7 +773,10 @@ ContextEpoch ContextEpoch::create(ContextEpochData data) {
 }
 
 ContextEpoch ContextEpoch::parse(std::string_view stored_bytes) {
-    const auto value = detail::parse_json_strict(stored_bytes);
+    return parse_json(detail::parse_json_strict(stored_bytes));
+}
+
+ContextEpoch ContextEpoch::parse_json(const json& value) {
     require_object(value, "Stored ContextEpoch");
     detail::reject_unknown_fields(
         value, "Stored ContextEpoch",
@@ -811,6 +822,10 @@ ContextEpoch ContextEpoch::parse(std::string_view stored_bytes) {
         throw std::invalid_argument("Stored ContextEpoch version does not match its fields");
     }
     return result;
+}
+
+ContextEpoch detail::ContextEpochAccess::parse_json(const json& value) {
+    return ContextEpoch::parse_json(value);
 }
 
 const std::string& ContextEpoch::run_id() const noexcept { return impl_->data.run_id; }
@@ -947,7 +962,13 @@ ContextAssemblyReceipt ContextAssemblyReceipt::parse(
     std::string_view stored_bytes,
     const ContextEpoch& epoch,
     const std::vector<ContextArtifact>& artifacts) {
-    const auto value = detail::parse_json_strict(stored_bytes);
+    return parse_json(detail::parse_json_strict(stored_bytes), epoch, artifacts);
+}
+
+ContextAssemblyReceipt ContextAssemblyReceipt::parse_json(
+    const json& value,
+    const ContextEpoch& epoch,
+    const std::vector<ContextArtifact>& artifacts) {
     require_object(value, "Stored ContextAssemblyReceipt");
     detail::reject_unknown_fields(
         value, "Stored ContextAssemblyReceipt",
@@ -1027,6 +1048,13 @@ ContextAssemblyReceipt ContextAssemblyReceipt::parse(
     }
     validate_context_assembly_receipt(result, epoch, artifacts);
     return result;
+}
+
+ContextAssemblyReceipt detail::ContextAssemblyReceiptAccess::parse_json(
+    const json& value,
+    const ContextEpoch& epoch,
+    const std::vector<ContextArtifact>& artifacts) {
+    return ContextAssemblyReceipt::parse_json(value, epoch, artifacts);
 }
 
 const std::string& ContextAssemblyReceipt::context_epoch_id() const noexcept { return impl_->data.context_epoch_id; }

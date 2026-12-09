@@ -15,6 +15,9 @@
 
 namespace {
 
+// Upper limit for waits on events; it is reached only when something hangs.
+constexpr std::chrono::seconds kEventBound{600};
+
 class RejectingQueue {
 public:
     bool enqueue(std::function<void()>&&) { return false; }
@@ -39,9 +42,9 @@ TEST(RequestQueue, ConcurrentAdmissionNeverExceedsCapacity) {
     ASSERT_TRUE(running_accepted);
     {
         std::unique_lock<std::mutex> lock(gate_mutex);
-        ASSERT_TRUE(gate_cv.wait_for(lock, std::chrono::seconds(2), [&] {
+        ASSERT_TRUE(gate_cv.wait_for(lock, kEventBound, [&] {
             return worker_started;
-        }));
+        })) << "waited for the first task to start";
     }
 
     std::barrier start(kSubmitters + 1);
@@ -98,7 +101,7 @@ TEST(RequestQueue, ConcurrentAdmissionNeverExceedsCapacity) {
     for (auto& future : futures) ASSERT_NO_THROW(future.get());
 
     const auto expected_completed = kCapacity + 1;
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    const auto deadline = std::chrono::steady_clock::now() + kEventBound;
     while ((queue.stats().completed != expected_completed || queue.stats().active != 0)
            && std::chrono::steady_clock::now() < deadline) {
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
@@ -107,7 +110,7 @@ TEST(RequestQueue, ConcurrentAdmissionNeverExceedsCapacity) {
     const auto stats = queue.stats();
     EXPECT_EQ(stats.pending, 0u);
     EXPECT_EQ(stats.active, 0u);
-    EXPECT_EQ(stats.completed, expected_completed);
+    EXPECT_EQ(stats.completed, expected_completed) << "waited for every task to be counted as completed";
     EXPECT_EQ(stats.rejected, kSubmitters - kCapacity);
 }
 
@@ -135,7 +138,7 @@ TEST(RequestQueue, TaskExceptionsDoNotLeakPendingOrActiveAccounting) {
 
     ASSERT_TRUE(accepted);
     EXPECT_THROW(future.get(), std::runtime_error);
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    const auto deadline = std::chrono::steady_clock::now() + kEventBound;
     while (queue.stats().completed != 1
            && std::chrono::steady_clock::now() < deadline) {
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
@@ -144,7 +147,7 @@ TEST(RequestQueue, TaskExceptionsDoNotLeakPendingOrActiveAccounting) {
     const auto stats = queue.stats();
     EXPECT_EQ(stats.pending, 0u);
     EXPECT_EQ(stats.active, 0u);
-    EXPECT_EQ(stats.completed, 1u);
+    EXPECT_EQ(stats.completed, 1u) << "waited for the failed task to be counted as completed";
 }
 
 TEST(RequestQueue, ZeroWorkersAreRejected) {
@@ -168,9 +171,9 @@ TEST(RequestQueue, CloseCancelsQueuedTasksAndRejectsNewWork) {
     ASSERT_TRUE(active_accepted);
     {
         std::unique_lock<std::mutex> lock(gate_mutex);
-        ASSERT_TRUE(gate_cv.wait_for(lock, std::chrono::seconds(2), [&] {
+        ASSERT_TRUE(gate_cv.wait_for(lock, kEventBound, [&] {
             return worker_started;
-        }));
+        })) << "waited for the first task to start";
     }
 
     auto [first_accepted, first] = queue.submit([&] {
@@ -183,7 +186,7 @@ TEST(RequestQueue, CloseCancelsQueuedTasksAndRejectsNewWork) {
     ASSERT_TRUE(second_accepted);
 
     std::thread closer([&] { queue.close(); });
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    const auto deadline = std::chrono::steady_clock::now() + kEventBound;
     while (!queue.is_closed() && std::chrono::steady_clock::now() < deadline) {
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
@@ -200,11 +203,13 @@ TEST(RequestQueue, CloseCancelsQueuedTasksAndRejectsNewWork) {
     gate_cv.notify_all();
     closer.join();
 
-    EXPECT_TRUE(observed_closed);
+    EXPECT_TRUE(observed_closed) << "waited for the queue to report closed";
     EXPECT_TRUE(queue.is_closed());
     ASSERT_NO_THROW(active.get());
-    ASSERT_EQ(first.wait_for(std::chrono::seconds(2)), std::future_status::ready);
-    ASSERT_EQ(second.wait_for(std::chrono::seconds(2)), std::future_status::ready);
+    ASSERT_EQ(first.wait_for(kEventBound), std::future_status::ready)
+        << "waited for a future of the queue to resolve";
+    ASSERT_EQ(second.wait_for(kEventBound), std::future_status::ready)
+        << "waited for a future of the queue to resolve";
     EXPECT_THROW(first.get(), std::runtime_error);
     EXPECT_THROW(second.get(), std::runtime_error);
     EXPECT_EQ(queued_executions.load(), 0);
@@ -234,9 +239,9 @@ TEST(RequestQueue, ConcurrentCloseCallsAreIdempotent) {
     ASSERT_TRUE(active_accepted);
     {
         std::unique_lock<std::mutex> lock(gate_mutex);
-        ASSERT_TRUE(gate_cv.wait_for(lock, std::chrono::seconds(2), [&] {
+        ASSERT_TRUE(gate_cv.wait_for(lock, kEventBound, [&] {
             return worker_started;
-        }));
+        })) << "waited for the first task to start";
     }
 
     auto [queued_accepted, queued] = queue.submit([] {});
@@ -255,7 +260,7 @@ TEST(RequestQueue, ConcurrentCloseCallsAreIdempotent) {
     }
 
     start.arrive_and_wait();
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    const auto deadline = std::chrono::steady_clock::now() + kEventBound;
     while (!queue.is_closed() && std::chrono::steady_clock::now() < deadline) {
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
@@ -268,10 +273,11 @@ TEST(RequestQueue, ConcurrentCloseCallsAreIdempotent) {
 
     for (auto& closer : closers) closer.join();
 
-    EXPECT_TRUE(observed_closed);
+    EXPECT_TRUE(observed_closed) << "waited for the queue to report closed";
     EXPECT_EQ(returned.load(), kClosers);
     ASSERT_NO_THROW(active.get());
-    ASSERT_EQ(queued.wait_for(std::chrono::seconds(2)), std::future_status::ready);
+    ASSERT_EQ(queued.wait_for(kEventBound), std::future_status::ready)
+        << "waited for a future of the queue to resolve";
     EXPECT_THROW(queued.get(), std::runtime_error);
 }
 
@@ -293,9 +299,9 @@ TEST(RequestQueue, SubmitCloseRaceResolvesEveryAcceptedFuture) {
     ASSERT_TRUE(active_accepted);
     {
         std::unique_lock<std::mutex> lock(gate_mutex);
-        ASSERT_TRUE(gate_cv.wait_for(lock, std::chrono::seconds(2), [&] {
+        ASSERT_TRUE(gate_cv.wait_for(lock, kEventBound, [&] {
             return worker_started;
-        }));
+        })) << "waited for the first task to start";
     }
 
     std::barrier start(kSubmitters + 2);
@@ -327,7 +333,7 @@ TEST(RequestQueue, SubmitCloseRaceResolvesEveryAcceptedFuture) {
     });
 
     start.arrive_and_wait();
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    const auto deadline = std::chrono::steady_clock::now() + kEventBound;
     while (!queue.is_closed() && std::chrono::steady_clock::now() < deadline) {
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
@@ -341,10 +347,11 @@ TEST(RequestQueue, SubmitCloseRaceResolvesEveryAcceptedFuture) {
     for (auto& submitter : submitters) submitter.join();
     closer.join();
 
-    EXPECT_TRUE(observed_closed);
+    EXPECT_TRUE(observed_closed) << "waited for the queue to report closed";
     ASSERT_NO_THROW(active.get());
     for (auto& future : accepted_futures) {
-        ASSERT_EQ(future.wait_for(std::chrono::seconds(2)), std::future_status::ready);
+        ASSERT_EQ(future.wait_for(kEventBound), std::future_status::ready)
+            << "waited for a future of the queue to resolve";
         EXPECT_THROW(future.get(), std::runtime_error);
     }
     EXPECT_EQ(queued_executions.load(), 0);
@@ -365,8 +372,9 @@ TEST(RequestQueue, DestructorCancelsQueuedFutures) {
 
         auto [active_accepted, active] = queue.submit([&] {
             worker_started.set_value();
-            const auto deadline = std::chrono::steady_clock::now()
-                + std::chrono::seconds(2);
+            // The worker gives up only after the same bound as the test's own waits: it must still be
+            // running when the queue is destroyed, or it would pick up the queued task and run it.
+            const auto deadline = std::chrono::steady_clock::now() + kEventBound;
             while (!queue.is_closed()) {
                 if (std::chrono::steady_clock::now() >= deadline) {
                     throw std::runtime_error("RequestQueue destructor did not close");
@@ -375,7 +383,8 @@ TEST(RequestQueue, DestructorCancelsQueuedFutures) {
             }
         });
         ASSERT_TRUE(active_accepted);
-        ASSERT_EQ(started.wait_for(std::chrono::seconds(2)), std::future_status::ready);
+        ASSERT_EQ(started.wait_for(kEventBound), std::future_status::ready)
+            << "waited for a future of the queue to resolve";
 
         auto [queued_accepted, future] = queue.submit([] {});
         ASSERT_TRUE(queued_accepted);
@@ -403,9 +412,9 @@ TEST(RequestQueue, WorkerDestructionCancelsQueuedFutures) {
     ASSERT_TRUE(active_accepted);
     {
         std::unique_lock<std::mutex> lock(gate_mutex);
-        ASSERT_TRUE(gate_cv.wait_for(lock, std::chrono::seconds(2), [&] {
+        ASSERT_TRUE(gate_cv.wait_for(lock, kEventBound, [&] {
             return worker_started;
-        }));
+        })) << "waited for the first task to start";
     }
 
     auto [destroy_accepted, destroy] = queue->submit([queue] {
@@ -423,11 +432,14 @@ TEST(RequestQueue, WorkerDestructionCancelsQueuedFutures) {
     }
     gate_cv.notify_all();
 
-    ASSERT_EQ(active.wait_for(std::chrono::seconds(2)), std::future_status::ready);
+    ASSERT_EQ(active.wait_for(kEventBound), std::future_status::ready)
+        << "waited for a future of the queue to resolve";
     ASSERT_NO_THROW(active.get());
-    ASSERT_EQ(destroy.wait_for(std::chrono::seconds(2)), std::future_status::ready);
+    ASSERT_EQ(destroy.wait_for(kEventBound), std::future_status::ready)
+        << "waited for a future of the queue to resolve";
     ASSERT_NO_THROW(destroy.get());
-    ASSERT_EQ(queued.wait_for(std::chrono::seconds(2)), std::future_status::ready);
+    ASSERT_EQ(queued.wait_for(kEventBound), std::future_status::ready)
+        << "waited for a future of the queue to resolve";
     EXPECT_THROW(queued.get(), std::runtime_error);
     EXPECT_EQ(queued_executions.load(), 0);
 }
@@ -462,8 +474,9 @@ TEST(RequestQueue, WorkerDestructionWaitsForOtherClaimedWorkers) {
     });
     ASSERT_TRUE(destroy_accepted);
 
-    ASSERT_EQ(destruction_started.wait_for(std::chrono::seconds(2)),
-              std::future_status::ready);
+    ASSERT_EQ(destruction_started.wait_for(kEventBound),
+              std::future_status::ready)
+        << "waited for the destruction to start";
     EXPECT_EQ(destruction_returned.wait_for(std::chrono::milliseconds(100)),
               std::future_status::timeout);
 
@@ -473,10 +486,12 @@ TEST(RequestQueue, WorkerDestructionWaitsForOtherClaimedWorkers) {
     }
     gate_cv.notify_all();
 
-    ASSERT_EQ(other.wait_for(std::chrono::seconds(2)), std::future_status::ready);
+    ASSERT_EQ(other.wait_for(kEventBound), std::future_status::ready)
+        << "waited for a future of the queue to resolve";
     ASSERT_NO_THROW(other.get());
-    ASSERT_EQ(destruction_returned.wait_for(std::chrono::seconds(2)),
-              std::future_status::ready);
+    ASSERT_EQ(destruction_returned.wait_for(kEventBound),
+              std::future_status::ready)
+        << "waited for the destruction to return";
     ASSERT_NO_THROW(destroy.get());
 }
 

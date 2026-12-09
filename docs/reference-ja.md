@@ -1,4 +1,4 @@
-<!-- neograph-i18n: source=docs/reference-en.md locale=ja source_sha256=35ed1b4f714742a5963ad410dd88bbbfc40bbed427c22a86aa1b9728481dbe99 -->
+<!-- neograph-i18n: source=docs/reference-en.md locale=ja source_sha256=294a4a2ce6acd0b82c7b76ba1564fdea4577b683dc302d55a788359981e15e96 -->
 # NeoGraph API — ナラティブツアー
 **Languages:** [English](reference-en.md) | [한국어](reference-ko.md) | [日本語](reference-ja.md) | [简体中文](reference-zh-CN.md)
 この文書は NeoGraph の公開 API を順に案内する **ナラティブツアー** であり、
@@ -237,6 +237,8 @@ Python の `LocalProgramHost` は破棄時に、`ProgramRuntime` がスケジュ
 `RecordedBindingSet` は source-bound の move-only data で、caller 提供 dispatcher ではありません。信頼された Catalog の `recorded_capability_binder` は実際の永続 source event を独立に読み、captured-only capability を materialize します。`ProgramRuntime::replay_recorded()` は元の selected-source permission を検証し、実際の残存 bank を durable CAS で移します。inherited spend は新しい model grant ではありません。旧 `start_recorded` 更新 API は削除されました。InMemory/File/SQLite/PostgreSQL Program store は実行全体で正確で不変の owned lease を保持し、expiry による更新をしません。Controlled JavaScript も underlying capability manifest を検証し、正確な completed command 結果を消費して external effect を再 dispatch しません。
 
 **Recorded replay の精算。** Captured command replay は実行前に新しい CPU wall-time/Core work だけを durable に reserve し、測定済み work と新しく生成した Core checkpoint を result CAS で publish します。新しい model、money、Program-operation allowance を消費せず、captured external effect を再 dispatch しません。未精算 reservation は debit を保持します。Await channel receive、timer wait/cancel、handoff wait の開始/release は owning executor/strand 上で直列化します。
+
+**Program event sink の永続アウトボックス。** `ProgramRuntime` 呼び出し（`start`、`resume`、`reconcile`、`fork`、`replace`、`replay_recorded`、`migrate_graph` および子起動）に渡された `ProgramEventSink` は、イベントを永続化した遷移発行がコミット（`Published` または `AlreadyPresent`）した後にのみイベントを受け取ります。配送は control ごとに厳密に増加する `sequence` 順で直列化され、シーケンス番号あたり最大 1 回、保存された `ProgramEvent` と同一内容が渡されます。試行（型付きプランまたは JavaScript 制御）中にステージされたものの、引き継ぎ（takeover）・競合・一時的ストア失敗・`P_TRANSITION_TOO_LARGE` 拒否によりコミットされなかったイベントは一切配送されず、ドキュメント上限拒否後に縮小形式で発行された終端レコードは新たに永続化されたイベントを `Terminal` まで配送します。別の経路が実行の終了を発行した場合（sink を付けない復旧 `reconnect()`、または `ProgramHandle::events_after` 経由で保存済み `Terminal` イベントを公開する外部レコード側キャンセル）は、置き換えられた試行の sink は自身の試行がコミットした永続イベントのみを受け取ります。`on_event` が例外を送出すると sink は切り離され、終端コミット前（`Started` または中間永続発行の直後）であれば試行は `P_EVENT_SINK` で `Failed` 終了し、終端コミット後であればコミット済み終端結果は変更されません。直接の Core `GraphEngine::run_stream` / `GraphStreamCallback` 配送は影響を受けません。
 
 ```cpp
 #include <neograph/types.h>
@@ -598,7 +600,7 @@ public:
 | `ToolGate` またはツールコードからの `NodeInterrupt` | 実行が一時停止します。`llm::Agent` はそれを呼び出し元に送出します。 |
 | 未知のツール、またはゲートの `Deny` | ステータス `rejected` のツール結果。 |
 | 呼び出しが実行の期限(`RunContext::deadline`、`ToolExecutionContext::deadline`)以降に開始されることになる | ステータス `expired`、エラー `run deadline elapsed before the tool started` のツール結果。ツールもその Hook も実行されません。 |
-| ツールのサービスが実行前に拒否したリクエスト: MCP の JSON-RPC エラー `-32700`、`-32600`、`-32601`、`-32602`、`NG.InvalidRequest` の目印が付いた MCP の `isError` 結果、gRPC `ToolService` のステータス `NOT_FOUND` または `INVALID_ARGUMENT`、あるいはツールコードが送出した `ToolRequestRejected` | ステータス `failed`、`retryable` と `effect_uncertain` がどちらも false のツール結果。何も実行されていないため、実行ポリシーによりません。 |
+| ツールのサービスが実行前に拒否したリクエスト: MCP の JSON-RPC エラー `-32700`、`-32600`、`-32601`、`-32602`、`NG.InvalidRequest` の目印が付いた MCP の `isError` 結果、gRPC `ToolService` のステータス `NOT_FOUND` または `INVALID_ARGUMENT`、ツールコードが送出した `ToolRequestRejected`、あるいはスレッドのないビルドで同期のツールを拒否する `SynchronousToolUnavailable` | ステータス `failed`、`retryable` と `effect_uncertain` がどちらも false のツール結果。何も実行されていないため、実行ポリシーによりません。 |
 | ツールコードまたはその検索から送出されたそれ以外の例外(C++、Python、`-32603` など、それ以外の MCP の `isError` 結果または JSON-RPC エラー)、解析できない引数、またはポリシーの `output_limit_bytes` を超える出力 | ステータス `failed` のツール結果。呼び出しが開始済みで、実行ポリシーが効果の発生を否定しない(`ReadOnly` でも `ExternalRead` でも `Idempotent` でもない)場合は `reconciliation_required`。 |
 | `timed_out`、`expired`、`killed`、`input_required` などの型付きコントローラーステータス | そのステータスのツール結果。実行の期限またはリクエストタイムアウトで止まった MCP 呼び出しや `GrpcRemoteTool` の RPC は `timed_out` です。 |
 | `ToolEffectBroker` の下で効果が不確定なツール結果 | ペイロードの `kind` が `tool_effect_reconciliation` である `NodeInterrupt` で実行が一時停止します。 |
@@ -1321,6 +1323,19 @@ struct RunConfig {
 | `cancel_token` | `std::shared_ptr<CancelToken>` | `nullptr` | 協調キャンセル用ハンドル。エンジンはこれを `RunContext` に包み、各ノードの `run(NodeInput)` 呼び出しへ `in.ctx.cancel_token` として渡します |
 | `usage` | `std::shared_ptr<UsageAccumulator>` | `nullptr` | 任意のトークン集計器。省略時はエンジンが作成し、実行中の集計器を `in.ctx.usage` として公開します |
 | `resume_if_exists` | `bool` | `false` | `true` かつ `thread_id` のチェックポイントが存在する場合、`input` を適用する前にそこから初期化します (複数ターンのチャット形状) |
+
+**履歴の流れが二つ以上あるスレッド。** チェックポイントのあるスレッドで `resume_if_exists` なしに始めた run、古いチェックポイントの `resume_from`、二回実行したレガシーサブグラフは、それぞれそのスレッドに二本目の履歴を始めます。その履歴のチャネルバージョンは引き継ぐチェックポイントから数えるため、一本目のバージョンと同じになることがあります。`InMemoryCheckpointStore`、`SqliteCheckpointStore`、`PostgresCheckpointStore` では、どのチェックポイントも自分が保存したチャネル値をそのまま読み戻します。`(thread, channel, version)` に保存されている値と同じでない値は、その隣に保存され、保存されたとおりに読み戻されます。メンバー順が違うもの、`1` に対する `1.0`、`0.0` に対する `-0.0` は別の値です。以前のリリースがそのような履歴で書いたチェックポイントは別の履歴の値を持つことがあり、本来の値が保存されたことがないため修復できません。一本目と独立した履歴には新しいスレッド ID か `fork` を、スレッドを引き継ぐターンには `resume_if_exists=true` を使ってください。
+
+**保存済みデータと古いバイナリ。** SQLite と PostgreSQL は、ストアを開くときにテーブル `neograph_checkpoint_blob_variants` を作ります。別の値を持つチェックポイントは shape のスキーマ `neograph.checkpoint-state-shape/v2` で保存され、それ以外のチェックポイントは従来どおり `neograph.checkpoint-state-shape/v1` で保存されます。増えるだけのスレッドのチェックポイントは以前とまったく同じに保存され、古いバイナリも読めます。スレッド履歴の分岐(古いチェックポイントの `resume_from`、使用済みスレッドでの新しい run、一つの一時停止への二つ目の応答)を作る前に、データベースを共有するすべてのプロセスをアップグレードしてください。この変更より前の 0.13.0 以降のバイナリは、別の値を持つチェックポイントを拒否し、最新のチェックポイントがそのようなものであるスレッドは読めず、そのようなチェックポイントを含むページで `list()` が失敗し、書き込み時には依然として分岐の値を捨てます。0.13.0 より前のバイナリは保存された shape を知らず、キーの最初の値をエラーなしに読むので、このバージョンが書いたデータベースをそのようなバイナリで開かないでください。以前のバイナリがスレッドを削除すると、そのスレッドの別の値が残ります。移行するデータはありません。`SqliteCheckpointStore` には SQLite 3.35.0 以降が必要です。それより古い SQLite では configure が失敗し、実行時により古いライブラリが読み込まれるとコンストラクタが `SqliteLibraryTooOld` を投げます。
+
+**チャネル値をチェックポイント行とは別に保持するチェックポイントストアの作り方。** ストアはチャネル値を `(thread, channel, version)` の下で重複排除して保持してもかまいませんが、チェックポイントは、そのスレッドに何があっても(同じバージョンの別の値を含む)保存されたとおりに読み戻せなければならず、同じ ID で保存し直したチェックポイントは最後の値を読み戻さなければなりません。`(thread, channel, version)` だけのキーではこれを満たせません。どのデータベースでも、次の三つの手順で満たせます。
+
+1. ベースキー `(thread, channel, version)` が存在しないときだけそこに値を挿入し、決して上書きせず、同じ操作でそのキーに別の値があるかどうかを知ります。ツリー内の SQL ストアは、競合時の分岐が何も変えず、保存済みのテキストが異なるときだけ働いてその行を返す upsert を使うため、増えるだけのスレッドが実行する文は増えません。
+2. ベースキーに新しい値と同じでない値がある場合は、新しい値を二つ目のアドレス、すなわちベースキーに、ストアが新しい値について保持する正確なテキストのアルゴリズムタグ付き id を加えたものに保存します。一度だけ書き、書き直さず、その id をチェックポイント自身の行に記録します。行が id を指していないチェックポイントはベースキーを読みます。
+3. 行が指すアドレスを読みます。
+
+二つの値は、テキストが同じバイト列であるとき、または順序と型を守る比較で等しいときに同じ値です。数値は種類と正確な値で(整数と実数は数が等しくても別の値で、二つの整数は値が等しいとき、二つの実数はビットが等しいときに同じなので `0.0` と `-0.0` は異なります)、文字列はバイト列で、配列とオブジェクトはメンバーごとに順に、繰り返されたメンバー名も含めて比べます。それ以外に同じものはなく、バージョンだけでは何も決まりません。チェックポイントはあるチャネルで親のバージョンを保ったまま別の値を持つことがあります。この比較には深さ、大きさ、テキストのエンコーディングの制限がないので、キーにある値のために保存が失敗することはありません。id は、データベースではなく保存するプロセスが、行が保存するテキスト(テキストのみ)から計算します。ツリー内のストアは `sha256:` とそのテキストの SHA-256 identity を使います。同じでない二つの値はテキストが異なるので、id を共有しません。テキストを保持する前に書かれた PostgreSQL の行には JSONB しかなく、その値はその JSONB テキストをパースした値です。保存する値がそのような行と同じ値になるのは、順序と型を守る比較がその値と等しいと言うときだけで、そのときだけその行は保存のテキストを受け取ります。別の値はその行の隣に保存され、行はそのまま残ります。値はチェックポイント行より先に書いてください。正しさのためにトランザクションは要りません。中断した保存が残すのはどの行も指さない値であり、存在しない値を指す行は残りません。データベースの JSON 型はメンバー順、数値形式、繰り返された名前を正規化することがあるため、生のペイロードはテキストまたはバイト列として保持してください。チェックポイント全体をそのまま保持するストアは何もする必要がありません。`neograph_linear_history_tests` のストアレベルのケースが各チェックポイントが何を読み戻すかを検証し、新しいバックエンドは `tests/fixtures/checkpoint_backends.h` の一覧に追加するとそれらを実行します。ストアがいくつの値を保持するかは、ツリー内のストアでのみ検証します。
+
 ### RunContext (v0.4、`NodeInput.ctx` 経由でノードに公開)
 エンジンが実行ごとに運ぶディスパッチメタデータです。最初は `RunConfig`
 （usage accumulator が未指定なら作成）、`RunMetadata`、有効な Store、
@@ -2820,7 +2835,7 @@ Model Context Protocol (MCP) クライアント実装です。MCP サーバー�
 
 利用できるトランスポートは 2 つです:
 
-- **HTTP** — `MCPClient("http://host:port/mcp")`。URL はサーバーの MCP エンドポイントで、パスとクエリを含めて与えられたとおりに使われ、何も付け加えられません (以前のクライアントは `/mcp` を付け加えていました)。検出されたツールは、`Mcp-Session-Id`、ネゴシエートされたプロトコルバージョン、タイムアウト、カスタムヘッダーを含む元の Streamable HTTP セッションを保持します。
+- **HTTP** — `MCPClient("http://host:port/mcp")`。URL はサーバーの MCP エンドポイントで、パスとクエリを含めて与えられたとおりに使われ、何も付け加えられません (以前のクライアントは `/mcp` を付け加えていました)。検出されたツールは、`Mcp-Session-Id`、ネゴシエートされたプロトコルバージョン、タイムアウト、カスタムヘッダーを含む元の Streamable HTTP セッションを保持します。内部実装は `neomcp` を介して `libcurl >= 8.5.0` 上で動作し（標準のプロキシ環境変数に従い、TLS 検証を維持し、`307`/`308` リダイレクトはエンドポイントのオリジン内でのみ追跡）、`NEOGRAPH_BUILD_ASYNC` も OpenSSL も不要です。
 - **stdio** — `MCPClient({"python", "server.py"})`。クライアントは `fork` の前に `PATH` を解決し、`execve` でサブプロセスを実行し、双方向パイプを接続して、子プロセスの stdin/stdout 上で改行区切りの JSON-RPC をやり取りします。サブプロセスは、生成元の `MCPClient` *またはいずれかの `MCPTool`* が生存する間だけ存在します。停止時はまず stdin を閉じて最大 1 秒終了を待ち、次にプロセスグループへ SIGTERM を送ってさらに最大 1 秒待ち、その後 SIGKILL を送ります。
 
 ### MCPTool
@@ -2932,7 +2947,7 @@ public:
 | `shutdown()` | クライアントと、それが生成したすべてのツールを恒久的に終えます。HTTP セッションには `DELETE`、stdio サーバーには順序立った停止 |
 | `rpc_call_async(method, params, deadline, cancel_token)` | 他のすべてのメソッドが使うトランスポートレベルの JSON-RPC 呼び出し |
 
-**ツールの提供。** `MCPServer` (`<neograph/mcp/server.h>`) は、登録されたハンドラーで `tools/call` に応答します。ハンドラーの失敗がクライアントにどう届くかは [Protocol failure mapping](#protocol-failure-mapping) にあります。`2025-11-25`、`2025-06-18`、`2025-03-26`、`2024-11-05` を求めるクライアントには、その版とその版が定義するフィールドで応答し (`2025-06-18` には `icons` と `execution` がなく、`2025-03-26` には `title`、`outputSchema`、`_meta`、`structuredContent`、`resource_link` のコンテンツもなく、構造化データだけの結果はそれをテキストで運びます。`2024-11-05` には `annotations` と音声のコンテンツもありません。その版にないコンテンツブロックは、その JSON を持つテキストブロックで送ります)、それ以外の要求には `2025-11-25` で応答します。`protocol_version()` がその結果を示します。`2025-03-26` をネゴシエートしたクライアントは、その版が受信側に求めるとおり JSON-RPC バッチを送ることができ、`2024-11-05` のクライアントも同様です。バッチは stdio と HTTP で 1 つの配列で応答されます。後の版はバッチを廃止し、initialize はバッチに入れられないため、そのようなバッチは `-32600` のエラー 1 つ (HTTP 400) です。`handle_message(message, reply)` は各メッセージの結果 (応答、バッチの配列、またはなし) を呼び出し元に渡します。登録では、`inputSchema` または `outputSchema` が `"type": "object"` と述べていないツール (以前の既定値である空のオブジェクトは `{"type": "object"}` として読む)、検証器が対応する JSON Schema 2020-12 でないスキーマ、SEP-986 の `A-Za-z0-9_.-` 1〜128 文字から外れる名前を拒否します。引数は JSON Schema 2020-12 の検証器 (`$ref`、`anyOf`、`minimum`、整数としての整数値 `1.0`、そして core、applicator、validation の語彙の残り) で検証されます。未知のツールは JSON-RPC エラー `-32602` で、エラー応答は読み取れたリクエストの id を運び、読み取れなければ id を持たず、`null` は使いません。`MCPHttpServer` (`<neograph/mcp/http_server.h>`) は同じものを Streamable HTTP で提供します。セッションは `DELETE` で、リクエストのないまま `session_idle_timeout` (30 分) たったとき、または `max_sessions` (64) で新しいクライアントに空きが必要で、それが処理中のリクエストのない最も長く使われていないセッションであるときに終わり、その id には以後 404 が返ります。ツール呼び出しは戻るまで HTTP スレッドを 1 つ占有するため、スレッドは必要に応じて `max_http_threads` (64) まで起動します。`response_timeout` を超えたリクエストは 504 を受け取り、そのツール呼び出しはキャンセルされます。`DELETE` はその接続を閉じます。`protected_resource_metadata` があれば、サーバーは RFC 9728 のメタデータを公開し、すべての 401 チャレンジでその場所を示します。`initialize` 以降のリクエストは `MCP-Protocol-Version` にサポートするどのリビジョンを書いてもかまいません。セッションはネゴシエートしたリビジョンのまま動作し、セッション内で別のリビジョンを書いた最初のリクエストは stderr に記録され、サポートしない値は 400 です。ループバックにバインドしたサーバーは、`Host` が `localhost`、`127.0.0.1`、`[::1]` か `allowed_hosts` にある名前のときだけ応答します。それ以外の `Host` は 403、ないか形式の誤った `Host` は 400 です。リモートのバインドは、`allowed_hosts` に名前があるときだけ `Host` を確認します。
+**ツールの提供。** `MCPServer` (`<neograph/mcp/server.h>`) は、登録されたハンドラーで `tools/call` に応答します。ハンドラーの失敗がクライアントにどう届くかは [Protocol failure mapping](#protocol-failure-mapping) にあります。`2025-11-25`、`2025-06-18`、`2025-03-26`、`2024-11-05` を求めるクライアントには、その版とその版が定義するフィールドで応答し (`2025-06-18` には `icons` と `execution` がなく、`2025-03-26` には `title`、`outputSchema`、`_meta`、`structuredContent`、`resource_link` のコンテンツもなく、構造化データだけの結果はそれをテキストで運びます。`2024-11-05` には `annotations` と音声のコンテンツもありません。その版にないコンテンツブロックは、その JSON を持つテキストブロックで送ります)、それ以外の要求には `2025-11-25` で応答します。`protocol_version()` がその結果を示します。`2025-03-26` をネゴシエートしたクライアントは、その版が受信側に求めるとおり JSON-RPC バッチを送ることができ、`2024-11-05` のクライアントも同様です。バッチは stdio と HTTP で 1 つの配列で応答されます。後の版はバッチを廃止し、initialize はバッチに入れられないため、そのようなバッチは `-32600` のエラー 1 つ (HTTP 400) です。`handle_message(message, reply)` は各メッセージの結果 (応答、バッチの配列、またはなし) を呼び出し元に渡します。登録では、`inputSchema` または `outputSchema` が `"type": "object"` と述べていないツール (以前の既定値である空のオブジェクトは `{"type": "object"}` として読む)、検証器が対応する JSON Schema 2020-12 でないスキーマ、SEP-986 の `A-Za-z0-9_.-` 1〜128 文字から外れる名前を拒否します。引数は JSON Schema 2020-12 の検証器 (`$ref`、`anyOf`、`minimum`、整数としての整数値 `1.0`、`pattern` に対する線形時間の RE2 マッチング—後方参照や先読み・後読みなどの未対応構文はコンパイル時に拒否—そして core、applicator、validation の語彙の残り) で検証されます。未知のツールは JSON-RPC エラー `-32602` で、エラー応答は読み取れたリクエストの id を運び、読み取れなければ id を持たず、`null` は使いません。`MCPHttpServer` (`<neograph/mcp/http_server.h>`) は同じものを Streamable HTTP で提供します。セッションは `DELETE` で、リクエストのないまま `session_idle_timeout` (30 分) たったとき、または `max_sessions` (64) で新しいクライアントに空きが必要で、それが処理中のリクエストのない最も長く使われていないセッションであるときに終わり、その id には以後 404 が返ります。ツール呼び出しは戻るまで HTTP スレッドを 1 つ占有するため、スレッドは必要に応じて `max_http_threads` (64) まで起動します。`response_timeout` を超えたリクエストは 504 を受け取り、そのツール呼び出しはキャンセルされます。`DELETE` はその接続を閉じます。`protected_resource_metadata` があれば、サーバーは RFC 9728 のメタデータを公開し、すべての 401 チャレンジでその場所を示します。`initialize` 以降のリクエストは `MCP-Protocol-Version` にサポートするどのリビジョンを書いてもかまいません。セッションはネゴシエートしたリビジョンのまま動作し、セッション内で別のリビジョンを書いた最初のリクエストは stderr に記録され、サポートしない値は 400 です。ループバックにバインドしたサーバーは、`Host` が `localhost`、`127.0.0.1`、`[::1]` か `allowed_hosts` にある名前のときだけ応答します。それ以外の `Host` は 403、ないか形式の誤った `Host` は 400 です。リモートのバインドは、`allowed_hosts` に名前があるときだけ `Host` を確認します。
 
 **HTTP の使い方:**
 
@@ -3346,12 +3361,43 @@ stdio 上の改行区切り JSON によるエディター↔エージェント J
 **ヘッダー:** `<neograph/graph/postgres_checkpoint.h>`、
 `<neograph/graph/sqlite_checkpoint.h>`
 `PostgresCheckpointStore` — libpq ベースの 3 テーブルスキーマ (`neograph_*`) で、
-チャネル blob を `(thread_id, channel, version)` をキーに重複排除します。LangGraph の `PostgresSaver` と同等です。
+チャネル blob を `(thread_id, channel, version)` をキーに重複排除します(一つのキーにある別の値は、そのテキストの identity の下で `neograph_checkpoint_blob_variants` に保存されます)。LangGraph の `PostgresSaver` と同等です。
 非同期の初回/差し替え接続は全ホストに対する 1 つのグローバル期限を使います。
 正の `connect_timeout` は接続文字列へ直接書き込まれ (最小 2 秒)、それ以外は 30 秒の安全なデフォルトになります。
 環境変数とサービスファイルのタイムアウト値は初回接続確立前には利用できず、そのデフォルトが使われます。
 `SqliteCheckpointStore` — 同じ形の単一ファイルバックエンドで、
-エッジ / 単一ホスト配置に適しています。SQLite 3.35.0 以降が必要であり、CMake 構成・インストールパッケージメタデータおよび実行時コンストラクタ（`SqliteLibraryTooOld`）で検査されます。
+エッジ / 単一ホスト配置に適しています。
+ストアの先行する書き込みがコミットされている間に呼び出し元が発行した非同期の
+pending write と step commit は、1 つのトランザクションと 1 回の flush を共有します
+(コミットキュー。すべてのコンストラクターで有効で、1 トランザクションは最大
+`CommitQueueOptions::kDefaultMaxBatchMembers` 件の書き込みと
+`kDefaultMaxBatchBytes` のペイロードを受け取ります)。単独の書き込みはすぐに単独で
+コミットされます。`SqliteCheckpointStore::CommitQueueOptions::off()`(C++)または
+`commit_queue=False`(Python)はキューのないストアを開きます。このストアはすべての
+書き込みを単独でコミットし、スレッドを開始しません。
+
+宣言的な永続性モードは `CheckpointDurability`（既定の `PerStep`、または C++ の
+`SqliteCheckpointStore::Options::durability` と Python の
+`SqliteCheckpointStore(..., durability=CheckpointDurability.AtBarriers)` で
+指定する `AtBarriers`）で設定します。`PerStep` ではすべてのコミットが返却前に
+同期され、オープン後に追加の `PRAGMA synchronous` 文は発行されません。SQLite
+WAL モードの `AtBarriers` では、バリアのない内部ステップ境界コミットが
+`PRAGMA synchronous = NORMAL` で実行され、すべての永続性バリア（実行終了、
+ステップ上限到達、予算枯渇、割り込み、捕捉済みセーフポイント、
+`HookPhase::CheckpointPublished` フック、managed-budget・ブローカー・直接の
+外部効果、`BeforeToolExecution`/`BeforeProviderRequest` フック、A2A 呼び出し、
+`ArtifactProvider` start/poll）と内部以外の全ストア書き込み（lease ライフ
+サイクル、フェンス引き上げ、pending write、割り込み保存、削除、および明示的な
+`CheckpointStore::sync_barrier()` / `sync_barrier_async()`）は
+`PRAGMA synchronous = FULL` で同期されます。バリア間でカーネルクラッシュや電源
+断が起きると最後に同期されたチェックポイント以降の未同期内部ステップの末尾区間は
+失われ得ますが、ゲートを通過したステップおよびブローカー/managed-budget 効果は
+保持されます。`ProgramRuntime` は `CheckpointDurability::PerStep` を要求し、
+`AtBarriers` ストアで構築すると `std::invalid_argument` を送出します。
+`InMemoryCheckpointStore`、`PostgresCheckpointStore`、`GrpcCheckpointStore`、
+WebAssembly/JavaScript ホストストア、および WAL モードで動作していない
+`SqliteCheckpointStore`（`JournalMode::Rollback` や `:memory:` など）は常に
+`CheckpointDurability::PerStep` を報告します。
 **公開ヘッダー:**
 [`PostgresCheckpointStore`](../include/neograph/graph/postgres_checkpoint.h) ·
 [`SqliteCheckpointStore`](../include/neograph/graph/sqlite_checkpoint.h)。

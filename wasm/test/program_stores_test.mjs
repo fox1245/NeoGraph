@@ -12,6 +12,7 @@ import { startFakeOpenAI, replyTo } from './fake_openai_server.mjs';
 
 const directory = path.resolve(process.argv[2] ?? '.');
 const { load, NeoGraphError } = await import(pathToFileURL(path.join(directory, 'neograph.mjs')).href);
+const { getBinaryMemoryController } = await import(pathToFileURL(path.join(directory, 'stores.mjs')).href);
 
 const KEY = 'test-key-0123456789';
 const SOURCE = `
@@ -379,6 +380,88 @@ await check('the default stores and the reference store agree on a whole lifecyc
     viaDefault.release();
     viaReference.release();
     reference.release();
+  }
+});
+
+await check('Format v3 binaryMemoryStores serves a whole QuickJS Program lifecycle (sync & async) and cross-instance reads', async () => {
+  const batches = [];
+  const viaDefault = neograph.programs({ provider: provider() });
+  const v3Stores = neograph.binaryMemoryStores({
+    onCommitBatch: (count) => batches.push(count),
+  });
+  const viaV3 = neograph.programs({ provider: provider(), contractVersion: 3, stores: v3Stores });
+  const asyncBatches = [];
+  const v3AsyncStores = neograph.binaryMemoryStores({
+    async: true,
+    onCommitBatch: (count) => asyncBatches.push(count),
+  });
+  const viaAsyncV3 = neograph.programs({ provider: provider(), contractVersion: 3, stores: v3AsyncStores });
+  try {
+    const d = await lifecycle(viaDefault);
+    const v = await lifecycle(viaV3);
+    assert.deepEqual([v.paused.status, v.fork.status, v.done.status], [d.paused.status, d.fork.status, d.done.status]);
+    assert.deepEqual(v.done.trace, d.done.trace);
+    assert.deepEqual(replies(v.done), replies(d.done));
+    assert.equal(v.done.usage.modelTokens, d.done.usage.modelTokens);
+    assert.ok(batches.length > 0 && batches.every((n) => n >= 1), 'sync binaryMemoryStores committed v3 batches');
+
+    const reader = neograph.programs({ provider: provider(), contractVersion: 3, stores: v3Stores });
+    try {
+      const doneBack = await reader.result(v.done.runId);
+      const forkBack = await reader.result(v.fork.runId);
+      assert.equal(doneBack.status, 'completed');
+      assert.equal(forkBack.status, 'completed');
+      assert.deepEqual(replies(doneBack), replies(v.done));
+      assert.deepEqual(replies(forkBack), replies(v.fork));
+    } finally {
+      reader.release();
+    }
+
+    const a = await lifecycle(viaAsyncV3);
+    assert.deepEqual([a.paused.status, a.fork.status, a.done.status], [d.paused.status, d.fork.status, d.done.status]);
+    assert.deepEqual(replies(a.done), replies(d.done));
+    assert.ok(asyncBatches.length > 0, 'async binaryMemoryStores committed v3 batches');
+  } finally {
+    viaDefault.release();
+    viaV3.release();
+    v3Stores.release();
+    viaAsyncV3.release();
+    v3AsyncStores.release();
+  }
+});
+
+await check('Format v3 binaryMemoryStores deduplicates shared large JSON sub-values across QuickJS Program runs', async () => {
+  const stores = neograph.binaryMemoryStores();
+  const ctl = getBinaryMemoryController(stores);
+  const programs = neograph.programs({ provider: provider(), contractVersion: 3, stores });
+  const sharedCtx = 's'.repeat(6000);
+  try {
+    const version = await programs.admit(SOURCE);
+    const runIds = [];
+    for (let i = 0; i < 3; i += 1) {
+      const paused = await programs.start(version, {
+        input: { ...ask(`Shared-${i}`), ctx: sharedCtx },
+      }).result;
+      assert.equal(paused.status, 'interrupted');
+      runIds.push(paused.runId);
+    }
+    const stats = ctl.sharedBlobStats();
+    assert.equal(stats.blobs, 1, 'identical >= 4096-byte ctx across 3 runs deduplicates to 1 shared_blob row');
+    assert.equal(stats.edges, 6, '3 runs x 2 ctx-carrying segments point to the single shared_blob');
+
+    const reader = neograph.programs({ provider: provider(), contractVersion: 3, stores });
+    try {
+      for (const runId of runIds) {
+        const res = await reader.result(runId);
+        assert.equal(res.status, 'interrupted');
+        assert.deepEqual(res.trace, ['first']);
+      }
+    } finally {
+      reader.release();
+    }
+  } finally {
+    programs.release();
+    stores.release();
   }
 });
 

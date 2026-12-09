@@ -35,6 +35,9 @@ struct NodeResult;
 struct ChannelWrite;
 namespace detail {
 class ManagedBudgetJournalAccess;
+struct InMemoryCheckpointStoreTestAccess;
+struct CheckpointDeltaAccess;
+struct CheckpointSaveDelta;
 /// How many operations of a synchronous checkpoint store have been handed to the pool of worker threads so far.
 /// A diagnostic for tests: an operation that runs on the calling thread does not count.
 NEOGRAPH_API std::uint64_t blocking_checkpoint_hops() noexcept;
@@ -113,6 +116,24 @@ public:
 
 private:
     CheckpointWriteFenceRefusal refusal_;
+};
+
+/// A save of SqliteCheckpointStore or PostgresCheckpointStore found that the text the store keeps for a channel
+/// value at the key the save writes to, (thread, channel, version), is not JSON text: the row was damaged after the
+/// store wrote it. The save stores nothing and the row is left as it is; a save that meets the row again fails the
+/// same way, and a checkpoint that reads the row fails to load, until the row is repaired.
+class NEOGRAPH_API CheckpointStoredValueDamaged final : public CheckpointException {
+public:
+    CheckpointStoredValueDamaged(std::string thread_id, std::string channel, std::int64_t version);
+
+    const std::string& thread_id() const noexcept { return thread_id_; }
+    const std::string& channel() const noexcept { return channel_; }
+    std::int64_t       version() const noexcept { return version_; }
+
+private:
+    std::string  thread_id_;
+    std::string  channel_;
+    std::int64_t version_;
 };
 
 NEOGRAPH_API CheckpointWriteFence resolve_store_write_fence(
@@ -214,6 +235,12 @@ enum class CheckpointPhase {
     Completed,      ///< Saved at end of super-step (normal cadence).
     NodeInterrupt,  ///< Saved when a node threw NodeInterrupt.
     Updated         ///< Saved by update_state() injecting state externally.
+};
+
+/// Controls when CheckpointStore ensures step commits are durable on disk.
+enum class CheckpointDurability : std::uint8_t {
+    PerStep,    ///< Every step commit is durable before returning (default).
+    AtBarriers  ///< Interior step commits may defer sync until sync_barrier().
 };
 
 /// @brief Canonical wire / log string for a CheckpointPhase.
@@ -566,6 +593,9 @@ public:
      *
      * Saving an ID the thread already holds replaces that checkpoint and
      * makes it the thread's latest, as if it were saved for the first time.
+     * A checkpoint reads back as it was saved, whatever else its thread
+     * holds; a store that keeps channel values apart from the checkpoint row
+     * meets this as described at InMemoryCheckpointStore.
      * @param cp The checkpoint to persist.
      */
     virtual void save(const Checkpoint& cp);
@@ -711,6 +741,67 @@ public:
         const std::string& thread_id,
         const std::string& parent_checkpoint_id,
         CheckpointWriteFence fence);
+
+    // Persist a step checkpoint (or publish it under a bound managed-budget
+    // lease) and clear pending writes recorded under clear_writes_parent_id when
+    // non-empty. The default implementation delegates to save/publish followed by
+    // clear_writes in order so custom stores keep their existing call sequence.
+    virtual void commit_step(
+        const Checkpoint& checkpoint,
+        const std::shared_ptr<OwnedManagedBudgetLease>& managed_budget_lease = {},
+        const std::string& clear_writes_parent_id = {});
+    virtual void commit_step(
+        const Checkpoint& checkpoint,
+        const std::shared_ptr<OwnedManagedBudgetLease>& managed_budget_lease,
+        const std::string& clear_writes_parent_id,
+        const CheckpointWriteFence& fence);
+    virtual asio::awaitable<void> commit_step_async(
+        Checkpoint checkpoint,
+        std::shared_ptr<OwnedManagedBudgetLease> managed_budget_lease = {},
+        std::string clear_writes_parent_id = {});
+    virtual asio::awaitable<void> commit_step_async(
+        Checkpoint checkpoint,
+        std::shared_ptr<OwnedManagedBudgetLease> managed_budget_lease,
+        std::string clear_writes_parent_id,
+        CheckpointWriteFence fence);
+
+    // True when commit_step makes the step's checkpoint and the clearing of the
+    // parent's pending writes ONE durable commit. The engine then writes no
+    // separate pending write for a step of one task: the step's commit is that
+    // step's first durable record. A wrapper must never report this without
+    // forwarding commit_step to the store it reports for.
+    virtual bool commits_step_atomically() const noexcept { return false; }
+
+    /// Declared durability contract of this checkpoint store.
+    virtual CheckpointDurability durability() const noexcept {
+        return CheckpointDurability::PerStep;
+    }
+
+    /// Commit an interior step without requiring an immediate durability sync.
+    /// Defaults to commit_step().
+    virtual void commit_step_interior(
+        const Checkpoint& checkpoint,
+        const std::shared_ptr<OwnedManagedBudgetLease>& managed_budget_lease = {},
+        const std::string& clear_writes_parent_id = {});
+    virtual void commit_step_interior(
+        const Checkpoint& checkpoint,
+        const std::shared_ptr<OwnedManagedBudgetLease>& managed_budget_lease,
+        const std::string& clear_writes_parent_id,
+        const CheckpointWriteFence& fence);
+    virtual asio::awaitable<void> commit_step_interior_async(
+        Checkpoint checkpoint,
+        std::shared_ptr<OwnedManagedBudgetLease> managed_budget_lease = {},
+        std::string clear_writes_parent_id = {});
+    virtual asio::awaitable<void> commit_step_interior_async(
+        Checkpoint checkpoint,
+        std::shared_ptr<OwnedManagedBudgetLease> managed_budget_lease,
+        std::string clear_writes_parent_id,
+        CheckpointWriteFence fence);
+
+    /// Flush durability for any prior deferred interior step commits.
+    /// Immediate no-op when durability() == CheckpointDurability::PerStep.
+    virtual void sync_barrier();
+    virtual asio::awaitable<void> sync_barrier_async();
 
     // ── Write fence management ──────────────────────────────────────────
 
@@ -889,6 +980,47 @@ public:
         const std::string& parent_checkpoint_id,
         CheckpointWriteFence fence) override;
 
+    void commit_step(
+        const Checkpoint& checkpoint,
+        const std::shared_ptr<OwnedManagedBudgetLease>& managed_budget_lease = {},
+        const std::string& clear_writes_parent_id = {}) override;
+    void commit_step(
+        const Checkpoint& checkpoint,
+        const std::shared_ptr<OwnedManagedBudgetLease>& managed_budget_lease,
+        const std::string& clear_writes_parent_id,
+        const CheckpointWriteFence& fence) override;
+    asio::awaitable<void> commit_step_async(
+        Checkpoint checkpoint,
+        std::shared_ptr<OwnedManagedBudgetLease> managed_budget_lease = {},
+        std::string clear_writes_parent_id = {}) override;
+    asio::awaitable<void> commit_step_async(
+        Checkpoint checkpoint,
+        std::shared_ptr<OwnedManagedBudgetLease> managed_budget_lease,
+        std::string clear_writes_parent_id,
+        CheckpointWriteFence fence) override;
+    bool commits_step_atomically() const noexcept override;
+    CheckpointDurability durability() const noexcept override;
+    void commit_step_interior(
+        const Checkpoint& checkpoint,
+        const std::shared_ptr<OwnedManagedBudgetLease>& managed_budget_lease = {},
+        const std::string& clear_writes_parent_id = {}) override;
+    void commit_step_interior(
+        const Checkpoint& checkpoint,
+        const std::shared_ptr<OwnedManagedBudgetLease>& managed_budget_lease,
+        const std::string& clear_writes_parent_id,
+        const CheckpointWriteFence& fence) override;
+    asio::awaitable<void> commit_step_interior_async(
+        Checkpoint checkpoint,
+        std::shared_ptr<OwnedManagedBudgetLease> managed_budget_lease = {},
+        std::string clear_writes_parent_id = {}) override;
+    asio::awaitable<void> commit_step_interior_async(
+        Checkpoint checkpoint,
+        std::shared_ptr<OwnedManagedBudgetLease> managed_budget_lease,
+        std::string clear_writes_parent_id,
+        CheckpointWriteFence fence) override;
+    void sync_barrier() override;
+    asio::awaitable<void> sync_barrier_async() override;
+
     std::uint64_t raise_fence(const std::string& owner_scope,
                               const std::string& run_id,
                               std::uint64_t min_fence) override;
@@ -974,6 +1106,7 @@ public:
         CheckpointWriteFence fence) override;
 
 private:
+    friend struct detail::CheckpointDeltaAccess;
     CheckpointWriteFence effective_fence(const CheckpointWriteFence& explicit_fence = {}) const;
 
     std::shared_ptr<CheckpointStore> inner_;
@@ -1013,20 +1146,82 @@ adapt_async_checkpoint_store(std::shared_ptr<AsyncCheckpointStore> backend);
  * ## Incremental storage (channel-blob deduplication)
  *
  * Channel values are deduplicated internally by `(thread_id, channel,
- * version)` — every write bumps `Channel::version`, so the same value at
- * the same version across multiple checkpoints is stored exactly once.
- * In a typical run only one or two channels change per super-step, so a
- * 1000-step session pays roughly `(channels + steps) × value_size`
- * instead of `channels × steps × value_size`.
+ * version)`. A channel that a step does not write keeps its version, so
+ * the same value at the same version across multiple checkpoints is stored
+ * exactly once. In a typical run only one or two channels change per
+ * super-step, so a 1000-step session pays roughly `(channels + steps) ×
+ * value_size` instead of `channels × steps × value_size`.
+ *
+ * A key can hold more than one value. The version counter belongs to the
+ * state a run was restored from, not to the thread, so a run that starts
+ * again on a used thread, or that resumes an older checkpoint, counts from a
+ * number that another line of the thread has used. A checkpoint reads back
+ * the value it saved: the first value stored at a key keeps its place, and a
+ * different value is stored beside it.
  *
  * The dedup is purely an internal storage optimization: callers always
  * receive (and pass in) Checkpoints whose `channel_values` carry full
  * inline data. Engine code, tests, and migration paths are unaffected.
  *
- * Persistent CheckpointStore implementations are encouraged to apply
- * the same pattern in their own backends (e.g. a `(channel, version) →
- * blob` table referenced from a `(checkpoint_id, channel) → version`
- * table) to get the same on-disk savings.
+ * ## Contract for a store that keeps channel values apart from the row
+ *
+ * A persistent CheckpointStore may deduplicate channel values in the same
+ * way (e.g. a `(channel, version) → value` table referenced from a
+ * `(checkpoint_id, channel) → version` table) to get the same on-disk
+ * savings. It then has to keep one condition: a checkpoint reads back as it
+ * was saved, whatever else its thread holds, including another value at the
+ * same `(channel, version)`, and a checkpoint saved again under the same ID
+ * reads back the value of the last save. A key of `(channel, version)` alone
+ * does not meet it. Three steps meet it, on any database:
+ *
+ *  1. Insert the value at the base key `(thread, channel, version)` when the
+ *     key is free, and never overwrite it. Learn in the same operation
+ *     whether the key holds another value (the in-tree SQL stores use an
+ *     upsert whose conflict branch changes nothing and acts only when the
+ *     stored value differs, and returns that row), so that a thread that
+ *     only grows pays nothing more.
+ *  2. If the key holds a value that is not the same value, store the new
+ *     value at a second address: the base key plus an algorithm-tagged id of
+ *     the exact text the store keeps for the new value. Write it once, never
+ *     rewrite it, and record the id in the row of the checkpoint itself, so
+ *     that the row names where its value is. A checkpoint whose row names
+ *     none reads the base key.
+ *  3. Read the address the row names.
+ *
+ * Also:
+ *  - Two values are the same when the stored text and the new text are the
+ *    same bytes, or when the values are equal under an ordered, typed
+ *    comparison: null, booleans; numbers by kind and exact value (an integer
+ *    and a real are other values even when the number is equal, two integers
+ *    are the same when their value is, two reals when their bits are, so 0.0
+ *    and -0.0 differ); strings by their bytes; arrays element by element and
+ *    objects member by member, in order, repeated names included. Nothing
+ *    else is the same, and a version alone decides nothing: a checkpoint may
+ *    keep its parent's version for a channel and hold another value.
+ *  - The comparison has no limit of depth, size or text encoding: whatever
+ *    the store can save, it can compare, so the value at a key never makes a
+ *    save fail. A stored text that is not JSON text is a damaged row, not a
+ *    value: the save is refused with CheckpointStoredValueDamaged and stores
+ *    nothing, and the row is not rewritten (the in-tree SQL stores).
+ *  - The id is computed by the saving process from the text the row of the
+ *    value stores (the text alone, with no version, thread, or checkpoint),
+ *    never by the database. Two values that are not the same have different
+ *    texts, so they never share an id. The in-tree stores use `sha256:` and
+ *    the SHA-256 identity of that text.
+ *  - Write the value before the checkpoint row. No transaction is needed for
+ *    correctness: an interrupted save leaves a value that no row names,
+ *    never a row that names a value that is missing.
+ *  - Keep the raw payload as text or bytes. A database JSON type may
+ *    normalise member order, number formats or repeated names, and a payload
+ *    read back that way is not the value that was saved.
+ *  - A store that keeps whole checkpoints inline needs nothing.
+ *
+ * The store-level cases of `neograph_linear_history_tests` and the behaviour
+ * cases of `neograph_checkpoint_blob_variants_tests` read every checkpoint
+ * back on each store in the list of `tests/fixtures/checkpoint_backends.h`;
+ * a new backend runs them by being added there. The checks of how many
+ * values a store keeps and of its stored rows apply to the in-tree stores
+ * only, whose counts and tables the cases know.
  */
 class NEOGRAPH_API InMemoryCheckpointStore : public CheckpointStore {
 public:
@@ -1095,6 +1290,28 @@ public:
     asio::awaitable<void> clear_writes_async(
         const std::string& thread_id,
         const std::string& parent_checkpoint_id,
+        CheckpointWriteFence fence) override;
+
+    // The exact in-memory type commits a step on the caller executor in one coroutine frame (its checkpoint save and
+    // its clearing of the parent's pending writes are plain map operations, in the order the default delegation
+    // calls them); a derived store keeps the default delegation.
+    asio::awaitable<void> commit_step_async(
+        Checkpoint checkpoint,
+        std::shared_ptr<OwnedManagedBudgetLease> managed_budget_lease = {},
+        std::string clear_writes_parent_id = {}) override;
+    asio::awaitable<void> commit_step_async(
+        Checkpoint checkpoint,
+        std::shared_ptr<OwnedManagedBudgetLease> managed_budget_lease,
+        std::string clear_writes_parent_id,
+        CheckpointWriteFence fence) override;
+    asio::awaitable<void> commit_step_interior_async(
+        Checkpoint checkpoint,
+        std::shared_ptr<OwnedManagedBudgetLease> managed_budget_lease = {},
+        std::string clear_writes_parent_id = {}) override;
+    asio::awaitable<void> commit_step_interior_async(
+        Checkpoint checkpoint,
+        std::shared_ptr<OwnedManagedBudgetLease> managed_budget_lease,
+        std::string clear_writes_parent_id,
         CheckpointWriteFence fence) override;
 
     std::uint64_t raise_fence(const std::string& owner_scope,
@@ -1198,6 +1415,11 @@ public:
      */
     size_t blob_count() const;
 
+    /// How many comparisons of a channel value with a value stored at its (thread, channel, version) this
+    /// store has made, and how many pairs of values those comparisons walked (test helpers).
+    std::uint64_t blob_comparisons_for_test() const;
+    std::uint64_t blob_values_walked_for_test() const;
+
     /**
      * @brief Get the number of pending writes for a parent checkpoint (test helper).
      */
@@ -1218,6 +1440,9 @@ public:
     void set_before_write_hook(BeforeWriteHook before_write_hook);
 
 private:
+    friend struct detail::CheckpointDeltaAccess;
+    friend struct detail::InMemoryCheckpointStoreTestAccess;
+
     /// Invoke `before_write_hook_` before acquiring `write_mutex_` when `fence.active()`.
     void invoke_before_write_hook(const CheckpointWriteFence& fence);
 
@@ -1226,10 +1451,25 @@ private:
 
     /// Strip values out of `cp.channel_values["channels"][n]["value"]`,
     /// store them in `blobs_` keyed by (thread_id, channel, version),
-    /// leave the rest of the cp shell intact. Idempotent on the blob
-    /// map — duplicate puts at the same key are dropped silently.
+    /// leave the rest of the cp shell intact. A value that is the same as the
+    /// one at its key is stored once; another value is kept in
+    /// `blob_variants_` and the shell names its place ("variant" n). A channel
+    /// with a version and no value is held in the shell as it was saved, as
+    /// the object its "variant" names.
     /// MUST be called with `mutex_` held.
-    Checkpoint split_blobs_locked(Checkpoint cp);
+    Checkpoint split_blobs_locked(Checkpoint cp, const detail::CheckpointSaveDelta* delta = nullptr);
+    std::uint64_t save_with_delta_impl(const Checkpoint& cp,
+                                       const CheckpointWriteFence* fence,
+                                       const detail::CheckpointSaveDelta* delta);
+    std::uint64_t publish_managed_budget_with_delta_impl(
+        const std::shared_ptr<OwnedManagedBudgetLease>& lease,
+        const Checkpoint& checkpoint,
+        const CheckpointWriteFence& fence,
+        const detail::CheckpointSaveDelta* delta);
+    /// Whether `stored` and `value` are the same value
+    /// (detail::checkpoint_blob_values_equal), counted.
+    /// MUST be called with `mutex_` held.
+    bool same_blob_value_locked(const json& stored, const json& value);
 
     /// Inverse of split_blobs_locked: walk the cp's channel pointers
     /// and copy values back from `blobs_` so the returned Checkpoint
@@ -1238,6 +1478,8 @@ private:
     /// indicates either a v1/v2 legacy blob or store corruption).
     /// MUST be called with `mutex_` held.
     Checkpoint join_blobs_locked(Checkpoint cp) const;
+    /// Removes every channel value of `thread_id`, first values and others.
+    void erase_thread_blobs_locked(const std::string& thread_id);
 
     /// Serializes fenced mutations and `raise_fence` across both exact and derived
     /// `InMemoryCheckpointStore` instances. Acquired before `mutex_`.
@@ -1248,12 +1490,28 @@ private:
     RaiseGuard raise_guard_;
     BeforeWriteHook before_write_hook_;
     std::map<std::pair<std::string, std::string>, std::uint64_t> fences_;
+    struct StoredCheckpoint {
+        Checkpoint    cp;
+        std::uint64_t save_token = 0;
+    };
     std::map<std::string, std::vector<Checkpoint>> by_thread_;  ///< holds shells (no inline values)
-    std::map<std::string, Checkpoint> by_id_;                   ///< holds shells (no inline values)
-    /// Deduplicated channel values. A channel value at a given (thread,
-    /// channel, version) is identical across every cp that references
-    /// it, so a single entry serves all of them.
+    std::map<std::string, StoredCheckpoint> by_id_;             ///< holds shells and save tokens
+    /// Deduplicated channel values. Checkpoints that hold the same value at
+    /// a (thread, channel, version) share one entry: the value stored first
+    /// at the key.
     std::map<std::tuple<std::string, std::string, uint64_t>, json> blobs_;
+    /// The other values stored at a key of blobs_, in the order they were
+    /// stored. The shell of a checkpoint that holds one names its place:
+    /// "variant" n is element n - 1; a shell that names none holds the
+    /// value in blobs_. They are kept apart from the first values, rather
+    /// than in a list per key, so that a thread that only grows makes the
+    /// allocations it made before (a list per key costs one more for every
+    /// key a step writes).
+    std::map<std::tuple<std::string, std::string, uint64_t>, std::vector<json>> blob_variants_;
+    /// The comparisons of a value with a value stored at its key, and the
+    /// pairs of values they walked. Guarded by `mutex_`.
+    std::uint64_t blob_comparisons_   = 0;
+    std::uint64_t blob_values_walked_ = 0;
     // Keyed by (thread_id, parent_checkpoint_id) → ordered list of pending writes
     std::map<std::pair<std::string, std::string>, std::vector<PendingWrite>> pending_;
     std::unordered_set<std::string> managed_budget_obligations_;
@@ -1272,6 +1530,7 @@ private:
         const Checkpoint& source, const std::string& commitment) const;
     void validate_managed_budget_execution_locked(
         const std::shared_ptr<OwnedManagedBudgetLease>& lease, const json& head) const;
+    std::uint64_t next_save_token_ = 1;
     std::unordered_map<std::string, ManagedBudgetBranchHead> managed_budget_branch_heads_;
 };
 

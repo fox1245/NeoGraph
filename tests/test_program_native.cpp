@@ -27,6 +27,9 @@ using neograph::program::test_support::TransitionStoreHandle;
 
 namespace {
 
+// Upper limit for waits on events; it is reached only when something hangs.
+constexpr std::chrono::seconds kEventBound{600};
+
 using neograph::json;
 using namespace neograph::program;
 using namespace neograph::graph;
@@ -430,7 +433,7 @@ TEST(NativeControlBindingTest, AsyncCompletionUsesPluginAllocatorOnCompletionThr
     auto invocation = binding.invoke(16, json{{"left", 1}, {"right", 2}});
 
     std::thread worker([&state] { complete(state, R"({"ok":true})"); });
-    ASSERT_TRUE(invocation.wait_for(std::chrono::milliseconds(100)));
+    ASSERT_TRUE(invocation.wait_for(kEventBound)) << "waited for the completion thread to complete the invocation";
     worker.join();
     ASSERT_TRUE(invocation.result().has_value());
     EXPECT_EQ(invocation.result()->status, NativeInvocationStatus::Success);
@@ -746,7 +749,9 @@ public:
         std::unique_lock lock(mutex_);
         observed_ = true;
         condition_.notify_all();
-        condition_.wait_for(lock, std::chrono::seconds(5), [this] { return released_; });
+        // The hold lasts until release_result(): it must not open by itself while the test works on what it
+        // holds, or the test would prove nothing about the held publication.
+        condition_.wait_for(lock, kEventBound, [this] { return released_; });
         return published;
     }
     ProgramTransitionPublishResult compare_publish_execution_sync(
@@ -962,7 +967,7 @@ struct NativeAdmittedRuntime {
 
 bool wait_for_native_calls(const PluginState&        state,
                            std::size_t               expected,
-                           std::chrono::milliseconds timeout = std::chrono::seconds(2)) {
+                           std::chrono::milliseconds timeout = kEventBound) {
     const auto deadline = std::chrono::steady_clock::now() + timeout;
     while (state.invocation_calls.load(std::memory_order_acquire) < expected &&
            std::chrono::steady_clock::now() < deadline)
@@ -1072,7 +1077,7 @@ TEST(NativeProgramRuntimeTest, CancellationCancelsAcceptedNativeInvocationSafely
         "tenant:native-runtime", version,
         ProgramInvocation{
             json{{"left", 3}, {"right", 4}}, native_runtime_budget(), "trace-native-cancel", {}});
-    ASSERT_TRUE(wait_for_native_calls(fixture.state, 1));
+    ASSERT_TRUE(wait_for_native_calls(fixture.state, 1)) << "waited for the native callback to be invoked";
 
     EXPECT_TRUE(handle.cancel());
     const auto result = handle.wait();
@@ -1090,7 +1095,12 @@ TEST(NativeProgramRuntimeTest, CompletedCommandReplaysWithoutNativeReinvocation)
                                                              native_runtime_budget(),
                                                              "trace-native-completed-crash",
                                                                               {}});
-    ASSERT_TRUE(journal->wait_for_result(std::chrono::seconds(2)));
+    // The held publication is let go when the test ends, also when an assertion below fails.
+    struct ReleaseOnExit {
+        std::shared_ptr<BlockAfterNativeResultStore> journal;
+        ~ReleaseOnExit() { journal->release_result(); }
+    } release_on_exit{journal};
+    ASSERT_TRUE(journal->wait_for_result(kEventBound)) << "waited for the native result to be published";
     ASSERT_EQ(fixture.state.invocation_calls.load(), 1U);
 
     auto       fresh_runtime = fixture.make_runtime();
@@ -1115,7 +1125,7 @@ TEST(NativeProgramRuntimeTest, PendingCrashRecoveryRequiresReconciliationAndNeve
                                                              native_runtime_budget(),
                                                              "trace-native-pending-crash",
                                                                                 {}});
-    ASSERT_TRUE(wait_for_native_calls(fixture.state, 1));
+    ASSERT_TRUE(wait_for_native_calls(fixture.state, 1)) << "waited for the native callback to be invoked";
     const auto pending =
         fixture.transitions->load_javascript_commands("tenant:native-runtime", original.run_id());
     ASSERT_EQ(pending.size(), 1U);

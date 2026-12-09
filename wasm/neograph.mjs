@@ -29,7 +29,11 @@
 // Its stores are in memory unless `stores` gives the five stores of the host (see README.md).
 
 import createModule from './neograph_module.mjs';
-import { installStoreBridge, registerStores, registerSynthesisValidator, releaseStores, memoryStores } from './stores.mjs';
+import {
+  installStoreBridge, registerStores, registerSynthesisValidator, releaseStores,
+  memoryStores, binaryMemoryStores, sqliteStores,
+} from './stores.mjs';
+import { createPgliteStores } from './pglite_stores.mjs';
 
 /** A failed run or an invalid graph or provider. */
 export class NeoGraphError extends Error {
@@ -602,6 +606,9 @@ export async function load(options = {}) {
       if (this.#host.released) return;
       this.#host.released = true;
       module._ng_programs_release(this.#host.handle);
+      if (typeof this.#host.releaseOwnedStores === 'function') {
+        this.#host.releaseOwnedStores();
+      }
     }
   }
 
@@ -617,7 +624,7 @@ export async function load(options = {}) {
      * @param {{provider: object, owner?: string, stores?: object, limits?: object, budget?: object,
      *   maxSupportedChildDepth?: number, javascript?: {stackBytes?: number, defineTimeMs?: number}}} config
      *   `provider` is as for `compile`. `stores` are the host's stores (any of `transitions`, `programs`, `grants`,
-     *   `fragments`, `modules`); a store left out is in memory. `limits` is the budget ceiling of the admitted Programs and
+     *   `fragments`, `modules`, `checkpoints`, or a `sqliteStores(...)` set); a store left out is in memory. `limits` is the budget ceiling of the admitted Programs and
      *   `budget` the default budget of a run (`wallTimeMs`, `modelTokens`, `maxConcurrency`, `maxProgramOperations`, ...).
      *   `maxSupportedChildDepth` sets the host ceiling on `maxChildDepth` across compilation, admission and execution (8 by
      *   default; a whole number from 1 to 4294967294).
@@ -634,8 +641,65 @@ export async function load(options = {}) {
       if (typeof module._ng_programs_create !== 'function') {
         throw new NeoGraphError({ message: 'this build of the module has no Program support' });
       }
-      const { provider, stores, owner, limits, budget, javascript, maxSupportedChildDepth } = config ?? {};
+      const { provider, stores, owner, limits, budget, javascript, maxSupportedChildDepth, contractVersion } =
+        config ?? {};
       if (!provider) throw new NeoGraphError({ message: 'programs() needs a provider' });
+      if (contractVersion !== undefined && contractVersion !== 2 && contractVersion !== 3) {
+        throw new NeoGraphError({ message: 'contractVersion must be 2 or 3' });
+      }
+      let storesHandle = 0;
+      let sqliteSetHandle = 0;
+      let ownedSqliteStores = null;
+      if (stores) {
+        if (!hasStores) throw new NeoGraphError({ message: 'this build of the module has no support for stores of the host' });
+        if (typeof stores.then === 'function') {
+          throw new NeoGraphError({ message: 'stores is a Promise; await pgliteStores(...) before passing it to programs()' });
+        }
+        if (typeof stores === 'string') {
+          ownedSqliteStores = this.sqliteStores(stores);
+          sqliteSetHandle = ownedSqliteStores.sqliteSet;
+        } else if (typeof stores === 'object') {
+          if (typeof stores.sqliteSet === 'number' && stores.sqliteSet > 0) {
+            sqliteSetHandle = stores.sqliteSet;
+          } else if (
+            (stores.directory !== undefined || stores.path !== undefined || stores.memory !== undefined) &&
+            !STORE_MEMBERS.some((member) => stores[member] !== undefined)
+          ) {
+            ownedSqliteStores = this.sqliteStores(stores);
+            sqliteSetHandle = ownedSqliteStores.sqliteSet;
+          } else {
+            for (const name of Object.keys(stores)) {
+              if (!STORE_MEMBERS.includes(name)) {
+                throw new NeoGraphError({ message: `stores.${name} is not a store: the members are ${STORE_MEMBERS.join(', ')}` });
+              }
+            }
+            const transitions = stores.transitions && typeof stores.transitions === 'object' ? stores.transitions : null;
+            const isContractMismatch =
+              transitions !== null &&
+              ((contractVersion === 3 && transitions.contractVersion !== 3) ||
+                (contractVersion !== 3 && transitions.contractVersion === 3));
+            const skipV2Precheck =
+              transitions !== null &&
+              (isContractMismatch || (contractVersion === 3 && transitions.hasLegacyData === false));
+            for (const method of transitions && !skipV2Precheck ? REQUIRED_READERS : []) {
+              if (typeof stores.transitions[method] !== 'function') {
+                throw new NeoGraphError({ message: `stores.transitions.${method} is required by Programs` });
+              }
+            }
+            try {
+              storesHandle = registerStores(module, stores);
+            } catch (error) {
+              throw new NeoGraphError({ message: error.message });
+            }
+          }
+        } else {
+          throw new NeoGraphError({ message: 'stores must be an object' });
+        }
+      }
+      if (sqliteSetHandle !== 0 && contractVersion === 3) {
+        if (ownedSqliteStores) ownedSqliteStores.close();
+        throw new NeoGraphError({ message: 'contractVersion 3 is not supported with SQLite stores' });
+      }
       let text;
       try {
         text = JSON.stringify({
@@ -643,35 +707,24 @@ export async function load(options = {}) {
           ...(owner !== undefined && { owner }), ...(limits !== undefined && { limits }),
           ...(budget !== undefined && { budget }), ...(javascript !== undefined && { javascript }),
           ...(maxSupportedChildDepth !== undefined && { maxSupportedChildDepth }),
+          ...(contractVersion !== undefined && { contractVersion }),
+          ...(sqliteSetHandle !== 0 && { sqlite_stores: sqliteSetHandle }),
         });
       } catch (error) {
+        if (ownedSqliteStores) ownedSqliteStores.close();
+        if (storesHandle !== 0) releaseStores(module, storesHandle);
         throw error instanceof NeoGraphError ? error : new NeoGraphError({ message: String(error?.message ?? error) });
       }
-      let storesHandle = 0;
-      if (stores) {
-        if (!hasStores) throw new NeoGraphError({ message: 'this build of the module has no support for stores of the host' });
-        if (typeof stores !== 'object') throw new NeoGraphError({ message: 'stores must be an object' });
-        for (const name of Object.keys(stores)) {
-          if (!STORE_MEMBERS.includes(name)) {
-            throw new NeoGraphError({ message: `stores.${name} is not a store: the members are ${STORE_MEMBERS.join(', ')}` });
-          }
-        }
-        for (const method of stores.transitions ? REQUIRED_READERS : []) {
-          if (typeof stores.transitions[method] !== 'function') {
-            throw new NeoGraphError({ message: `stores.transitions.${method} is required by Programs` });
-          }
-        }
-        try {
-          storesHandle = registerStores(module, stores);
-        } catch (error) {
-          throw new NeoGraphError({ message: error.message });
-        }
-      }
-      const host = { handle: withString(text, (pointer) => module._ng_programs_create(pointer, storesHandle)), released: false };
+      const host = {
+        handle: withString(text, (pointer) => module._ng_programs_create(pointer, storesHandle)),
+        released: false,
+        releaseOwnedStores: ownedSqliteStores ? () => ownedSqliteStores.close() : null,
+      };
       if (host.handle === 0) {
         // The stores were registered for this object alone. When the module got as far as making stores from them it has
         // already ended the registration, and ending it again does nothing.
         if (storesHandle !== 0) releaseStores(module, storesHandle);
+        if (ownedSqliteStores) ownedSqliteStores.close();
         throw new NeoGraphError({ message: lastError() });
       }
       return new Programs(host);
@@ -686,6 +739,54 @@ export async function load(options = {}) {
     memoryStores() {
       if (!hasStores) throw new NeoGraphError({ message: 'this build of the module has no support for stores of the host' });
       return memoryStores(module);
+    },
+
+    /**
+     * Opens reference binary in-memory stores (`transitions` implementing `contractVersion: 3`, paired with
+     * `programs`, `grants`, `fragments`, `modules` and `checkpoints`) for `programs({ contractVersion: 3, stores })`.
+     */
+    binaryMemoryStores(options = {}) {
+      if (!hasStores) throw new NeoGraphError({ message: 'this build of the module has no support for stores of the host' });
+      try {
+        return binaryMemoryStores(module, options);
+      } catch (error) {
+        throw error instanceof NeoGraphError ? error : new NeoGraphError({ message: error?.message ?? String(error) });
+      }
+    },
+
+    /**
+     * Opens SQLite-backed stores (`checkpoints`, `transitions`, `programs`, `grants` in SQLite; `fragments` and `modules`
+     * in memory) for `programs({ stores })`.
+     *
+     * File-backed persistence requires Node.js (mounted via Emscripten `NODEFS` from an absolute host directory path) and
+     * allows one Node process and one open store set per database file path. Pass `{ memory: true }` for an in-memory
+     * SQLite database. `close()` / `release()` closes the SQLite connections and unmounts the host directory.
+     */
+    sqliteStores(options) {
+      if (!hasStores || typeof module._ng_sqlite_create !== 'function') {
+        throw new NeoGraphError({ message: 'this build of the module has no SQLite store support' });
+      }
+      try {
+        return sqliteStores(module, options);
+      } catch (error) {
+        throw error instanceof NeoGraphError ? error : new NeoGraphError({ message: error?.message ?? String(error) });
+      }
+    },
+
+    /**
+     * Opens PostgreSQL-backed stores over an initialized `@electric-sql/pglite` instance (or compatible
+     * `{ query, exec }` client) for `programs({ stores })`. Works in both default (`SQLITE=ON`) and slim
+     * (`SQLITE=OFF`) modules.
+     */
+    async pgliteStores(db, options) {
+      if (!hasStores || typeof module._ng_store_plan_call !== 'function') {
+        throw new NeoGraphError({ message: 'this build of the module has no support for stores of the host' });
+      }
+      try {
+        return await createPgliteStores(module, db, options);
+      } catch (error) {
+        throw error instanceof NeoGraphError ? error : new NeoGraphError({ message: error?.message ?? String(error) });
+      }
     },
 
     /**

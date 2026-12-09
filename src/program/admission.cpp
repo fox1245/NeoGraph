@@ -1,6 +1,7 @@
 #include <neograph/program/admission.h>
 
 #include "canonical_json.h"
+#include "record_v3_typed.h"
 
 #include <algorithm>
 #include <limits>
@@ -469,8 +470,7 @@ AdmissionProfile AdmissionProfileBuilder::build() && {
     return AdmissionProfile(std::move(result));
 }
 
-AdmissionProfile AdmissionProfile::parse(std::string_view bytes) {
-    auto value = detail::parse_json_strict(bytes);
+AdmissionProfile detail::AdmissionAccess::parse_admission_json(const json& value) {
     require_object(value, "Stored AdmissionProfile");
     detail::reject_unknown_fields(
         value, "Stored AdmissionProfile",
@@ -519,6 +519,11 @@ AdmissionProfile AdmissionProfile::parse(std::string_view bytes) {
         throw std::invalid_argument("Stored AdmissionProfile fingerprint does not match its body");
     }
     return result;
+}
+
+AdmissionProfile AdmissionProfile::parse(std::string_view bytes) {
+    auto value = detail::parse_json_strict(bytes);
+    return detail::AdmissionAccess::parse_admission_json(value);
 }
 
 PolicySnapshot::PolicySnapshot(std::shared_ptr<const Impl> impl) : impl_(std::move(impl)) {}
@@ -689,8 +694,7 @@ PolicySnapshot PolicySnapshotBuilder::build() && {
     return PolicySnapshot(std::move(result));
 }
 
-PolicySnapshot PolicySnapshot::parse(std::string_view bytes) {
-    auto value = detail::parse_json_strict(bytes);
+PolicySnapshot detail::AdmissionAccess::parse_policy_json(const json& value) {
     require_object(value, "Stored PolicySnapshot");
     detail::reject_unknown_fields(
         value, "Stored PolicySnapshot",
@@ -704,7 +708,7 @@ PolicySnapshot PolicySnapshot::parse(std::string_view bytes) {
     if (require_u32(value, "storage_schema_version") != kStorageSchemaVersion) {
         throw std::invalid_argument("Stored PolicySnapshot schema version is unsupported");
     }
-    auto result         = std::make_shared<Impl>();
+    auto result         = std::make_shared<PolicySnapshot::Impl>();
     result->fingerprint = require_string(value, "fingerprint");
     require_digest(result->fingerprint, "Policy fingerprint");
     result->id = require_string(value, "id");
@@ -756,6 +760,11 @@ PolicySnapshot PolicySnapshot::parse(std::string_view bytes) {
     body["fingerprint"] = result->fingerprint;
     result->manifest    = std::move(body);
     return PolicySnapshot(std::move(result));
+}
+
+PolicySnapshot PolicySnapshot::parse(std::string_view bytes) {
+    auto value = detail::parse_json_strict(bytes);
+    return detail::AdmissionAccess::parse_policy_json(value);
 }
 
 std::string_view to_string(AdmissionMode mode) noexcept {

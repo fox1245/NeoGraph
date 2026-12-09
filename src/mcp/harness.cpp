@@ -19,7 +19,9 @@
 #include <sstream>
 #include <stdexcept>
 #include <unordered_map>
+#include <unordered_set>
 #include <variant>
+#include <vector>
 
 namespace neograph::mcp {
 namespace {
@@ -172,6 +174,11 @@ std::string run_id(std::string_view policy) {
         out << std::setw(8) << word;
     return out.str();
 }
+bool is_final_terminal_status(program::ProgramTerminalStatus v) noexcept {
+    return v != program::ProgramTerminalStatus::Interrupted &&
+           v != program::ProgramTerminalStatus::AmbiguousEffect;
+}
+
 std::string status(program::ProgramTerminalStatus v) {
     switch (v) {
         case program::ProgramTerminalStatus::Completed:
@@ -330,6 +337,8 @@ json project(const program::ProgramEvent& v) {
             break;
         case program::ProgramEventKind::Core:
             r["type"] = "core.event";
+            break;
+        case program::ProgramEventKind::Emit:
             break;
         case program::ProgramEventKind::OperationStarted: {
             const auto& operation = std::get<program::ProgramOperationEvent>(v.payload);
@@ -734,6 +743,7 @@ struct HarnessService::Impl : std::enable_shared_from_this<HarnessService::Impl>
         std::shared_ptr<program::ProgramStore>    store;
         std::shared_ptr<program::ProgramCatalog>  catalog;
         std::shared_ptr<program::ProgramRuntime>  runtime;
+        std::uint64_t                             last_used_seq = 0;
     };
     struct Run {
         std::string                              artifact_id;
@@ -745,6 +755,8 @@ struct HarnessService::Impl : std::enable_shared_from_this<HarnessService::Impl>
         bool                                     contract_finalized = false;
         std::int64_t                             created;
         std::shared_ptr<std::mutex>              guard;
+        HarnessProgramArtifactRecord             artifact_record;
+        std::uint64_t                            last_used_seq = 0;
     };
     Impl(HarnessServiceConfig c, std::shared_ptr<HarnessJournal> j, HarnessServiceResources r)
         : config(std::move(c)), journal(std::move(j)), resources(std::move(r)) {
@@ -755,6 +767,93 @@ struct HarnessService::Impl : std::enable_shared_from_this<HarnessService::Impl>
                 "HarnessService requires owned Program resources and scope");
         if (!config.record_store) config.record_store = std::make_shared<MemoryRecords>();
         events = std::make_shared<EventProjection>(journal);
+    }
+    void prune_caches(std::string_view pin_run_id = {}, std::string_view pin_artifact_id = {}) {
+        // Collect and drop Run/Artifact handles outside Impl::mutex so neither
+        // run->guard locks nor ~ProgramRuntime() thread joins run under mutex.
+        std::vector<std::shared_ptr<Run>>      dropped_runs;
+        std::vector<std::shared_ptr<Artifact>> dropped_artifacts;
+
+        struct RunCandidate {
+            std::string          id;
+            std::shared_ptr<Run> ptr;
+            std::uint64_t        seq;
+        };
+        std::vector<RunCandidate> run_candidates;
+        std::vector<RunCandidate> evictable_runs;
+        std::size_t               excess_runs = 0;
+        {
+            std::lock_guard l(mutex);
+            if (runs.size() > config.max_runs) {
+                excess_runs = runs.size() - config.max_runs;
+                run_candidates.reserve(runs.size());
+                for (const auto& [run_key, run_ptr] : runs) {
+                    if (config.max_runs > 0 && !pin_run_id.empty() && run_key == pin_run_id)
+                        continue;
+                    run_candidates.push_back(RunCandidate{run_key, run_ptr, run_ptr->last_used_seq});
+                }
+            }
+        }
+        if (!run_candidates.empty()) {
+            std::sort(run_candidates.begin(), run_candidates.end(),
+                      [](const RunCandidate& a, const RunCandidate& b) {
+                          return a.seq != b.seq ? a.seq < b.seq : a.id < b.id;
+                      });
+            for (auto& candidate : run_candidates) {
+                if (const auto tr = retained_handle(candidate.ptr).try_result();
+                    tr && is_final_terminal_status(tr->status())) {
+                    evictable_runs.push_back(candidate);
+                    if (evictable_runs.size() >= excess_runs) break;
+                }
+            }
+        }
+
+        {
+            std::lock_guard l(mutex);
+            for (const auto& candidate : evictable_runs) {
+                if (runs.size() <= config.max_runs) break;
+                const auto it = runs.find(candidate.id);
+                if (it != runs.end() && it->second == candidate.ptr) {
+                    dropped_runs.push_back(std::move(it->second));
+                    runs.erase(it);
+                }
+            }
+            if (artifacts.size() > config.max_artifacts) {
+                std::unordered_set<std::string_view> referenced;
+                referenced.reserve(runs.size());
+                for (const auto& [_, run_ptr] : runs) {
+                    referenced.insert(run_ptr->artifact_id);
+                }
+                struct ArtifactCandidate {
+                    std::string   id;
+                    bool          is_referenced;
+                    std::uint64_t seq;
+                };
+                std::vector<ArtifactCandidate> artifact_candidates;
+                artifact_candidates.reserve(artifacts.size());
+                for (const auto& [art_key, art_ptr] : artifacts) {
+                    if (config.max_artifacts > 0 && !pin_artifact_id.empty() &&
+                        art_key == pin_artifact_id)
+                        continue;
+                    artifact_candidates.push_back(ArtifactCandidate{
+                        art_key, referenced.contains(art_key), art_ptr->last_used_seq});
+                }
+                std::sort(artifact_candidates.begin(), artifact_candidates.end(),
+                          [](const ArtifactCandidate& a, const ArtifactCandidate& b) {
+                              if (a.is_referenced != b.is_referenced)
+                                  return !a.is_referenced;
+                              return a.seq != b.seq ? a.seq < b.seq : a.id < b.id;
+                          });
+                for (const auto& candidate : artifact_candidates) {
+                    if (artifacts.size() <= config.max_artifacts) break;
+                    const auto it = artifacts.find(candidate.id);
+                    if (it != artifacts.end()) {
+                        dropped_artifacts.push_back(std::move(it->second));
+                        artifacts.erase(it);
+                    }
+                }
+            }
+        }
     }
     std::shared_ptr<program::ProgramTransitionStore> transitions(
         const HarnessProgramArtifactRecord& record) {
@@ -770,7 +869,10 @@ struct HarnessService::Impl : std::enable_shared_from_this<HarnessService::Impl>
         {
             std::lock_guard l(mutex);
             auto            x = artifacts.find(id);
-            if (x != artifacts.end()) return x->second;
+            if (x != artifacts.end()) {
+                x->second->last_used_seq = ++access_seq;
+                return x->second;
+            }
         }
         auto store = std::make_shared<HarnessBoundedProgramStore>(
             config.record_store, id, resources.owner_scope, HarnessInvocationTemplate{},
@@ -859,11 +961,26 @@ struct HarnessService::Impl : std::enable_shared_from_this<HarnessService::Impl>
         if (!runtime) throw std::runtime_error("incomplete Program runtime");
         auto a = std::make_shared<Artifact>(Artifact{id, *rec, migration_rule, std::move(b),
                                                      std::move(contract), store, std::move(catalog),
-                                                     std::move(runtime)});
-        std::lock_guard l(mutex);
-        return artifacts.emplace(id, a).first->second;
+                                                     std::move(runtime), 0});
+        std::shared_ptr<Artifact> chosen;
+        std::shared_ptr<Artifact> discarded;
+        {
+            std::lock_guard l(mutex);
+            auto [it, inserted] = artifacts.emplace(id, a);
+            if (inserted) {
+                chosen = a;
+            } else {
+                chosen    = it->second;
+                discarded = std::move(a);
+            }
+            chosen->last_used_seq = ++access_seq;
+        }
+        discarded.reset();
+        prune_caches({}, id);
+        return chosen;
     }
-    json compile(const json& request) {
+    json compile(const json& request) { return compile_impl(request, nullptr); }
+    json compile_impl(const json& request, std::shared_ptr<Artifact>* out_artifact) {
         try {
             auto t = HarnessRequestTranslator::translate(request, resources.snapshots.registry,
                                                          config.translation_defaults);
@@ -901,6 +1018,54 @@ struct HarnessService::Impl : std::enable_shared_from_this<HarnessService::Impl>
             }
             auto store = std::make_shared<HarnessBoundedProgramStore>(
                 config.record_store, id, resources.owner_scope, t.invocation_template, p);
+            std::shared_ptr<Artifact> existing;
+            {
+                std::lock_guard l(mutex);
+                if (const auto it = artifacts.find(id); it != artifacts.end()) existing = it->second;
+            }
+            if (existing) {
+                const auto stored = store->load_artifact();
+                if (stored && stored->bundle().id() == existing->record.bundle().id() &&
+                    stored->version().id() == existing->record.version().id() &&
+                    stored->invocation_template() == t.invocation_template &&
+                    stored->projection() == p &&
+                    existing->record.invocation_template() == t.invocation_template &&
+                    existing->record.projection() == p) {
+                    const auto existing_version = existing->record.version();
+                    const bool has_contract     = t.contract.has_value();
+                    const std::string contract_hash =
+                        t.contract ? t.contract->content_hash() : std::string{};
+                    const json contract_manifest =
+                        t.contract ? json::parse(t.contract->serialize_canonical()) : json(nullptr);
+                    {
+                        std::lock_guard l(mutex);
+                        existing->last_used_seq = ++access_seq;
+                    }
+                    if (out_artifact) *out_artifact = existing;
+                    prune_caches({}, id);
+                    auto base      = "neograph://artifacts/" + id;
+                    json artifacts = {
+                        {"core_lockfile",
+                         {{"uri", base + "/core"}, {"content", b.serialize_canonical()}}},
+                        {"source_map", {{"uri", base + "/sourcemap"}, {"content", source_map}}},
+                        {"diagnostics", {{"uri", base + "/diagnostics"}, {"content", json::array()}}},
+                        {"admission_profile",
+                         {{"uri", base + "/admission-profile"},
+                          {"content", resources.snapshots.admission_profile.manifest()}}},
+                    };
+                    if (has_contract)
+                        artifacts["contract"] = {{"uri", base + "/contract"},
+                                                 {"content", contract_manifest},
+                                                 {"manifest_hash", contract_hash}};
+                    return {{"ok", true},
+                            {"artifact_id", id},
+                            {"diagnostics", json::array()},
+                            {"bundle_id", b.id()},
+                            {"program_version_id", existing_version.id()},
+                            {"revision_digest", existing_version.id()},
+                            {"artifacts", std::move(artifacts)}};
+                }
+            }
             auto catalog = resources.make_program_catalog(store, t.bindings);
             if (!catalog) throw std::runtime_error("incomplete Program catalog");
             auto v   = catalog->admit(b, {resources.owner_scope,
@@ -916,12 +1081,33 @@ struct HarnessService::Impl : std::enable_shared_from_this<HarnessService::Impl>
                 t.contract ? t.contract->content_hash() : std::string{};
             const json contract_manifest =
                 t.contract ? json::parse(t.contract->serialize_canonical()) : json(nullptr);
+            auto created = std::make_shared<Artifact>(
+                Artifact{id, *rec, migration_rule, std::move(t.bindings), std::move(t.contract),
+                         store, std::move(catalog), std::move(runtime), 0});
+            std::shared_ptr<Artifact> chosen;
+            std::shared_ptr<Artifact> discarded;
             {
                 std::lock_guard l(mutex);
-                artifacts[id] = std::make_shared<Artifact>(
-                    Artifact{id, *rec, migration_rule, std::move(t.bindings), std::move(t.contract),
-                             store, std::move(catalog), std::move(runtime)});
+                auto [it, inserted] = artifacts.emplace(id, created);
+                if (inserted) {
+                    chosen = created;
+                } else if (it->second->record.bundle().id() == created->record.bundle().id() &&
+                           it->second->record.version().id() == created->record.version().id() &&
+                           it->second->record.invocation_template() ==
+                               created->record.invocation_template() &&
+                           it->second->record.projection() == created->record.projection()) {
+                    chosen    = it->second;
+                    discarded = std::move(created);
+                } else {
+                    discarded  = std::move(it->second);
+                    it->second = std::move(created);
+                    chosen     = it->second;
+                }
+                chosen->last_used_seq = ++access_seq;
             }
+            discarded.reset();
+            if (out_artifact) *out_artifact = chosen;
+            prune_caches({}, id);
             auto base      = "neograph://artifacts/" + id;
             json artifacts = {
                 {"core_lockfile", {{"uri", base + "/core"}, {"content", b.serialize_canonical()}}},
@@ -992,6 +1178,7 @@ struct HarnessService::Impl : std::enable_shared_from_this<HarnessService::Impl>
                 "FileHarnessRecordStore cannot start Program runs; use SQLite");
         std::string                                             artifact_id;
         std::string                                             mode = "live";
+        std::shared_ptr<Artifact>                               inline_artifact;
         std::optional<program::ExactProgramCheckpointReference> fork_source;
         std::shared_ptr<Artifact>                               fork_artifact;
         std::shared_ptr<Run>                                    replay_source;
@@ -999,7 +1186,7 @@ struct HarnessService::Impl : std::enable_shared_from_this<HarnessService::Impl>
         std::shared_ptr<program::ProgramTransitionStore>        fork_source_transitions;
         if (a.contains("request")) {
             if (a.size() != 1) throw std::invalid_argument("inline start accepts only request");
-            auto c = compile(a.at("request"));
+            auto c = compile_impl(a.at("request"), &inline_artifact);
             if (!c.value("ok", false))
                 return {{"started", false},
                         {"status", "compile_failed"},
@@ -1050,7 +1237,7 @@ struct HarnessService::Impl : std::enable_shared_from_this<HarnessService::Impl>
         } else
             throw std::invalid_argument(
                 "start requires exactly request, artifact_id, replay, or fork");
-        auto x = artifact(artifact_id);
+        auto x = inline_artifact ? inline_artifact : artifact(artifact_id);
         if (!x) return {{"started", false}, {"status", "not_found"}};
         if (!x->migration_rule.allows_new_run) {
             return {
@@ -1182,12 +1369,22 @@ struct HarnessService::Impl : std::enable_shared_from_this<HarnessService::Impl>
         if (contract_run) {
             durable_contract->save_contract_run(x->record, handle->snapshot(), *contract_run);
         }
+        std::shared_ptr<Run> replaced_run;
         {
             std::lock_guard l(mutex);
-            runs[id] = std::make_shared<Run>(Run{
-                artifact_id, mode, *handle, runtime, std::move(contract_run),
-                std::move(workspace_revision), false, now_ms(), std::make_shared<std::mutex>()});
+            auto            created = std::make_shared<Run>(
+                Run{artifact_id, mode, *handle, runtime, std::move(contract_run),
+                    std::move(workspace_revision), false, now_ms(), std::make_shared<std::mutex>(),
+                    x->record, 0});
+            auto [it, inserted] = runs.emplace(id, created);
+            if (!inserted) {
+                replaced_run = std::move(it->second);
+                it->second   = std::move(created);
+            }
+            it->second->last_used_seq = ++access_seq;
         }
+        replaced_run.reset();
+        prune_caches(id, artifact_id);
         json response = {{"started", true},
                          {"run_id", id},
                          {"artifact_id", artifact_id},
@@ -1214,7 +1411,10 @@ struct HarnessService::Impl : std::enable_shared_from_this<HarnessService::Impl>
         {
             std::lock_guard l(mutex);
             auto            x = runs.find(id);
-            if (x != runs.end()) return x->second;
+            if (x != runs.end()) {
+                x->second->last_used_seq = ++access_seq;
+                return x->second;
+            }
         }
         auto adapter = std::dynamic_pointer_cast<HarnessProgramAdapterStore>(config.record_store);
         if (!adapter) {
@@ -1255,10 +1455,24 @@ struct HarnessService::Impl : std::enable_shared_from_this<HarnessService::Impl>
         auto value = std::make_shared<Run>(
             Run{a->id, std::move(mode), h, a->runtime, std::move(contract_run),
                 std::move(workspace_revision), contract_finalized,
-                retained->run_record().created_at_ms(),
-                std::make_shared<std::mutex>()});
-        std::lock_guard l(mutex);
-        return runs.emplace(id, value).first->second;
+                retained->run_record().created_at_ms(), std::make_shared<std::mutex>(), a->record,
+                0});
+        std::shared_ptr<Run> chosen;
+        std::shared_ptr<Run> discarded;
+        {
+            std::lock_guard l(mutex);
+            auto [it, inserted] = runs.emplace(id, value);
+            if (inserted) {
+                chosen = value;
+            } else {
+                chosen    = it->second;
+                discarded = std::move(value);
+            }
+            chosen->last_used_seq = ++access_seq;
+        }
+        discarded.reset();
+        prune_caches(id, chosen->artifact_id);
+        return chosen;
     }
     program::ProgramHandle retained_handle(const std::shared_ptr<Run>& x) const {
         std::lock_guard lock(*x->guard);
@@ -1272,8 +1486,7 @@ struct HarnessService::Impl : std::enable_shared_from_this<HarnessService::Impl>
             if (!durable_contract)
                 throw std::invalid_argument(
                     "Harness contract finalization requires a durable contract run store");
-            durable_contract->save_contract_run(artifact(x.artifact_id)->record,
-                                                x.handle.snapshot(), contract);
+            durable_contract->save_contract_run(x.artifact_record, x.handle.snapshot(), contract);
             x.contract_finalized = true;
             return;
         }
@@ -1356,8 +1569,7 @@ struct HarnessService::Impl : std::enable_shared_from_this<HarnessService::Impl>
         if (!durable_contract)
             throw std::invalid_argument(
                 "Harness contract finalization requires a durable contract run store");
-        durable_contract->save_contract_run(artifact(x.artifact_id)->record, x.handle.snapshot(),
-                                            contract);
+        durable_contract->save_contract_run(x.artifact_record, x.handle.snapshot(), contract);
         x.contract_finalized = true;
     }
     json snapshot(const std::shared_ptr<Run>& x) {
@@ -1376,7 +1588,7 @@ struct HarnessService::Impl : std::enable_shared_from_this<HarnessService::Impl>
                                                 {"operation_id", record.continuation().operation_id},
                                                 {"attempt", record.continuation().attempt},
                                                 {"remaining_budget", budget_json(record.remaining_budget())}};
-        const auto lineage_store = transitions(artifact(x->artifact_id)->record);
+        const auto lineage_store = transitions(x->artifact_record);
         if (const auto lineage = program::BlockingProgramTransitionStore(*lineage_store)
                                      .load_run_lineage(resources.owner_scope, record.run_id()))
             r["remaining_budget"] = budget_json(lineage->remaining_budget());
@@ -1414,10 +1626,21 @@ struct HarnessService::Impl : std::enable_shared_from_this<HarnessService::Impl>
     json get(const std::string& id, const std::string& view, std::size_t after, std::size_t limit) {
         auto x = run(id);
         if (!x) throw std::invalid_argument("unknown Harness run: " + id);
+        const auto finish_prune = [&] {
+            if (const auto tr = retained_handle(x).try_result();
+                tr && is_final_terminal_status(tr->status())) {
+                prune_caches({}, {});
+            }
+        };
         auto s = snapshot(x);
-        if (view == "status" || view == "details") return s;
-        if (view == "artifacts")
+        if (view == "status" || view == "details") {
+            finish_prune();
+            return s;
+        }
+        if (view == "artifacts") {
+            finish_prune();
             return {{"run_id", id}, {"status", s.at("status")}, {"artifacts", s.at("artifacts")}};
+        }
         auto handle = retained_handle(x);
         if (view == "trace" || view == "attempts") {
             json e = json::array();
@@ -1425,6 +1648,7 @@ struct HarnessService::Impl : std::enable_shared_from_this<HarnessService::Impl>
                 if (e.size() >= limit) break;
                 e.push_back(project(v));
             }
+            finish_prune();
             return {{"run_id", id},
                     {"status", s.at("status")},
                     {"after_sequence", after},
@@ -1433,13 +1657,16 @@ struct HarnessService::Impl : std::enable_shared_from_this<HarnessService::Impl>
         if (view == "checkpoints") {
             json c = json::array();
             if (auto v = handle.latest_checkpoint()) c.push_back(checkpoint(*v));
+            finish_prune();
             return {{"run_id", id}, {"status", s.at("status")}, {"checkpoints", std::move(c)}};
         }
-        if (view == "diff")
+        if (view == "diff") {
+            finish_prune();
             return {{"run_id", id},
                     {"status", s.at("status")},
                     {"available", false},
                     {"reason", "Program checkpoint diff unavailable"}};
+        }
         throw std::invalid_argument("unsupported Harness view: " + view);
     }
     json resume(const json& a) {
@@ -1486,6 +1713,10 @@ struct HarnessService::Impl : std::enable_shared_from_this<HarnessService::Impl>
         }
         if (duplicate) {
             run_lock.unlock();
+            {
+                std::lock_guard l(mutex);
+                x->last_used_seq = ++access_seq;
+            }
             return {{"accepted", true},
                     {"duplicate", true},
                     {"run_id", id},
@@ -1519,6 +1750,10 @@ struct HarnessService::Impl : std::enable_shared_from_this<HarnessService::Impl>
                                   before_effects == after.effect_sequence());
         if (!duplicate) x->handle = std::move(next);
         run_lock.unlock();
+        {
+            std::lock_guard l(mutex);
+            x->last_used_seq = ++access_seq;
+        }
         return {{"accepted", true},
                 {"duplicate", duplicate},
                 {"run_id", id},
@@ -1527,7 +1762,13 @@ struct HarnessService::Impl : std::enable_shared_from_this<HarnessService::Impl>
     }
     bool cancel(const std::string& id) {
         auto x = run(id);
-        return x && retained_handle(x).cancel();
+        if (!x) return false;
+        auto       handle    = retained_handle(x);
+        const bool cancelled = handle.cancel();
+        if (const auto tr = handle.try_result(); tr && is_final_terminal_status(tr->status())) {
+            prune_caches({}, {});
+        }
+        return cancelled;
     }
     json read(const std::string& uri);
     HarnessServiceConfig                                       config;
@@ -1535,6 +1776,7 @@ struct HarnessService::Impl : std::enable_shared_from_this<HarnessService::Impl>
     HarnessServiceResources                                    resources;
     std::shared_ptr<EventProjection>                           events;
     mutable std::mutex                                         mutex;
+    std::uint64_t                                              access_seq = 0;
     std::unordered_map<std::string, std::shared_ptr<Artifact>> artifacts;
     std::unordered_map<std::string, std::shared_ptr<Run>>      runs;
 };

@@ -5,13 +5,19 @@
 // archive/key custody so a new engine must restore genuine provider seals.
 
 #include <neograph/graph/sqlite_checkpoint.h>
+#include <neograph/graph/coordinator.h>
 #include <neograph/graph/state.h>
 #include <neograph/graph/engine.h>
+#include <neograph/graph/node.h>
+#include <neograph/graph/registry.h>
+#include <neograph/async/run_sync.h>
 #include <neograph/provider_outcome_codec.h>
+#include "../src/core/checkpoint_delta_internal.h"
 #include "../src/core/managed_budget_journal.h"
 #include "fixtures/coarse_clock_store.h"
 #include "fixtures/typed_provider.h"
 #include "fixtures/unique_temp_dir.h"
+#include <codecs/chat.h>
 #include <codecs/messages.h>
 #include <codecs/responses.h>
 #include <core/native.h>
@@ -1820,6 +1826,279 @@ TEST(SqliteCheckpointFenceConcurrency, T3b_RaiseGuardBeforeCommitRefusesConcurre
     }
 }
 
+// ── Portable provider history opt-in without NativeArchive ─────────────────
+
+namespace {
+
+json portable_history_interrupt_graph() {
+    return {
+        {"name", "portable-history-checkpoint"},
+        {"channels", {{"messages", {{"reducer", "append"}}}}},
+        {"nodes", {{"first", {{"type", "llm_call"}}}, {"second", {{"type", "llm_call"}}}}},
+        {"edges", json::array({
+            {{"from", "__start__"}, {"to", "first"}},
+            {{"from", "first"}, {"to", "second"}},
+            {{"from", "second"}, {"to", "__end__"}}})},
+        {"interrupt_after", json::array({"first"})}};
+}
+
+sp::Message genuine_portable_chat_message(const sp::descriptor::ValidatedDescriptor& descriptor) {
+    sp::chat::Request request = sp::chat::Request::simple("fixture-model", "message");
+    auto encoded              = sp::chat::encode(descriptor, request, false);
+    if (const auto* error = std::get_if<sp::Error>(&encoded))
+        throw std::logic_error(error->safe_message);
+    sp::Accumulator accumulator;
+    sp::chat::Codec codec(descriptor, sp::chat::Mode::Buffered, accumulator, {},
+                          std::get<sp::chat::EncodedRequest>(std::move(encoded)).context);
+    codec.buffered(
+        R"({"id":"c1","object":"chat.completion","created":1,"model":"fixture-model",
+            "choices":[{"index":0,"message":{"role":"assistant","content":"hello"},"finish_reason":"stop"}]})",
+        {});
+    codec.finish();
+    auto outcome = accumulator.take_outcome();
+    if (!outcome || !std::holds_alternative<sp::Completion>(*outcome))
+        throw std::logic_error("portable chat fixture response was not admitted");
+    auto messages = std::get<sp::Completion>(std::move(*outcome)).messages;
+    if (messages.size() != 1 || !messages.front().native)
+        throw std::logic_error("portable chat fixture response lacked native state");
+    return std::move(messages.front());
+}
+
+struct PortableHistoryProbe {
+    unsigned                       provider_calls = 0;
+    std::vector<sp::chat::Request> requests;
+};
+
+EngineConfig portable_history_config(const std::shared_ptr<neograph::Provider>&      provider,
+                                     const std::shared_ptr<SqliteCheckpointStore>& checkpoints,
+                                     bool                                          portable_without_archive) {
+    EngineConfig config;
+    config.node_context.provider                     = provider;
+    config.node_context.model                        = "fixture-model";
+    config.checkpoint_store                          = checkpoints;
+    config.native_history_archive                    = nullptr;
+    config.portable_provider_history_without_archive = portable_without_archive;
+    return config;
+}
+
+}  // namespace
+
+TEST(SqliteCheckpointPortableHistory, DefaultFlagRefusesPlainTextNativeMessageWithoutArchive) {
+    const neograph::graph::test_support::UniqueTempDir dir("neograph-sqlite-portable-default-");
+    const auto db_path    = dir.file("checkpoint.sqlite");
+    const auto descriptor = neograph::test::descriptor("openai.chat");
+    const auto msg        = genuine_portable_chat_message(descriptor);
+
+    auto probe    = std::make_shared<PortableHistoryProbe>();
+    auto outcome  = neograph::test::success(std::vector<sp::Message>{msg});
+    auto provider = std::make_shared<neograph::test::LocalProvider>(
+        [probe, outcome](neograph::ProviderRequest request, const neograph::PreparedProviderRequest&,
+                         const neograph::test::LocalProvider::EventCallback&)
+            -> asio::awaitable<sp::runtime::Result> {
+            ++probe->provider_calls;
+            probe->requests.push_back(std::get<sp::chat::Request>(std::move(request.payload)));
+            co_return outcome;
+        },
+        "portable-default", neograph::test::make_client(descriptor));
+    auto checkpoints = std::make_shared<SqliteCheckpointStore>(db_path);
+    auto engine      = GraphEngine::build(portable_history_interrupt_graph(),
+                                          portable_history_config(provider, checkpoints, false));
+
+    RunConfig run;
+    run.thread_id = "portable-default-thread";
+    run.input     = {{"messages", json::array({{{"role", "user"}, {"content", "hi"}}})}};
+    run.usage     = std::make_shared<neograph::UsageAccumulator>();
+
+    EXPECT_THROW((void)engine->run(run), std::exception);
+    if (const auto saved = checkpoints->load_latest(run.thread_id)) {
+        EXPECT_FALSE(saved->channel_values.contains("provider_histories"));
+        EXPECT_FALSE(saved->channel_values.contains("provider_outcomes"));
+    }
+}
+
+TEST(SqliteCheckpointPortableHistory, OptInPersistsStrictlyPortableHistoryAndRestoresWithoutArchive) {
+    const neograph::graph::test_support::UniqueTempDir dir("neograph-sqlite-portable-optin-");
+    const auto db_path    = dir.file("checkpoint.sqlite");
+    const auto descriptor = neograph::test::descriptor("openai.chat");
+    const auto msg        = genuine_portable_chat_message(descriptor);
+    ASSERT_TRUE(msg.native);
+
+    std::string checkpoint_id;
+    {
+        auto probe    = std::make_shared<PortableHistoryProbe>();
+        auto outcome  = neograph::test::success(std::vector<sp::Message>{msg});
+        auto provider = std::make_shared<neograph::test::LocalProvider>(
+            [probe, outcome](neograph::ProviderRequest request, const neograph::PreparedProviderRequest&,
+                             const neograph::test::LocalProvider::EventCallback&)
+                -> asio::awaitable<sp::runtime::Result> {
+                ++probe->provider_calls;
+                probe->requests.push_back(std::get<sp::chat::Request>(std::move(request.payload)));
+                co_return outcome;
+            },
+            "portable-optin-1", neograph::test::make_client(descriptor));
+        auto checkpoints = std::make_shared<SqliteCheckpointStore>(db_path);
+        auto engine      = GraphEngine::build(portable_history_interrupt_graph(),
+                                              portable_history_config(provider, checkpoints, true));
+
+        RunConfig run;
+        run.thread_id = "portable-optin-thread";
+        run.input     = {{"messages", json::array({{{"role", "user"}, {"content", "hi"}}})}};
+        run.usage     = std::make_shared<neograph::UsageAccumulator>();
+
+        const auto interrupted = engine->run(run);
+        ASSERT_TRUE(interrupted.interrupted);
+        checkpoint_id = interrupted.checkpoint_id;
+        EXPECT_EQ(probe->provider_calls, 1u);
+
+        const auto saved = checkpoints->load_by_id(checkpoint_id);
+        ASSERT_TRUE(saved);
+        ASSERT_TRUE(saved->channel_values.contains("provider_history_native_retained"));
+        EXPECT_FALSE(saved->channel_values.at("provider_history_native_retained").get<bool>());
+        EXPECT_TRUE(saved->channel_values.at("provider_histories")
+                        .at("messages")
+                        .at("outcome")
+                        .at("native_archive_reference")
+                        .is_null());
+    }
+
+    auto probe2    = std::make_shared<PortableHistoryProbe>();
+    auto final_out = neograph::test::success("done");
+    auto provider2 = std::make_shared<neograph::test::LocalProvider>(
+        [probe2, final_out](neograph::ProviderRequest request, const neograph::PreparedProviderRequest&,
+                            const neograph::test::LocalProvider::EventCallback&)
+            -> asio::awaitable<sp::runtime::Result> {
+            ++probe2->provider_calls;
+            probe2->requests.push_back(std::get<sp::chat::Request>(std::move(request.payload)));
+            co_return final_out;
+        },
+        "portable-optin-2", neograph::test::make_client(descriptor));
+    auto checkpoints2 = std::make_shared<SqliteCheckpointStore>(db_path);
+    auto engine2      = GraphEngine::build(portable_history_interrupt_graph(),
+                                           portable_history_config(provider2, checkpoints2, true));
+
+    RunConfig resume_cfg;
+    resume_cfg.thread_id = "portable-optin-thread";
+    resume_cfg.usage     = std::make_shared<neograph::UsageAccumulator>();
+    const auto completed = engine2->resume_from(resume_cfg, checkpoint_id);
+    EXPECT_FALSE(completed.interrupted);
+    EXPECT_EQ(probe2->provider_calls, 1u);
+    ASSERT_EQ(probe2->requests.size(), 1u);
+    const auto& replayed = probe2->requests.front().canonical_messages;
+    ASSERT_GE(replayed.size(), 2u);
+    EXPECT_EQ(replayed[0].joined_text(), "hi");
+    EXPECT_EQ(replayed[1].joined_text(), "hello");
+    EXPECT_FALSE(replayed[1].native);
+    ASSERT_FALSE(completed.native_messages.empty());
+    EXPECT_EQ(completed.native_messages.back().joined_text(), "done");
+}
+
+TEST(SqliteCheckpointPortableHistory, OptInStillRefusesAllNonPortableShapesWithNativeState) {
+    const neograph::graph::test_support::UniqueTempDir dir("neograph-sqlite-nonportable-");
+    const auto descriptor = neograph::test::descriptor("openai.chat");
+    const auto base_msg   = genuine_portable_chat_message(descriptor);
+    ASSERT_TRUE(base_msg.native);
+
+    auto make_case = [&](auto mutator) {
+        sp::Message msg = base_msg;
+        mutator(msg);
+        return msg;
+    };
+
+    struct NonPortableCase {
+        const char* name;
+        sp::Message message;
+    };
+    std::vector<NonPortableCase> cases;
+    cases.push_back({"wire_output", make_case([](sp::Message& m) {
+                         m.wire_output = neograph::test::document(R"({"x":1})");
+                     })});
+    cases.push_back({"signed_thinking", make_case([](sp::Message& m) {
+                         m.parts = {sp::Thinking{"inspect", std::string("fixture-sig")}};
+                     })});
+    cases.push_back({"redacted_thinking", make_case([](sp::Message& m) {
+                         m.parts = {sp::RedactedThinking{"opaque-data"}};
+                     })});
+    cases.push_back({"reasoning", make_case([](sp::Message& m) {
+                         m.parts = {sp::Reasoning{"rs-1", {"summary"}, {}, {}, {}}};
+                     })});
+    cases.push_back({"opaque", make_case([](sp::Message& m) {
+                         m.parts = {sp::Opaque{"compaction", neograph::test::document(R"({"c":1})")}};
+                     })});
+    cases.push_back({"server_tool_result", make_case([](sp::Message& m) {
+                         m.parts = {sp::ServerToolResult{
+                             "srv-1", "web_search_tool_result", neograph::test::document(R"({"ok":true})")}};
+                     })});
+    cases.push_back({"thought", make_case([](sp::Message& m) {
+                         m.parts = {sp::Thought{{"summary"}, std::nullopt}};
+                     })});
+    cases.push_back({"server_executed_tool_call", make_case([](sp::Message& m) {
+                         sp::ToolCall tc;
+                         tc.id    = "call-srv";
+                         tc.name  = "web_search";
+                         tc.kind  = sp::ToolCallKind::ServerExecuted;
+                         tc.input = neograph::test::document(R"({"q":"x"})");
+                         m.parts  = {std::move(tc)};
+                     })});
+    cases.push_back({"tool_result_with_opaque_part", make_case([](sp::Message& m) {
+                         sp::ToolResult tr;
+                         tr.tool_use_id = "call-1";
+                         tr.content_parts.push_back(
+                             sp::Opaque{"search_result", neograph::test::document(R"({"r":1})")});
+                         m.parts = {std::move(tr)};
+                     })});
+
+    ASSERT_EQ(cases.size(), 9u);
+    for (std::size_t idx = 0; idx < cases.size(); ++idx) {
+        SCOPED_TRACE(cases[idx].name);
+        const auto db_path  = dir.file("case-" + std::to_string(idx) + ".sqlite");
+        auto       outcome  = neograph::test::success(std::vector<sp::Message>{cases[idx].message});
+        auto       provider = std::make_shared<neograph::test::LocalProvider>(
+            [outcome](neograph::ProviderRequest, const neograph::PreparedProviderRequest&,
+                      const neograph::test::LocalProvider::EventCallback&)
+                -> asio::awaitable<sp::runtime::Result> { co_return outcome; },
+            "portable-reject-" + std::to_string(idx), neograph::test::make_client(descriptor));
+        auto checkpoints = std::make_shared<SqliteCheckpointStore>(db_path);
+        auto engine      = GraphEngine::build(portable_history_interrupt_graph(),
+                                              portable_history_config(provider, checkpoints, true));
+
+        RunConfig run;
+        run.thread_id = "thread-" + std::to_string(idx);
+        run.input     = {{"messages", json::array({{{"role", "user"}, {"content", "hi"}}})}};
+        run.usage     = std::make_shared<neograph::UsageAccumulator>();
+
+        EXPECT_THROW((void)engine->run(run), std::exception);
+        if (const auto saved = checkpoints->load_latest(run.thread_id)) {
+            EXPECT_FALSE(saved->channel_values.contains("provider_histories"));
+            EXPECT_FALSE(saved->channel_values.contains("provider_outcomes"));
+        }
+    }
+}
+
+TEST(SqliteCheckpointPortableHistory, OptInStillRefusesManagedBudgetWithoutArchive) {
+    const neograph::graph::test_support::UniqueTempDir dir("neograph-sqlite-portable-budget-");
+    const auto db_path    = dir.file("checkpoint.sqlite");
+    const auto descriptor = neograph::test::descriptor("openai.chat");
+    const auto msg        = genuine_portable_chat_message(descriptor);
+
+    auto outcome  = neograph::test::success(std::vector<sp::Message>{msg});
+    auto provider = std::make_shared<neograph::test::LocalProvider>(
+        [outcome](neograph::ProviderRequest, const neograph::PreparedProviderRequest&,
+                  const neograph::test::LocalProvider::EventCallback&)
+            -> asio::awaitable<sp::runtime::Result> { co_return outcome; },
+        "portable-budget", neograph::test::make_client(descriptor));
+    auto checkpoints = std::make_shared<SqliteCheckpointStore>(db_path);
+    auto engine      = GraphEngine::build(portable_history_interrupt_graph(),
+                                          portable_history_config(provider, checkpoints, true));
+
+    RunConfig run;
+    run.thread_id          = "portable-budget-thread";
+    run.model_token_budget = 1000;
+    run.usage              = nullptr;
+    run.input              = {{"messages", json::array({{{"role", "user"}, {"content", "hi"}}})}};
+
+    EXPECT_THROW((void)engine->run(run), std::invalid_argument);
+}
+
 // ── The SQLite library a store opens on ────────────────────────────────────
 
 namespace {
@@ -1851,7 +2130,11 @@ TEST(SqliteCheckpointLibraryVersion, ALoadedLibraryOlderThanTheFloorIsRefusedWit
             EXPECT_EQ(error.loaded_version(), required - 1);
             EXPECT_EQ(error.required_version(), required);
         }
-        EXPECT_THROW(SqliteCheckpointStore(path, std::chrono::seconds(5)), SqliteLibraryTooOld);
+        // Every constructor reaches the check, the one with a commit queue too.
+        SqliteCheckpointStore::CommitQueueOptions caps;
+        caps.max_batch_members = 1;
+        caps.max_batch_bytes   = 1;
+        EXPECT_THROW(SqliteCheckpointStore(path, std::chrono::seconds(5), {}, {}, caps), SqliteLibraryTooOld);
     }
     EXPECT_FALSE(std::filesystem::exists(path)) << "the refused store created its database";
 }
@@ -1863,9 +2146,743 @@ TEST(SqliteCheckpointLibraryVersion, AStoreOpensOnALibraryAtExactlyTheFloorAndOn
         SqliteCheckpointStore store(dir.file("floor.sqlite"));
         EXPECT_EQ(store.blob_count(), 0u);
     }
-    EXPECT_EQ(SqliteCheckpointStore::loaded_library_version(), sqlite3_libversion_number());
-    EXPECT_GE(SqliteCheckpointStore::loaded_library_version(), SqliteCheckpointStore::required_library_version())
+    EXPECT_GE(sqlite3_libversion_number(), SqliteCheckpointStore::required_library_version())
         << "the library this test links is older than the floor the build checked";
+    EXPECT_EQ(SqliteCheckpointStore::loaded_library_version(), sqlite3_libversion_number());
+    EXPECT_GE(SqliteCheckpointStore::loaded_library_version(), SqliteCheckpointStore::required_library_version());
     SqliteCheckpointStore loaded(dir.file("loaded.sqlite"));
     EXPECT_EQ(loaded.blob_count(), 0u);
+}
+
+// ── Prepared statement caching ([8.O-C5]) ──────────────────────────────────
+
+namespace {
+
+class CheckpointCompileCounter {
+public:
+    explicit CheckpointCompileCounter(sqlite3* db) : db_(db) {
+        sqlite3_set_authorizer(db_, &CheckpointCompileCounter::on_compile, this);
+    }
+    ~CheckpointCompileCounter() { sqlite3_set_authorizer(db_, nullptr, nullptr); }
+    CheckpointCompileCounter(const CheckpointCompileCounter&)            = delete;
+    CheckpointCompileCounter& operator=(const CheckpointCompileCounter&) = delete;
+
+    [[nodiscard]] std::uint64_t calls() const noexcept { return calls_; }
+
+private:
+    static int on_compile(void* self, int, const char*, const char*, const char*, const char*) {
+        auto* counter = static_cast<CheckpointCompileCounter*>(self);
+        ++counter->calls_;
+        return SQLITE_OK;
+    }
+
+    sqlite3*      db_    = nullptr;
+    std::uint64_t calls_ = 0;
+};
+
+}  // namespace
+
+TEST(SqliteCheckpointStatementCacheTest, SteadyStateOperationsCompileZeroStatementsAfterWarmup) {
+    const neograph::graph::test_support::UniqueTempDir dir("neograph-sqlite-cp-stmt-cache-");
+    auto store = std::make_unique<SqliteCheckpointStore>(dir.file("checkpoint.sqlite"));
+    CheckpointCompileCounter counter(test_access::SqliteCheckpointStoreTestAccess::connection(*store));
+
+    const auto run_cycle = [&](const std::string& thread_id, int base_step) {
+        const auto cp0 = make_state_cp(thread_id, base_step, {{"x", {base_step + 1, 1}}, {"y", {"alpha", 1}}});
+        store->save(cp0);
+        auto cp1      = make_state_cp(thread_id, base_step + 1, {{"x", {base_step + 2, 2}}, {"y", {"alpha", 1}}});
+        cp1.parent_id = cp0.id;
+        store->save(cp1);
+        auto cp1_variant =
+            make_state_cp(thread_id, base_step + 1, {{"x", {base_step + 999, 2}}, {"y", {"alpha", 1}}});
+        cp1_variant.parent_id = cp0.id;
+        store->save(cp1_variant);
+
+        ASSERT_TRUE(store->load_latest(thread_id).has_value());
+        ASSERT_TRUE(store->load_by_id(cp0.id).has_value());
+        ASSERT_TRUE(store->load_by_id(cp1_variant.id).has_value());
+        EXPECT_EQ(store->list(thread_id, 10).size(), 3u);
+
+        PendingWrite pw;
+        pw.task_id   = "task-" + std::to_string(base_step);
+        pw.task_path = "path";
+        pw.node_name = "node";
+        pw.writes    = json::array({{{"channel", "x"}, {"value", 9}}});
+        pw.step      = base_step + 1;
+        store->put_writes(thread_id, cp1.id, pw);
+        EXPECT_EQ(store->get_writes(thread_id, cp1.id).size(), 1u);
+
+        auto cp2      = make_state_cp(thread_id, base_step + 2, {{"x", {base_step + 3, 3}}, {"y", {"beta", 2}}});
+        cp2.parent_id = cp1.id;
+        store->commit_step(cp2, {}, cp1.id);
+        EXPECT_TRUE(store->get_writes(thread_id, cp1.id).empty());
+        store->clear_writes(thread_id, cp1.id);
+
+        EXPECT_GT(store->blob_count(), 0u);
+        EXPECT_EQ(store->load_fence("scope-a", thread_id), 0u);
+        store->delete_thread(thread_id);
+        EXPECT_FALSE(store->load_latest(thread_id).has_value());
+    };
+
+    run_cycle("warmup-thread", 0);
+    EXPECT_GT(test_access::SqliteCheckpointStoreTestAccess::statement_prepare_count(*store), 0u);
+    const auto compiles_after_warmup = counter.calls();
+    test_access::SqliteCheckpointStoreTestAccess::reset_statement_prepare_count(*store);
+
+    run_cycle("steady-thread", 10);
+    EXPECT_EQ(counter.calls() - compiles_after_warmup, 0u)
+        << "Steady-state SqliteCheckpointStore operations prepared uncached SQL statements";
+    EXPECT_EQ(test_access::SqliteCheckpointStoreTestAccess::statement_prepare_count(*store), 0u);
+}
+
+TEST(SqliteCheckpointStatementCacheTest, DropSchemaClearsCacheAndRePreparesCleanly) {
+    const neograph::graph::test_support::UniqueTempDir dir("neograph-sqlite-cp-drop-cache-");
+    auto store = std::make_unique<SqliteCheckpointStore>(dir.file("checkpoint.sqlite"));
+    CheckpointCompileCounter counter(test_access::SqliteCheckpointStoreTestAccess::connection(*store));
+
+    const auto run_basic = [&](const std::string& thread_id, int step) {
+        const auto cp0 = make_state_cp(thread_id, step, {{"x", {step + 1, 1}}});
+        store->save(cp0);
+        ASSERT_TRUE(store->load_latest(thread_id).has_value());
+        EXPECT_EQ(store->list(thread_id, 5).size(), 1u);
+        PendingWrite pw;
+        pw.task_id   = "task-" + std::to_string(step);
+        pw.task_path = "path";
+        pw.node_name = "node";
+        pw.writes    = json::array({{{"channel", "x"}, {"value", 2}}});
+        pw.step      = step;
+        store->put_writes(thread_id, cp0.id, pw);
+        EXPECT_EQ(store->get_writes(thread_id, cp0.id).size(), 1u);
+        auto cp1      = make_state_cp(thread_id, step + 1, {{"x", {step + 2, 2}}});
+        cp1.parent_id = cp0.id;
+        store->commit_step(cp1, {}, cp0.id);
+        EXPECT_GT(store->blob_count(), 0u);
+    };
+
+    run_basic("warm-before-drop", 0);
+    const auto c_warm_before = counter.calls();
+    test_access::SqliteCheckpointStoreTestAccess::reset_statement_prepare_count(*store);
+    run_basic("steady-before-drop", 10);
+    EXPECT_EQ(counter.calls() - c_warm_before, 0u);
+    EXPECT_EQ(test_access::SqliteCheckpointStoreTestAccess::statement_prepare_count(*store), 0u);
+
+    store->drop_schema();
+    EXPECT_FALSE(store->load_latest("warm-before-drop").has_value());
+
+    const auto c_before_rewarm = counter.calls();
+    test_access::SqliteCheckpointStoreTestAccess::reset_statement_prepare_count(*store);
+    run_basic("warm-after-drop", 20);
+    EXPECT_GT(counter.calls() - c_before_rewarm, 0u);
+    EXPECT_GT(test_access::SqliteCheckpointStoreTestAccess::statement_prepare_count(*store), 0u);
+
+    const auto c_after_rewarm = counter.calls();
+    test_access::SqliteCheckpointStoreTestAccess::reset_statement_prepare_count(*store);
+    run_basic("steady-after-drop", 30);
+    EXPECT_EQ(counter.calls() - c_after_rewarm, 0u);
+    EXPECT_EQ(test_access::SqliteCheckpointStoreTestAccess::statement_prepare_count(*store), 0u);
+}
+
+TEST(SqliteCheckpointStatementCacheTest, FailedStatementResetsAndReusesCachedSlotCleanly) {
+    const neograph::graph::test_support::UniqueTempDir dir("neograph-sqlite-cp-err-cache-");
+    auto store = std::make_unique<SqliteCheckpointStore>(dir.file("checkpoint.sqlite"));
+    sqlite3* db = test_access::SqliteCheckpointStoreTestAccess::connection(*store);
+    CheckpointCompileCounter counter(db);
+
+    const auto cp0 = make_state_cp("t-err", 0, {{"x", {1, 1}}});
+    store->save(cp0);
+    PendingWrite pw;
+    pw.task_id   = "t0";
+    pw.task_path = "p";
+    pw.node_name = "n";
+    pw.writes    = json::array({{{"channel", "x"}, {"value", 1}}});
+    pw.step      = 0;
+    store->put_writes("t-err", cp0.id, pw);
+    auto cp1      = make_state_cp("t-err", 1, {{"x", {2, 2}}});
+    cp1.parent_id = cp0.id;
+    store->commit_step(cp1, {}, cp0.id);
+    ASSERT_TRUE(store->load_latest("t-err").has_value());
+
+    const auto c_after_warm = counter.calls();
+    test_access::SqliteCheckpointStoreTestAccess::reset_statement_prepare_count(*store);
+    {
+        const auto cp2 = make_state_cp("t-err", 2, {{"x", {3, 3}}});
+        store->save(cp2);
+        EXPECT_EQ(counter.calls() - c_after_warm, 0u);
+    }
+
+    // Force mid-transaction failure after InsertBlob succeeds without changing schema or flags, then clear fault.
+    const auto stmt_limit = test_access::SqliteCheckpointStoreTestAccess::executed_write_statements(*store) + 1;
+    test_access::SqliteCheckpointStoreTestAccess::stop_after_write_statements(*store, stmt_limit);
+    const auto cp_fail = make_state_cp("t-err", 3, {{"x", {4, 4}}});
+    EXPECT_THROW(store->save(cp_fail), std::runtime_error);
+    test_access::SqliteCheckpointStoreTestAccess::clear_fault(*store);
+
+    const auto c_before_retry = counter.calls();
+    test_access::SqliteCheckpointStoreTestAccess::reset_statement_prepare_count(*store);
+    {
+        auto cp_ok      = make_state_cp("t-err", 4, {{"x", {5, 5}}});
+        cp_ok.parent_id = cp1.id;
+        store->save(cp_ok);
+        PendingWrite pw2 = pw;
+        pw2.task_id      = "t1";
+        store->put_writes("t-err", cp_ok.id, pw2);
+        auto loaded = store->load_latest("t-err");
+        ASSERT_TRUE(loaded.has_value());
+        EXPECT_EQ(loaded->id, cp_ok.id);
+        EXPECT_EQ(counter.calls() - c_before_retry, 0u);
+    }
+    EXPECT_EQ(test_access::SqliteCheckpointStoreTestAccess::statement_prepare_count(*store), 0u);
+}
+
+namespace {
+
+class DeltaSqliteStepNode final : public GraphNode {
+public:
+    explicit DeltaSqliteStepNode(std::string name) : name_(std::move(name)) {}
+    asio::awaitable<NodeOutput> run(NodeInput in) override {
+        const int cur = in.state.get("counter").is_number_integer()
+                            ? in.state.get("counter").get<int>()
+                            : 0;
+        NodeOutput out;
+        out.writes.push_back(ChannelWrite{"counter", json(cur + 1)});
+        co_return out;
+    }
+    std::string get_name() const override { return name_; }
+
+private:
+    std::string name_;
+};
+
+void register_delta_sqlite_node() {
+    static const bool registered = [] {
+        NodeFactory::instance().register_type(
+            "delta_sqlite_test.inc",
+            [](const std::string& name, const json&, const NodeContext&) {
+                return std::make_unique<DeltaSqliteStepNode>(name);
+            },
+            json{{"type", "object"}});
+        return true;
+    }();
+    (void)registered;
+}
+
+json make_sqlite_forty_channel_graph_def() {
+    json channels = json::object();
+    for (int i = 0; i < 40; ++i) {
+        channels["c" + std::to_string(i)] = json{
+            {"reducer", "overwrite"},
+            {"initial", json{{"idx", i}, {"arr", json::array({i, i + 1})}, {"tag", "steady"}}}};
+    }
+    channels["counter"]  = json{{"reducer", "overwrite"}, {"initial", 0}};
+    channels["bump_tag"] = json{{"reducer", "overwrite"}, {"initial", ""}};
+    return json{
+        {"name", "delta_sqlite_40"},
+        {"channels", std::move(channels)},
+        {"nodes", json{{"bump", json{{"type", "delta_sqlite_test.inc"}}}}},
+        {"edges", json::array({json{{"from", "__start__"}, {"to", "bump"}},
+                               json{{"from", "bump"}, {"to", "__end__"}}})}};
+}
+
+}  // namespace
+
+TEST(SqliteCheckpointDeltaTest, DirectAndQueuedFortyUnchangedChannelsExecuteConstantWriteStatements) {
+    register_delta_sqlite_node();
+    const neograph::graph::test_support::UniqueTempDir dir("neograph-sqlite-delta-40-");
+    const json def = make_sqlite_forty_channel_graph_def();
+
+    auto run_turns = [&](const std::shared_ptr<SqliteCheckpointStore>& store,
+                         const std::string& tid,
+                         std::vector<std::uint64_t>& write_deltas) {
+        EngineConfig config;
+        config.checkpoint_store = store;
+        config.stderr_notices   = false;
+        config.worker_count     = 1;
+        auto engine = GraphEngine::build(def, config);
+        for (const char* tag : {"t1", "t2", "t3"}) {
+            const auto before =
+                test_access::SqliteCheckpointStoreTestAccess::executed_write_statements(*store);
+            RunConfig run;
+            run.thread_id        = tid;
+            run.resume_if_exists = true;
+            run.input            = json{{"bump_tag", tag}};
+            ASSERT_EQ(engine->run(run).status(), RunStatus::Completed);
+            const auto after =
+                test_access::SqliteCheckpointStoreTestAccess::executed_write_statements(*store);
+            write_deltas.push_back(after - before);
+        }
+        const auto latest = store->load_latest(tid);
+        ASSERT_TRUE(latest.has_value());
+        const auto& chs = latest->channel_values.at("channels");
+        EXPECT_EQ(chs.at("counter").at("value").get<int>(), 3);
+        EXPECT_EQ(chs.at("bump_tag").at("value"), json("t3"));
+        for (int i = 0; i < 40; ++i) {
+            EXPECT_EQ(chs.at("c" + std::to_string(i)).at("value"),
+                      json({{"idx", i}, {"arr", json::array({i, i + 1})}, {"tag", "steady"}}));
+        }
+    };
+
+    {
+        auto direct_store = std::make_shared<SqliteCheckpointStore>(
+            dir.file("direct.sqlite"), SqliteCheckpointStore::CommitQueueOptions::off());
+        std::vector<std::uint64_t> direct_writes;
+        run_turns(direct_store, "direct-40", direct_writes);
+        ASSERT_EQ(direct_writes.size(), 3u);
+        EXPECT_GT(direct_writes[0], 40u);
+        EXPECT_LE(direct_writes[1], 10u);
+        EXPECT_LE(direct_writes[2], 10u);
+    }
+
+    {
+        SqliteCheckpointStore::CommitQueueOptions caps;
+        caps.max_batch_members = 64;
+        caps.max_batch_bytes   = 1U << 20;
+        auto queued_store = std::make_shared<SqliteCheckpointStore>(
+            dir.file("queued.sqlite"), std::chrono::seconds(5),
+            SqliteCheckpointStore::WriteGuard{}, SqliteCheckpointStore::RaiseGuard{}, caps);
+        std::vector<std::uint64_t> queued_writes;
+        run_turns(queued_store, "queued-40", queued_writes);
+        ASSERT_EQ(queued_writes.size(), 3u);
+        EXPECT_GT(queued_writes[0], 40u);
+        EXPECT_LE(queued_writes[1], 10u);
+        EXPECT_LE(queued_writes[2], 10u);
+    }
+}
+
+TEST(SqliteCheckpointDeltaTest, SteadyStateDeltaRunCompilesZeroStatements) {
+    register_delta_sqlite_node();
+    const neograph::graph::test_support::UniqueTempDir dir("neograph-sqlite-delta-0compile-");
+    auto store = std::make_shared<SqliteCheckpointStore>(
+        dir.file("zero-compile.sqlite"), SqliteCheckpointStore::CommitQueueOptions::off());
+
+    EngineConfig config;
+    config.checkpoint_store = store;
+    config.stderr_notices   = false;
+    config.worker_count     = 1;
+    auto engine = GraphEngine::build(make_sqlite_forty_channel_graph_def(), config);
+
+    for (const char* tag : {"t1", "t2"}) {
+        RunConfig run;
+        run.thread_id        = "zero-compile-40";
+        run.resume_if_exists = true;
+        run.input            = json{{"bump_tag", tag}};
+        ASSERT_EQ(engine->run(run).status(), RunStatus::Completed);
+    }
+
+    test_access::SqliteCheckpointStoreTestAccess::reset_statement_prepare_count(*store);
+    for (const char* tag : {"t3", "t4"}) {
+        RunConfig run;
+        run.thread_id        = "zero-compile-40";
+        run.resume_if_exists = true;
+        run.input            = json{{"bump_tag", tag}};
+        ASSERT_EQ(engine->run(run).status(), RunStatus::Completed);
+    }
+    EXPECT_EQ(test_access::SqliteCheckpointStoreTestAccess::statement_prepare_count(*store), 0u);
+}
+
+TEST(SqliteCheckpointDeltaTest, ExternalConnectionModificationTriggersPragmaDataVersionFallback) {
+    const neograph::graph::test_support::UniqueTempDir dir("neograph-sqlite-delta-ext-");
+    const std::string db_path = dir.file("ext.sqlite");
+    const json orig_c0 = json{{"idx", 0}, {"arr", json::array({0, 1})}, {"tag", "steady"}};
+
+    auto store = std::make_shared<SqliteCheckpointStore>(
+        db_path, SqliteCheckpointStore::CommitQueueOptions::off());
+    const std::string tid = "ext-t";
+    CheckpointCoordinator coord(store, tid);
+    auto overwrite_fn = ReducerRegistry::instance().get("overwrite");
+
+    GraphState state;
+    state.init_channel("c0", ReducerType::OVERWRITE, overwrite_fn, orig_c0);
+    state.init_channel("bump_tag", ReducerType::OVERWRITE, overwrite_fn, json("t1"));
+    const std::string cp0_id =
+        coord.save_super_step(state, "n0", {"n1"}, CheckpointPhase::Completed, 0, "", {});
+    ASSERT_FALSE(cp0_id.empty());
+
+    // Modify stored blob on an independent SQLite connection so store's PRAGMA data_version increments.
+    {
+        sqlite3* ext = nullptr;
+        ASSERT_EQ(sqlite3_open(db_path.c_str(), &ext), SQLITE_OK);
+        std::unique_ptr<sqlite3, decltype(&sqlite3_close)> guard(ext, &sqlite3_close);
+        ASSERT_EQ(sqlite3_busy_timeout(ext, 5000), SQLITE_OK);
+        char* err = nullptr;
+        const int rc = sqlite3_exec(
+            ext,
+            "BEGIN IMMEDIATE;"
+            "UPDATE neograph_checkpoint_blobs "
+            "   SET blob_data = '\"external-tamper\"' "
+            " WHERE thread_id = 'ext-t' AND channel = 'c0';"
+            "COMMIT;",
+            nullptr, nullptr, &err);
+        const std::string err_msg = err ? err : "";
+        if (err) sqlite3_free(err);
+        ASSERT_EQ(rc, SQLITE_OK) << err_msg;
+    }
+
+    // In-memory state still holds orig_c0 unchanged: PRAGMA data_version mismatch must disable
+    // trusted lineage skip, compare/detect the external change, and preserve orig_c0 via variant.
+    state.write("bump_tag", json("t2"));
+    const std::string cp1_id =
+        coord.save_super_step(state, "n1", {"n2"}, CheckpointPhase::Completed, 1, cp0_id, {});
+    ASSERT_FALSE(cp1_id.empty());
+
+    // Following step inherits the refreshed data_version and variant digest cleanly.
+    state.write("bump_tag", json("t3"));
+    const std::string cp2_id =
+        coord.save_super_step(state, "n2", {"__end__"}, CheckpointPhase::Completed, 2, cp1_id, {});
+    ASSERT_FALSE(cp2_id.empty());
+
+    const auto latest = store->load_latest(tid);
+    ASSERT_TRUE(latest.has_value());
+    EXPECT_EQ(latest->id, cp2_id);
+    const auto& chs = latest->channel_values.at("channels");
+    EXPECT_EQ(chs.at("c0").at("value"), orig_c0);
+    EXPECT_EQ(chs.at("bump_tag").at("value"), json("t3"));
+}
+
+namespace {
+
+std::mutex& delta_tamper_hook_mutex() {
+    static std::mutex m;
+    return m;
+}
+
+std::function<void()>& delta_tamper_hook_fn() {
+    static std::function<void()> fn;
+    return fn;
+}
+
+class DeltaSqliteHookStepNode final : public GraphNode {
+public:
+    explicit DeltaSqliteHookStepNode(std::string name) : name_(std::move(name)) {}
+    asio::awaitable<NodeOutput> run(NodeInput in) override {
+        std::function<void()> hook;
+        {
+            std::lock_guard lock(delta_tamper_hook_mutex());
+            hook = delta_tamper_hook_fn();
+        }
+        if (hook) hook();
+        const int cur = in.state.get("counter").is_number_integer()
+                            ? in.state.get("counter").get<int>()
+                            : 0;
+        NodeOutput out;
+        out.writes.push_back(ChannelWrite{"counter", json(cur + 1)});
+        co_return out;
+    }
+    std::string get_name() const override { return name_; }
+
+private:
+    std::string name_;
+};
+
+void register_delta_sqlite_hook_node() {
+    static const bool registered = [] {
+        NodeFactory::instance().register_type(
+            "delta_sqlite_test.inc_hook",
+            [](const std::string& name, const json&, const NodeContext&) {
+                return std::make_unique<DeltaSqliteHookStepNode>(name);
+            },
+            json{{"type", "object"}});
+        return true;
+    }();
+    (void)registered;
+}
+
+}  // namespace
+
+TEST(SqliteCheckpointDeltaTest,
+     ExternalConnectionModificationTriggersPragmaDataVersionFallbackWithCommitQueue) {
+    register_delta_sqlite_hook_node();
+    const neograph::graph::test_support::UniqueTempDir dir("neograph-sqlite-delta-ext-cq-");
+    const std::string db_path = dir.file("ext-cq.sqlite");
+    const std::string tid     = "ext-cq-t";
+    const json orig_c0        = json{{"idx", 0}, {"arr", json::array({0, 1})}, {"tag", "steady"}};
+
+    json def = make_sqlite_forty_channel_graph_def();
+    def["name"] = "delta_sqlite_40_hook";
+    def["nodes"]["bump"]["type"] = "delta_sqlite_test.inc_hook";
+
+    SqliteCheckpointStore::CommitQueueOptions caps;
+    caps.max_batch_members = 64;
+    caps.max_batch_bytes   = 1U << 20;
+
+    // Turn 1 populates WAL checkpoint history on disk.
+    {
+        auto store1 = std::make_shared<SqliteCheckpointStore>(
+            db_path, std::chrono::seconds(5),
+            SqliteCheckpointStore::WriteGuard{}, SqliteCheckpointStore::RaiseGuard{}, caps);
+        EngineConfig cfg1;
+        cfg1.checkpoint_store = store1;
+        cfg1.stderr_notices   = false;
+        cfg1.worker_count     = 1;
+        auto engine1 = GraphEngine::build(def, cfg1);
+
+        RunConfig run1;
+        run1.thread_id        = tid;
+        run1.resume_if_exists = true;
+        run1.input            = json{{"bump_tag", "t1"}};
+        ASSERT_EQ(engine1->run(run1).status(), RunStatus::Completed);
+    }
+
+    // Resume on a fresh CommitQueue-enabled store: load_latest_with_token caches data_version,
+    // then during the resumed step an independent WAL connection modifies c0 before CommitQueue
+    // commits the resumed step delta.
+    auto store2 = std::make_shared<SqliteCheckpointStore>(
+        db_path, std::chrono::seconds(5),
+        SqliteCheckpointStore::WriteGuard{}, SqliteCheckpointStore::RaiseGuard{}, caps);
+    EngineConfig cfg2;
+    cfg2.checkpoint_store = store2;
+    cfg2.stderr_notices   = false;
+    cfg2.worker_count     = 1;
+    auto engine2 = GraphEngine::build(def, cfg2);
+
+    std::atomic<int> tampered{0};
+    struct HookReset {
+        ~HookReset() {
+            std::lock_guard lock(delta_tamper_hook_mutex());
+            delta_tamper_hook_fn() = nullptr;
+        }
+    } hook_reset;
+    {
+        std::lock_guard lock(delta_tamper_hook_mutex());
+        delta_tamper_hook_fn() = [&] {
+            if (tampered.exchange(1, std::memory_order_acq_rel) != 0) return;
+            sqlite3* ext = nullptr;
+            ASSERT_EQ(sqlite3_open(db_path.c_str(), &ext), SQLITE_OK);
+            std::unique_ptr<sqlite3, decltype(&sqlite3_close)> guard(ext, &sqlite3_close);
+            ASSERT_EQ(sqlite3_busy_timeout(ext, 5000), SQLITE_OK);
+            char* err = nullptr;
+            const int rc = sqlite3_exec(
+                ext,
+                "BEGIN IMMEDIATE;"
+                "UPDATE neograph_checkpoint_blobs "
+                "   SET blob_data = '\"external-tamper\"' "
+                " WHERE thread_id = 'ext-cq-t' AND channel = 'c0';"
+                "COMMIT;",
+                nullptr, nullptr, &err);
+            const std::string err_msg = err ? err : "";
+            if (err) sqlite3_free(err);
+            ASSERT_EQ(rc, SQLITE_OK) << err_msg;
+        };
+    }
+
+    RunConfig run2;
+    run2.thread_id        = tid;
+    run2.resume_if_exists = true;
+    run2.input            = json{{"bump_tag", "t2"}};
+    ASSERT_EQ(engine2->run(run2).status(), RunStatus::Completed);
+    EXPECT_EQ(tampered.load(std::memory_order_acquire), 1);
+
+    // Steady-state Turn 3 inherits the refreshed data_version and variant digest cleanly.
+    const auto writes_before =
+        test_access::SqliteCheckpointStoreTestAccess::executed_write_statements(*store2);
+    RunConfig run3;
+    run3.thread_id        = tid;
+    run3.resume_if_exists = true;
+    run3.input            = json{{"bump_tag", "t3"}};
+    ASSERT_EQ(engine2->run(run3).status(), RunStatus::Completed);
+    const auto writes_delta =
+        test_access::SqliteCheckpointStoreTestAccess::executed_write_statements(*store2) -
+        writes_before;
+    EXPECT_LE(writes_delta, 10u);
+
+    const auto latest = store2->load_latest(tid);
+    ASSERT_TRUE(latest.has_value());
+    const auto& chs = latest->channel_values.at("channels");
+    EXPECT_EQ(chs.at("counter").at("value").get<int>(), 3);
+    EXPECT_EQ(chs.at("bump_tag").at("value"), json("t3"));
+    EXPECT_EQ(chs.at("c0").at("value"), orig_c0);
+    for (int i = 1; i < 40; ++i) {
+        EXPECT_EQ(chs.at("c" + std::to_string(i)).at("value"),
+                  json({{"idx", i}, {"arr", json::array({i, i + 1})}, {"tag", "steady"}}));
+    }
+}
+
+TEST(SqliteCheckpointDeltaTest, CommitQueueRefusalDoesNotPolluteLineageCache) {
+    const neograph::graph::test_support::UniqueTempDir dir("neograph-sqlite-delta-cq-refusal-");
+    std::atomic<bool> refuse{false};
+    SqliteCheckpointStore::CommitQueueOptions caps;
+    caps.max_batch_members = 64;
+    caps.max_batch_bytes   = 1U << 20;
+    auto store = std::make_shared<SqliteCheckpointStore>(
+        dir.file("cq-refusal.sqlite"), std::chrono::seconds(5),
+        [&](sqlite3*, const std::string& thread_id) {
+            if (refuse.load(std::memory_order_acquire) && thread_id == "t-cq-refusal") {
+                throw std::runtime_error("injected commit-queue refusal");
+            }
+        },
+        SqliteCheckpointStore::RaiseGuard{}, caps);
+
+    auto cp0 = make_state_cp("t-cq-refusal", 0, {{"c0", {json("orig-0"), 1}}, {"c1", {json("v0"), 1}}});
+    const auto tok0 = neograph::async::run_sync(
+        detail::CheckpointDeltaAccess::commit_step_with_delta_async(
+            store, cp0, nullptr, "", nullptr));
+    ASSERT_NE(tok0, 0u);
+
+    auto cp_refused = make_state_cp("t-cq-refusal", 1, {{"c0", {json("orig-0"), 1}}, {"c1", {json("refused"), 2}}});
+    cp_refused.parent_id = cp0.id;
+    auto delta_to_refused = std::make_shared<detail::CheckpointSaveDelta>();
+    delta_to_refused->parent_id    = cp0.id;
+    delta_to_refused->parent_token = tok0;
+    delta_to_refused->inherited_channels.insert("c0");
+
+    refuse.store(true, std::memory_order_release);
+    EXPECT_THROW(
+        (void)neograph::async::run_sync(
+            detail::CheckpointDeltaAccess::commit_step_with_delta_async(
+                store, cp_refused, nullptr, "", delta_to_refused)),
+        std::runtime_error);
+    refuse.store(false, std::memory_order_release);
+
+    EXPECT_FALSE(store->load_by_id(cp_refused.id).has_value());
+
+    // Even if a caller claims parent_id = cp_refused.id with a forged token, no lineage was published
+    // from the rolled-back savepoint, so full save stores exact values.
+    auto delta_after = std::make_shared<detail::CheckpointSaveDelta>();
+    delta_after->parent_id    = cp_refused.id;
+    delta_after->parent_token = tok0;
+    delta_after->inherited_channels.insert("c1");
+    auto cp_ok = make_state_cp("t-cq-refusal", 2, {{"c0", {json("after-refusal-0"), 1}}, {"c1", {json("kept-c1"), 2}}});
+    cp_ok.parent_id = cp_refused.id;
+    const auto tok_ok = neograph::async::run_sync(
+        detail::CheckpointDeltaAccess::commit_step_with_delta_async(
+            store, cp_ok, nullptr, "", delta_after));
+    EXPECT_NE(tok_ok, 0u);
+
+    const auto loaded = store->load_latest("t-cq-refusal");
+    ASSERT_TRUE(loaded.has_value());
+    EXPECT_EQ(loaded->channel_values.at("channels").at("c0").at("value"), json("after-refusal-0"));
+    EXPECT_EQ(loaded->channel_values.at("channels").at("c1").at("value"), json("kept-c1"));
+}
+
+TEST(SqliteCheckpointDeltaTest, DirectSaveOverwriteEvictsStaleParentLineage) {
+    const neograph::graph::test_support::UniqueTempDir dir("neograph-sqlite-delta-evict-");
+    auto store = std::make_shared<SqliteCheckpointStore>(
+        dir.file("evict.sqlite"), SqliteCheckpointStore::CommitQueueOptions::off());
+
+    const auto cp1 = make_state_cp("t-evict", 0, {{"c0", {json("orig"), 1}}, {"counter", {json(1), 1}}});
+    const auto tok1 = detail::CheckpointDeltaAccess::save_with_delta(*store, cp1, nullptr);
+    ASSERT_NE(tok1, 0u);
+
+    // Direct save overwrites cp1.id with the SAME version=1 but DIFFERENT value (#604).
+    auto direct_overwrite = make_state_cp(
+        "t-evict", 0, {{"c0", {json("direct-overwrite"), 1}}, {"counter", {json(1), 1}}});
+    direct_overwrite.id = cp1.id;
+    store->save(direct_overwrite);
+
+    // Claiming cp1 as inherited parent using pre-overwrite tok1 must NOT skip c0 ("direct-overwrite").
+    detail::CheckpointSaveDelta stale_delta;
+    stale_delta.parent_id    = cp1.id;
+    stale_delta.parent_token = tok1;
+    stale_delta.inherited_channels.insert("c0");
+
+    auto cp2 = make_state_cp("t-evict", 1, {{"c0", {json("orig"), 1}}, {"counter", {json(2), 2}}});
+    cp2.parent_id = cp1.id;
+    const auto tok2 = detail::CheckpointDeltaAccess::commit_step_with_delta(
+        *store, cp2, nullptr, "", &stale_delta);
+    EXPECT_NE(tok2, 0u);
+
+    const auto loaded = store->load_latest("t-evict");
+    ASSERT_TRUE(loaded.has_value());
+    EXPECT_EQ(loaded->channel_values.at("channels").at("c0").at("value"), json("orig"));
+    EXPECT_EQ(loaded->channel_values.at("channels").at("counter").at("value").get<int>(), 2);
+}
+
+TEST(SqliteCheckpointDeltaTest, FencedAndManagedBudgetDeltaRunOnSqlite) {
+    const neograph::graph::test_support::UniqueTempDir dir("neograph-sqlite-delta-fenced-mb-");
+    auto backend = std::make_shared<SqliteCheckpointStore>(
+        dir.file("fenced-mb.sqlite"), SqliteCheckpointStore::CommitQueueOptions::off());
+    const std::string owner  = "sq-mb-owner";
+    const std::string run_id = "sq-mb-run";
+    auto fenced = std::make_shared<FencedCheckpointStore>(backend, owner, run_id, std::uint64_t{2});
+
+    ManagedBudgetLeaseScope mb_scope;
+    mb_scope.owner_scope      = owner;
+    mb_scope.thread_id        = "sq-mb-thread";
+    mb_scope.graph_identity   = "sq-mb-graph";
+    mb_scope.original_ceiling = 500;
+    auto lease = fenced->acquire_managed_budget_lease(mb_scope, "", "");
+    ASSERT_NE(lease, nullptr);
+
+    const json owned_head = {
+        {"schema", "neograph.managed-bank-head/v1"},
+        {"scope", {
+            {"owner_scope", mb_scope.owner_scope},
+            {"thread_id", mb_scope.thread_id},
+            {"storage_thread_id", mb_scope.thread_id},
+            {"graph_identity", mb_scope.graph_identity},
+            {"original_ceiling", mb_scope.original_ceiling},
+            {"original_deadline_ticks", nullptr},
+            {"deadline_clock_identity", ""},
+        }},
+        {"bank_generation", lease->bank_generation()},
+        {"head_checkpoint_id", ""},
+        {"head_commitment", ""},
+        {"revision", lease->revision()},
+        {"actor", lease->actor_id()},
+        {"state", "owned"},
+        {"charged", std::uint64_t{0}},
+        {"reserved", std::uint64_t{0}},
+        {"pending_count", std::uint64_t{0}},
+        {"effect_dedup", json::object()},
+        {"provider_effects", json::array()},
+        {"reports", neograph::provider_codec::encode_usage(sp::Usage{})},
+        {"has_report", false},
+        {"report_effects", json::array()},
+        {"source_consumed", false},
+        {"publication_count", std::uint64_t{0}},
+    };
+    detail::ManagedBudgetJournalAccess::bind_cpp_native_retention(lease, owned_head);
+
+    const json authority_data = {
+        {"schema", "neograph.graph-managed-bank/v1"},
+        {"charged", std::uint64_t{0}},
+        {"reserved", std::uint64_t{0}},
+        {"provider_effects", json::array()},
+        {"reports", neograph::provider_codec::encode_usage(sp::Usage{})},
+        {"has_report", false},
+        {"ceiling", mb_scope.original_ceiling},
+        {"owner_scope", mb_scope.owner_scope},
+        {"thread_id", mb_scope.thread_id},
+        {"graph_identity", mb_scope.graph_identity},
+    };
+    std::map<std::string, std::pair<json, uint64_t>> chs;
+    for (int i = 0; i < 20; ++i) {
+        chs["k" + std::to_string(i)] = {json{{"k", i}, {"v", "unchanged"}}, 1};
+    }
+    chs["step_val"] = {json(1), 1};
+
+    Checkpoint cp0 = make_state_cp(mb_scope.thread_id, 0, chs);
+    cp0.channel_values["provider_managed_budget"] = json{{"data", authority_data}};
+    const auto tok0 = detail::CheckpointDeltaAccess::publish_managed_budget_with_delta(
+        *fenced, lease, cp0, nullptr);
+    ASSERT_NE(tok0, 0u);
+
+    chs["step_val"] = {json(2), 2};
+    Checkpoint cp1 = make_state_cp(mb_scope.thread_id, 1, chs);
+    cp1.parent_id = cp0.id;
+    cp1.channel_values["provider_managed_budget"] = json{{"data", authority_data}};
+
+    detail::CheckpointSaveDelta delta;
+    delta.parent_id    = cp0.id;
+    delta.parent_token = tok0;
+    for (int i = 0; i < 20; ++i) delta.inherited_channels.insert("k" + std::to_string(i));
+
+    const auto writes_before =
+        test_access::SqliteCheckpointStoreTestAccess::executed_write_statements(*backend);
+    const auto tok1 = detail::CheckpointDeltaAccess::publish_managed_budget_with_delta(
+        *fenced, lease, cp1, &delta);
+    const auto writes_delta =
+        test_access::SqliteCheckpointStoreTestAccess::executed_write_statements(*backend) -
+        writes_before;
+
+    EXPECT_NE(tok1, 0u);
+    EXPECT_LE(writes_delta, 10u);
+
+    const auto latest = fenced->load_latest(mb_scope.thread_id);
+    ASSERT_TRUE(latest.has_value());
+    EXPECT_EQ(latest->id, cp1.id);
+    EXPECT_EQ(latest->channel_values.at("channels").at("step_val").at("value").get<int>(), 2);
+    for (int i = 0; i < 20; ++i) {
+        EXPECT_EQ(latest->channel_values.at("channels").at("k" + std::to_string(i)).at("value"),
+                  json({{"k", i}, {"v", "unchanged"}}));
+    }
 }

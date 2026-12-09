@@ -5,8 +5,9 @@
 #include "monetary.h"
 #include "node_retry_budget.h"
 #include "provider_failure.h"
+#include "record_v3_schema.h"
+#include "record_v3_typed.h"
 #include <algorithm>
-
 #include <limits>
 #include <stdexcept>
 #include <utility>
@@ -14,7 +15,7 @@
 namespace neograph::program {
 namespace {
 constexpr std::string_view RESULT_FORMAT = "neograph-program-result";
-constexpr std::uint32_t RESULT_SCHEMA_VERSION = 2;
+constexpr std::uint32_t RESULT_SCHEMA_VERSION = ProgramResult::STORAGE_SCHEMA_VERSION;
 
 std::string require_string(const json& v, std::string_view key) {
     const std::string k(key);
@@ -73,12 +74,12 @@ json encode_provider_authority(const UsageAccumulator::AuthoritySnapshot& author
                 {"reports", provider_codec::encode_usage(authority.reports)},
                 {"has_report", authority.has_report}};
 }
-UsageAccumulator::AuthoritySnapshot parse_provider_authority(const json& value) {
+detail::ParsedProviderBudgetAuthority parse_raw_provider_authority(const json& value) {
     if (!value.is_object())
         throw std::invalid_argument("Program provider budget authority must be an object");
     detail::reject_unknown_fields(value, "Program provider budget authority",
                                   {"charged", "reserved", "provider_effects", "reports", "has_report"});
-    UsageAccumulator::AuthoritySnapshot authority;
+    detail::ParsedProviderBudgetAuthority authority;
     authority.charged = require_u64(value, "charged");
     authority.reserved = require_u64(value, "reserved");
     const auto& effects = require_value(value, "provider_effects");
@@ -90,7 +91,7 @@ UsageAccumulator::AuthoritySnapshot parse_provider_authority(const json& value) 
             throw std::invalid_argument("Program provider effect identity must be a string");
         authority.provider_effects.push_back(effect.get<std::string>());
     }
-    authority.reports = provider_codec::decode_usage(require_value(value, "reports"));
+    authority.reports = require_value(value, "reports");
     authority.has_report = has_report.get<bool>();
     return authority;
 }
@@ -105,11 +106,11 @@ json encode_interrupt(const ProgramInterrupt& i) {
                 {"value", i.value},
                 {"pending_input",
                  i.pending_input
-                     ? detail::parse_json_strict(i.pending_input->serialize_canonical())
+                     ? detail::ProgramPendingAccess::input_to_json(*i.pending_input)
                      : json(nullptr)},
                 {"pending_effect",
                  i.pending_effect
-                     ? detail::parse_json_strict(i.pending_effect->serialize_canonical())
+                     ? detail::ProgramPendingAccess::effect_to_json(*i.pending_effect)
                      : json(nullptr)}};
 }
 ProgramInterrupt parse_interrupt(const json& v) {
@@ -121,12 +122,10 @@ ProgramInterrupt parse_interrupt(const json& v) {
     const auto& pending_input  = require_value(v, "pending_input");
     const auto& pending_effect = require_value(v, "pending_effect");
     if (!pending_input.is_null()) {
-        parsed.pending_input =
-            ProgramPendingInput::parse(detail::canonical_json_bytes(pending_input));
+        parsed.pending_input = detail::ProgramPendingAccess::parse_input_json(pending_input);
     }
     if (!pending_effect.is_null()) {
-        parsed.pending_effect =
-            ProgramPendingEffect::parse(detail::canonical_json_bytes(pending_effect));
+        parsed.pending_effect = detail::ProgramPendingAccess::parse_effect_json(pending_effect);
     }
     return parsed;
 }
@@ -248,7 +247,8 @@ std::string_view to_string(ProgramTerminalStatus s) noexcept { switch (s) { case
 ProgramTerminalStatus program_terminal_status_from_string(std::string_view v) { if(v=="completed")return ProgramTerminalStatus::Completed; if(v=="interrupted")return ProgramTerminalStatus::Interrupted; if(v=="cancelled")return ProgramTerminalStatus::Cancelled; if(v=="budget_exhausted")return ProgramTerminalStatus::BudgetExhausted; if(v=="timed_out")return ProgramTerminalStatus::TimedOut; if(v=="failed")return ProgramTerminalStatus::Failed; if(v=="ambiguous_effect")return ProgramTerminalStatus::AmbiguousEffect; if(v=="checkpoint_incompatible")return ProgramTerminalStatus::CheckpointIncompatible; throw std::invalid_argument("Unknown Program terminal status: "+std::string(v)); }
 
 struct ProgramResult::Impl {
-    Impl(ProgramResultData value, bool cache_canonical, bool durable = true)
+    Impl(ProgramResultData value, bool cache_canonical, bool durable = true,
+         std::optional<std::string> verified_canonical = std::nullopt)
         : data(std::move(value)), persistable(durable) {
         auto body             = result_body(data);
         if (!persistable) {
@@ -262,17 +262,31 @@ struct ProgramResult::Impl {
         }
         const auto body_bytes = detail::canonical_json_bytes(body);
         id = detail::sha256_identity("program-result/v2", body_bytes);
-        if (cache_canonical) {
+        if (verified_canonical) {
+            canonical_bytes = std::move(verified_canonical);
+        } else if (cache_canonical) {
             body["id"] = id;
             canonical_bytes = detail::canonical_json_bytes(body);
         }
     }
 
-    ProgramResultData           data;
-    std::string                 id;
+    const std::string& canonical_bytes_ref() const {
+        if (!persistable) {
+            throw std::runtime_error("Program provider evidence lacks durable native custody");
+        }
+        if (!canonical_bytes) {
+            throw std::logic_error("ProgramResult lacks cached canonical bytes");
+        }
+        return *canonical_bytes;
+    }
+
+    ProgramResultData          data;
+    std::string                id;
     std::optional<std::string> canonical_bytes;
-    bool persistable = true;
+    bool                       persistable = true;
 };
+
+ProgramResult::ProgramResult(std::shared_ptr<const Impl> impl) : impl_(std::move(impl)) {}
 
 ProgramResult::ProgramResult()
     : impl_(std::make_shared<const Impl>(
@@ -316,46 +330,136 @@ ProgramResult ProgramResult::create(ProgramResultData d) {
     validate_data(d);
     return ProgramResult(std::move(d));
 }
-ProgramResult ProgramResult::parse(std::string_view bytes) {
-    json v; try { v=detail::parse_json_strict(bytes); } catch(const std::exception& e){throw std::invalid_argument(std::string("Invalid stored ProgramResult JSON: ")+e.what());}
-    if(!v.is_object()||require_string(v,"format")!=RESULT_FORMAT)throw std::invalid_argument("Stored ProgramResult has unknown format");
-    detail::reject_unknown_fields(v,"Stored ProgramResult",{"format","storage_schema_version","id","status","run_id","program_version_id","bundle_id","operation_id","attempt","output","usage","remaining_budget","checkpoint","interrupt","failure","execution_trace","provider_budget_authority","monetary_records"});
-    if(require_u32(v,"storage_schema_version")!=RESULT_SCHEMA_VERSION)throw std::invalid_argument("Stored ProgramResult schema version is unsupported");
-    ProgramResultData d; d.status=program_terminal_status_from_string(require_string(v,"status")); d.run_id=require_string(v,"run_id"); d.program_version_id=require_string(v,"program_version_id"); d.bundle_id=require_string(v,"bundle_id"); d.operation_id=require_string(v,"operation_id"); d.attempt=require_u64(v,"attempt"); d.output=require_value(v,"output"); d.usage=parse_usage(require_value(v,"usage")); d.remaining_budget=parse_budget(require_value(v,"remaining_budget"));
-    const auto& c=require_value(v,"checkpoint"); const auto& i=require_value(v,"interrupt"); const auto& f=require_value(v,"failure"); if(!c.is_null())d.checkpoint=parse_checkpoint(c); if(!i.is_null())d.interrupt=parse_interrupt(i); if(!f.is_null())d.failure=parse_failure(f);
+
+namespace detail {
+
+ProgramResult ProgramResultAccess::seal_parsed(
+    ParsedResultFields raw, std::optional<std::string> verified_canonical) {
+    if (raw.storage_schema_version != RESULT_SCHEMA_VERSION)
+        throw std::invalid_argument("Stored ProgramResult schema version is unsupported");
+    ProgramResultData d = std::move(raw.data);
+    d.status            = program_terminal_status_from_string(raw.raw_status);
+    if (raw.raw_interrupt) d.interrupt = parse_interrupt(*raw.raw_interrupt);
     if (d.failure && has_stored_provider_outcome(*d.failure)) {
         const auto& encoded = d.failure->witness.at("provider_outcome");
         if (encoded.at("native_archive_reference").is_null())
             d.failure->provider_outcome = provider_codec::decode_outcome(encoded);
     }
-    const auto& trace=require_value(v,"execution_trace"); if(!trace.is_array())throw std::invalid_argument("Program result execution_trace must be an array"); for(const auto& n:trace){if(!n.is_string())throw std::invalid_argument("Program result execution trace entries must be strings");d.execution_trace.push_back(n.get<std::string>());}
-    const auto& authority = require_value(v, "provider_budget_authority");
-    if (!authority.is_null()) d.provider_budget_authority = parse_provider_authority(authority);
-    if (v.contains("monetary_records")) {
-        const auto& records = v.at("monetary_records");
+    if (raw.raw_authority) {
+        UsageAccumulator::AuthoritySnapshot authority;
+        authority.charged          = raw.raw_authority->charged;
+        authority.reserved         = raw.raw_authority->reserved;
+        authority.provider_effects = std::move(raw.raw_authority->provider_effects);
+        authority.reports          = provider_codec::decode_usage(raw.raw_authority->reports);
+        authority.has_report       = raw.raw_authority->has_report;
+        d.provider_budget_authority = std::move(authority);
+    }
+    if (raw.raw_monetary_records) {
+        const auto& records = *raw.raw_monetary_records;
         if (!records.is_array() || records.empty())
             throw std::invalid_argument("Program result monetary_records must be a non-empty array");
         for (const auto& record : records)
             d.monetary_records.push_back(detail::decode_monetary_record(record));
     }
     validate_data(d);
-    ProgramResult result(std::move(d));
-    if (result.id() != require_string(v, "id"))
+    auto impl = std::make_shared<const ProgramResult::Impl>(
+        std::move(d), true, true, std::move(verified_canonical));
+    if (!raw.stored_id)
+        throw std::invalid_argument("Program result field 'id' must be a string");
+    if (impl->id != *raw.stored_id)
         throw std::invalid_argument("Stored ProgramResult id does not match its canonical body");
-    return result;
+    return ProgramResult(std::move(impl));
+}
+
+bool ProgramResultAccess::is_persistable(const ProgramResult& result) noexcept {
+    return result.impl_ != nullptr && result.impl_->persistable;
+}
+
+const std::string& ProgramResultAccess::content_digest(const ProgramResult& result) {
+    if (!is_persistable(result)) {
+        throw std::runtime_error("Program provider evidence lacks durable native custody");
+    }
+    validate_data(result.impl_->data);
+    const auto& schema = record_v3::schema_data();
+    const auto* fmt    = record_v3::find_format(schema, kResultFormat);
+    const auto* table  = (fmt != nullptr)
+                             ? record_v3::find_table(schema, fmt->code, RESULT_SCHEMA_VERSION)
+                             : nullptr;
+    if (fmt == nullptr || table == nullptr || !fmt->own_id || table->omitted_count != 0 ||
+        table->self_id != record_v3::SelfIdInHash::Absent) {
+        throw std::logic_error("ProgramResult schema does not equate id and content digest");
+    }
+    if (!result.impl_->canonical_bytes) {
+        const auto body_bytes = detail::canonical_json_bytes(result_body(result.impl_->data));
+        if (result.impl_->id != detail::sha256_identity(fmt->preamble, table->domain, body_bytes)) {
+            throw std::invalid_argument("Program result id does not match canonical body");
+        }
+    }
+    return result.impl_->id;
+}
+
+ProgramResult ProgramResultAccess::create_for_runtime(
+    ProgramResultData                         data,
+    std::string_view                          owner_scope,
+    const std::shared_ptr<sp::NativeArchive>& archive) {
+    return ProgramResult::create_for_runtime(std::move(data), owner_scope, archive);
+}
+
+std::string_view ProgramResultAccess::canonical_bytes(const ProgramResult& result) {
+    return result.impl_->canonical_bytes_ref();
+}
+
+}  // namespace detail
+
+ProgramResult ProgramResult::parse(std::string_view bytes) {
+    json v; try { v=detail::parse_json_strict(bytes); } catch(const std::exception& e){throw std::invalid_argument(std::string("Invalid stored ProgramResult JSON: ")+e.what());}
+    return parse_json(v);
+}
+ProgramResult ProgramResult::parse_json(const json& v) {
+    if(!v.is_object()||require_string(v,"format")!=RESULT_FORMAT)throw std::invalid_argument("Stored ProgramResult has unknown format");
+    detail::reject_unknown_fields(v,"Stored ProgramResult",{"format","storage_schema_version","id","status","run_id","program_version_id","bundle_id","operation_id","attempt","output","usage","remaining_budget","checkpoint","interrupt","failure","execution_trace","provider_budget_authority","monetary_records"});
+    const auto schema_version = require_u32(v, "storage_schema_version");
+    if (schema_version != RESULT_SCHEMA_VERSION)
+        throw std::invalid_argument("Stored ProgramResult schema version is unsupported");
+    detail::ParsedResultFields raw;
+    raw.storage_schema_version = schema_version;
+    if (v.contains("id") && v["id"].is_string()) raw.stored_id = v["id"].get<std::string>();
+    raw.raw_status              = require_string(v, "status");
+    raw.data.run_id             = require_string(v, "run_id");
+    raw.data.program_version_id = require_string(v, "program_version_id");
+    raw.data.bundle_id          = require_string(v, "bundle_id");
+    raw.data.operation_id       = require_string(v, "operation_id");
+    raw.data.attempt            = require_u64(v, "attempt");
+    raw.data.output             = require_value(v, "output");
+    raw.data.usage              = parse_usage(require_value(v, "usage"));
+    raw.data.remaining_budget   = parse_budget(require_value(v, "remaining_budget"));
+    const auto& c = require_value(v, "checkpoint");
+    const auto& i = require_value(v, "interrupt");
+    const auto& f = require_value(v, "failure");
+    if (!c.is_null()) raw.data.checkpoint = parse_checkpoint(c);
+    if (!i.is_null()) raw.raw_interrupt = i;
+    if (!f.is_null()) raw.data.failure = parse_failure(f);
+    const auto& trace = require_value(v, "execution_trace");
+    if (!trace.is_array())
+        throw std::invalid_argument("Program result execution_trace must be an array");
+    for (const auto& n : trace) {
+        if (!n.is_string())
+            throw std::invalid_argument("Program result execution trace entries must be strings");
+        raw.data.execution_trace.push_back(n.get<std::string>());
+    }
+    const auto& authority = require_value(v, "provider_budget_authority");
+    if (!authority.is_null()) raw.raw_authority = parse_raw_provider_authority(authority);
+    if (v.contains("monetary_records")) raw.raw_monetary_records = v.at("monetary_records");
+    return detail::ProgramResultAccess::seal_parsed(std::move(raw));
+}
+ProgramResult detail::ProgramResultAccess::parse_json(const json& value) {
+    return ProgramResult::parse_json(value);
 }
 std::string ProgramResult::serialize_canonical() const {
     if (!impl_->persistable)
         throw std::runtime_error("Program provider evidence lacks durable native custody");
     validate_data(impl_->data);
-    if (impl_->canonical_bytes) return *impl_->canonical_bytes;
-
-    auto value             = result_body(impl_->data);
-    const auto body_bytes = detail::canonical_json_bytes(value);
-    if (impl_->id != detail::sha256_identity("program-result/v2", body_bytes))
-        throw std::invalid_argument("Program result id does not match canonical body");
-    value["id"] = impl_->id;
-    return detail::canonical_json_bytes(value);
+    return impl_->canonical_bytes_ref();
 }
 
 ProgramResult ProgramResult::create_for_runtime(

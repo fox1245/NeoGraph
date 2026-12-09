@@ -22,6 +22,7 @@
 #include <string>
 #include <string_view>
 #include <tuple>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -1580,14 +1581,16 @@ void validate_sealed_plan_dispatch(const ProgramPlan& plan, DiagnosticAccumulato
         for (const auto& branch : dispatch.branches)
             require(branch, "branches");
     }
+    std::unordered_set<std::string> awaited_bodies;
+    awaited_bodies.reserve(plan.nodes().size());
+    for (const auto& candidate : plan.nodes()) {
+        if (candidate.operation() == ProgramOperationKind::Await && candidate.dispatch().body) {
+            awaited_bodies.insert(*candidate.dispatch().body);
+        }
+    }
     for (const auto& node : plan.nodes()) {
         if (node.operation() != ProgramOperationKind::Spawn) continue;
-        const auto is_direct_await_body = std::any_of(
-            plan.nodes().begin(), plan.nodes().end(), [&](const ProgramPlanNode& candidate) {
-                return candidate.operation() == ProgramOperationKind::Await &&
-                       candidate.dispatch().body && *candidate.dispatch().body == node.id();
-            });
-        if (!is_direct_await_body) {
+        if (!awaited_bodies.contains(node.id())) {
             diagnostics.add(CompilePhase::Seal, "P_PLAN_SPAWN_SHAPE", DiagnosticSeverity::Error,
                             node.source_pointer(),
                             "Program spawn must be the direct body of await so its durable child "
@@ -2937,11 +2940,19 @@ struct ProgramCompiler::Impl {
             if (source.kind() == SourceKind::JavaScript)
                 add_control_character_warnings(parsed.core_definition, "/root/definition",
                                                diagnostics);
-            const auto help = help_context(registry, parsed.core_definition,
-                                           source.kind() == SourceKind::JavaScript);
+            std::optional<HelpContext> help;
+            const auto ensure_help = [&]() -> const HelpContext& {
+                if (!help) {
+                    help.emplace(help_context(registry, parsed.core_definition,
+                                              source.kind() == SourceKind::JavaScript));
+                }
+                return *help;
+            };
             const auto parse_report = detail::RegistrySnapshotAccess::parse_local_report(
                 registry, parsed.core_definition);
-            add_core_parse_diagnostics(parse_report, help, diagnostics);
+            if (!parse_report.diagnostics.empty()) {
+                add_core_parse_diagnostics(parse_report, ensure_help(), diagnostics);
+            }
             if (!parse_report.topology && !diagnostics.has_errors()) {
                 diagnostics.add(CompilePhase::Seal, "P_COMPILER_INTERNAL",
                                 DiagnosticSeverity::Error, "/root/definition",
@@ -2968,10 +2979,23 @@ struct ProgramCompiler::Impl {
             current_rules.soundness_state_cap = config.soundness_state_cap;
             graph::ValidationOptions original_rules;
             original_rules.original_rules = true;
-            add_validation_diagnostics(
-                detail::RegistrySnapshotAccess::validate_local(registry, topology, current_rules),
-                detail::RegistrySnapshotAccess::validate_local(registry, topology, original_rules),
-                !uses_v2_keys(topology), help, diagnostics);
+            const bool seal_original_warnings = !uses_v2_keys(topology);
+            const auto current_validation =
+                detail::RegistrySnapshotAccess::validate_local(registry, topology, current_rules);
+            const auto original_validation =
+                detail::RegistrySnapshotAccess::validate_local(registry, topology, original_rules);
+            const bool need_validation_help =
+                !current_validation.diagnostics.empty() ||
+                (seal_original_warnings &&
+                 std::any_of(original_validation.diagnostics.begin(),
+                             original_validation.diagnostics.end(),
+                             [](const graph::Diagnostic& entry) {
+                                 return entry.severity == "warning";
+                             }));
+            if (need_validation_help) {
+                add_validation_diagnostics(current_validation, original_validation,
+                                           seal_original_warnings, ensure_help(), diagnostics);
+            }
             if (config.echo_routes) {
                 // X2: the routed successor table, returned only.
                 json routes = json::object();

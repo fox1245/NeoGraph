@@ -2,9 +2,10 @@
 //
 // A tool that blocks a thread (execute_blocking_tool_async), a process (execute_process_tool_async) or a synchronous
 // checkpoint store runs on a pool of the process and hands its result back by posting to the executor of the run that
-// awaits it. Below, "the pool thread" is any of these finishers. When that
+// awaits it; a store's commit queue (the SQLite checkpoint store's, the SQLite Program transition store's) answers a
+// queued write the same way from its draining thread. Below, "the pool thread" is any of these finishers. When that
 // executor belongs to a HostLoop, the host may destroy the loop while the work is still running, and it cannot join
-// the pool. Posting from the pool thread then touches an io_context that is gone, and so does releasing a
+// the pool or the drain. Posting from the pool thread then touches an io_context that is gone, and so does releasing a
 // work guard or a strand it holds. Executors that are not run by a HostLoop do not use a LoopHandoff.
 //
 // A LoopHandoff owns the continuation (`resume`, which owns the awaiting coroutine) and the executor it is posted to,
@@ -73,7 +74,7 @@ public:
     /// Hands an unfinished continuation (the pool discarded the work) back to the loop for the host thread to destroy.
     NEOGRAPH_API ~LoopHandoff();
 
-    /// From the pool thread, once, after the result is stored where
+    /// From the pool thread (a pool's, or a commit queue's draining thread), once, after the result is stored where
     /// `resume` reads it. Posts the continuation if the loop has not taken it over, and releases the handoff's
     /// reference to the loop, which may be the last one once the loop is destroyed. Touches nothing of the loop after
     /// it returns.

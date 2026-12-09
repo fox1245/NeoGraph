@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <mutex>
 #include <tuple>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -20,6 +21,7 @@ namespace {
 
 constexpr const char* kMetadataNamespace = "_neograph";
 constexpr const char* kJournalVersion = "subgraph_write_journal_version";
+constexpr const char* kJournalBase = "subgraph_write_journal_base";
 constexpr const char* kJournal = "subgraph_write_journal";
 constexpr const char* kGraphInvocation = "subgraph_invocation_id";
 constexpr const char* kBarrierStalled = "barrier_stalled";
@@ -249,15 +251,25 @@ json checkpoint_metadata_for(const RunContext& context, CheckpointTiming timing)
     if (!runtime->graph_invocation_id.empty())
         metadata[kMetadataNamespace][kGraphInvocation] = runtime->graph_invocation_id;
     if (runtime->subgraph_write_journal) {
-        metadata[kMetadataNamespace][kJournalVersion] = 1;
-        metadata[kMetadataNamespace][kJournal] =
-            serialize_channel_writes(runtime->subgraph_write_journal->writes, context.native_history_archive,
-                context.managed_budget_lease
-                    ? ManagedBudgetJournalAccess::retains_native_checkpoint(context.managed_budget_lease)
-                    : runtime->checkpoint_store->retains_native_checkpoint());
-        if (!runtime->subgraph_write_journal->parent_call_id.empty())
-            metadata[kMetadataNamespace]["subgraph_parent_call_id"] =
-                runtime->subgraph_write_journal->parent_call_id;
+        const auto& journal = *runtime->subgraph_write_journal;
+        const bool native_custody = context.managed_budget_lease
+            ? ManagedBudgetJournalAccess::retains_native_checkpoint(context.managed_budget_lease)
+            : runtime->checkpoint_store->retains_native_checkpoint();
+        if (!journal.persisted_checkpoint_id.empty() &&
+            journal.persisted_write_count <= journal.writes.size()) {
+            metadata[kMetadataNamespace][kJournalVersion] = 2;
+            metadata[kMetadataNamespace][kJournalBase] = journal.persisted_checkpoint_id;
+            metadata[kMetadataNamespace][kJournal] = serialize_channel_writes_slice(
+                journal.writes, journal.persisted_write_count, context.native_history_archive,
+                native_custody, context.portable_provider_history_without_archive);
+        } else {
+            metadata[kMetadataNamespace][kJournalVersion] = 1;
+            metadata[kMetadataNamespace][kJournal] = serialize_channel_writes(
+                journal.writes, context.native_history_archive, native_custody,
+                context.portable_provider_history_without_archive);
+        }
+        if (!journal.parent_call_id.empty())
+            metadata[kMetadataNamespace]["subgraph_parent_call_id"] = journal.parent_call_id;
     }
     // #364: a checkpoint saved during a step (a NodeInterrupt) resumes that
     // step, so it keeps the visit counters from before the step.
@@ -361,32 +373,213 @@ std::optional<std::vector<std::string>> recorded_interrupt_ids(const json& metad
     return ids;
 }
 
-void restore_subgraph_write_journal(
-    const Checkpoint& checkpoint,
-    const std::shared_ptr<SubgraphWriteJournal>& journal,
-    const std::shared_ptr<sp::NativeArchive>& archive) {
-    if (!journal) return;
+namespace {
 
-    const bool has_journal = checkpoint.metadata.is_object()
-        && checkpoint.metadata.contains(kMetadataNamespace)
-        && checkpoint.metadata[kMetadataNamespace].is_object()
-        && checkpoint.metadata[kMetadataNamespace].value(kJournalVersion, 0) == 1
-        && checkpoint.metadata[kMetadataNamespace].contains(kJournal);
-    if (!has_journal) {
+constexpr std::size_t kMaxJournalChainDepth = 100000;
+
+struct ParsedJournalLink {
+    int         version = 0;
+    std::string base_id;
+};
+
+ParsedJournalLink parse_journal_link(const Checkpoint& cp) {
+    const bool has_ns = cp.metadata.is_object() && cp.metadata.contains(kMetadataNamespace) &&
+                        cp.metadata[kMetadataNamespace].is_object();
+    if (!has_ns) {
         throw std::runtime_error(
             "Cannot resume subgraph checkpoint without a write journal; "
             "restart the parent invocation with NeoGraph checkpoint schema v4 or newer");
     }
+    const auto& ns = cp.metadata[kMetadataNamespace];
+    if (!ns.contains(kJournalVersion) || !ns.contains(kJournal)) {
+        throw std::runtime_error(
+            "Cannot resume subgraph checkpoint without a write journal; "
+            "restart the parent invocation with NeoGraph checkpoint schema v4 or newer");
+    }
+    if (!ns[kJournalVersion].is_number_integer() || !ns[kJournal].is_array()) {
+        throw std::runtime_error("Subgraph write journal metadata is malformed");
+    }
+    const auto version = ns[kJournalVersion].get<std::int64_t>();
+    if (version == 1) {
+        if (ns.contains(kJournalBase)) {
+            throw std::runtime_error("v1 subgraph write journal cannot carry a base checkpoint");
+        }
+        return ParsedJournalLink{1, {}};
+    }
+    if (version == 2) {
+        if (!ns.contains(kJournalBase) || !ns[kJournalBase].is_string()) {
+            throw std::runtime_error("v2 subgraph write journal requires a string base checkpoint");
+        }
+        std::string base_id = ns[kJournalBase].get<std::string>();
+        if (base_id.empty() || base_id == cp.id) {
+            throw std::runtime_error("v2 subgraph write journal base checkpoint is invalid or cyclic");
+        }
+        return ParsedJournalLink{2, std::move(base_id)};
+    }
+    throw std::runtime_error("Unsupported subgraph write journal version");
+}
 
-    if (checkpoint.native_subgraph_writes) {
-        if (checkpoint.metadata[kMetadataNamespace][kJournal] !=
-            serialize_channel_writes(*checkpoint.native_subgraph_writes, {}, true))
-            throw std::invalid_argument("Subgraph journal projection differs from original typed custody");
-        journal->writes = *checkpoint.native_subgraph_writes;
+std::string journal_identity_field(const Checkpoint& cp, const char* key) {
+    if (!cp.metadata.is_object() || !cp.metadata.contains(kMetadataNamespace) ||
+        !cp.metadata[kMetadataNamespace].is_object()) {
+        return {};
+    }
+    const auto& ns = cp.metadata[kMetadataNamespace];
+    if (!ns.contains(key)) return {};
+    if (!ns[key].is_string()) {
+        throw std::runtime_error("Subgraph write journal checkpoint identity field is malformed");
+    }
+    return ns[key].get<std::string>();
+}
+
+void validate_journal_base_link(const Checkpoint&                      root,
+                                const Checkpoint&                      cur,
+                                const Checkpoint&                      base,
+                                const std::string&                     expected_base_id,
+                                const std::unordered_set<std::string>& visited) {
+    if (visited.contains(base.id)) {
+        throw std::runtime_error("Subgraph write journal chain contains a cycle");
+    }
+    if (base.id != expected_base_id || base.thread_id != root.thread_id) {
+        throw std::runtime_error(
+            "Subgraph write journal base checkpoint does not belong to this thread");
+    }
+    if (base.step > cur.step) {
+        throw std::runtime_error(
+            "Subgraph write journal base checkpoint step exceeds descendant step");
+    }
+    if (journal_identity_field(base, kGraphInvocation) !=
+            journal_identity_field(root, kGraphInvocation) ||
+        journal_identity_field(base, "subgraph_parent_call_id") !=
+            journal_identity_field(root, "subgraph_parent_call_id")) {
+        throw std::runtime_error(
+            "Subgraph write journal base checkpoint does not belong to this invocation");
+    }
+}
+
+std::vector<ChannelWrite> replay_journal_chain(
+    const Checkpoint&                         leaf,
+    const std::vector<Checkpoint>&            ancestors_newest_first,
+    const std::shared_ptr<sp::NativeArchive>& archive) {
+    std::vector<ChannelWrite> out;
+    const auto append_link = [&](const Checkpoint& cp) {
+        const auto& arr = cp.metadata.at(kMetadataNamespace).at(kJournal);
+        if (cp.native_subgraph_writes) {
+            if (arr != serialize_channel_writes(*cp.native_subgraph_writes, {}, true)) {
+                throw std::invalid_argument(
+                    "Subgraph journal projection differs from original typed custody");
+            }
+            out.insert(out.end(), cp.native_subgraph_writes->begin(),
+                       cp.native_subgraph_writes->end());
+        } else {
+            auto decoded = deserialize_channel_writes(arr, archive);
+            out.insert(out.end(),
+                       std::make_move_iterator(decoded.begin()),
+                       std::make_move_iterator(decoded.end()));
+        }
+    };
+    for (auto it = ancestors_newest_first.rbegin(); it != ancestors_newest_first.rend(); ++it) {
+        append_link(*it);
+    }
+    append_link(leaf);
+    return out;
+}
+
+}  // namespace
+
+std::vector<ChannelWrite> load_subgraph_write_journal_sync(
+    CheckpointStore&                          store,
+    const Checkpoint&                         checkpoint,
+    const std::shared_ptr<sp::NativeArchive>& archive) {
+    std::vector<Checkpoint>         ancestors;
+    std::unordered_set<std::string> visited;
+    visited.insert(checkpoint.id);
+
+    const Checkpoint* cur  = &checkpoint;
+    ParsedJournalLink link = parse_journal_link(*cur);
+    while (link.version == 2) {
+        if (ancestors.size() >= kMaxJournalChainDepth) {
+            throw std::runtime_error("Subgraph write journal chain exceeds maximum depth");
+        }
+        auto base_opt = store.load_by_id(link.base_id);
+        if (!base_opt) {
+            throw std::runtime_error(
+                "Cannot resume subgraph checkpoint: missing base write journal checkpoint");
+        }
+        validate_journal_base_link(checkpoint, *cur, *base_opt, link.base_id, visited);
+        visited.insert(base_opt->id);
+        ancestors.push_back(std::move(*base_opt));
+        cur  = &ancestors.back();
+        link = parse_journal_link(*cur);
+    }
+    return replay_journal_chain(checkpoint, ancestors, archive);
+}
+
+asio::awaitable<void> restore_subgraph_write_journal_async(
+    CheckpointStore&                             store,
+    const Checkpoint&                            checkpoint,
+    const std::shared_ptr<SubgraphWriteJournal>& journal,
+    const std::shared_ptr<sp::NativeArchive>&    archive) {
+    if (!journal) co_return;
+
+    std::vector<Checkpoint>         ancestors;
+    std::unordered_set<std::string> visited;
+    visited.insert(checkpoint.id);
+
+    const Checkpoint* cur  = &checkpoint;
+    ParsedJournalLink link = parse_journal_link(*cur);
+    while (link.version == 2) {
+        if (ancestors.size() >= kMaxJournalChainDepth) {
+            throw std::runtime_error("Subgraph write journal chain exceeds maximum depth");
+        }
+        auto base_opt = co_await store.load_by_id_async(link.base_id);
+        if (!base_opt) {
+            throw std::runtime_error(
+                "Cannot resume subgraph checkpoint: missing base write journal checkpoint");
+        }
+        validate_journal_base_link(checkpoint, *cur, *base_opt, link.base_id, visited);
+        visited.insert(base_opt->id);
+        ancestors.push_back(std::move(*base_opt));
+        cur  = &ancestors.back();
+        link = parse_journal_link(*cur);
+    }
+    journal->writes                  = replay_journal_chain(checkpoint, ancestors, archive);
+    journal->persisted_checkpoint_id = checkpoint.id;
+    journal->persisted_write_count   = journal->writes.size();
+}
+
+void materialize_subgraph_journal_for_fork(
+    CheckpointStore&                          store,
+    const Checkpoint&                         source_cp,
+    Checkpoint&                               forked,
+    bool                                      retains_native,
+    const std::shared_ptr<sp::NativeArchive>& archive,
+    bool                                      portable_without_archive) {
+    if (!source_cp.metadata.is_object() || !source_cp.metadata.contains(kMetadataNamespace) ||
+        !source_cp.metadata[kMetadataNamespace].is_object()) {
         return;
     }
-    journal->writes = deserialize_channel_writes(
-        checkpoint.metadata[kMetadataNamespace][kJournal], archive);
+    const auto& src_ns = source_cp.metadata[kMetadataNamespace];
+    if (!src_ns.contains(kJournalVersion)) return;
+    if (src_ns[kJournalVersion].is_number_integer() &&
+        src_ns[kJournalVersion].get<std::int64_t>() == 1) {
+        (void)parse_journal_link(source_cp);
+        return;
+    }
+
+    auto full_writes = load_subgraph_write_journal_sync(store, source_cp, archive);
+    json dst_ns      = forked.metadata[kMetadataNamespace];
+    dst_ns[kJournalVersion] = 1;
+    dst_ns.erase(kJournalBase);
+    dst_ns[kJournal] = serialize_channel_writes(
+        full_writes, archive, retains_native, portable_without_archive);
+    forked.metadata[kMetadataNamespace] = std::move(dst_ns);
+    if (retains_native) {
+        forked.native_subgraph_writes =
+            std::make_shared<const std::vector<ChannelWrite>>(std::move(full_writes));
+    } else {
+        forked.native_subgraph_writes.reset();
+    }
 }
 
 ScopedRunContextRuntime::ScopedRunContextRuntime(

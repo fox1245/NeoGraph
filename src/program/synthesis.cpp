@@ -4,6 +4,7 @@
 #include "canonical_json.h"
 #include "catalog_access.h"
 #include "node_retry_budget.h"
+#include "record_v3_typed.h"
 
 #include <neograph/program/store_call.h>
 
@@ -234,7 +235,9 @@ ProgramSynthesisProposal ProgramSynthesisProposal::create(
 }
 
 ProgramSynthesisProposal ProgramSynthesisProposal::parse(std::string_view bytes) {
-    const auto value = detail::parse_json_strict(bytes);
+    return parse_json(detail::parse_json_strict(bytes));
+}
+ProgramSynthesisProposal ProgramSynthesisProposal::parse_json(const json& value) {
     detail::reject_unknown_fields(
         value, "Stored ProgramSynthesisProposal",
         {"format", "storage_schema_version", "id", "owner_scope", "lineage_id",
@@ -301,7 +304,9 @@ ProgramSynthesisReservation ProgramSynthesisReservation::create(
 }
 
 ProgramSynthesisReservation ProgramSynthesisReservation::parse(std::string_view bytes) {
-    const auto value = detail::parse_json_strict(bytes);
+    return parse_json(detail::parse_json_strict(bytes));
+}
+ProgramSynthesisReservation ProgramSynthesisReservation::parse_json(const json& value) {
     detail::reject_unknown_fields(
         value, "Stored ProgramSynthesisReservation",
         {"format", "storage_schema_version", "id", "proposal_id", "lineage_id",
@@ -539,7 +544,9 @@ ProgramChildSynthesisGrant ProgramChildSynthesisGrant::create(ProgramChildSynthe
 }
 
 ProgramChildSynthesisGrant ProgramChildSynthesisGrant::parse(std::string_view stored_bytes) {
-    const auto body = detail::parse_json_strict(stored_bytes);
+    return parse_json(detail::parse_json_strict(stored_bytes));
+}
+ProgramChildSynthesisGrant ProgramChildSynthesisGrant::parse_json(const json& body) {
     detail::reject_unknown_fields(
         body, "Stored child synthesis grant",
         {"format", "storage_schema_version", "id", "owner_scope", "parent_run_id",
@@ -587,6 +594,28 @@ const std::string& ProgramChildSynthesisGrant::id() const noexcept {
 }
 std::string ProgramChildSynthesisGrant::serialize_canonical() const {
     return impl_->canonical;
+}
+
+ProgramSynthesisProposal detail::SynthesisAccess::parse_proposal_json(const json& value) {
+    return ProgramSynthesisProposal::parse_json(value);
+}
+ProgramChildSynthesisGrant detail::SynthesisAccess::parse_grant_json(const json& value) {
+    return ProgramChildSynthesisGrant::parse_json(value);
+}
+ProgramSynthesisReservation detail::SynthesisAccess::parse_reservation_json(const json& value) {
+    return ProgramSynthesisReservation::parse_json(value);
+}
+std::string_view detail::SynthesisAccess::canonical_bytes(
+    const ProgramSynthesisProposal& value) noexcept {
+    return value.impl_->canonical;
+}
+std::string_view detail::SynthesisAccess::canonical_bytes(
+    const ProgramChildSynthesisGrant& value) noexcept {
+    return value.impl_->canonical;
+}
+std::string_view detail::SynthesisAccess::canonical_bytes(
+    const ProgramSynthesisReservation& value) noexcept {
+    return value.impl_->canonical;
 }
 
 struct ProgramChildSynthesisAuthorization::Impl {

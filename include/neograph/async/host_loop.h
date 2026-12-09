@@ -44,7 +44,8 @@
  *     that.
  *
  * Work on the process's pools (#605). The host cannot join the pools that run a synchronous tool, a process tool or a
- * synchronous checkpoint store for a coroutine of the loop, so the library does
+ * synchronous checkpoint store for a coroutine of the loop, nor the draining thread of a store's commit queue (the
+ * SQLite checkpoint store's, the SQLite Program transition store's) that answers a queued write, so the library does
  * not ask it to: the loop may be destroyed while such work is still running. Below, "a pool thread" is any of these.
  * Only executors run by a HostLoop (`is_host_pumped`) use this handoff; other executors are unchanged. The destructor
  * takes the coroutine that awaits the pool and destroys it on the host's

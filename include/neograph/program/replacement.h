@@ -99,7 +99,8 @@ NEOGRAPH_PROGRAM_API std::string program_replacement_input_identity(const json& 
 /** Immutable evidence of one host-admitted same-lineage generation transition. */
 class NEOGRAPH_PROGRAM_API ProgramReplacementReceipt final {
 public:
-    static constexpr std::uint32_t STORAGE_SCHEMA_VERSION = 1;
+    static constexpr std::uint32_t MIN_STORAGE_SCHEMA_VERSION = 1;
+    static constexpr std::uint32_t STORAGE_SCHEMA_VERSION     = 1;
 
     explicit ProgramReplacementReceipt(ProgramReplacementReceiptData data);
     static ProgramReplacementReceipt parse(std::string_view stored_bytes);

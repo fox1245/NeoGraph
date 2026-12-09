@@ -40,6 +40,8 @@
 
 #include "fixtures/store_handle.h"
 #include "provider_binding.h"
+#include "sqlite_v3_error.h"
+#include "sqlite_v3_store_shadow.h"
 #endif
 
 #include <gtest/gtest.h>
@@ -820,9 +822,10 @@ RegistrySnapshot released_registry(const json& registry) {
 
 // A Program host over copies of the released Program stores.
 struct ReleasedProgram {
-    explicit ReleasedProgram(ReleasedData& test, const std::string& program, const std::string& checkpoints_file)
+    explicit ReleasedProgram(ReleasedData& test, const std::string& program, const std::string& checkpoints_file,
+                             SQLiteProgramTransitionStore::Options transition_options = {})
         : store(std::make_shared<SQLiteProgramStore>(program)),
-          transitions(std::make_shared<SQLiteProgramTransitionStore>(program)),
+          transitions(std::make_shared<SQLiteProgramTransitionStore>(program, transition_options)),
           checkpoints(std::make_shared<graph::SqliteCheckpointStore>(checkpoints_file)) {
         (void)test;
         const auto& expected = manifest().at("program");
@@ -903,6 +906,91 @@ TEST_F(ReleasedData, PausedProgramRunResumesToCompletionWithoutRunningItsFirstNo
         EXPECT_EQ(program_runs().get("draft:ran"), 0) << "the node before the pause ran again";
         EXPECT_EQ(program_runs().get("confirm:asked"), 0);
         EXPECT_EQ(program_runs().get("confirm:answered"), 1);
+    });
+}
+
+TEST_F(ReleasedData, PausedProgramRunResumesToCompletionUnderWriteFormat3Seeding) {
+    with_diagnostics([&] {
+        const auto& expected  = manifest().at("program");
+        const auto  owner     = expected.at("owner_scope").get<std::string>();
+        const auto  run_id    = expected.at("run_id").get<std::string>();
+        const std::string prog_copy = copy_of("program/program.db");
+        const std::string cp_copy   = copy_of("program/checkpoints.db");
+
+        {
+            SQLiteProgramTransitionStore::Options v3_opts;
+            v3_opts.write_format = 3;
+            ReleasedProgram host(*this, prog_copy, cp_copy, v3_opts);
+
+            const auto result =
+                host.runtime
+                    ->resume(owner, run_id,
+                             ProgramResume{json{{"approved", true}}, "released-resume-v3", {},
+                                           expected.at("pending_call_id").get<std::string>()})
+                    .wait();
+            ASSERT_EQ(result.status(), ProgramTerminalStatus::Completed)
+                << (result.failure() ? result.failure()->code + ": " + result.failure()->message
+                                     : std::string("no failure"));
+            const auto& channels = result.output().at("channels");
+            auto        after    = expected.at("execution_trace").get<std::vector<std::string>>();
+            after.push_back(expected.at("core_node").get<std::string>());
+            EXPECT_EQ(channels.at("trace").at("value"), json(after));
+            EXPECT_EQ(program_runs().get("draft:ran"), 0);
+            EXPECT_EQ(program_runs().get("confirm:asked"), 0);
+            EXPECT_EQ(program_runs().get("confirm:answered"), 1);
+
+            const auto events = host.transitions->load_events(owner, run_id, 0);
+            ASSERT_FALSE(events.empty());
+            for (std::size_t i = 0; i < events.size(); ++i) {
+                EXPECT_EQ(events[i].sequence, static_cast<std::uint64_t>(i + 1));
+            }
+            EXPECT_NO_THROW(host.transitions->verify_stored_history(owner, run_id));
+
+            const auto* sqlite_transitions =
+                dynamic_cast<const SQLiteProgramTransitionStore*>(host.transitions->store().get());
+            ASSERT_NE(sqlite_transitions, nullptr);
+            sqlite3*      db   = program::detail::SqliteStoreShadowAccess::database_handle(*sqlite_transitions);
+            sqlite3_stmt* stmt = nullptr;
+            ASSERT_EQ(sqlite3_prepare_v2(
+                          db,
+                          "SELECT rr.from_v2, "
+                          "(SELECT MIN(rs.sequence) FROM run_segment rs WHERE rs.run_ordinal = r.ordinal), "
+                          "(SELECT COUNT(*) FROM program_transition_run_heads_v2 v2 "
+                          " WHERE v2.owner_scope = ?1 AND v2.run_id = ?2) "
+                          "FROM run_ref rr JOIN run r ON r.ordinal = rr.run_ordinal "
+                          "WHERE r.run_id = ?2;",
+                          -1, &stmt, nullptr),
+                      SQLITE_OK);
+            ASSERT_EQ(sqlite3_bind_text(stmt, 1, owner.data(), static_cast<int>(owner.size()), SQLITE_TRANSIENT),
+                      SQLITE_OK);
+            ASSERT_EQ(sqlite3_bind_text(stmt, 2, run_id.data(), static_cast<int>(run_id.size()), SQLITE_TRANSIENT),
+                      SQLITE_OK);
+            ASSERT_EQ(sqlite3_step(stmt), SQLITE_ROW);
+            EXPECT_EQ(sqlite3_column_int64(stmt, 0), 1);
+            EXPECT_GT(sqlite3_column_int64(stmt, 1), 1);
+            EXPECT_EQ(sqlite3_column_int64(stmt, 2), 1);
+            sqlite3_finalize(stmt);
+        }
+
+        // Reopening the seeded 0.16.0 DB under write_format = 2 still reads cleanly and refuses writes.
+        {
+            SQLiteProgramTransitionStore::Options v2_opts;
+            v2_opts.write_format = 2;
+            SQLiteProgramTransitionStore reopened(prog_copy, v2_opts);
+            const auto                   head = reopened.load_sync(owner, run_id);
+            ASSERT_TRUE(head.has_value());
+            EXPECT_FALSE(reopened.load_events_sync(owner, run_id, 0).empty());
+            EXPECT_NO_THROW(reopened.verify_stored_history_sync(owner, run_id));
+            EXPECT_THROW(
+                try {
+                    (void)reopened.compare_publish_takeover_sync(owner, run_id, head->journal_head(),
+                                                                 head->continuation().fence);
+                } catch (const program::detail::sqlite_v3::SqliteV3Error& e) {
+                    EXPECT_EQ(e.reason(), program::detail::sqlite_v3::SqliteV3ErrorReason::V3StreamUnderWriteFormat2);
+                    throw;
+                },
+                program::detail::sqlite_v3::SqliteV3Error);
+        }
     });
 }
 #endif

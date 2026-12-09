@@ -33,7 +33,7 @@
 #include <unordered_map>
 #include <utility>
 #include <vector>
-#if defined(__unix__) || defined(__APPLE__)
+#if (defined(__unix__) || defined(__APPLE__)) && !defined(__EMSCRIPTEN__) && !defined(__wasi__)
 #include <cerrno>
 #include <csignal>
 #include <fcntl.h>
@@ -257,7 +257,7 @@ asio::thread_pool& blocking_tool_pool() {
     return pool.get([] {
         const auto hardware = std::thread::hardware_concurrency();
         return std::make_unique<asio::thread_pool>(
-            std::max<std::size_t>(2, std::min<std::size_t>(hardware == 0 ? 4 : hardware, 16)));
+            std::max<std::size_t>(2, std::min<std::size_t>(hardware == 0 ? 4 : hardware, 8)));
     });
 }
 
@@ -363,6 +363,9 @@ struct RunDeadlineElapsed {};
 namespace detail {
 
 asio::awaitable<std::string> execute_blocking_tool_async(Tool& tool, json arguments) {
+    // No worker thread exists to run `tool.execute` on and none can be started: refuse before anything is queued,
+    // never wait for one. Thrown here, in the coroutine's body, it reaches the awaiting caller.
+    if (!NEOGRAPH_BUILD_THREADS) throw SynchronousToolUnavailable();
     struct Result {
         Result() = default;
         Result(Result&&) = default;
@@ -463,7 +466,7 @@ public:
     bool                      output_truncated = false;
 };
 
-#if defined(__unix__) || defined(__APPLE__)
+#if (defined(__unix__) || defined(__APPLE__)) && !defined(__EMSCRIPTEN__) && !defined(__wasi__)
 namespace {
 
 void close_fd(int& fd) noexcept {
@@ -723,8 +726,8 @@ asio::awaitable<std::string> execute_process_tool_async(
         throw std::invalid_argument(
             "blocking_process policy requires a ProcessTool implementation");
     }
+#if (defined(__unix__) || defined(__APPLE__)) && !defined(__EMSCRIPTEN__) && !defined(__wasi__)
     const auto spec = process_tool->prepare_process(arguments, context);
-#if defined(__unix__) || defined(__APPLE__)
     struct Result {
         std::string value;
         std::exception_ptr error;
@@ -1535,6 +1538,12 @@ ToolRequestRejected::ToolRequestRejected(const std::string& message, bool retrya
     : std::runtime_error(message), retryable_(retryable) {}
 
 ToolRequestRejected::~ToolRequestRejected() = default;
+
+SynchronousToolUnavailable::SynchronousToolUnavailable()
+    : std::runtime_error("A synchronous tool needs a worker thread, and this build has none: override "
+                         "Tool::execute_async or derive from AsyncTool") {}
+
+SynchronousToolUnavailable::~SynchronousToolUnavailable() = default;
 
 ToolExecutionError::ToolExecutionError(ToolExecutionResult result)
     : std::runtime_error(result.error.empty()

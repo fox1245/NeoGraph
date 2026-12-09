@@ -1,5 +1,9 @@
 #include "monetary.h"
 
+#include "checked_transitions.h"
+
+#include <atomic>
+
 #include "canonical_json.h"
 
 #include <neograph/graph/cancel.h>
@@ -69,7 +73,90 @@ void ProgramMonetaryAccount::settle(std::uint64_t held, ProgramMonetaryRecord re
     std::lock_guard lock(mutex_);
     reserved_ -= std::min(reserved_, held);
     charged_ = saturating_add(charged_, record.microunits);
+    count_end_room_locked(record, std::nullopt);
     records_.push_back(std::move(record));
+}
+
+void ProgramMonetaryAccount::settle(std::uint64_t held, ProgramMonetaryRecord record, std::size_t record_bound) {
+    std::lock_guard lock(mutex_);
+    reserved_ -= std::min(reserved_, held);
+    charged_ = saturating_add(charged_, record.microunits);
+    count_end_room_locked(record, record_bound);
+    records_.push_back(std::move(record));
+}
+
+void ProgramMonetaryAccount::set_end_room(std::shared_ptr<detail::EndRoomAccount> room) {
+    std::lock_guard lock(mutex_);
+    end_room_ = std::move(room);
+}
+
+// What a call in flight takes of the room for a record of at most `record_bound`: in every copy of the result, the record
+// and the most its joining the list can add (a separator, or the list itself for the first record). Each call in flight
+// takes that much, so the room never depends on the order the calls settle in; what a record did not take comes back
+// when it settles.
+std::size_t ProgramMonetaryAccount::end_room_taken_per_call(std::size_t record_bound) const noexcept {
+    const auto joining = std::max(neograph::detail::CANONICAL_JSON_SEPARATOR_CHARGE, end_room_->record_list_charge());
+    return end_room_->result_copies() * (record_bound + joining);
+}
+
+bool ProgramMonetaryAccount::keeps_end_room() const {
+    std::lock_guard lock(mutex_);
+    return end_room_ != nullptr;
+}
+
+detail::EndRoomDebit ProgramMonetaryAccount::hold_end_room(std::size_t record_bound) {
+    std::lock_guard lock(mutex_);
+    if (!end_room_) return detail::EndRoomDebit{true, 0, 0, 0, 0};
+    return end_room_->try_hold(end_room_taken_per_call(record_bound));
+}
+
+#if defined(NEOGRAPH_PROGRAM_TESTING)
+namespace detail {
+namespace {
+std::mutex           end_room_debit_mutex;
+EndRoomDebitObserver end_room_debit_observer;
+}  // namespace
+
+void set_end_room_debit_observer_for_testing(EndRoomDebitObserver observer) {
+    std::lock_guard lock(end_room_debit_mutex);
+    end_room_debit_observer = std::move(observer);
+}
+
+void report_end_room_debit(const EndRoomDebit& debit) {
+    EndRoomDebitObserver observer;
+    {
+        std::lock_guard lock(end_room_debit_mutex);
+        observer = end_room_debit_observer;
+    }
+    if (observer) observer(debit);
+}
+}  // namespace detail
+#endif
+
+void ProgramMonetaryAccount::return_end_room(std::size_t record_bound) noexcept {
+    std::lock_guard lock(mutex_);
+    if (end_room_) end_room_->release_hold(end_room_taken_per_call(record_bound));
+}
+
+// Counts `record`, about to join the records, in the room: what its call took at `record_bound` and did not use comes
+// back; a record its call took no room for is counted as it is, never refused. The money of the record is charged
+// whatever this finds.
+void ProgramMonetaryAccount::count_end_room_locked(const ProgramMonetaryRecord&  record,
+                                                   std::optional<std::size_t> record_bound) noexcept {
+    if (!end_room_) return;
+    const auto copies = end_room_->result_copies();
+    std::size_t used  = neograph::detail::MAX_JSON_BYTES + neograph::detail::CANONICAL_JSON_SEPARATOR_CHARGE;
+    try {
+        const auto charge = neograph::detail::canonical_json_value_charge(detail::encode_monetary_record(record));
+        used              = copies * (charge + (records_.empty() ? end_room_->record_list_charge()
+                                                                 : neograph::detail::CANONICAL_JSON_SEPARATOR_CHARGE));
+    } catch (...) {
+        // A record whose charge is not known takes the run out of the room; its money is charged all the same.
+    }
+    if (record_bound)
+        end_room_->settle_hold(end_room_taken_per_call(*record_bound), used);
+    else
+        end_room_->count_unbounded(used);
 }
 
 bool ProgramMonetaryAccount::remember(std::string key) {
@@ -81,6 +168,7 @@ bool ProgramMonetaryAccount::restore(std::string key, ProgramMonetaryRecord reco
     std::lock_guard lock(mutex_);
     if (!accounted_.insert(std::move(key)).second) return false;
     charged_ = saturating_add(charged_, record.microunits);
+    count_end_room_locked(record, std::nullopt);
     records_.push_back(std::move(record));
     return true;
 }
@@ -217,6 +305,145 @@ bool bool_field(const json& value, const char* field) {
 
 // The longest upstream name the SDK records (ServedModel::served_by).
 constexpr std::size_t kServedByLimit = 256;
+// The longest text member of a record, and the longest canonical text of its pricing (validate_monetary_record).
+constexpr std::size_t kRecordTextLimit  = 512;
+constexpr std::size_t kPricingTextLimit = 16384;
+// The basis of a record whose amount the provider reported.
+constexpr std::string_view kReportedBasis = "provider_reported";
+
+// The evidence whose name is the longest, found over every value of the enumeration's type: a value is an evidence when
+// its name reads back as it.
+ProgramMonetaryEvidence widest_evidence() {
+    using Value = std::underlying_type_t<ProgramMonetaryEvidence>;
+    std::optional<ProgramMonetaryEvidence> widest;
+    for (unsigned value = 0; value <= std::numeric_limits<Value>::max(); ++value) {
+        const auto evidence = static_cast<ProgramMonetaryEvidence>(value);
+        const auto name     = to_string(evidence);
+        try {
+            if (program_monetary_evidence_from_string(name) != evidence) continue;
+        } catch (const std::invalid_argument&) {
+            continue;
+        }
+        if (!widest || neograph::detail::canonical_json_string_charge(name) >
+                           neograph::detail::canonical_json_string_charge(to_string(*widest)))
+            widest = evidence;
+    }
+    if (!widest) throw std::logic_error("Program monetary evidence has no value");
+    return *widest;
+}
+
+// What the entry id and the price rows a settle writes into a record's pricing for `entry` are charged together.
+std::size_t entry_and_rows_charge(const sp::descriptor::CatalogueEntry& entry) {
+    return neograph::detail::canonical_json_string_charge(entry.id) +
+           neograph::detail::canonical_json_value_charge(price_rows(entry));
+}
+
+#if defined(NEOGRAPH_PROGRAM_TESTING)
+std::atomic<std::uint64_t> catalogue_pricing_bounds_computed{0};
+std::mutex                 record_room_bound_seam_mutex;
+std::function<void()>      record_room_bound_seam;
+
+void call_record_room_bound_seam() {
+    std::function<void()> seam;
+    {
+        std::lock_guard lock(record_room_bound_seam_mutex);
+        seam = record_room_bound_seam;
+    }
+    if (seam) seam();
+}
+#endif
+
+}  // namespace
+
+std::size_t catalogue_pricing_charge_bound(const sp::descriptor::CatalogueSnapshot& catalogue) {
+    if (!catalogue) return 0;
+    // Computed when a thread first prices a call against a snapshot, and kept beside every snapshot the thread prices
+    // against while it lives (a refreshed catalogue is another snapshot): never per call, so calls of several sources
+    // in turn on one thread take each source's bound as it was computed. A weak reference keeps a snapshot's control
+    // block, so an owner that compares equal to it is that snapshot, and it keeps no catalogue alive; the bound of a
+    // snapshot that is gone is dropped when the thread next computes one. Nothing here locks.
+    struct Seen {
+        std::weak_ptr<const sp::descriptor::ModelCatalogue> snapshot;
+        std::size_t                                         bound = 0;
+    };
+    thread_local std::vector<Seen> seen;
+    for (const auto& known : seen)
+        if (!known.snapshot.owner_before(catalogue) && !catalogue.owner_before(known.snapshot)) return known.bound;
+    std::size_t largest = 0;
+    for (const auto& entry : catalogue->entries()) largest = (std::max)(largest, entry_and_rows_charge(entry));
+#if defined(NEOGRAPH_PROGRAM_TESTING)
+    catalogue_pricing_bounds_computed.fetch_add(1);
+#endif
+    std::erase_if(seen, [](const Seen& known) { return known.snapshot.expired(); });
+    seen.push_back(Seen{catalogue, largest});
+    return largest;
+}
+
+#if defined(NEOGRAPH_PROGRAM_TESTING)
+std::uint64_t catalogue_pricing_bounds_computed_for_testing() noexcept {
+    return catalogue_pricing_bounds_computed.load();
+}
+
+void set_record_room_bound_seam_for_testing(std::function<void()> seam) {
+    std::lock_guard lock(record_room_bound_seam_mutex);
+    record_room_bound_seam = std::move(seam);
+}
+#endif
+
+// The most the record of a priced call with `quote` at `site` can be charged in a canonical text, whatever its outcome.
+// What the quote and the site fix is counted at its value. What the settle writes (settle_amount, settle_monetary_call)
+// is counted at the most its source can write:
+// - the evidence of the longest name, the longer of the two bases, every flag false (the longer literal);
+// - the pricing's entry and rows: the settle takes them from the catalogue the hold was priced with (the served model's
+//   entry, never a newer catalogue), so they are counted at the largest of the catalogue's entries
+//   (catalogue_pricing_charge_bound);
+// - the pricing's assumptions: rules the SDK's estimate names from a set it does not declare as data, so they are
+//   counted at the bound the record's validation sets (a pricing of at most kPricingTextLimit bytes; a list of
+//   strings without a control character is charged its length);
+// - the reason: texts of this file and the unpriced names the SDK's estimate gives, at the validation's bound of a text
+//   member (kRecordTextLimit);
+// - the upstream name: the provider's response writes it freely, at the validation's bound (kServedByLimit).
+// Every escaped byte counts at its escape.
+RecordRoomBound record_room_bound_parts(const MonetaryQuote& quote, const MonetaryCallSite& site) {
+#if defined(NEOGRAPH_PROGRAM_TESTING)
+    call_record_room_bound_seam();
+#endif
+    static const auto evidence = widest_evidence();
+    using neograph::detail::canonical_json_string_charge;
+    using neograph::detail::canonical_json_value_charge;
+    auto record     = base_record(quote, site);
+    record.evidence = evidence;
+    record.basis    = canonical_json_string_charge(kReportedBasis) >= canonical_json_string_charge(quote.hold_basis)
+                          ? std::string(kReportedBasis)
+                          : quote.hold_basis;
+    record.conservative = record.may_undercount = record.replayed = false;
+    record.reason.clear();
+    record.served_by = std::string();
+    // The quote's own entry and rows, which the settle keeps when the admitted model's entry priced the call.
+    const auto own_entry_and_rows =
+        (record.pricing.contains("entry") ? canonical_json_value_charge(record.pricing.at("entry"))
+                                          : canonical_json_string_charge(std::string_view())) +
+        (record.pricing.contains("units") ? canonical_json_value_charge(record.pricing.at("units"))
+                                          : canonical_json_value_charge(json::object()));
+    // Stand-ins hold the places of what the settle writes; the bounds replace their charges.
+    record.pricing["entry"]       = std::string();
+    record.pricing["units"]       = json::object();
+    record.pricing["assumptions"] = std::string();
+    const auto stand_ins = 4 * canonical_json_string_charge(std::string_view()) + canonical_json_value_charge(json::object());
+    RecordRoomBound bound;
+    bound.fixed            = canonical_json_value_charge(encode_monetary_record(record)) - stand_ins;
+    bound.entry_and_rows   = (std::max)(own_entry_and_rows, catalogue_pricing_charge_bound(quote.catalogue));
+    bound.validation_parts = neograph::detail::canonical_json_string_text_charge_bound(kPricingTextLimit) +
+                             neograph::detail::canonical_json_string_charge_bound(kRecordTextLimit) +
+                             neograph::detail::canonical_json_string_charge_bound(kServedByLimit);
+    return bound;
+}
+
+std::size_t record_room_bound(const MonetaryQuote& quote, const MonetaryCallSite& site) {
+    return record_room_bound_parts(quote, site).total();
+}
+
+namespace {
 
 // A name the record can hold: nonempty, at most the SDK's bound, UTF-8, no control character.
 bool usable_served_by(const std::string& name) noexcept {
@@ -242,7 +469,7 @@ std::optional<std::string> served_by_of(const sp::runtime::Result& outcome) {
 }
 
 void bounded_text(const std::string& value, std::string_view field, bool may_be_empty) {
-    if ((!may_be_empty && value.empty()) || value.size() > 512)
+    if ((!may_be_empty && value.empty()) || value.size() > kRecordTextLimit)
         throw std::invalid_argument("Program monetary record " + std::string(field) +
                                     " is empty or too long");
     neograph::detail::validate_utf8(value);
@@ -408,12 +635,14 @@ json endpoint_pricing(const sp::EndpointFacts& facts, const sp::pricing::Endpoin
 
 // Holds the endpoint call `quote` at the SDK's bound of the prepared call.
 void assess_endpoint_call(MonetaryQuote& quote, const PreparedProviderRequest& prepared) {
-    const auto& facts    = Provider::endpoint_facts(prepared);
-    quote.endpoint_facts = facts;
+    const auto& facts          = Provider::endpoint_facts(prepared);
+    quote.endpoint_facts       = facts;
     quote.witness["endpoint"]  = facts.endpoint;
     quote.witness["operation"] = facts.operation;
     quote.billed_tier =
         facts.billing == sp::descriptor::EndpointBilling::Carried ? facts.carried_tier : facts.service_tier;
+    // Calls that the policy does not bill are sent without a hold even if the linked library does not grant
+    // EndpointCostBounds.
     if (facts.billing == sp::descriptor::EndpointBilling::None) return;
     // A library built before the endpoint cost bounds answers every billed endpoint call without one, so the bound
     // is read only from a library that grants them.
@@ -463,8 +692,8 @@ void assess_endpoint_call(MonetaryQuote& quote, const PreparedProviderRequest& p
     }
     if (!quote.billed_tier.empty()) quote.pricing["service_tier"] = quote.billed_tier;
     quote.pricing["endpoint"] = endpoint_pricing(facts, bound);
-    // Whatever settles the call, its record keeps this pricing, which a record holds at most 16 KiB of.
-    if (neograph::detail::canonical_json_bytes(quote.pricing).size() > 16384) {
+    // Whatever settles the call, its record keeps this pricing, which a record holds at most kPricingTextLimit of.
+    if (neograph::detail::canonical_json_bytes(quote.pricing).size() > kPricingTextLimit) {
         quote.hold = 0;
         block(quote, "P_MONEY_UNMODELED", "the pricing of the endpoint call is larger than its record can keep");
         return;
@@ -737,7 +966,7 @@ ProgramMonetaryRecord settle_endpoint_amount(const MonetaryQuote& quote, const M
             auto record       = base_record(quote, site);
             record.evidence   = ProgramMonetaryEvidence::Reported;
             record.microunits = *reported;
-            record.basis      = "provider_reported";
+            record.basis      = std::string(kReportedBasis);
             return record;
         }
     }
@@ -790,7 +1019,7 @@ std::optional<ProgramMonetaryRecord> settle_amount(const MonetaryQuote&       qu
         auto record       = base_record(quote, site);
         record.evidence   = ProgramMonetaryEvidence::Reported;
         record.microunits = *reported;
-        record.basis      = "provider_reported";
+        record.basis      = std::string(kReportedBasis);
         return record;
     }
     if (!usage.input_total || !usage.output_total) return held_record(quote, site, "incomplete_usage");
@@ -915,17 +1144,18 @@ void validate_monetary_record(const ProgramMonetaryRecord& record) {
     bounded_text(record.catalog_digest, "catalog_digest", true);
     bounded_text(record.reason, "reason", true);
     bounded_text(record.billed_tier, "billed_tier", true);
-    if (!record.pricing.is_object() || neograph::detail::canonical_json_bytes(record.pricing).size() > 16384)
+    if (!record.pricing.is_object() ||
+        neograph::detail::canonical_json_bytes(record.pricing).size() > kPricingTextLimit)
         throw std::invalid_argument("Program monetary record pricing must be an object of at most 16 KiB");
     if (record.served_by && !usable_served_by(*record.served_by))
         throw std::invalid_argument(
             "Program monetary record served_by is empty, too long, not UTF-8 or contains a control character");
-    if (!record.basis.empty() && record.basis != "provider_reported" &&
+    if (!record.basis.empty() && record.basis != kReportedBasis &&
         record.basis != "list_rates" && record.basis != "route_ceiling")
         throw std::invalid_argument("Program monetary record basis is unknown");
     switch (record.evidence) {
         case ProgramMonetaryEvidence::Reported:
-            if (record.basis != "provider_reported")
+            if (record.basis != kReportedBasis)
                 throw std::invalid_argument("A reported monetary amount has provider_reported basis");
             break;
         case ProgramMonetaryEvidence::Estimated:
@@ -981,13 +1211,20 @@ std::optional<ProgramCoreProviderCallDiagnostic> over_hold_notice(const ProgramM
 MonetaryHold::MonetaryHold(std::shared_ptr<ProgramMonetaryAccount> account, MonetaryQuote quote,
                            MonetaryCallSite site, DiagnosticSink diagnostic)
     : account_(std::move(account)), quote_(std::move(quote)), site_(std::move(site)),
-      diagnostic_(std::move(diagnostic)) {}
+      diagnostic_(std::move(diagnostic)) {
+    // The catalogue's bound is taken here, outside every broker's lock: the record's bound, which preflight computes
+    // before it holds money, then finds it kept for the snapshot on this thread. A hold that never reaches preflight
+    // (a call a fork adopts, a journaled answer) computes nothing more.
+    if (account_ && quote_.blocker.empty() && account_->keeps_end_room())
+        (void)catalogue_pricing_charge_bound(quote_.catalogue);
+}
 
 MonetaryHold::MonetaryHold(MonetaryHold&& other) noexcept
     : account_(std::move(other.account_)), quote_(std::move(other.quote_)),
       site_(std::move(other.site_)), diagnostic_(std::move(other.diagnostic_)),
-      reserved_(std::exchange(other.reserved_, 0)),
-      dispatched_(other.dispatched_), done_(std::exchange(other.done_, true)) {}
+      reserved_(std::exchange(other.reserved_, 0)), room_asked_(std::exchange(other.room_asked_, std::nullopt)),
+      room_bound_(std::exchange(other.room_bound_, std::nullopt)), dispatched_(other.dispatched_),
+      done_(std::exchange(other.done_, true)) {}
 
 MonetaryHold& MonetaryHold::operator=(MonetaryHold&& other) noexcept {
     if (this != &other) {
@@ -997,6 +1234,8 @@ MonetaryHold& MonetaryHold::operator=(MonetaryHold&& other) noexcept {
         site_       = std::move(other.site_);
         diagnostic_ = std::move(other.diagnostic_);
         reserved_   = std::exchange(other.reserved_, 0);
+        room_asked_ = std::exchange(other.room_asked_, std::nullopt);
+        room_bound_ = std::exchange(other.room_bound_, std::nullopt);
         dispatched_ = other.dispatched_;
         done_       = std::exchange(other.done_, true);
     }
@@ -1015,6 +1254,8 @@ void MonetaryHold::finish() noexcept {
 
 sp::runtime::Result MonetaryHold::preflight() {
     if (!account_) return {};
+    // Nothing is held yet: a bound that cannot be computed leaves no money or room behind.
+    if (quote_.blocker.empty() && account_->keeps_end_room()) room_asked_ = record_room_bound(quote_, site_);
     std::optional<MonetaryRefusal> refusal;
     if (!quote_.blocker.empty()) {
         refusal = MonetaryRefusal{quote_.blocker, quote_.blocker_message, quote_.witness, false};
@@ -1028,6 +1269,37 @@ sp::runtime::Result MonetaryHold::preflight() {
                 " microunits does not fit the run's remaining monetary budget of " +
                 std::to_string(account_->ceiling()) + " microunits",
             std::move(witness), true};
+    } else {
+        // The money is held from here on, and the hold with it: whatever fails below releases the money (finish()).
+        reserved_ = quote_.hold;
+        done_     = false;
+        if (room_asked_) {
+            // The call's record must fit beside the run's barest end (end_room.h): a call it would not fit is refused
+            // before it is sent, and its money hold goes back.
+            const auto debit = account_->hold_end_room(*room_asked_);
+            if (debit.admitted) {
+                room_bound_ = room_asked_;
+#if defined(NEOGRAPH_PROGRAM_TESTING)
+                report_end_room_debit(debit);
+#endif
+            } else {
+                done_     = true;
+                reserved_ = 0;
+                account_->release(quote_.hold);
+#if defined(NEOGRAPH_PROGRAM_TESTING)
+                report_end_room_debit(debit);
+#endif
+                // The refusal names what the decision found: the room the run had, the room the call asked for, and the
+                // part of what the run held that calls in flight hold at their bound (a call that would have fitted once
+                // they settled is refused all the same).
+                const auto limit         = transition_too_large_error(neograph::detail::JsonLimit::Bytes).diagnostic();
+                auto       witness       = limit.witness;
+                witness["room_left"]      = debit.left;
+                witness["room_asked"]     = debit.asked;
+                witness["room_in_flight"] = debit.in_flight;
+                refusal = MonetaryRefusal{limit.code, limit.message, std::move(witness), false};
+            }
+        }
     }
     if (refusal) {
         auto outcome = monetary_refusal_outcome(*refusal);
@@ -1035,8 +1307,6 @@ sp::runtime::Result MonetaryHold::preflight() {
         account_.reset();
         return outcome;
     }
-    reserved_ = quote_.hold;
-    done_     = false;
     return {};
 }
 
@@ -1052,10 +1322,14 @@ void MonetaryHold::settle_record(std::optional<ProgramMonetaryRecord> record) {
     done_ = true;
     if (!record) {
         account_->release(reserved_);
+        if (room_bound_) account_->return_end_room(*room_bound_);
         return;
     }
     auto notice = diagnostic_ ? over_hold_notice(*record) : std::nullopt;
-    account_->settle(reserved_, std::move(*record));
+    if (room_bound_)
+        account_->settle(reserved_, std::move(*record), *room_bound_);
+    else
+        account_->settle(reserved_, std::move(*record));
     if (!notice) return;
     try {
         diagnostic_(std::move(*notice));
@@ -1068,7 +1342,10 @@ void MonetaryHold::settle_unknown(std::string reason) noexcept {
     if (!account_ || done_) return;
     done_ = true;
     try {
-        account_->settle(reserved_, unknown_outcome_record(quote_, site_, std::move(reason)));
+        if (room_bound_)
+            account_->settle(reserved_, unknown_outcome_record(quote_, site_, std::move(reason)), *room_bound_);
+        else
+            account_->settle(reserved_, unknown_outcome_record(quote_, site_, std::move(reason)));
     } catch (...) {
         // Allocation failure: keep the hold rather than lose the charge.
     }
@@ -1078,6 +1355,7 @@ void MonetaryHold::release() noexcept {
     if (!account_ || done_) return;
     done_ = true;
     account_->release(reserved_);
+    if (room_bound_) account_->return_end_room(*room_bound_);
 }
 
 void MonetaryHold::remember(std::string key) {

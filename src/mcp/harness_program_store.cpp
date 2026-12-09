@@ -2,6 +2,7 @@
 #include <neograph/mcp/harness_program_store.h>
 
 #include "../core/own_json.h"
+#include "../program/transition_publish_result.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -533,8 +534,8 @@ std::optional<program::ProgramVersion> HarnessBoundedProgramStore::get_version_s
 struct HarnessBoundedProgramJournal::Impl {
     Impl(std::shared_ptr<program::ProgramTransitionStore> store, std::string owner)
         : transitions(std::move(store)), owner_scope(std::move(owner)) {}
-    program::BlockingProgramTransitionStore transitions;
-    std::string                                      owner_scope;
+    program::detail::CheckedBlockingTransitions transitions;
+    std::string                                 owner_scope;
 };
 
 HarnessBoundedProgramJournal::HarnessBoundedProgramJournal(
@@ -609,14 +610,21 @@ program::JournalAppendResult HarnessBoundedProgramJournal::compare_append(
         {},
     };
     const auto expected_fence = publication.run_record.continuation().fence;
-    switch (impl_->transitions.compare_publish(impl_->owner_scope, expected_previous_id,
-                                                expected_fence, std::move(publication))) {
+    switch (impl_->transitions.publish(
+        impl_->owner_scope, expected_previous_id, expected_fence, std::move(publication))) {
         case program::ProgramTransitionPublishResult::Published:
             return program::JournalAppendResult::Appended;
         case program::ProgramTransitionPublishResult::AlreadyPresent:
             return program::JournalAppendResult::AlreadyPresent;
         case program::ProgramTransitionPublishResult::Conflict:
             return program::JournalAppendResult::Conflict;
+        // A stale writer did not append: another attempt took the run over, and the append is not retried here.
+        case program::ProgramTransitionPublishResult::Stale:
+        case program::ProgramTransitionPublishResult::Collected:
+        case program::ProgramTransitionPublishResult::RetryableConflict:
+            return program::JournalAppendResult::Conflict;
+        case program::ProgramTransitionPublishResult::Unknown:
+            program::throw_publish_result_unknown();
     }
     return program::JournalAppendResult::Conflict;
 }

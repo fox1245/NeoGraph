@@ -26,6 +26,7 @@
 #include <map>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <sstream>
 #include <stdexcept>
 #include <thread>
@@ -760,6 +761,12 @@ struct A2AServer::Impl {
     std::list<std::string>                                    task_lru;
     std::unordered_map<std::string, std::list<std::string>::iterator>
                                                               task_lru_pos;
+    // Descending order matches ListTasks pagination: most recent timestamp first,
+    // task_id descending breaks ties cleanly because task_id is unique across tasks.
+    using TaskOrderKey = std::pair<std::string, std::string>;
+    using TaskOrderSet = std::set<TaskOrderKey, std::greater<TaskOrderKey>>;
+    TaskOrderSet                                              task_order;
+    std::unordered_map<std::string, TaskOrderSet::iterator>   task_order_pos;
     std::size_t max_tasks = 1024;
     std::size_t max_inflight_runs = 32;
     /// Guarded by tasks_mu (read by streams while they wait on it).
@@ -769,6 +776,36 @@ struct A2AServer::Impl {
     /// return before its run ends (returnImmediately, streams, cancellation).
     std::mutex                                                workers_mu;
     std::list<std::pair<std::thread, std::shared_ptr<std::atomic<bool>>>> workers;
+
+    /// Keep task_order in sync with @p tid's current (timestamp, tid) sort key.
+    /// Caller must hold tasks_mu.
+    void index_task_unlocked(const std::string& tid, const Task& task) {
+        TaskOrderKey key{task.status.timestamp.value_or(std::string()), tid};
+        if (auto it = task_order_pos.find(tid); it != task_order_pos.end()) {
+            if (*it->second == key) return;
+            auto [order_it, inserted] = task_order.emplace(std::move(key));
+            (void)inserted;
+            task_order.erase(it->second);
+            it->second = order_it;
+            return;
+        }
+        auto [order_it, inserted] = task_order.emplace(std::move(key));
+        (void)inserted;
+        try {
+            task_order_pos.emplace(tid, order_it);
+        } catch (...) {
+            task_order.erase(order_it);
+            throw;
+        }
+    }
+
+    /// Remove @p tid from task_order when evicted. Caller must hold tasks_mu.
+    void unindex_task_unlocked(const std::string& tid) noexcept {
+        if (auto it = task_order_pos.find(tid); it != task_order_pos.end()) {
+            task_order.erase(it->second);
+            task_order_pos.erase(it);
+        }
+    }
 
     /// Move a task_id to the most-recently-used (back) position, or
     /// insert it if it's new. Caller must hold tasks_mu.
@@ -812,6 +849,7 @@ struct A2AServer::Impl {
                 continue;
             }
             task_lru_pos.erase(victim);
+            unindex_task_unlocked(victim);
             tasks.erase(victim);
             channels.erase(victim);
         }
@@ -871,6 +909,7 @@ struct A2AServer::Impl {
         if (task_it == tasks.end()) return;
         auto& task = task_it->second;
         set_status(task, TaskState::Working);
+        index_task_unlocked(task_id, task);
         if (metadata.is_object()) {
             if (!task.metadata.is_object()) task.metadata = json::object();
             for (auto [key, value] : metadata.items()) task.metadata[key] = value;
@@ -924,6 +963,7 @@ struct A2AServer::Impl {
             if (outcome.metadata.is_object() && !outcome.metadata.empty())
                 item.status.metadata = outcome.metadata;
             channel->items.push_back(std::move(item));
+            index_task_unlocked(task_id, task);
             touch_task_unlocked(task_id);
         }
         channel->closed = true;
@@ -1510,7 +1550,9 @@ void A2AServer::Impl::recover_program_tasks() {
                 throw ProgramA2ARequestError(
                     "Recovered Program task collides with an existing A2A task identity");
             }
-            tasks[task_id] = std::move(task);
+            auto& stored = tasks[task_id];
+            stored = std::move(task);
+            index_task_unlocked(task_id, stored);
             touch_task_unlocked(task_id);
             if (!terminal) {
                 program_runs.emplace(task_id, ProgramActiveRun{std::move(handle), next_generation++});
@@ -1593,6 +1635,7 @@ bool A2AServer::Impl::refresh_program_task(const std::string& task_id, Task& out
             } else if (!active_runs.contains(task_id)) {
                 // A run this server still drives publishes its own state.
                 tasks[task_id] = snapshot;
+                index_task_unlocked(task_id, snapshot);
             } else if (existing != tasks.end()) {
                 snapshot = existing->second;
             }
@@ -1802,6 +1845,7 @@ void A2AServer::Impl::handle_send(Call& call) {
             {
                 std::lock_guard lk(tasks_mu);
                 tasks[handled->id] = *handled;
+                index_task_unlocked(handled->id, *handled);
                 touch_task_unlocked(handled->id);
                 evict_lru_unlocked();
             }
@@ -1939,6 +1983,7 @@ void A2AServer::Impl::handle_send(Call& call) {
             active_runs[task_id] = ActiveRun{cancel_token, generation, channel};
             channels[task_id] = channel;
             snapshot = task;
+            index_task_unlocked(task_id, task);
             touch_task_unlocked(task_id);
             evict_lru_unlocked();
         }
@@ -2265,6 +2310,7 @@ void A2AServer::Impl::handle_cancel(Call& call) {
             return;
         }
         set_status(it->second, TaskState::Canceled);
+        index_task_unlocked(task_id, it->second);
         touch_task_unlocked(task_id);
         if (auto run = active_runs.find(task_id); run != active_runs.end()) {
             cancel_token = run->second.cancel_token;
@@ -2374,52 +2420,107 @@ void A2AServer::Impl::handle_list(Call& call) {
         }
     }
 #endif
-    std::vector<Task> listed;
-    {
-        std::lock_guard lk(tasks_mu);
-        listed.reserve(tasks.size());
-        for (const auto& [id, task] : tasks) {
-            if (!context_filter.empty() && task.context_id != context_filter) continue;
-            if (status_filter && task.status.state != *status_filter) continue;
-            if (after_ms) {
-                const auto ts = task.status.timestamp
-                    ? detail::parse_timestamp_ms(*task.status.timestamp) : std::nullopt;
-                if (!ts || *ts < *after_ms) continue;
-            }
-            listed.push_back(task);
+    auto matches_filters = [&](const Task& task) {
+        if (!context_filter.empty() && task.context_id != context_filter) return false;
+        if (status_filter && task.status.state != *status_filter) return false;
+        if (after_ms) {
+            const auto ts = task.status.timestamp
+                ? detail::parse_timestamp_ms(*task.status.timestamp) : std::nullopt;
+            if (!ts || *ts < *after_ms) return false;
         }
-    }
+        return true;
+    };
+    const bool unfiltered = context_filter.empty() && !status_filter && !after_ms;
+    std::vector<Task> page;
+    page.reserve(static_cast<std::size_t>(page_size));
+    std::size_t total = 0;
+    bool has_more = false;
+    TaskOrderKey last_page_key;
 #ifdef NEOGRAPH_A2A_PROGRAM
     if (program_adapter) {
+        struct SnapshotItem {
+            TaskOrderKey key;
+            Task         task;
+        };
+        std::vector<SnapshotItem> snapshots;
+        {
+            std::lock_guard lk(tasks_mu);
+            snapshots.reserve(task_order.size());
+            for (const auto& k : task_order) {
+                const auto it = tasks.find(k.second);
+                if (it == tasks.end() || (!unfiltered && !matches_filters(it->second))) continue;
+                snapshots.push_back(SnapshotItem{k, it->second});
+            }
+        }
         // Owner scope: a task linked to a collaboration is listed only for a
         // peer that may read it.
-        listed.erase(std::remove_if(listed.begin(), listed.end(), [&](const Task& task) {
-            return authorize_collaboration_task(task.id, peer, false)
-                == CollaborationTaskAuthorization::Unauthorized;
-        }), listed.end());
-    }
+        std::vector<SnapshotItem> authorized;
+        authorized.reserve(snapshots.size());
+        for (auto& item : snapshots) {
+            if (authorize_collaboration_task(item.key.second, peer, false)
+                != CollaborationTaskAuthorization::Unauthorized) {
+                authorized.push_back(std::move(item));
+            }
+        }
+        total = authorized.size();
+        auto start_it = authorized.begin();
+        if (cursor) {
+            // authorized is strictly descending; find first element strictly < *cursor.
+            start_it = std::upper_bound(
+                authorized.begin(), authorized.end(), *cursor,
+                [](const TaskOrderKey& cur, const SnapshotItem& item) {
+                    return cur > item.key;
+                });
+        }
+        const auto remaining = static_cast<std::size_t>(authorized.end() - start_it);
+        const auto count = std::min(remaining, static_cast<std::size_t>(page_size));
+        has_more = count < remaining;
+        if (count > 0) {
+            last_page_key = (start_it + static_cast<std::ptrdiff_t>(count - 1))->key;
+            for (std::size_t i = 0; i < count; ++i) {
+                page.push_back(std::move((start_it + static_cast<std::ptrdiff_t>(i))->task));
+            }
+        }
+    } else
 #endif
-    // Most recently updated first; the id breaks ties so pages are stable.
-    auto key = [](const Task& task) {
-        return std::make_pair(task.status.timestamp.value_or(std::string()), task.id);
-    };
-    std::sort(listed.begin(), listed.end(), [&](const Task& a, const Task& b) {
-        return key(a) > key(b);
-    });
-    const auto total = listed.size();
-    std::size_t start = 0;
-    if (cursor) {
-        while (start < listed.size() && key(listed[start]) >= *cursor) ++start;
+    {
+        std::lock_guard lk(tasks_mu);
+        if (unfiltered) {
+            total = tasks.size();
+            auto it = cursor ? task_order.upper_bound(*cursor) : task_order.begin();
+            for (; it != task_order.end(); ++it) {
+                const auto task_it = tasks.find(it->second);
+                if (task_it == tasks.end()) continue;
+                if (page.size() < static_cast<std::size_t>(page_size)) {
+                    page.push_back(task_it->second);
+                    last_page_key = *it;
+                } else {
+                    has_more = true;
+                    break;
+                }
+            }
+        } else {
+            for (const auto& k : task_order) {
+                const auto it = tasks.find(k.second);
+                if (it == tasks.end() || !matches_filters(it->second)) continue;
+                ++total;
+                if (cursor && k >= *cursor) continue;
+                if (page.size() < static_cast<std::size_t>(page_size)) {
+                    page.push_back(it->second);
+                    last_page_key = k;
+                } else {
+                    has_more = true;
+                }
+            }
+        }
     }
-    const auto end = std::min(listed.size(), start + static_cast<std::size_t>(page_size));
     std::string next_token;
-    if (end < listed.size()) {
-        const auto last = key(listed[end - 1]);
-        next_token = hex_encode(last.first + '\x1f' + last.second);
+    if (has_more) {
+        next_token = hex_encode(last_page_key.first + '\x1f' + last_page_key.second);
     }
     auto arr = json::array();
-    for (std::size_t i = start; i < end; ++i) {
-        arr.push_back(task_wire(listed[i], call.dialect, history_length, include_artifacts));
+    for (const auto& task : page) {
+        arr.push_back(task_wire(task, call.dialect, history_length, include_artifacts));
     }
     json result = json::object();
     result["tasks"]         = std::move(arr);

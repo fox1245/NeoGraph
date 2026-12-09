@@ -1,40 +1,69 @@
 #include <neograph/mcp/http_server.h>
 
 #include "../core/http_request_guard.h"
+#include "../core/text_safety.h"
 
-// cpp-httplib v0.67.0 uses blocking Server handlers, bounded below with its
-// runtime ThreadPool. Keep the TLS macro consistent with every NeoGraph TU that
-// instantiates httplib types to avoid the macro-gated layout ODR trap.
-// Source: https://github.com/yhirose/cpp-httplib/blob/v0.67.0/README.md
-// Verified against the vendored header on 2026-11-26.
-#ifndef CPPHTTPLIB_OPENSSL_SUPPORT
-#define CPPHTTPLIB_OPENSSL_SUPPORT
-#endif
-#include <httplib.h>
+#include <neomcp/http/headers.h>
+#include <neomcp/http/listener.h>
+#include <neomcp/http/media_type.h>
+#include <neomcp/http/message.h>
+#include <neomcp/http/random.h>
 
 #include <algorithm>
 #include <atomic>
-#include <cctype>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <cstdint>
 #include <cstdio>
-#include <deque>
-#include <functional>
-#include <future>
-#include <iomanip>
+#include <exception>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <optional>
-#include <random>
-#include <sstream>
 #include <stdexcept>
+#include <string>
+#include <string_view>
 #include <thread>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
 namespace neograph::mcp {
+
 namespace {
+
+using neograph::detail::HttpRequestGuard;
+
+json sanitize_json_utf8(const json& value) {
+    if (value.is_string()) {
+        return ::neograph::detail::valid_utf8(value.get<std::string>());
+    }
+    if (value.is_number_float() && !std::isfinite(value.get<double>())) {
+        return json(nullptr);
+    }
+    if (value.is_array()) {
+        json out = json::array();
+        for (std::size_t i = 0; i < value.size(); ++i) {
+            out.push_back(sanitize_json_utf8(value[i]));
+        }
+        return out;
+    }
+    if (value.is_object()) {
+        json out = json::object();
+        for (auto it = value.begin(); it != value.end(); ++it) {
+            out[::neograph::detail::valid_utf8(it.key())] = sanitize_json_utf8(it.value());
+        }
+        return out;
+    }
+    return value;
+}
+
+std::string safe_dump(const json& value) {
+    std::string dumped = value.dump();
+    if (!dumped.empty()) return dumped;
+    return sanitize_json_utf8(value).dump();
+}
 
 // An HTTP error body is a JSON-RPC error response with the request's id when
 // it was read and no id otherwise, never a null id (MCP-S-07).
@@ -47,122 +76,94 @@ json rpc_error(int code, std::string message, json id = nullptr) {
     return response;
 }
 
-using neograph::detail::HttpRequestGuard;
-
-std::string lower(std::string value) {
-    std::transform(value.begin(), value.end(), value.begin(),
-                   [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
-    return value;
-}
-
-bool media_type_contains(const std::string& header, const std::string& expected) {
-    std::size_t start = 0;
-    while (start < header.size()) {
-        auto end = header.find(',', start);
-        if (end == std::string::npos) end = header.size();
-        auto token = header.substr(start, end - start);
-        if (const auto parameters = token.find(';'); parameters != std::string::npos) {
-            token.erase(parameters);
-        }
-        const auto first = token.find_first_not_of(" \t");
-        const auto last  = token.find_last_not_of(" \t");
-        if (first != std::string::npos &&
-            lower(token.substr(first, last - first + 1)) == lower(expected)) {
-            return true;
-        }
-        start = end + 1;
-    }
-    return false;
-}
-
 std::string fresh_session_id() {
-    std::random_device random;
-    std::ostringstream out;
-    out << "ng_" << std::hex << std::setfill('0');
-    for (int i = 0; i < 8; ++i) {
-        out << std::setw(8) << static_cast<std::uint32_t>(random());
+    const auto entropy = neomcp::http::random_hex(32);
+    if (!entropy) {
+        throw std::runtime_error("OS entropy source failed while allocating MCP HTTP session id");
     }
-    return out.str();
+    return "ng_" + *entropy;
 }
 
-void http_error(
-    httplib::Response& response, int status, int rpc_code, std::string message, json id = nullptr) {
-    response.status = status;
-    response.set_content(rpc_error(rpc_code, std::move(message), std::move(id)).dump(),
-                         "application/json");
+neomcp::http::Response make_rpc_error_response(
+    int status, int rpc_code, std::string message, json id = nullptr) {
+    return neomcp::http::make_response(
+        status, "application/json", safe_dump(rpc_error(rpc_code, std::move(message), std::move(id))));
 }
 
-// cpp-httplib's ThreadPool decides whether to start a thread from a count of
-// idle threads that lags behind the jobs already handed to them: connections
-// that arrive together can wait for one thread while it serves a tool call for
-// minutes, so a notifications/cancelled sat behind the calls it should stop
-// (MCP-S-10). This queue starts a thread whenever the jobs waiting and running
-// outnumber the threads, up to `max` threads, which then stay.
-class ElasticTaskQueue final : public httplib::TaskQueue {
-public:
-    ElasticTaskQueue(std::size_t base, std::size_t max, std::size_t max_queued)
-        : max_(std::max(base, max)), max_queued_(max_queued) {
-        std::lock_guard lock(mutex_);
-        for (std::size_t i = 0; i < base; ++i) spawn_locked();
-    }
-    ~ElasticTaskQueue() override { shutdown(); }
+void complete_error(const neomcp::http::Responder& responder,
+                    int                          status,
+                    int                          rpc_code,
+                    std::string                  message,
+                    json                         id = nullptr) {
+    (void)responder.complete(
+        make_rpc_error_response(status, rpc_code, std::move(message), std::move(id)));
+}
 
-    bool enqueue(std::function<void()> job) override {
-        {
-            std::lock_guard lock(mutex_);
-            if (stopping_) return false;
-            if (max_queued_ != 0 && jobs_.size() >= max_queued_) return false;
-            jobs_.push_back(std::move(job));
-            if (jobs_.size() + busy_ > threads_.size() && threads_.size() < max_) spawn_locked();
-        }
-        ready_.notify_one();
-        return true;
-    }
+void complete_error_with_header(const neomcp::http::Responder& responder,
+                                int                          status,
+                                int                          rpc_code,
+                                std::string                  message,
+                                std::string                  header_name,
+                                std::string                  header_value,
+                                json                         id = nullptr) {
+    auto response = make_rpc_error_response(status, rpc_code, std::move(message), std::move(id));
+    response.headers.set(std::move(header_name), std::move(header_value));
+    (void)responder.complete(std::move(response));
+}
 
-    void shutdown() override {
-        std::vector<std::thread> threads;
-        {
-            std::lock_guard lock(mutex_);
-            stopping_ = true;
-            threads.swap(threads_);
-        }
-        ready_.notify_all();
-        for (auto& thread : threads) {
-            if (thread.joinable()) thread.join();
-        }
+bool request_accepts_mcp_media(const neomcp::http::Headers& headers) {
+    const auto values = headers.get_all("Accept");
+    if (values.empty()) return false;
+    std::string combined;
+    for (std::size_t i = 0; i < values.size(); ++i) {
+        if (i > 0) combined += ", ";
+        combined.append(values[i].data(), values[i].size());
     }
+    const auto ranges = neomcp::http::parse_accept(combined);
+    return ranges.has_value() && neomcp::http::accepts(*ranges, "application", "json") &&
+           neomcp::http::accepts(*ranges, "text", "event-stream");
+}
 
-private:
-    void spawn_locked() {
-        threads_.emplace_back([this] { work(); });
-    }
-
-    void work() {
-        for (;;) {
-            std::function<void()> job;
-            {
-                std::unique_lock lock(mutex_);
-                ready_.wait(lock, [this] { return stopping_ || !jobs_.empty(); });
-                if (jobs_.empty()) return;  // stopping, and every job ran
-                job = std::move(jobs_.front());
-                jobs_.pop_front();
-                ++busy_;
-            }
-            job();
-            std::lock_guard lock(mutex_);
-            --busy_;
-        }
-    }
-
-    const std::size_t                 max_;
-    const std::size_t                 max_queued_;
-    std::mutex                        mutex_;
-    std::condition_variable           ready_;
-    std::deque<std::function<void()>> jobs_;
-    std::vector<std::thread>          threads_;
-    std::size_t                       busy_     = 0;
-    bool                              stopping_ = false;
+struct PostWaitState {
+    std::mutex          mutex;
+    std::condition_variable cv;
+    bool                has_outcome = false;
+    bool                stopped     = false;
+    std::optional<json> outcome;
 };
+
+// Wrapped outside MCPHttpServer::Impl so internal lambda RTTI does not become
+// exported weak symbols on default-visibility NeoGraph ABI types.
+neomcp::http::Handler make_metadata_handler_helper(std::string metadata_body) {
+    return [body = std::move(metadata_body)](neomcp::http::Request, neomcp::http::Responder responder) {
+        try {
+            (void)responder.complete(neomcp::http::make_response(200, "application/json", body));
+        } catch (...) {
+            complete_error(responder, 500, -32603, "Internal server error");
+        }
+    };
+}
+
+using MainHandlerFn = void (*)(void*, neomcp::http::Request, neomcp::http::Responder);
+
+neomcp::http::Handler make_main_handler_helper(MainHandlerFn fn, void* ctx) {
+    return [fn, ctx](neomcp::http::Request request, neomcp::http::Responder responder) {
+        fn(ctx, std::move(request), std::move(responder));
+    };
+}
+
+MCPServer::Reply make_post_sink_helper(std::shared_ptr<PostWaitState> state) {
+    return [state = std::move(state)](std::optional<json> outcome) {
+        {
+            std::lock_guard lock(state->mutex);
+            if (!state->has_outcome) {
+                state->outcome     = std::move(outcome);
+                state->has_outcome = true;
+            }
+        }
+        state->cv.notify_all();
+    };
+}
 
 }  // namespace
 
@@ -170,10 +171,10 @@ struct MCPHttpServer::Impl {
     using Clock = std::chrono::steady_clock;
 
     struct Session {
-        std::string                                                          scope;
-        std::shared_ptr<void>                                                owner;
-        std::unique_ptr<MCPServer>                                           server;
-        std::mutex                                                           dispatch_mutex;
+        std::string                scope;
+        std::shared_ptr<void>      owner;
+        std::unique_ptr<MCPServer> server;
+        std::mutex                 dispatch_mutex;
         /// When a request for this session last started or ended.
         std::atomic<Clock::rep> last_used{Clock::now().time_since_epoch().count()};
         /// Requests being handled now. A busy session never expires.
@@ -194,8 +195,9 @@ struct MCPHttpServer::Impl {
 
     // Marks a session busy for the duration of one request.
     struct SessionUse {
-        explicit SessionUse(std::shared_ptr<Session> value) : session(std::move(value)) {
-            if (session) {
+        explicit SessionUse(std::shared_ptr<Session> value, bool already_marked = false)
+            : session(std::move(value)) {
+            if (session && !already_marked) {
                 session->in_flight.fetch_add(1);
                 session->touch();
             }
@@ -209,6 +211,20 @@ struct MCPHttpServer::Impl {
         SessionUse(const SessionUse&)            = delete;
         SessionUse& operator=(const SessionUse&) = delete;
         std::shared_ptr<Session> session;
+    };
+
+    struct WaitRegistration {
+        Impl*          owner = nullptr;
+        PostWaitState* wait  = nullptr;
+
+        ~WaitRegistration() {
+            if (!owner || !wait) return;
+            std::lock_guard lock(owner->waits_mutex);
+            owner->active_waits.erase(wait);
+        }
+        WaitRegistration(const WaitRegistration&)            = delete;
+        WaitRegistration& operator=(const WaitRegistration&) = delete;
+        WaitRegistration()                                   = default;
     };
 
     Impl(ServerFactory value_factory, MCPHttpServerConfig value_config)
@@ -235,7 +251,8 @@ struct MCPHttpServer::Impl {
         guard.allowed_hosts   = config.allowed_hosts;
         guard.allowed_origins = config.allowed_origins;
         if (!config.protected_resource_metadata.is_null()) {
-            metadata_url = metadata_url_of(config.protected_resource_metadata);
+            metadata_url  = metadata_url_of(config.protected_resource_metadata);
+            metadata_body = safe_dump(config.protected_resource_metadata);
             const auto& metadata = config.protected_resource_metadata;
             if (metadata.contains("scopes_supported") && metadata["scopes_supported"].is_array()) {
                 const json scopes = metadata["scopes_supported"];
@@ -246,23 +263,14 @@ struct MCPHttpServer::Impl {
                 }
             }
         }
-
-        http.set_payload_max_length(config.max_payload_bytes);
-        // A request holds an HTTP thread until it is answered, and a tools/call
-        // until its tool returns: http_threads start at once, and more start
-        // on demand up to max_http_threads (MCP-S-10).
-        http.new_task_queue = [threads = config.http_threads, max = config.max_http_threads,
-                               queued = config.max_queued_requests] {
-            return new ElasticTaskQueue(threads, max, queued);
-        };
-        register_routes();
     }
 
     ServerFactory       factory;
     MCPHttpServerConfig config;
-    /// RFC 9728 metadata URL and the scopes a 401 challenge names; empty
-    /// without protected_resource_metadata.
+    /// RFC 9728 metadata URL and serialized body, plus scopes for 401 challenges;
+    /// empty without protected_resource_metadata.
     std::string metadata_url;
+    std::string metadata_body;
     std::string challenge_scope;
 
     // RFC 9728 section 3.1: the metadata of resource https://host/path lives
@@ -289,9 +297,9 @@ struct MCPHttpServer::Impl {
                 "MCP protected_resource_metadata resource must be an http(s) URL without "
                 "query or fragment");
         }
-        const auto path = resource.find('/', scheme + 3);
+        const auto path   = resource.find('/', scheme + 3);
         const auto origin = resource.substr(0, path);
-        const auto tail = path == std::string::npos ? std::string() : resource.substr(path);
+        const auto tail   = path == std::string::npos ? std::string() : resource.substr(path);
         return origin + "/.well-known/oauth-protected-resource" + (tail == "/" ? std::string() : tail);
     }
 
@@ -309,10 +317,27 @@ struct MCPHttpServer::Impl {
         if (!challenge_scope.empty()) challenge += separator + "scope=\"" + challenge_scope + "\"";
         return challenge;
     }
-    httplib::Server     http;
-    std::thread         listener;
-    std::atomic<bool>   running{false};
-    int                 bound_port = 0;
+
+    std::mutex                             lifecycle_mutex;
+    bool                                   started             = false;
+    bool                                   stopped_permanently = false;
+    std::unique_ptr<neomcp::http::Listener> listener;
+    std::atomic<bool>                      running{false};
+    std::atomic<int>                       bound_port{0};
+
+    std::mutex              start_gate_mutex;
+    std::condition_variable start_gate_cv;
+    std::atomic<bool>       bound_ready{false};
+    bool                    gate_stopping = false;
+
+    std::mutex              stop_mutex;
+    std::condition_variable stop_cv;
+    bool                    stop_requested = false;
+
+    std::mutex                          waits_mutex;
+    std::unordered_set<PostWaitState*>  active_waits;
+    bool                                waits_stopping = false;
+
     /// The Host and Origin checks (DNS rebinding).
     HttpRequestGuard guard{"MCP HTTP server"};
 
@@ -326,31 +351,91 @@ struct MCPHttpServer::Impl {
     bool                    reaper_stop = false;
     std::thread             reaper;
 
-    std::optional<std::string> authorize(const httplib::Request& request,
-                                         httplib::Response&      response) const {
-        if (!validate_host(request, response) || !validate_origin(request, response)) {
+    static void dispatch_main_void(void*                   ctx,
+                                   neomcp::http::Request   request,
+                                   neomcp::http::Responder responder) {
+        static_cast<Impl*>(ctx)->handle_request(std::move(request), std::move(responder));
+    }
+
+    static void reaper_loop_thunk(Impl* self, std::chrono::milliseconds period) {
+        std::unique_lock lock(self->reaper_mutex);
+        while (!self->reaper_cv.wait_for(lock, period, [self] { return self->reaper_stop; })) {
+            lock.unlock();
+            self->reap_idle_sessions();
+            lock.lock();
+        }
+    }
+
+    neomcp::http::ListenerOptions make_listener_options() const {
+        neomcp::http::ListenerOptions options;
+        options.bind_address           = config.host;
+        options.port                   = static_cast<std::uint16_t>(config.port);
+        options.path                   = config.endpoint;
+        options.max_body_bytes         = config.max_payload_bytes;
+        options.worker_threads         = config.http_threads;
+        options.max_worker_threads     = config.max_http_threads;
+        options.max_queued_connections = config.max_queued_requests;
+        if (!config.protected_resource_metadata.is_null()) {
+            const auto path = metadata_url.substr(metadata_url.find("/.well-known/"));
+            if (path != config.endpoint) {
+                options.routes.push_back(neomcp::http::Route{
+                    path,
+                    make_metadata_handler_helper(metadata_body),
+                });
+            }
+            constexpr std::string_view root_metadata_path = "/.well-known/oauth-protected-resource";
+            if (path != root_metadata_path && config.endpoint != root_metadata_path) {
+                options.routes.push_back(neomcp::http::Route{
+                    std::string(root_metadata_path),
+                    make_metadata_handler_helper(metadata_body),
+                });
+            }
+        }
+        return options;
+    }
+
+    std::optional<std::string> authorize(const neomcp::http::Request&   request,
+                                         const neomcp::http::Responder& responder) const {
+        if (!validate_host(request, responder) || !validate_origin(request, responder)) {
             return std::nullopt;
         }
 
         if (!config.bearer_authorizer) return std::string{};
-        const auto                 authorization = request.get_header_value("Authorization");
+        if (request.headers.count("Authorization") != 1) {
+            complete_error_with_header(responder,
+                                       401,
+                                       -32001,
+                                       "Bearer authentication is required",
+                                       "WWW-Authenticate",
+                                       bearer_challenge(nullptr));
+            return std::nullopt;
+        }
+        const auto                 authorization = *request.headers.get("Authorization");
         constexpr std::string_view prefix        = "Bearer ";
         if (authorization.size() <= prefix.size() ||
             authorization.compare(0, prefix.size(), prefix) != 0) {
-            response.set_header("WWW-Authenticate", bearer_challenge(nullptr));
-            http_error(response, 401, -32001, "Bearer authentication is required");
+            complete_error_with_header(responder,
+                                       401,
+                                       -32001,
+                                       "Bearer authentication is required",
+                                       "WWW-Authenticate",
+                                       bearer_challenge(nullptr));
             return std::nullopt;
         }
         std::optional<std::string> scope;
         try {
-            scope = config.bearer_authorizer(std::string_view(authorization).substr(prefix.size()));
+            scope = config.bearer_authorizer(authorization.substr(prefix.size()));
         } catch (...) {
-            http_error(response, 503, -32000, "Bearer authorization is unavailable");
+            complete_error(responder, 503, -32000, "Bearer authorization is unavailable");
             return std::nullopt;
         }
         if (!scope || scope->empty()) {
-            response.set_header("WWW-Authenticate", bearer_challenge("invalid_token"));
-            http_error(response, 401, -32001, "Bearer token is invalid");
+            complete_error_with_header(responder,
+                                       401,
+                                       -32001,
+                                       "Bearer token is invalid",
+                                       "WWW-Authenticate",
+                                       bearer_challenge("invalid_token"));
             return std::nullopt;
         }
         return scope;
@@ -360,30 +445,43 @@ struct MCPHttpServer::Impl {
     // with or without an Origin (#499). A loopback bind answers the loopback
     // names and the listed ones; a remote bind checks Host only when
     // allowed_hosts lists names.
-    bool validate_host(const httplib::Request& request, httplib::Response& response) const {
-        switch (guard.check_host(request.has_header("Host")
-                                     ? std::optional<std::string>(request.get_header_value("Host"))
-                                     : std::nullopt)) {
+    bool validate_host(const neomcp::http::Request&   request,
+                       const neomcp::http::Responder& responder) const {
+        const auto count = request.headers.count("Host");
+        std::optional<std::string> host_value;
+        if (count == 1) {
+            host_value = std::string(*request.headers.get("Host"));
+        }
+        // When count == 0 or count > 1, pass nullopt so guard returns Allowed
+        // when Host is unrestricted (* or un-listed remote bind) and
+        // HostMissingOrInvalid otherwise.
+        switch (guard.check_host(host_value)) {
             case HttpRequestGuard::Verdict::Allowed:
                 return true;
             case HttpRequestGuard::Verdict::HostMissingOrInvalid:
-                http_error(response, 400, -32600, "Host header is missing or invalid");
+                complete_error(responder, 400, -32600, "Host header is missing or invalid");
                 return false;
             default:
-                http_error(response, 403, -32003, "Host is not allowed");
+                complete_error(responder, 403, -32003, "Host is not allowed");
                 return false;
         }
     }
 
     // On a loopback bind a page with the server's own loopback origin needs
     // no listing (#491); the guard knows the rule.
-    bool validate_origin(const httplib::Request& request, httplib::Response& response) const {
-        if (guard.check_origin(request.has_header("Origin")
-                                   ? std::optional<std::string>(request.get_header_value("Origin"))
-                                   : std::nullopt) == HttpRequestGuard::Verdict::Allowed) {
+    bool validate_origin(const neomcp::http::Request&   request,
+                         const neomcp::http::Responder& responder) const {
+        const auto count = request.headers.count("Origin");
+        if (count > 1) {
+            complete_error(responder, 403, -32003, "Origin is not allowed");
+            return false;
+        }
+        const std::optional<std::string> origin =
+            count == 1 ? std::optional<std::string>(*request.headers.get("Origin")) : std::nullopt;
+        if (guard.check_origin(origin) == HttpRequestGuard::Verdict::Allowed) {
             return true;
         }
-        http_error(response, 403, -32003, "Origin is not allowed");
+        complete_error(responder, 403, -32003, "Origin is not allowed");
         return false;
     }
 
@@ -394,13 +492,19 @@ struct MCPHttpServer::Impl {
 
     // A session the server closed answers 404, which tells the client to
     // initialize a new one (MCP transports, "Session Management").
-    std::shared_ptr<Session> find_session(const std::string& id) {
+    std::shared_ptr<Session> find_session(const std::string& id, bool mark_in_flight = false) {
         std::shared_ptr<Session> stale;
         {
             std::lock_guard lock(sessions_mutex);
             auto            it = sessions.find(id);
             if (it == sessions.end()) return nullptr;
-            if (!expired(*it->second, Clock::now())) return it->second;
+            if (!expired(*it->second, Clock::now())) {
+                if (mark_in_flight) {
+                    it->second->in_flight.fetch_add(1);
+                    it->second->touch();
+                }
+                return it->second;
+            }
             stale = std::move(it->second);
             sessions.erase(it);
         }
@@ -456,14 +560,7 @@ struct MCPHttpServer::Impl {
         const auto period = std::clamp<std::chrono::milliseconds>(
             config.session_idle_timeout / 4, std::chrono::milliseconds(250),
             std::chrono::milliseconds(60000));
-        reaper = std::thread([this, period] {
-            std::unique_lock lock(reaper_mutex);
-            while (!reaper_cv.wait_for(lock, period, [this] { return reaper_stop; })) {
-                lock.unlock();
-                reap_idle_sessions();
-                lock.lock();
-            }
-        });
+        reaper = std::thread(reaper_loop_thunk, this, period);
     }
 
     void stop_reaper() {
@@ -490,8 +587,8 @@ struct MCPHttpServer::Impl {
 
         bool reserved = true;
         try {
-            auto built      = factory(scope);
-            auto session    = std::make_shared<Session>();
+            auto built   = factory(scope);
+            auto session = std::make_shared<Session>();
             // Busy until its initialize is answered, so it cannot be evicted
             // for another client before it was used.
             session->in_flight.store(1);
@@ -539,12 +636,18 @@ struct MCPHttpServer::Impl {
     // 2025-03-26 clients never send it). Another supported revision is served
     // as the negotiated one, as the official TypeScript server does (#490);
     // the first such request of a session is reported on stderr.
-    bool validate_protocol_header(const httplib::Request& request, httplib::Response& response,
-                                  Session& session) const {
-        if (!request.has_header("MCP-Protocol-Version")) return true;
-        const auto header = request.get_header_value("MCP-Protocol-Version");
+    bool validate_protocol_header(const neomcp::http::Request&   request,
+                                  const neomcp::http::Responder& responder,
+                                  Session&                       session) const {
+        const auto count = request.headers.count("MCP-Protocol-Version");
+        if (count == 0) return true;
+        if (count > 1) {
+            complete_error(responder, 400, -32600, "MCP-Protocol-Version is not a supported revision");
+            return false;
+        }
+        const std::string header(*request.headers.get("MCP-Protocol-Version"));
         if (!is_supported_protocol_version(header)) {
-            http_error(response, 400, -32600, "MCP-Protocol-Version is not a supported revision");
+            complete_error(responder, 400, -32600, "MCP-Protocol-Version is not a supported revision");
             return false;
         }
         auto negotiated = session.server->protocol_version();
@@ -561,18 +664,54 @@ struct MCPHttpServer::Impl {
         return true;
     }
 
-    void handle_post(const httplib::Request& request, httplib::Response& response) {
-        auto scope = authorize(request, response);
+    void handle_request(neomcp::http::Request request, neomcp::http::Responder responder) {
+        try {
+            if (!bound_ready.load(std::memory_order_acquire)) {
+                std::unique_lock gate_lock(start_gate_mutex);
+                start_gate_cv.wait(gate_lock, [this] {
+                    return bound_ready.load(std::memory_order_acquire) || gate_stopping;
+                });
+                if (gate_stopping) {
+                    complete_error(responder, 503, -32000, "MCP HTTP server is stopping");
+                    return;
+                }
+            }
+
+            if (request.method == "POST") {
+                handle_post(request, responder);
+            } else if (request.method == "DELETE") {
+                handle_delete(request, responder);
+            } else {
+                handle_unsupported_method(request, responder);
+            }
+        } catch (...) {
+            complete_error(responder, 500, -32603, "Internal server error");
+        }
+    }
+
+    void handle_post(const neomcp::http::Request&   request,
+                     const neomcp::http::Responder& responder) {
+        auto scope = authorize(request, responder);
         if (!scope) return;
-        if (!media_type_contains(request.get_header_value("Content-Type"), "application/json")) {
-            http_error(response, 415, -32600, "Content-Type must be application/json");
+
+        if (request.headers.count("Content-Type") != 1 ||
+            !neomcp::http::is_media_type(*request.headers.get("Content-Type"),
+                                         "application",
+                                         "json")) {
+            complete_error(responder, 415, -32600, "Content-Type must be application/json");
             return;
         }
-        const auto accept = request.get_header_value("Accept");
-        if (!media_type_contains(accept, "application/json") ||
-            !media_type_contains(accept, "text/event-stream")) {
-            http_error(response, 406, -32600,
-                       "Accept must include application/json and text/event-stream");
+        if (!request_accepts_mcp_media(request.headers)) {
+            complete_error(responder,
+                           406,
+                           -32600,
+                           "Accept must include application/json and text/event-stream");
+            return;
+        }
+
+        const auto session_id_count = request.headers.count("Mcp-Session-Id");
+        if (session_id_count > 1) {
+            complete_error(responder, 400, -32600, "Mcp-Session-Id must not appear more than once");
             return;
         }
 
@@ -580,32 +719,34 @@ struct MCPHttpServer::Impl {
         try {
             envelope = json::parse(request.body);
         } catch (const std::exception&) {
-            http_error(response, 400, -32700, "Parse error");
+            complete_error(responder, 400, -32700, "Parse error");
             return;
         }
         // MCP 2025-03-26 also allows a JSON-RPC batch; MCPServer answers or
         // refuses it by the session's revision.
         const bool batch = envelope.is_array();
         if (!envelope.is_object() && !batch) {
-            http_error(response, 400, -32600, "JSON-RPC body must be an object or a batch");
+            complete_error(responder, 400, -32600, "JSON-RPC body must be an object or a batch");
             return;
         }
 
         const bool has_method =
             !batch && envelope.contains("method") && envelope["method"].is_string();
         const bool initialize = has_method && envelope["method"] == "initialize";
-        const auto session_id = request.get_header_value("Mcp-Session-Id");
+        const std::string session_id = session_id_count == 1
+                                           ? std::string(*request.headers.get("Mcp-Session-Id"))
+                                           : std::string();
         std::shared_ptr<Session> session;
         std::string              response_session_id;
 
         if (initialize && !session_id.empty()) {
-            http_error(response, 400, -32600, "initialize must not include Mcp-Session-Id");
+            complete_error(responder, 400, -32600, "initialize must not include Mcp-Session-Id");
             return;
         }
         if (session_id.empty()) {
             if (!initialize) {
-                http_error(response, 400, -32600,
-                           "Mcp-Session-Id is required after initialization");
+                complete_error(
+                    responder, 400, -32600, "Mcp-Session-Id is required after initialization");
                 return;
             }
             try {
@@ -614,28 +755,32 @@ struct MCPHttpServer::Impl {
                 session             = std::move(created.second);
             } catch (const std::exception& error) {
                 // Every session is busy with a request.
-                response.set_header("Retry-After", "1");
-                http_error(response, 503, -32000, error.what());
+                complete_error_with_header(
+                    responder, 503, -32000, error.what(), "Retry-After", "1");
                 return;
             }
         } else {
-            session = find_session(session_id);
+            session = find_session(session_id, /*mark_in_flight=*/true);
             if (!session) {
-                http_error(response, 404, -32004, "MCP session was not found");
+                complete_error(responder, 404, -32004, "MCP session was not found");
                 return;
             }
-            if (session->scope != *scope) {
-                http_error(response, 403, -32003,
-                           "MCP session belongs to a different authorization scope");
-                return;
-            }
-            if (!validate_protocol_header(request, response, *session)) return;
         }
-
-        const SessionUse use(session);
-        if (!response_session_id.empty()) session->in_flight.fetch_sub(1);
+        // Session has in_flight already incremented by create_session or find_session;
+        // SessionUse owns that increment on every subsequent early return.
+        const SessionUse use(session, /*already_marked=*/true);
+        if (response_session_id.empty()) {
+            if (session->scope != *scope) {
+                complete_error(responder,
+                               403,
+                               -32003,
+                               "MCP session belongs to a different authorization scope");
+                return;
+            }
+            if (!validate_protocol_header(request, responder, *session)) return;
+        }
         if (!batch && !has_method) {
-            response.status = 202;
+            (void)responder.complete(neomcp::http::make_response(202));
             return;
         }
 
@@ -651,127 +796,145 @@ struct MCPHttpServer::Impl {
             request_ids.push_back(envelope["id"]);
         }
 
+        auto state = std::make_shared<PostWaitState>();
+        WaitRegistration registration;
+        {
+            std::lock_guard waits_lock(waits_mutex);
+            if (waits_stopping) {
+                if (!response_session_id.empty()) erase_session(response_session_id);
+                complete_error(responder, 503, -32000, "MCP HTTP server is stopping");
+                return;
+            }
+            active_waits.insert(state.get());
+            registration.owner = this;
+            registration.wait  = state.get();
+        }
+
         // The server passes the outcome to this POST alone: at once, or from
         // a worker when a tool call ends (MCPServer::handle_message).
-        auto promise = std::make_shared<std::promise<std::optional<json>>>();
-        auto future  = promise->get_future();
         {
             std::lock_guard lock(session->dispatch_mutex);
-            session->server->handle_message(envelope, [promise](std::optional<json> outcome) {
-                promise->set_value(std::move(outcome));
-            });
+            session->server->handle_message(envelope, make_post_sink_helper(state));
         }
         if (!response_session_id.empty()) {
-            const bool ready = future.wait_for(std::chrono::seconds(0)) == std::future_status::ready;
-            const auto answer = ready ? future.get() : std::optional<json>();
+            std::optional<json> answer;
+            bool                stopped_early = false;
+            {
+                std::lock_guard lock(state->mutex);
+                if (state->has_outcome) answer = state->outcome;
+                stopped_early = state->stopped;
+            }
             if (!answer || !answer->contains("result")) {
                 erase_session(response_session_id);
-            } else {
-                response.set_header("Mcp-Session-Id", response_session_id);
             }
-            respond(response, answer, !request_ids.empty(), batch);
+            if (stopped_early && !answer) {
+                complete_error(responder, 503, -32000, "MCP HTTP server is stopping");
+                return;
+            }
+            auto response = build_post_response(answer, !request_ids.empty(), batch);
+            if (answer && answer->contains("result")) {
+                response.headers.set("Mcp-Session-Id", response_session_id);
+            }
+            (void)responder.complete(std::move(response));
             return;
         }
-        if (future.wait_for(config.response_timeout) != std::future_status::ready) {
-            // Nobody waits for the answer any more: stop the tools too, as
-            // the client would with notifications/cancelled (MCP-S-16).
-            {
-                std::lock_guard lock(session->dispatch_mutex);
-                for (const auto& id : request_ids) {
-                    session->server->handle_message(
-                        {{"jsonrpc", "2.0"},
-                         {"method", "notifications/cancelled"},
-                         {"params", {{"requestId", id}, {"reason", "response timed out"}}}});
+
+        std::optional<json> answer;
+        {
+            std::unique_lock lock(state->mutex);
+            const bool settled = state->cv.wait_for(
+                lock, config.response_timeout, [&] { return state->has_outcome || state->stopped; });
+            if (state->stopped && !state->has_outcome) {
+                lock.unlock();
+                complete_error(responder, 503, -32000, "MCP HTTP server is stopping");
+                return;
+            }
+            if (!settled) {
+                lock.unlock();
+                // Nobody waits for the answer any more: stop the tools too, as
+                // the client would with notifications/cancelled (MCP-S-16).
+                {
+                    std::lock_guard dispatch_lock(session->dispatch_mutex);
+                    for (const auto& id : request_ids) {
+                        session->server->handle_message(
+                            {{"jsonrpc", "2.0"},
+                             {"method", "notifications/cancelled"},
+                             {"params", {{"requestId", id}, {"reason", "response timed out"}}}});
+                    }
                 }
+                complete_error(responder,
+                               504,
+                               -32001,
+                               "MCP tool response timed out",
+                               batch || request_ids.empty() ? json() : request_ids.front());
+                return;
             }
-            http_error(response, 504, -32001, "MCP tool response timed out",
-                       batch || request_ids.empty() ? json() : request_ids.front());
-            return;
+            answer = std::move(state->outcome);
         }
-        respond(response, future.get(), !request_ids.empty(), batch);
+        (void)responder.complete(build_post_response(answer, !request_ids.empty(), batch));
     }
 
     // The HTTP answer to a POST's outcome. Nothing to answer: 202 for
     // notifications and responses, and for requests the client cancelled an
     // event stream that ends without a response (the POST still needs an
     // answer). A batch the server refused as a whole is one error object.
-    static void respond(httplib::Response& response, const std::optional<json>& outcome,
-                        bool has_requests, bool batch) {
+    static neomcp::http::Response build_post_response(const std::optional<json>& outcome,
+                                                      bool                       has_requests,
+                                                      bool                       batch) {
         if (!outcome) {
             if (!has_requests) {
-                response.status = 202;
-                return;
+                return neomcp::http::make_response(202);
             }
-            response.status = 200;
-            response.set_content(std::string(), "text/event-stream");
+            return neomcp::http::make_response(200, "text/event-stream", std::string());
+        }
+        const int status = batch && outcome->is_object() ? 400 : 200;
+        return neomcp::http::make_response(status, "application/json", safe_dump(*outcome));
+    }
+
+    void handle_unsupported_method(const neomcp::http::Request&   request,
+                                   const neomcp::http::Responder& responder) const {
+        if (!validate_host(request, responder) || !validate_origin(request, responder)) return;
+        neomcp::http::Response response;
+        response.status = 405;
+        response.headers.set("Allow", "POST, DELETE");
+        (void)responder.complete(std::move(response));
+    }
+
+    void handle_delete(const neomcp::http::Request&   request,
+                       const neomcp::http::Responder& responder) {
+        auto scope = authorize(request, responder);
+        if (!scope) return;
+
+        const auto session_id_count = request.headers.count("Mcp-Session-Id");
+        if (session_id_count > 1) {
+            complete_error(responder, 400, -32600, "Mcp-Session-Id must not appear more than once");
             return;
         }
-        response.status = batch && outcome->is_object() ? 400 : 200;
-        response.set_content(outcome->dump(), "application/json");
-    }
-
-    void handle_get(const httplib::Request& request, httplib::Response& response) const {
-        if (!validate_host(request, response) || !validate_origin(request, response)) return;
-        response.status = 405;
-        response.set_header("Allow", "POST, DELETE");
-    }
-
-    void handle_delete(const httplib::Request& request, httplib::Response& response) {
-        auto scope = authorize(request, response);
-        if (!scope) return;
-        const auto session_id = request.get_header_value("Mcp-Session-Id");
-        auto       session    = find_session(session_id);
+        const std::string session_id = session_id_count == 1
+                                           ? std::string(*request.headers.get("Mcp-Session-Id"))
+                                           : std::string();
+        auto session = find_session(session_id);
         if (!session) {
-            http_error(response, 404, -32004, "MCP session was not found");
+            complete_error(responder, 404, -32004, "MCP session was not found");
             return;
         }
         if (session->scope != *scope) {
-            http_error(response, 403, -32003,
-                       "MCP session belongs to a different authorization scope");
+            complete_error(responder,
+                           403,
+                           -32003,
+                           "MCP session belongs to a different authorization scope");
             return;
         }
-        if (!validate_protocol_header(request, response, *session)) return;
+        if (!validate_protocol_header(request, responder, *session)) return;
         erase_session(session_id);
+
+        neomcp::http::Response response;
         response.status = 204;
         // A DELETE may arrive with Content-Type but no body (the official
         // Python client sends one); closing keeps the next request from being
         // read as its body (MCP-S-17).
-        response.set_header("Connection", "close");
-    }
-
-    void register_routes() {
-        if (!config.protected_resource_metadata.is_null()) {
-            // RFC 9728 discovery: public metadata at the resource's well-known
-            // path and, for clients that try it first, at the root.
-            const auto metadata = config.protected_resource_metadata.dump();
-            const auto serve = [metadata](const httplib::Request&, httplib::Response& response) {
-                response.status = 200;
-                response.set_content(metadata, "application/json");
-            };
-            const auto path = metadata_url.substr(metadata_url.find("/.well-known/"));
-            http.Get(path, serve);
-            if (path != "/.well-known/oauth-protected-resource")
-                http.Get("/.well-known/oauth-protected-resource", serve);
-        }
-        http.Post(config.endpoint,
-                  [this](const auto& request, auto& response) { handle_post(request, response); });
-        http.Get(config.endpoint,
-                 [this](const auto& request, auto& response) { handle_get(request, response); });
-        http.Delete(config.endpoint, [this](const auto& request, auto& response) {
-            handle_delete(request, response);
-        });
-    }
-
-    bool bind() {
-        if (config.port == 0) {
-            bound_port = http.bind_to_any_port(config.host);
-            if (bound_port < 0) return false;
-        } else {
-            if (!http.bind_to_port(config.host, config.port)) return false;
-            bound_port = config.port;
-        }
-        guard.bind(config.host, bound_port);
-        return true;
+        response.headers.set("Connection", "close");
+        (void)responder.complete(std::move(response));
     }
 
     void stop_sessions() {
@@ -787,7 +950,73 @@ struct MCPHttpServer::Impl {
         for (const auto& session : active)
             session->server->stop();
     }
+
+    bool start_locked();
+
+    void shutdown() {
+        std::lock_guard lifecycle(lifecycle_mutex);
+        stopped_permanently = true;
+        {
+            std::lock_guard gate_lock(start_gate_mutex);
+            gate_stopping = true;
+        }
+        start_gate_cv.notify_all();
+
+        {
+            std::lock_guard waits_lock(waits_mutex);
+            waits_stopping = true;
+            for (PostWaitState* wait : active_waits) {
+                std::lock_guard lock(wait->mutex);
+                wait->stopped = true;
+                wait->cv.notify_all();
+            }
+        }
+        std::unique_ptr<neomcp::http::Listener> active_listener = std::move(listener);
+        started                                                 = false;
+        if (active_listener) active_listener->stop();
+        running.store(false, std::memory_order_release);
+        stop_reaper();
+        stop_sessions();
+    }
 };
+
+bool MCPHttpServer::Impl::start_locked() {
+    if (started || stopped_permanently) return false;
+    if (config.port != 0) {
+        guard.bind(config.host, config.port);
+    }
+    {
+        std::lock_guard gate_lock(start_gate_mutex);
+        bound_ready.store(false, std::memory_order_release);
+        gate_stopping = false;
+    }
+    {
+        std::lock_guard waits_lock(waits_mutex);
+        waits_stopping = false;
+    }
+
+    auto candidate = std::make_unique<neomcp::http::Listener>(
+        make_listener_options(), make_main_handler_helper(&Impl::dispatch_main_void, this));
+    const auto outcome = candidate->start();
+    if (!outcome) {
+        return false;
+    }
+
+    const int port_value = static_cast<int>(*outcome.value);
+    guard.bind(config.host, port_value);
+    {
+        std::lock_guard gate_lock(start_gate_mutex);
+        bound_port.store(port_value, std::memory_order_release);
+        bound_ready.store(true, std::memory_order_release);
+    }
+    start_gate_cv.notify_all();
+
+    listener = std::move(candidate);
+    started  = true;
+    running.store(true, std::memory_order_release);
+    start_reaper();
+    return true;
+}
 
 MCPHttpServer::MCPHttpServer(ServerFactory factory, MCPHttpServerConfig config)
     : impl_(std::make_unique<Impl>(std::move(factory), std::move(config))) {}
@@ -797,34 +1026,30 @@ MCPHttpServer::~MCPHttpServer() {
 }
 
 bool MCPHttpServer::start() {
-    if (!impl_->bind()) return false;
-    impl_->running.store(true, std::memory_order_release);
-    impl_->start_reaper();
-    const bool ok = impl_->http.listen_after_bind();
-    impl_->running.store(false, std::memory_order_release);
-    impl_->stop_reaper();
-    impl_->stop_sessions();
-    return ok;
+    {
+        std::lock_guard lifecycle(impl_->lifecycle_mutex);
+        if (!impl_->start_locked()) return false;
+    }
+    {
+        std::unique_lock stop_lock(impl_->stop_mutex);
+        impl_->stop_cv.wait(stop_lock, [this] { return impl_->stop_requested; });
+    }
+    impl_->shutdown();
+    return true;
 }
 
 bool MCPHttpServer::start_async() {
-    if (!impl_->bind()) return false;
-    impl_->running.store(true, std::memory_order_release);
-    impl_->start_reaper();
-    impl_->listener = std::thread([this] {
-        impl_->http.listen_after_bind();
-        impl_->running.store(false, std::memory_order_release);
-    });
-    impl_->http.wait_until_ready();
-    return impl_->http.is_running();
+    std::lock_guard lifecycle(impl_->lifecycle_mutex);
+    return impl_->start_locked();
 }
 
 void MCPHttpServer::stop() {
-    if (impl_->http.is_running()) impl_->http.stop();
-    if (impl_->listener.joinable()) impl_->listener.join();
-    impl_->running.store(false, std::memory_order_release);
-    impl_->stop_reaper();
-    impl_->stop_sessions();
+    {
+        std::lock_guard stop_lock(impl_->stop_mutex);
+        impl_->stop_requested = true;
+    }
+    impl_->stop_cv.notify_all();
+    impl_->shutdown();
 }
 
 bool MCPHttpServer::is_running() const {
@@ -832,7 +1057,7 @@ bool MCPHttpServer::is_running() const {
 }
 
 int MCPHttpServer::port() const {
-    return impl_->bound_port;
+    return impl_->bound_port.load(std::memory_order_acquire);
 }
 
 }  // namespace neograph::mcp

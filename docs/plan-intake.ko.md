@@ -1,4 +1,4 @@
-<!-- neograph-i18n: source=docs/plan-intake.md locale=ko source_sha256=69600014da30bc764c1fde85c2622f45ee13bd5f0a98c35f647aeff50dc58cc9 -->
+<!-- neograph-i18n: source=docs/plan-intake.md locale=ko source_sha256=733d1c5ab95c775e889b932a47942c84895bd9b0f062c599fe046b049f47c920 -->
 # Plan intake와 plan repair
 
 **Languages:** [English](plan-intake.md) | [한국어](plan-intake.ko.md) | [日本語](plan-intake.ja.md) | [简体中文](plan-intake.zh-CN.md)
@@ -182,6 +182,17 @@ task 묶음이 끝난 뒤, 자식이 노드 실패 분류기가 재시도 가능
 - 시도마다 별도의 자식이 있으며, run id는 시도 아이덴티티에서 파생하고 task 예산 전체를 받습니다.
 - 재시도는 그래프를 다음에 스캔할 때 일어나며, 새로 준비된 task와 같은 방식입니다. 재시도되는 task에 의존하는 task는 기다리고, `fail_fast` 정책에서도 재시도 가능한 실패는 다른 task를 취소하지 않습니다.
 - 다음 시도가 시작되기 전에 크래시가 나면 같은 시도를 다시 시작합니다. 그 자식이 이미 실패를 가지고 있으므로 같은 판정이 다시 내려집니다.
+
+## 자식이 일시 중지된 task
+
+task의 자식이 일시 중지(`Interrupted`)되거나 `AmbiguousEffect`로 끝나면, 아래 순위가 그 task를 취소하지 않는 한 task는 fragment 레코드에서 `child_run_id`, 시도 번호, 시도 아이덴티티와 함께 `active`로 남으며 새 자식으로 재시도되는 일은 없습니다. 묶음이 끝날 때 expansion은 join 규칙으로 task의 순위를 정합니다.
+
+- 취소가 가장 앞섭니다. 다만 기다리는 자식이 `AmbiguousEffect` 상태인 동안의 실행 취소는 거부됩니다. expansion이 실행되는 동안 도착한 실행의 취소, 조상의 취소, expansion 스코프의 취소는 expansion을 끝내며, `AmbiguousEffect` task와 그 자식은 유지하고 나머지 일시 중지된 task는 `cancelled`로 기록되고 그 자식이 취소됩니다. `AmbiguousEffect` 자손이 없는 일시 중지된 실행을 취소하면 그 실행이 기다리는 자식이 취소됩니다.
+- `fail_fast`에서 실패한 task가 함께 있으면 일반 질문은 묻지 않습니다. 그 task는 `cancelled`(`P_TASK_FAIL_FAST`)로 기록되고 그 자식이 취소되며, 시작되지 않은 task도 취소됩니다. 불확실한 효과(`kind == "tool_effect_reconciliation"`)로 일시 중지된 task는 `fail_fast`가 취소하는 일이 없습니다. expansion은 그런 task에서만 일시 중지하고, 그 task들이 정리된 뒤에는 자식이 `AmbiguousEffect`로 끝난 task가 없는 한 `Failed`로 끝납니다.
+- 그렇지 않으면 expansion은 일시 중지된 모든 task에서 일시 중지합니다. `collect`에서는 실패가 함께 있어도 그렇게 하며, 모든 task가 정리된 뒤에는 자식이 `AmbiguousEffect`로 끝난 task가 없는 한 실패를 보고합니다.
+- expansion이 일시 중지하면 부모는 `Interrupted`로 끝나고, 부모를 재개하거나 조정하면 `P_CHILD_INTERRUPTED`로 거부됩니다. `witness.child_run_ids`는 expansion이 아직 기다리는 자식을 나열합니다. fragment의 task 순서와 상관없이 불확실한 효과가 일반 질문보다 먼저 보고됩니다.
+- expansion이 일시 중지할 task가 없을 때 자식이 `AmbiguousEffect`로 끝난 task는 부모를 `AmbiguousEffect`로 끝내고, 기다리는 자식을 기록하며 그 자식을 유지합니다. 이 상태에서 부모를 재개하거나 조정해도 마찬가지로 `P_CHILD_INTERRUPTED`로 거부됩니다.
+- expansion이 기다리는 모든 자식이 끝나면 런타임이 `Interrupted` 또는 `AmbiguousEffect` 상태의 부모를 이어서 실행하며, 일시 중지된 각 task는 같은 시도로 기존 자식에 다시 합류합니다.
 
 ## plan repair
 

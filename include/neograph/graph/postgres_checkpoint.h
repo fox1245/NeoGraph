@@ -25,10 +25,16 @@
  *     checkpoints by save; rows saved before the column existed keep it
  *     NULL and their (timestamp, step) order, behind every numbered row.
  *   - `neograph_checkpoint_blobs` — `(thread_id, channel, version) →
- *     value`. Identical (channel, version) writes collapse via
- *     `ON CONFLICT DO NOTHING`, so a long-running thread that touches
- *     only a few channels per super-step pays linear blob storage in
- *     distinct writes, not in steps × channels.
+ *     value`. Identical (channel, version) writes collapse in the upsert,
+ *     so a long-running thread that touches only a few channels per
+ *     super-step pays linear blob storage in distinct writes, not in
+ *     steps × channels.
+ *   - `neograph_checkpoint_blob_variants` — `(thread_id, channel, version,
+ *     digest) → value`: a value that is not the same value as the one
+ *     stored at its (channel, version), under an id made from the text it
+ *     is stored as (`sha256:` and the SHA-256 digest). The row of the checkpoint
+ *     that holds it names the id in its shape. A second line of history in
+ *     a thread reaches versions the first line used.
  *   - `neograph_checkpoint_writes` — pending intra-super-step writes,
  *     keyed `(thread_id, parent_checkpoint_id, task_id, seq)`.
  *   - `neograph_checkpoint_managed_budget_obligations` — monotonic
@@ -77,9 +83,12 @@
 #pragma once
 
 #include <neograph/graph/checkpoint.h>
+#include <neograph/store_opened_in_another_process.h>
 
 #include <atomic>
 #include <condition_variable>
+#include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <queue>
@@ -92,6 +101,11 @@
 struct pg_conn;
 
 namespace neograph::graph {
+
+namespace detail {
+struct CheckpointDeltaAccess;
+struct PgDeltaImpl;
+}
 
 namespace test_access {
 class PostgresCheckpointStoreTestAccess;
@@ -139,6 +153,19 @@ struct PgConn {
  * sends PostgreSQL's out-of-band cancel request on NeoGraph's bounded worker
  * pool before closing that connection. The cancelled operation is never
  * retried; the empty slot is rebuilt lazily by the next operation.
+ *
+ * ## A child made by fork
+ *
+ * A child made by fork shares the sockets of the parent's sessions, and
+ * libpq gives unpredictable results when both processes use them. The copy
+ * of a store that the child inherits refuses every operation, synchronous
+ * or asynchronous, with StoreOpenedInAnotherProcess before it borrows a
+ * connection, takes a lock of the store or of its pool, reconnects, or
+ * hands work to a worker pool; an asynchronous operation is refused where
+ * it is awaited, on the caller's thread, and never waits. Destroying the
+ * copy ends no server session (no PQfinish: nothing is sent on the shared
+ * sockets) and takes no lock: the connections stay as the child inherited
+ * them until it execs or exits. A child opens a new store of its own.
  */
 class NEOGRAPH_API PostgresCheckpointStore : public CheckpointStore {
 public:
@@ -331,13 +358,21 @@ public:
     asio::awaitable<void> release_managed_budget_lease_async(
         std::shared_ptr<OwnedManagedBudgetLease> lease,
         CheckpointWriteFence fence) override;
+    /// The store does not publish shared-bank forks: these are the base class's (the checkpoint pool), reached after
+    /// the check of a child's copy.
+    asio::awaitable<void> publish_managed_budget_fork_async(
+        Checkpoint authenticated_source, Checkpoint genuine_shared_bank_fork) override;
+    asio::awaitable<void> publish_managed_budget_fork_async(
+        Checkpoint authenticated_source, Checkpoint genuine_shared_bank_fork,
+        CheckpointWriteFence fence) override;
 
     /// Drop checkpoint data tables, retaining obligations, migration markers,
     /// currency heads and write-ahead effects. No bank is reset by this utility.
     void drop_schema();
 
-    /// Test helper: count rows in `neograph_checkpoint_blobs`. Lets
-    /// integration tests verify blob dedup across saves the same way
+    /// Test helper: count the values kept in `neograph_checkpoint_blobs`
+    /// and `neograph_checkpoint_blob_variants`. Lets integration tests
+    /// verify blob dedup across saves the same way
     /// `InMemoryCheckpointStore::blob_count()` does.
     size_t blob_count();
 
@@ -348,6 +383,11 @@ private:
     explicit PostgresCheckpointStore(PoolOnlyTag, size_t pool_size);
 
     void ensure_schema();
+
+    /// True in a process other than the one that opened the store: the copy that a child made by fork inherited.
+    bool opened_in_another_process() const noexcept;
+    /// Throws StoreOpenedInAnotherProcess there. Every public operation calls it first.
+    void check_opened_in_this_process() const;
 
     /// Execute a closure with the connection mutex held. Centralises
     /// the lock so save/load/etc. don't each repeat the boilerplate.
@@ -374,6 +414,10 @@ private:
     void                         rebuild_slot(size_t idx);
     asio::awaitable<void>        rebuild_slot_async(size_t idx);
     size_t                       waiter_count_for_test();
+    void                         set_pool_before_park_for_test(std::function<void()> hook);
+    /// Statements sent by every store of this process (each call of the statement wrappers), so that a
+    /// test can count what an operation sends.
+    static std::uint64_t         statements_sent_for_test() noexcept;
     static asio::awaitable<bool> wait_socket_either_for_test(int fd);
     static void                  set_async_connection_test_seams(int poll_delay_ms, int timeout_ms);
     static int                   async_connection_timeout_ms_for_test(const std::string& conn_str);
@@ -391,13 +435,26 @@ private:
     /// out-of-object sidecar so this exported class keeps its original ABI.
     std::queue<size_t>      free_;
     std::mutex              pool_mutex_;
-    std::condition_variable pool_cv_;  // Retained at its original ABI offset.
+
+    /// The generation of the process that opened the store's connections (a fork handler changes it in every child
+    /// made by fork), recorded before the first connection is opened. It has the place, the size and the alignment
+    /// of a member that earlier releases kept here unused (a condition variable), so the class keeps its layout.
+    struct alignas(std::condition_variable) OpenedIn {
+        std::uint64_t generation = 0;
+        unsigned char unused[sizeof(std::condition_variable) - sizeof(std::uint64_t)] = {};
+    };
+    static_assert(sizeof(OpenedIn) == sizeof(std::condition_variable) &&
+                      alignof(OpenedIn) == alignof(std::condition_variable),
+                  "the generation keeps the layout of the member whose place it takes");
+    OpenedIn opened_in_;
 
     /// Cumulative count of connection slot replacements.
     /// Atomic so monitoring threads can read without taking the pool
     /// mutex.
     std::atomic<size_t> reconnect_count_{0};
 
+    friend struct detail::CheckpointDeltaAccess;
+    friend struct detail::PgDeltaImpl;
     friend class test_access::PostgresCheckpointStoreTestAccess;
 };
 

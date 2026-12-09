@@ -1,4 +1,4 @@
-<!-- neograph-i18n: source=docs/HARNESS_MCP.md locale=ja source_sha256=e9328cd59eabfb0a4baf54342699e02c75b0ec404887f0a10725942727e50d4f -->
+<!-- neograph-i18n: source=docs/HARNESS_MCP.md locale=ja source_sha256=769599c04e755425ff8fa073ac4f93a2f8ab0a6fb0823dac681502183f89ddfd -->
 # NeoGraph Harness MCP
 
 **Languages:** [English](HARNESS_MCP.md) | [한국어](HARNESS_MCP.ko.md) | [日本語](HARNESS_MCP.ja.md) | [简体中文](HARNESS_MCP.zh-CN.md)
@@ -282,7 +282,7 @@ recordedのリプレイは、コピー元の、変更できない元の呼び出
 
 ## Streamable HTTP
 
-リモートトランスポートはオプトインです。そのため、stdioだけの既存のターゲットは小さいままで、HTTPやOpenSSLへの依存が黙って増えることはありません。
+リモートトランスポートはオプトインです。そのため、stdioだけの既存のターゲットは小さいままで、HTTPサーバーへの依存が黙って増えることはありません。
 
 ```bash
 cmake -S . -B build-harness-http \

@@ -10,20 +10,23 @@
 #include <neograph/neograph.h>
 
 #include "neograph.grpc.pb.h"   // generated into ${build}/grpc_gen
+#include "../core/canonical_json.h"
 #include "error_details.h"
 #include "serve.h"
 
 #include <grpcpp/grpcpp.h>
 #include <grpcpp/server_builder.h>
 
-#include <mutex>
 #include <atomic>
-#include <optional>
 #include <chrono>
+#include <list>
+#include <mutex>
+#include <optional>
 #include <stdexcept>
-#include <thread>
 #include <string>
+#include <thread>
 #include <unordered_map>
+#include <vector>
 #include <neograph/graph/execution.h>
 
 #ifndef NEOGRAPH_VERSION_STR
@@ -40,17 +43,32 @@ namespace {
 constexpr const char* kNodeErrorText = "node failed";
 // EVENTS | TOKENS | VALUES | UPDATES | DEBUG.
 constexpr std::uint32_t kKnownStreamModes = 0x1F;
+
+std::string canonical_graph_key(const neograph::json& parsed) {
+    const auto canonical = neograph::detail::canonical_json_bytes(parsed);
+    return neograph::detail::sha256_identity(
+        "NeoGraph gRPC graph cache v1", "graph-def", canonical);
+}
 }  // namespace
 
 class GraphServiceImpl final : public pb::GraphService::Service {
 public:
     GraphServiceImpl(NodeContext ctx, std::string default_graph_json,
                      std::shared_ptr<GraphEngine> default_engine = {},
-                     std::size_t max_inflight_runs = 0)
+                     std::size_t max_inflight_runs = 0,
+                     std::size_t max_cached_engines = DEFAULT_MAX_CACHED_ENGINES)
         : ctx_(std::move(ctx)), default_def_(std::move(default_graph_json)),
-          max_inflight_runs_(max_inflight_runs) {
+          max_inflight_runs_(max_inflight_runs),
+          max_cached_engines_(max_cached_engines) {
         if (default_engine && !default_def_.empty())
-            cache_.emplace(default_def_, std::move(default_engine));
+            default_engine_.emplace(std::move(default_engine));
+        if (!default_def_.empty()) {
+            try {
+                default_key_ =
+                    canonical_graph_key(neograph::detail::parse_json_strict(default_def_));
+            } catch (const std::exception&) {
+            }
+        }
     }
 
     ::grpc::Status RunGraph(::grpc::ServerContext* sctx,
@@ -313,44 +331,128 @@ private:
         return std::nullopt;
     }
 
-    // Hash-keyed compile cache — the same multi-tenant pattern as the
-    // multi_tenant_chatbot cookbook. Distinct graph_def → one engine,
-    // shared across requests + threads (GraphEngine is concurrent-safe
-    // with distinct thread_ids).
+    // Bounded LRU cache keyed by canonical JSON SHA-256 identity. Distinct
+    // non-default graph definitions share one compiled engine per canonical
+    // identity across requests + threads; the default engine is held
+    // separately and never evicted.
     GraphExecution get_engine(const std::string& def_json) {
-        const std::string& key =
-            def_json.empty() ? default_def_ : def_json;
-        if (key.empty())
-            throw std::runtime_error(
-                "RunGraphRequest.graph_def_json empty and no default "
-                "graph configured on this service");
+        if (def_json.empty()) {
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                if (default_engine_) return *default_engine_;
+            }
+            if (default_def_.empty())
+                throw std::runtime_error(
+                    "RunGraphRequest.graph_def_json empty and no default "
+                    "graph configured on this service");
+            auto parsed = neograph::detail::parse_json_strict(default_def_);
+            auto key    = canonical_graph_key(parsed);
+            auto eng    = GraphExecution(std::shared_ptr<GraphEngine>(
+                GraphEngine::compile(parsed, ctx_).release()));
+            std::optional<GraphExecution> discarded;
+            std::optional<GraphExecution> result;
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                if (default_engine_) {
+                    discarded.emplace(std::move(eng));
+                } else {
+                    default_engine_.emplace(std::move(eng));
+                    if (default_key_.empty()) default_key_ = std::move(key);
+                }
+                result.emplace(*default_engine_);
+            }
+            return *result;
+        }
+
+        auto parsed = neograph::detail::parse_json_strict(def_json);
+        auto key    = canonical_graph_key(parsed);
         {
             std::lock_guard<std::mutex> lk(mu_);
-            auto it = cache_.find(key);
-            if (it != cache_.end()) return it->second;
+            if (!default_key_.empty() && key == default_key_ && default_engine_)
+                return *default_engine_;
+            if (max_cached_engines_ > 0) {
+                auto it = cache_.find(key);
+                if (it != cache_.end()) {
+                    lru_.splice(lru_.begin(), lru_, it->second);
+                    return it->second->engine;
+                }
+            }
         }
+
         auto eng = GraphExecution(std::shared_ptr<GraphEngine>(
-            GraphEngine::compile(neograph::json::parse(key), ctx_).release()));
-        std::lock_guard<std::mutex> lk(mu_);
-        auto [it, inserted] = cache_.emplace(key, eng);
-        return it->second;
+            GraphEngine::compile(parsed, ctx_).release()));
+
+        // Keep evicted/discarded engines alive past the lock so ~GraphEngine()
+        // runs without holding mu_.
+        std::optional<GraphExecution> discarded;
+        std::vector<GraphExecution>   evicted;
+        std::optional<GraphExecution> result;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (!default_key_.empty() && key == default_key_) {
+                if (default_engine_) {
+                    discarded.emplace(std::move(eng));
+                } else {
+                    default_engine_.emplace(std::move(eng));
+                }
+                result.emplace(*default_engine_);
+            } else if (max_cached_engines_ == 0) {
+                result.emplace(std::move(eng));
+            } else {
+                auto it = cache_.find(key);
+                if (it != cache_.end()) {
+                    lru_.splice(lru_.begin(), lru_, it->second);
+                    discarded.emplace(std::move(eng));
+                    result.emplace(it->second->engine);
+                } else {
+                    while (cache_.size() >= max_cached_engines_) {
+                        evicted.push_back(std::move(lru_.back().engine));
+                        cache_.erase(lru_.back().key);
+                        lru_.pop_back();
+                    }
+                    lru_.push_front(CacheEntry{key, eng});
+                    cache_.emplace(lru_.front().key, lru_.begin());
+                    result.emplace(std::move(eng));
+                }
+            }
+        }
+        return *result;
     }
+
+    struct CacheEntry {
+        std::string    key;
+        GraphExecution engine;
+    };
 
     NodeContext ctx_;
     std::string default_def_;
+    std::string default_key_;
+    std::optional<GraphExecution> default_engine_;
     std::mutex  mu_;
     std::size_t max_inflight_runs_ = 0;
+    std::size_t max_cached_engines_ = DEFAULT_MAX_CACHED_ENGINES;
     std::atomic<std::size_t> inflight_runs_{0};
-    std::unordered_map<std::string, GraphExecution> cache_;
+    std::list<CacheEntry> lru_;
+    std::unordered_map<std::string, std::list<CacheEntry>::iterator> cache_;
 };
 
 std::unique_ptr<pb::GraphService::Service> make_graph_service(
         NodeContext ctx, std::string default_graph_json,
         std::shared_ptr<GraphEngine> default_engine,
         std::size_t max_inflight_runs) {
+    return make_graph_service(std::move(ctx), std::move(default_graph_json),
+                              std::move(default_engine), max_inflight_runs,
+                              DEFAULT_MAX_CACHED_ENGINES);
+}
+
+std::unique_ptr<pb::GraphService::Service> make_graph_service(
+        NodeContext ctx, std::string default_graph_json,
+        std::shared_ptr<GraphEngine> default_engine,
+        std::size_t max_inflight_runs,
+        std::size_t max_cached_engines) {
     return std::make_unique<GraphServiceImpl>(
         std::move(ctx), std::move(default_graph_json),
-        std::move(default_engine), max_inflight_runs);
+        std::move(default_engine), max_inflight_runs, max_cached_engines);
 }
 
 void run_server(const std::string& address,

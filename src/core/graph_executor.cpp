@@ -7,8 +7,10 @@
 #include <neograph/graph/state.h>
 
 #include "canonical_json.h"
+#include "checkpoint_delta_internal.h"
 #include "dispatched_attempt_seam.h"
 #include "failure_routing.h"
+#include "graph_state_internal.h"
 #include "host_timer.h"
 #include "process_owned.h"
 #include "provider_mediation.h"
@@ -45,6 +47,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <system_error>
+#include <thread>
 #include <type_traits>
 #include <utility>
 
@@ -212,7 +215,9 @@ void capture_step_start(const RunContext& ctx, const GraphState& state, bool has
     if (!runtime || !runtime->step_start || !runtime->step_start->enabled ||
         runtime->step_start->state)
         return;
-    runtime->step_start->state = state.serialize_runtime();
+    auto snapshot = std::make_unique<GraphState>();
+    detail::GraphStateInternalAccess::clone_runtime_from(*snapshot, state);
+    runtime->step_start->state = std::move(snapshot);
 }
 
 // #388: one PendingInterrupt for a paused invocation.
@@ -253,6 +258,8 @@ InvocationExit exit_of(const std::exception_ptr& error) {
     } catch (const CancelledException&) {
         return InvocationExit::Stop;
     } catch (const CheckpointWriteFenceError&) {
+        return InvocationExit::Stop;
+    } catch (const detail::CheckpointWriteStoreError&) {
         return InvocationExit::Stop;
     } catch (const std::bad_alloc&) {
         return InvocationExit::Stop;
@@ -527,7 +534,10 @@ asio::thread_pool& attempt_pool() {
                 const long n = std::strtol(env, nullptr, 10);
                 if (n > 0 && n <= 1024) return static_cast<std::size_t>(n);
             }
-            return static_cast<std::size_t>(32);
+            return std::clamp<std::size_t>(
+                static_cast<std::size_t>(std::thread::hardware_concurrency() == 0 ? 4U
+                                                                                : std::thread::hardware_concurrency()),
+                std::size_t{4}, std::size_t{8});
         }();
         return std::make_unique<asio::thread_pool>(threads);
     });
@@ -564,9 +574,10 @@ struct QuiescenceLease {
 // is released: wait_for_node_attempts(). Never destroyed, so it stays usable
 // while the process exits.
 struct RunningAttempts {
-    std::mutex              mutex;
-    std::condition_variable idle;
-    std::size_t             count = 0;
+    std::atomic<std::size_t> count{0};
+    std::atomic<std::size_t> waiters{0};
+    std::mutex               mutex;
+    std::condition_variable  idle;
 };
 
 RunningAttempts& running_attempts() {
@@ -580,14 +591,15 @@ std::atomic<detail::DispatchedAttemptTimeoutObserver> attempt_timeout_observer{n
 
 struct ProcessAttemptLease {
     ProcessAttemptLease() {
-        auto&           running = running_attempts();
-        std::lock_guard lock(running.mutex);
-        ++running.count;
+        running_attempts().count.fetch_add(1, std::memory_order_acq_rel);
     }
     ~ProcessAttemptLease() {
-        auto&           running = running_attempts();
-        std::lock_guard lock(running.mutex);
-        if (--running.count == 0) running.idle.notify_all();
+        auto& running = running_attempts();
+        if (running.count.fetch_sub(1, std::memory_order_seq_cst) == 1 &&
+            running.waiters.load(std::memory_order_seq_cst) != 0) {
+            std::lock_guard lock(running.mutex);
+            running.idle.notify_all();
+        }
     }
     ProcessAttemptLease(const ProcessAttemptLease&)            = delete;
     ProcessAttemptLease& operator=(const ProcessAttemptLease&) = delete;
@@ -827,9 +839,17 @@ asio::awaitable<void> await_stopped(std::shared_ptr<DispatchedAttempt> unit) {
 }  // namespace
 
 bool wait_for_node_attempts(std::chrono::milliseconds timeout) {
-    auto&            running = running_attempts();
+    auto& running = running_attempts();
+    if (running.count.load(std::memory_order_acquire) == 0) return true;
     std::unique_lock lock(running.mutex);
-    const auto       idle = [&running] { return running.count == 0; };
+    struct WaiterGuard {
+        std::atomic<std::size_t>& waiters;
+        explicit WaiterGuard(std::atomic<std::size_t>& w) noexcept : waiters(w) {
+            waiters.fetch_add(1, std::memory_order_seq_cst);
+        }
+        ~WaiterGuard() { waiters.fetch_sub(1, std::memory_order_release); }
+    } waiter_guard(running.waiters);
+    const auto idle = [&running] { return running.count.load(std::memory_order_seq_cst) == 0; };
     if (timeout == std::chrono::milliseconds::max()) {
         running.idle.wait(lock, idle);
         return true;
@@ -853,6 +873,10 @@ void set_dispatched_attempt_timeout_observer_for_testing(DispatchedAttemptTimeou
 // NodeExecutor construction + helpers
 // =========================================================================
 
+struct NodeExecutor::ResolvedChannels {
+    std::vector<detail::GraphStateInternalAccess::ResolvedChannelSpec> specs;
+};
+
 NodeExecutor::NodeExecutor(const std::map<std::string, std::unique_ptr<GraphNode>>& nodes,
                            const std::vector<ChannelDef>&                           channel_defs,
                            RetryPolicyLookup  retry_policy_for,
@@ -872,9 +896,41 @@ NodeExecutor::NodeExecutor(const std::map<std::string, std::unique_ptr<GraphNode
       retry_policy_for_(std::move(retry_policy_for)),
       registry_(std::move(registry)),
       fan_out_pool_(fan_out_pool),
-      node_cache_(node_cache) {}
+      node_cache_(node_cache) {
+    auto resolved = std::make_shared<ResolvedChannels>();
+    resolved->specs.reserve(channel_defs_.size());
+    bool all_resolved = !channel_defs_.empty();
+    for (const auto& cd : channel_defs_) {
+        if (cd.retention == ChannelRetentionPolicy::Bounded && cd.retention_limit == 0) {
+            all_resolved = false;
+            break;
+        }
+        try {
+            auto reducer = registry_ ? registry_->reducer(cd.reducer_name)
+                                     : ReducerRegistry::instance().get(cd.reducer_name);
+            const ChannelLifecyclePolicy lifecycle{cd.retention, cd.retention_limit, cd.persistence};
+            json prepared_init = detail::GraphStateInternalAccess::prepare_initial_value(
+                (cd.type == ReducerType::APPEND && cd.initial_value.is_null())
+                    ? json::array()
+                    : cd.initial_value,
+                lifecycle);
+            resolved->specs.push_back(detail::GraphStateInternalAccess::ResolvedChannelSpec{
+                cd.name, cd.type, std::move(reducer), lifecycle, std::move(prepared_init)});
+        } catch (...) {
+            all_resolved = false;
+            break;
+        }
+    }
+    if (all_resolved) {
+        resolved_channels_ = std::move(resolved);
+    }
+}
 
 void NodeExecutor::init_state(GraphState& state) const {
+    if (resolved_channels_) {
+        detail::GraphStateInternalAccess::init_channels_resolved(state, resolved_channels_->specs);
+        return;
+    }
     for (const auto& cd : channel_defs_) {
         auto reducer = registry_ ? registry_->reducer(cd.reducer_name)
                                  : ReducerRegistry::instance().get(cd.reducer_name);
@@ -983,13 +1039,7 @@ void NodeExecutor::maybe_warn_serial_fanout(std::size_t width) const {
 }
 
 void NodeExecutor::apply_input(GraphState& state, const json& input) const {
-    if (!input.is_object()) return;
-    auto known = state.channel_names();
-    for (const auto& [key, value] : input.items()) {
-        if (std::find(known.begin(), known.end(), key) != known.end()) {
-            state.write(key, value);
-        }
-    }
+    detail::GraphStateInternalAccess::apply_input_known(state, input);
 }
 
 // =========================================================================
@@ -1272,6 +1322,8 @@ int settle_failed_attempt(const AttemptFailureEnv& env, const RetryPolicy& polic
         throw;
     } catch (const CheckpointWriteFenceError&) {
         throw;
+    } catch (const detail::CheckpointWriteStoreError&) {
+        throw;
     } catch (const std::bad_alloc&) {
         throw;
     } catch (const asio::system_error& error) {
@@ -1428,9 +1480,7 @@ asio::awaitable<void> NodeExecutor::run_dispatched_attempt_async(
     unit->node = node;
     if (attempt_timeout) {
         unit->owned_state = std::make_unique<GraphState>();
-        init_state(*unit->owned_state);
-        unit->owned_state->copy_provider_history_from(state);
-        unit->owned_state->restore_runtime(state.serialize_runtime());
+        detail::GraphStateInternalAccess::clone_runtime_from(*unit->owned_state, state);
         unit->state = unit->owned_state.get();
     } else {
         unit->state = &state;
@@ -1559,6 +1609,7 @@ struct SingleNode {
 struct SingleNodeState {
     std::string                    task_id;
     int                            interrupted_attempt = 0;
+    bool                           retried             = false;
     std::unique_ptr<NodeInterrupt> interrupt;
 };
 
@@ -1568,6 +1619,33 @@ struct NoSingleNode {
     InvocationSlot* slot;
 };
 struct NoSingleNodeState {};
+
+bool stage_single_step_write(const RunContext& ctx, const InvocationSlot& slot,
+                             const std::string& task_id, const std::string& node_name,
+                             const NodeResult& result, bool retried) {
+    const auto view = runtime_for(ctx);
+    if (!view || !view->deferred_write) return false;
+    auto& deferred = *view->deferred_write;
+    if (deferred.staged) return true;
+    if (!deferred.allow_defer || retried || !result.sends.empty()) return false;
+    if (!slot.coord || !slot.parent_cp_id ||
+        !slot.coord->records_pending_writes(*slot.parent_cp_id)) {
+        return false;
+    }
+    deferred.allow_defer  = false;
+    deferred.staged       = true;
+    deferred.parent_cp_id = *slot.parent_cp_id;
+    deferred.task_id      = task_id;
+    deferred.node_name    = node_name;
+    deferred.step         = slot.step;
+    deferred.result.emplace(result);
+    return true;
+}
+
+void clear_staged_single_step_write(const RunContext& ctx) noexcept {
+    const auto view = runtime_for(ctx);
+    if (view && view->deferred_write) view->deferred_write->reset();
+}
 
 // The attempts of one node invocation, with or without the single-node steps
 // around them. One coroutine either way: a node of a plain super-step runs two
@@ -1684,6 +1762,7 @@ asio::awaitable<NodeResult> AttemptsAccess::run(NodeExecutor& self, const std::s
                         const auto colon = later_attempt_namespace->find(':');
                         if (colon != std::string::npos &&
                             self.nodes_.count(later_attempt_namespace->substr(colon + 1))) {
+                            if constexpr (kSingle) own.retried = true;
                             ok_result.emplace(give_up_namespace_collision(
                                 failure_env_of(node_name, self.failure_routing_, cb, stream_mode,
                                                slot, ctx),
@@ -1733,6 +1812,11 @@ asio::awaitable<NodeResult> AttemptsAccess::run(NodeExecutor& self, const std::s
                 }
 
                 if (ok_result) {
+                    if constexpr (kSingle) {
+                        own.retried = (attempt > 0);
+                        (void)stage_single_step_write(ctx, single.slot, own.task_id, node_name,
+                                                      *ok_result, own.retried);
+                    }
                     if (cb) emit_node_end(cb, stream_mode, node_name, *ok_result, slot);
                     if (cache_key)
                         self.node_cache_->store(node_name, cache_key->state_hash,
@@ -1746,7 +1830,10 @@ asio::awaitable<NodeResult> AttemptsAccess::run(NodeExecutor& self, const std::s
                     effect_namespace_of(slot, later_attempt_namespace.get()), ctx, slot,
                     ok_result);
                 // A failure routed along its failure edge is the invocation's result.
-                if (ok_result) break;
+                if (ok_result) {
+                    if constexpr (kSingle) own.retried = (attempt > 0);
+                    break;
+                }
 
                 co_await retry_backoff(wait_ms);
                 // A run cancelled during the backoff starts no further attempt.
@@ -1761,12 +1848,16 @@ asio::awaitable<NodeResult> AttemptsAccess::run(NodeExecutor& self, const std::s
         } while (false);
 
         if constexpr (kSingle) {
-            // Record BEFORE apply_writes so a crash between the two
-            // still leaves a durable log for resume to replay.
-            if (ran && single.slot.coord->records_pending_writes(*single.slot.parent_cp_id))
+            // Multi-task, send-emitting, and retried steps persist PendingWrite
+            // before apply_writes; unretried single-node steps stage theirs for
+            // the failure path so the step's commit is the first durable record.
+            if (ran && single.slot.coord->records_pending_writes(*single.slot.parent_cp_id) &&
+                !stage_single_step_write(ctx, single.slot, own.task_id, node_name, *ok_result,
+                                         own.retried)) {
                 co_await single.slot.coord->record_pending_write_async(
                     *single.slot.parent_cp_id, own.task_id, own.task_id, node_name, *ok_result,
                     single.slot.step);
+            }
         }
     } catch (const NodeInterrupt& ni) {
         if constexpr (kSingle) {
@@ -1775,6 +1866,7 @@ asio::awaitable<NodeResult> AttemptsAccess::run(NodeExecutor& self, const std::s
             // which silently replaced the node's reason (and, later, its payload)
             // with the node's own name — so a caller asking "why did you stop?"
             // got back "risky" (issue #94).
+            clear_staged_single_step_write(ctx);
             own.interrupt = std::make_unique<NodeInterrupt>(ni);
         } else {
             throw;
@@ -2122,15 +2214,14 @@ asio::awaitable<std::vector<NodeResult>> NodeExecutor::run_parallel_async(
 // first exception (if any) is rethrown after the wait resolves.
 
 void NodeExecutor::restore_step_start_state(GraphState&       step_state,
-                                            const GraphState& state,
+                                            const GraphState& /*state*/,
                                             const RunContext& ctx,
                                             const char*       missing_message) const {
     const auto runtime = detail::runtime_for(ctx);
     if (!runtime || !runtime->step_start || !runtime->step_start->state)
         throw std::logic_error(missing_message);
-    init_state(step_state);
-    step_state.copy_provider_history_from(state);
-    step_state.restore_runtime(*runtime->step_start->state);
+    detail::GraphStateInternalAccess::clone_runtime_from(
+        step_state, *runtime->step_start->state);
 }
 
 asio::awaitable<std::string> NodeExecutor::save_send_step_anchor_async(
@@ -2238,22 +2329,16 @@ asio::awaitable<std::vector<StepRouting>> NodeExecutor::run_sends_impl_async(
         record_interrupt_checkpoint(ctx, checkpoint_id);
     };
 
-    // #389: every Send runs on a state of its own, one Send or many: the state
-    // the Sends start from (after the step's ready nodes applied their
-    // writes), with its own payload applied. A payload is visible only to its
-    // own Send execution, each retry attempt of it included, and never to the
-    // shared run state; what a Send leaves behind is the writes it returns,
-    // folded in in Send order once every Send has finished. The step's state
-    // is serialized once and every Send restores from that snapshot; a step
-    // whose Sends all replay serializes nothing.
+    // #389: every Send runs on an isolated clone of the step's state (after
+    // the step's ready nodes applied their writes), with its own payload applied.
+    // A payload is visible only to its own Send execution, each retry attempt
+    // included, and never to the shared run state; what a Send leaves behind is
+    // the writes it returns, folded in in Send order once every Send has finished.
     std::vector<std::string> send_task_ids;
     send_task_ids.reserve(sends.size());
-    bool any_runs = false;
     for (std::size_t si = 0; si < sends.size(); ++si) {
         send_task_ids.push_back(make_send_task_id(step, si, sends[si].target_node, sends[si].input));
-        if (!replay.count(send_task_ids.back())) any_runs = true;
     }
-    const auto state_snapshot = any_runs ? state.serialize_runtime() : json();
 
     // When each Send's node body ran, to tell whether they overlapped.
     std::vector<BranchSpan> spans(fan_out_pool_ || sends.size() < 2 ? 0 : sends.size());
@@ -2267,9 +2352,7 @@ asio::awaitable<std::vector<StepRouting>> NodeExecutor::run_sends_impl_async(
         }
 
         GraphState send_state;
-        init_state(send_state);
-        send_state.copy_provider_history_from(state);
-        send_state.restore_runtime(state_snapshot);
+        detail::GraphStateInternalAccess::clone_runtime_from(send_state, state);
         apply_input(send_state, s.input);
         // v1.0 (9d): the old `run_cancel_token` smuggling channel is
         // gone. Cancel flows through `ctx.cancel_token` instead, which

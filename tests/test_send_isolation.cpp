@@ -302,3 +302,127 @@ TEST(SendIsolation, AResumedStepKeepsThePayloadsIsolated) {
         }
     }
 }
+
+namespace {
+
+class ConcurrentRichMapNode final : public GraphNode {
+public:
+    asio::awaitable<NodeOutput> run(NodeInput in) override {
+        NodeOutput out;
+        const int  count = in.state.get("count").get<int>();
+        for (int i = 0; i < count; ++i) {
+            out.sends.push_back(Send{
+                "worker",
+                json{{"item", "w-" + std::to_string(i)},
+                     {"nested", json{{"id", i}, {"tags", json::array({"t0", "t1", std::to_string(i)})}}}},
+            });
+        }
+        co_return out;
+    }
+    std::string get_name() const override { return "map"; }
+};
+
+class ConcurrentRichWorkerNode final : public GraphNode {
+public:
+    asio::awaitable<NodeOutput> run(NodeInput in) override {
+        const auto item     = in.state.get("item").get<std::string>();
+        const auto nested   = in.state.get("nested");
+        const auto shared   = in.state.get("shared");
+        const auto scratch  = in.state.get("scratch").get<std::string>();
+        const int  nestedId = nested.at("id").get<int>();
+        NodeOutput out;
+        // Mutate branch-local state channels concurrently across pool threads;
+        // sibling workers and the shared run state must stay isolated.
+        out.writes.push_back(ChannelWrite{
+            "seen",
+            json::array({item + ":" + std::to_string(nestedId) + ":" +
+                         nested.at("tags").at(2).get<std::string>() + ":" +
+                         shared.at("env").get<std::string>() + ":" + scratch})});
+        co_return out;
+    }
+    std::string get_name() const override { return "worker"; }
+};
+
+class ConcurrentRichAfterNode final : public GraphNode {
+public:
+    asio::awaitable<NodeOutput> run(NodeInput in) override {
+        NodeOutput out;
+        out.writes.push_back(ChannelWrite{
+            "after",
+            json::array({in.state.get("item").get<std::string>() + "|" +
+                         in.state.get("nested").dump() + "|" +
+                         in.state.get("scratch").get<std::string>()})});
+        co_return out;
+    }
+    std::string get_name() const override { return "after"; }
+};
+
+}  // namespace
+
+TEST(SendIsolation, ConcurrentMultiSendPoolIsolatesNestedPayloadsAndEphemeralChannels) {
+    static const bool registered = [] {
+        auto& factory = NodeFactory::instance();
+        factory.register_type(
+            "send_isolation.rich_map",
+            [](const std::string&, const json&, const NodeContext&) {
+                return std::make_unique<ConcurrentRichMapNode>();
+            });
+        factory.register_type(
+            "send_isolation.rich_worker",
+            [](const std::string&, const json&, const NodeContext&) {
+                return std::make_unique<ConcurrentRichWorkerNode>();
+            });
+        factory.register_type(
+            "send_isolation.rich_after",
+            [](const std::string&, const json&, const NodeContext&) {
+                return std::make_unique<ConcurrentRichAfterNode>();
+            });
+        return true;
+    }();
+    (void)registered;
+
+    const auto def = json{
+        {"name", "send_isolation_rich_pool"},
+        {"channels",
+         json{{"count", json{{"reducer", "overwrite"}, {"initial", 0}}},
+              {"item", json{{"reducer", "overwrite"}, {"initial", ""}}},
+              {"nested", json{{"reducer", "overwrite"}, {"initial", json::object()}}},
+              {"shared", json{{"reducer", "overwrite"},
+                              {"initial", json{{"env", "base"}, {"arr", json::array({1, 2, 3})}}}}},
+              {"scratch", json{{"reducer", "overwrite"},
+                               {"initial", "live-scratch"},
+                               {"persistence", "ephemeral"}}},
+              {"seen", json{{"reducer", "append"}, {"initial", json::array()}}},
+              {"after", json{{"reducer", "append"}, {"initial", json::array()}}}}},
+        {"nodes",
+         json{{"map", json{{"type", "send_isolation.rich_map"}}},
+              {"worker", json{{"type", "send_isolation.rich_worker"}}},
+              {"after", json{{"type", "send_isolation.rich_after"}}}}},
+        {"edges",
+         json::array({json{{"from", "__start__"}, {"to", "map"}},
+                      json{{"from", "map"}, {"to", "__end__"}},
+                      json{{"from", "worker"}, {"to", "after"}},
+                      json{{"from", "after"}, {"to", "__end__"}}})}};
+
+    EngineConfig cfg;
+    cfg.worker_count   = 4;
+    cfg.stderr_notices = false;
+    auto engine        = GraphEngine::build(def, std::move(cfg));
+
+    constexpr int kSends = 24;
+    RunConfig     rc;
+    rc.thread_id = "rich-concurrent";
+    rc.input     = json{{"count", kSends}};
+    const auto done = engine->run(rc);
+    ASSERT_EQ(done.status(), RunStatus::Completed);
+
+    std::multiset<std::string> expected_seen;
+    for (int i = 0; i < kSends; ++i) {
+        expected_seen.insert("w-" + std::to_string(i) + ":" + std::to_string(i) + ":" +
+                             std::to_string(i) + ":base:live-scratch");
+    }
+    EXPECT_EQ(sorted(channel(done, "seen")), expected_seen);
+    EXPECT_EQ(channel(done, "after"), json::array({"|{}|live-scratch"}));
+    EXPECT_EQ(channel(done, "item"), json(""));
+    EXPECT_EQ(channel(done, "nested"), json::object());
+}

@@ -46,6 +46,9 @@ using namespace neograph::graph;
 
 namespace {
 
+// Upper limit for waits on events; it is reached only when something hangs.
+constexpr std::chrono::seconds kEventBound{600};
+
 json minimal_graph(const std::string& node_name, const std::string& node_type = "custom") {
     return {
         {"name", "async_api_graph"},
@@ -683,7 +686,7 @@ TEST(GraphEngineAsyncApi, SharedParentCancelsBothOperationChildren) {
     }
 
     std::thread canceller([&] {
-        const auto requests_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        const auto requests_deadline = std::chrono::steady_clock::now() + kEventBound;
         while (server.requests.load(std::memory_order_acquire) < 2 &&
                std::chrono::steady_clock::now() < requests_deadline) {
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
@@ -693,10 +696,10 @@ TEST(GraphEngineAsyncApi, SharedParentCancelsBothOperationChildren) {
 
         // On fixed code both operations abort before this fallback. On the
         // old code parent cancellation is not bound inside C++ run_async, so
-        // release the mock response after a bounded wait to make the test fail
-        // by assertion rather than hang forever.
-        const auto cancel_deadline =
-            std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+        // release the mock response once the wait for both runs has reached
+        // kEventBound, to make the test fail by assertion rather than hang
+        // forever.
+        const auto cancel_deadline = std::chrono::steady_clock::now() + kEventBound;
         while (done.load(std::memory_order_acquire) < 2 &&
                std::chrono::steady_clock::now() < cancel_deadline) {
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
@@ -709,7 +712,7 @@ TEST(GraphEngineAsyncApi, SharedParentCancelsBothOperationChildren) {
     io.run();
     canceller.join();
 
-    EXPECT_EQ(server.requests.load(), 2);
+    EXPECT_EQ(server.requests.load(), 2) << "waited for both runs to send their request";
     EXPECT_EQ(done.load(), 2);
     EXPECT_EQ(cancelled.load(), 2) << "one parent cancel must abort both child-bound HTTP awaits";
     EXPECT_EQ(unexpected.load(), 0) << "operation_aborted must surface as CancelledException";

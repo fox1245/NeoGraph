@@ -29,6 +29,12 @@ std::shared_ptr<HookRuntime> HookRuntime::compose(std::shared_ptr<HookRuntime> o
 
 bool HookRuntime::executing_hook_target() noexcept { return false; }
 
+bool HookRuntime::has_hooks_for(HookPhase phase) const noexcept {
+    return (runner_ && runner_->has_hooks_for(phase)) ||
+           (outer_ && outer_->has_hooks_for(phase)) ||
+           (inner_ && inner_->has_hooks_for(phase));
+}
+
 asio::awaitable<void> HookRuntime::emit_async(
     HookPhase phase, std::string type, std::string owner_scope, std::string run_id, json data,
     std::shared_ptr<graph::CancelToken> cancellation,

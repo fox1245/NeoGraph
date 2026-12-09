@@ -1,4 +1,4 @@
-<!-- neograph-i18n: source=docs/reference-en.md locale=ko source_sha256=35ed1b4f714742a5963ad410dd88bbbfc40bbed427c22a86aa1b9728481dbe99 -->
+<!-- neograph-i18n: source=docs/reference-en.md locale=ko source_sha256=294a4a2ce6acd0b82c7b76ba1564fdea4577b683dc302d55a788359981e15e96 -->
 # NeoGraph API — 내러티브 투어
 
 **Languages:** [English](reference-en.md) | [한국어](reference-ko.md) | [日本語](reference-ja.md) | [简体中文](reference-zh-CN.md)
@@ -262,6 +262,8 @@ Python `LocalProgramHost`는 소멸 시 `ProgramRuntime`이 스케줄러 작업�
 `RecordedBindingSet`는 source-bound move-only data이지 caller가 제공하는 dispatcher가 아니다. 신뢰된 Catalog `recorded_capability_binder`는 실제 영속 source event를 독립적으로 읽어 captured-only capability를 materialize한다. `ProgramRuntime::replay_recorded()`는 원래 selected-source permission을 검사한 뒤 실제 남은 bank를 durable CAS로 이전한다. inherited spend는 새 model grant가 아니다. 구 `start_recorded` 갱신 API는 제거되었다. InMemory/File/SQLite/PostgreSQL Program store는 실행 내내 정확하고 불변인 owned lease를 보존하며 expiry로 갱신하지 않는다. Controlled JavaScript도 underlying capability manifest를 검사하고 정확한 completed command 결과를 소비하며 external effect를 재dispatch하지 않는다.
 
 **Recorded replay 정산.** Captured command replay는 실행 전에 새 CPU wall-time/Core work만 durable reserve하고 측정 work와 새 Core checkpoint를 result CAS로 publish한다. 새 model·money·Program-operation allowance를 소비하지 않고 captured external effect를 재dispatch하지 않는다. 미정산 reservation은 debit을 유지한다. Await channel receive·timer wait/cancel·handoff wait 시작/release는 소유 executor/strand에서 직렬화한다.
+
+**Program event sink 영속 아웃박스.** `ProgramRuntime` 호출(`start`, `resume`, `reconcile`, `fork`, `replace`, `replay_recorded`, `migrate_graph` 및 자식 실행)에 연결된 `ProgramEventSink`는 이벤트를 영속화한 전이 발행이 커밋(`Published` 또는 `AlreadyPresent`)된 뒤에만 이벤트를 받으며, control당 엄격히 증가하는 `sequence` 순서로 sequence 번호당 최대 1회, 저장된 `ProgramEvent`와 동일한 값으로 전달된다. 시도(타입 플랜 또는 JavaScript 제어) 도중 stage되었으나 인계(takeover)·충돌·일시적 저장소 실패·`P_TRANSITION_TOO_LARGE` 거부로 커밋되지 않은 이벤트는 절대 전달되지 않으며, 문서 크기 제한 거부 뒤 축소 형태로 발행된 종료 레코드는 새로 영속화된 이벤트를 `Terminal`까지 전달한다. 다른 경로가 실행의 종료를 발행한 경우(sink를 붙이지 않는 복구 `reconnect()` 또는 `ProgramHandle::events_after`로 저장된 `Terminal` 이벤트를 노출하는 외부 레코드 측 취소)에는 대체된 시도의 sink가 자신의 시도가 커밋한 영속 이벤트만 받는다. `on_event`에서 예외를 던지면 sink가 분리되며, 종료 커밋 전(`Started` 또는 중간 영속 발행 이후)에는 시도가 `P_EVENT_SINK`와 함께 `Failed`로 끝나고, 종료 커밋 이후에는 이미 커밋된 종료 결과를 건드리지 않는다. 직접 Core `GraphEngine::run_stream` / `GraphStreamCallback` 전달은 영향받지 않는다.
 
 ```cpp
 #include <neograph/types.h>
@@ -634,7 +636,7 @@ public:
 | `ToolGate` 또는 도구 코드에서 발생한 `NodeInterrupt` | 실행이 일시 정지합니다. `llm::Agent`는 이를 호출자에게 던집니다. |
 | 알 수 없는 도구, 또는 게이트의 `Deny` | 상태가 `rejected`인 도구 결과. |
 | 호출이 실행의 마감 시각(`RunContext::deadline`, `ToolExecutionContext::deadline`) 또는 그 뒤에 시작될 예정 | 상태가 `expired`이고 오류가 `run deadline elapsed before the tool started`인 도구 결과. 도구도 그 Hook도 실행되지 않습니다. |
-| 도구가 속한 서비스가 실행하기 전에 거부한 요청: MCP JSON-RPC 오류 `-32700`, `-32600`, `-32601`, `-32602`, `NG.InvalidRequest`로 표시된 MCP `isError` 결과, gRPC `ToolService`의 `NOT_FOUND` 또는 `INVALID_ARGUMENT` 상태, 또는 도구 코드가 던진 `ToolRequestRejected` | 상태가 `failed`이고 `retryable`과 `effect_uncertain`이 모두 false인 도구 결과. 아무것도 실행되지 않았으므로 실행 정책과 관계없습니다. |
+| 도구가 속한 서비스가 실행하기 전에 거부한 요청: MCP JSON-RPC 오류 `-32700`, `-32600`, `-32601`, `-32602`, `NG.InvalidRequest`로 표시된 MCP `isError` 결과, gRPC `ToolService`의 `NOT_FOUND` 또는 `INVALID_ARGUMENT` 상태, 도구 코드가 던진 `ToolRequestRejected`, 또는 스레드가 없는 빌드에서 동기 도구를 거부하는 `SynchronousToolUnavailable` | 상태가 `failed`이고 `retryable`과 `effect_uncertain`이 모두 false인 도구 결과. 아무것도 실행되지 않았으므로 실행 정책과 관계없습니다. |
 | 도구 코드나 도구 조회에서 발생한 그 밖의 예외(C++, Python, `-32603` 같은 그 밖의 MCP `isError` 결과 또는 JSON-RPC 오류), 파싱할 수 없는 인수, 또는 정책의 `output_limit_bytes`를 넘는 출력 | 상태가 `failed`인 도구 결과. 호출이 이미 시작되었고 실행 정책이 효과의 발생을 배제하지 않으면(`ReadOnly`도, `ExternalRead`도, `Idempotent`도 아니면) `reconciliation_required`. |
 | `timed_out`, `expired`, `killed`, `input_required` 같은 타입이 지정된 컨트롤러 상태 | 그 상태를 가진 도구 결과. 실행의 마감 시각이나 요청 타임아웃으로 멈춘 MCP 호출이나 `GrpcRemoteTool` RPC는 `timed_out`입니다. |
 | `ToolEffectBroker` 아래에서 효과가 불확실한 도구 결과 | 페이로드 `kind`가 `tool_effect_reconciliation`인 `NodeInterrupt`로 실행이 일시 정지합니다. |
@@ -1471,6 +1473,18 @@ struct RunConfig {
 | `cancel_token` | `std::shared_ptr<CancelToken>` | `nullptr` | Cooperative cancel handle. Engine wraps this into a `RunContext` and threads it to every node's `run(NodeInput)` call as `in.ctx.cancel_token` |
 | `usage` | `std::shared_ptr<UsageAccumulator>` | `nullptr` | Optional token accumulator. The engine creates one when omitted and exposes the active accumulator as `in.ctx.usage` |
 | `resume_if_exists` | `bool` | `false` | If `true` and a checkpoint exists for `thread_id`, seed from it before applying `input` (multi-turn chat shape) |
+
+**기록 줄이 둘 이상인 스레드.** 체크포인트가 있는 스레드에서 `resume_if_exists` 없이 시작한 run, 더 오래된 체크포인트의 `resume_from`, 두 번 실행한 레거시 서브그래프는 각각 그 스레드에 두 번째 기록 줄을 시작하며, 그 줄의 채널 버전은 이어 가는 체크포인트에서부터 세므로 첫 줄의 버전과 같아질 수 있습니다. `InMemoryCheckpointStore`, `SqliteCheckpointStore`, `PostgresCheckpointStore`에서 모든 체크포인트는 자신이 저장한 채널 값을 그대로 읽습니다. `(thread, channel, version)`에 저장된 값과 같지 않은 값은 그 옆에 저장되며 저장된 그대로 읽힙니다. 멤버 순서가 다르거나, `1` 대신 `1.0`, `0.0` 대신 `-0.0`이면 다른 값입니다. 이전 릴리스가 그런 줄에서 쓴 체크포인트는 다른 줄의 값을 가질 수 있으며, 가졌어야 할 값이 저장된 적이 없으므로 복구할 수 없습니다. 첫 줄과 독립된 기록에는 새 스레드 ID 또는 `fork`를, 스레드를 이어 가는 턴에는 `resume_if_exists=true`를 사용하십시오.
+
+**저장된 데이터와 이전 바이너리.** SQLite와 PostgreSQL은 저장소를 열 때 `neograph_checkpoint_blob_variants` 테이블을 만듭니다. 다른 값을 가진 체크포인트는 shape 스키마 `neograph.checkpoint-state-shape/v2`로 저장되고, 그 밖의 모든 체크포인트는 이전처럼 `neograph.checkpoint-state-shape/v1`로 저장됩니다. 늘어나기만 하는 스레드의 체크포인트는 이전과 똑같이 저장되며 이전 바이너리가 읽을 수 있습니다. 스레드 기록의 가지(더 오래된 체크포인트의 `resume_from`, 사용된 스레드의 새 run, 하나의 일시 정지에 대한 두 번째 응답)를 만들기 전에, 데이터베이스를 공유하는 모든 프로세스를 업그레이드하십시오. 이 변경 이전의 0.13.0 이후 바이너리는 다른 값을 가진 체크포인트를 거부하고, 최신 체크포인트가 그런 체크포인트인 스레드는 읽을 수 없으며, 그런 체크포인트가 있는 페이지에서 `list()`가 실패하고, 쓸 때는 여전히 가지의 값을 버립니다. 0.13.0 이전의 바이너리는 저장된 shape를 알지 못해 키의 첫 값을 오류 없이 읽으므로, 이 버전이 쓴 데이터베이스를 그런 바이너리로 열지 마십시오. 이전 바이너리가 스레드를 삭제하면 그 스레드의 다른 값들이 남습니다. 옮기는 데이터는 없습니다. `SqliteCheckpointStore`는 SQLite 3.35.0 이상이 필요합니다. 그보다 오래된 SQLite는 configure에서 실패하고, 실행 시 더 오래된 라이브러리가 로드되면 생성자가 `SqliteLibraryTooOld`를 던집니다.
+
+**채널 값을 체크포인트 행과 따로 보관하는 체크포인트 저장소 작성.** 저장소는 채널 값을 `(thread, channel, version)` 아래 중복 제거해 보관할 수 있지만, 체크포인트는 그 스레드에 무엇이 있든(같은 버전의 다른 값 포함) 저장된 그대로 읽혀야 하고, 같은 ID로 다시 저장한 체크포인트는 마지막 값을 읽어야 합니다. `(thread, channel, version)`만으로 만든 키로는 이를 지킬 수 없습니다. 어떤 데이터베이스에서든 세 단계로 지킬 수 있습니다.
+
+1. 기본 키 `(thread, channel, version)`가 비어 있을 때에만 그 키에 값을 넣고, 절대 덮어쓰지 않으며, 같은 연산에서 그 키에 다른 값이 있는지 알아냅니다. 트리 안의 SQL 저장소는 충돌 분기가 아무것도 바꾸지 않고 저장된 텍스트가 다를 때에만 동작해 그 행을 돌려주는 upsert를 쓰므로, 늘어나기만 하는 스레드는 문장을 더 실행하지 않습니다.
+2. 기본 키에 새 값과 같지 않은 값이 있으면, 새 값을 두 번째 주소, 곧 기본 키에 저장소가 새 값에 대해 보관하는 정확한 텍스트의 알고리즘 태그가 붙은 id를 더한 주소에 저장합니다. 한 번만 쓰고 다시 쓰지 않으며, 그 id를 체크포인트 자신의 행에 기록합니다. 행이 id를 가리키지 않는 체크포인트는 기본 키를 읽습니다.
+3. 행이 가리키는 주소를 읽습니다.
+
+두 값은 텍스트가 같은 바이트이거나, 순서와 타입을 지키는 비교에서 같을 때 같은 값입니다. 숫자는 종류와 정확한 값으로(정수와 실수는 수가 같아도 다른 값이고, 두 정수는 값이 같을 때, 두 실수는 비트가 같을 때 같으므로 `0.0`과 `-0.0`은 다릅니다), 문자열은 바이트로, 배열과 객체는 멤버마다 순서대로, 반복된 멤버 이름까지 비교합니다. 그 밖에는 같은 것이 없고, 버전만으로는 아무것도 정해지지 않습니다. 체크포인트는 어떤 채널에서 부모의 버전을 유지하면서 다른 값을 가질 수 있습니다. 이 비교에는 깊이, 크기, 텍스트 인코딩의 한계가 없으므로 키에 있는 값 때문에 저장이 실패하는 일은 없습니다. id는 데이터베이스가 아니라 저장하는 프로세스가 행이 저장하는 텍스트(텍스트만)로 계산합니다. 트리 안의 저장소는 `sha256:`과 그 텍스트의 SHA-256 identity를 사용합니다. 같지 않은 두 값은 텍스트가 다르므로 id를 공유하지 않습니다. 텍스트를 보관하기 전에 쓰인 PostgreSQL 행에는 JSONB만 있고, 그 값은 그 JSONB 텍스트를 파싱한 값입니다. 저장하는 값은 순서와 타입을 지키는 비교가 그 값과 같다고 할 때에만 그런 행과 같은 값이며, 그때에만 그 행이 저장의 텍스트를 받습니다. 다른 값은 그 행 옆에 저장되고, 행은 그대로 남습니다. 값은 체크포인트 행보다 먼저 쓰십시오. 정확성을 위해 트랜잭션은 필요하지 않습니다. 중단된 저장은 어떤 행도 가리키지 않는 값을 남길 뿐, 없는 값을 가리키는 행을 남기지 않습니다. 데이터베이스 JSON 타입은 멤버 순서, 숫자 형식, 반복된 이름을 정규화할 수 있으므로, 원본 페이로드는 텍스트나 바이트로 보관하십시오. 체크포인트 전체를 그대로 보관하는 저장소는 아무것도 할 필요가 없습니다. `neograph_linear_history_tests`의 저장소 수준 케이스가 각 체크포인트가 무엇을 다시 읽는지 검증하며, 새 백엔드는 `tests/fixtures/checkpoint_backends.h`의 목록에 추가하면 그 케이스를 실행합니다. 저장소가 몇 개의 값을 보관하는지는 트리 안의 저장소에서만 검증합니다.
 
 ### RunContext (v0.4, exposed to nodes via `NodeInput.ctx`)
 
@@ -3158,7 +3172,10 @@ Model Context Protocol(MCP) 클라이언트 구현입니다. MCP 서버에 연�
   경로와 쿼리를 포함해 주어진 그대로 사용되고, 아무것도 덧붙이지 않습니다(이전
   클라이언트는 `/mcp`를 덧붙였습니다). 발견된 도구는 원래의 Streamable HTTP 세션을
   유지하며, 여기에는 `Mcp-Session-Id`, 협상된 프로토콜 버전, 타임아웃, 사용자 정의
-  헤더가 포함됩니다.
+  헤더가 포함됩니다. 내부적으로 `neomcp`를 통해 `libcurl >= 8.5.0` 위에서 동작하며
+  (표준 프록시 환경 변수를 따르고, TLS 검증을 유지하며, `307`/`308` 리다이렉트는
+  엔드포인트 출처 안에서만 따라감), `NEOGRAPH_BUILD_ASYNC`나 OpenSSL을 필요로
+  하지 않습니다.
 - **stdio** — `MCPClient({"python", "server.py"})`. 클라이언트는 `fork` 전에 `PATH`를
   해석하고, `execve`로 하위 프로세스를 실행하며, 양방향 파이프를 연결해 자식의
   stdin/stdout으로 줄 단위 JSON-RPC를 주고받습니다. 하위 프로세스는 그것을 만든
@@ -3360,7 +3377,8 @@ JSON-RPC 배치를 보낼 수 있고 `2024-11-05` 클라이언트도 마찬가�
 않는 도구(예전 기본값인 빈 객체는 `{"type": "object"}`로 읽음), 검증기가 지원하는 JSON
 Schema 2020-12가 아닌 스키마, SEP-986의 `A-Za-z0-9_.-` 1~128자를 벗어나는 이름을
 거부합니다. 인수는 JSON Schema 2020-12 검증기(`$ref`, `anyOf`, `minimum`, 정수로서의
-정수값 `1.0`, 그리고 core, applicator, validation 어휘의 나머지)로 검증됩니다. 알 수 없는
+정수값 `1.0`, `pattern`에 대한 선형 시간 RE2 매칭—역참조나 전후방 탐색 같은 미지원
+구문은 컴파일 시 거부됨—그리고 core, applicator, validation 어휘의 나머지)로 검증됩니다. 알 수 없는
 도구는 JSON-RPC 오류 `-32602`이며, 오류 응답은 읽을 수 있었던 요청 id를 싣고 그렇지
 않으면 id를 싣지 않습니다. `null`은 절대 쓰지 않습니다. `MCPHttpServer`
 (`<neograph/mcp/http_server.h>`)는 같은 것을 Streamable HTTP로 제공합니다. 세션은
@@ -3812,14 +3830,48 @@ stdio 위 줄 단위 JSON으로 주고받는 에디터↔에이전트 JSON-RPC 2
 `<neograph/graph/sqlite_checkpoint.h>`
 `PostgresCheckpointStore` — libpq-based, 3-table schema (`neograph_*`)
 with channel-blob deduplication keyed on
-`(thread_id, channel, version)`; LangGraph `PostgresSaver` parity. Async
+`(thread_id, channel, version)` (another value at one key is stored under the
+identity of its text in `neograph_checkpoint_blob_variants`);
+LangGraph `PostgresSaver` parity. Async
 initial/replacement connections use one global deadline across all hosts:
 positive `connect_timeout` written directly in the connection string (minimum
 2s), otherwise a 30s safety default. Environment and service-file timeout
 values are not available before initial connection setup and use that default.
 Synchronous libpq connection timeout behavior is unchanged.
 `SqliteCheckpointStore` — same shape, single-file backend, fits the
-edge / single-host deployments. SQLite 3.35.0 이상이 필요하며, CMake 구성·설치 패키지 메타데이터 및 런타임 생성자(`SqliteLibraryTooOld`)에서 이를 검사합니다.
+edge / single-host deployments.
+저장소의 앞선 쓰기가 커밋되는 동안 호출자들이 낸 비동기 pending write와
+step commit은 하나의 트랜잭션과 한 번의 flush를 공유합니다(커밋 큐: 모든
+생성자에서 켜져 있으며, 트랜잭션 하나는 최대
+`CommitQueueOptions::kDefaultMaxBatchMembers`개의 쓰기와
+`kDefaultMaxBatchBytes`의 페이로드를 받습니다). 혼자인 쓰기는 즉시 혼자
+커밋됩니다. `SqliteCheckpointStore::CommitQueueOptions::off()`(C++) 또는
+`commit_queue=False`(Python)는 큐가 없는 저장소를 엽니다. 이 저장소는 모든
+쓰기를 혼자 커밋하고 스레드를 시작하지 않습니다.
+
+선언적 영속성 모드는 `CheckpointDurability`(`PerStep` 기본값, 또는 C++
+`SqliteCheckpointStore::Options::durability` 및 Python
+`SqliteCheckpointStore(..., durability=CheckpointDurability.AtBarriers)`를
+통해 설정하는 `AtBarriers`)로 구성합니다. `PerStep`에서는 모든 커밋이 반환
+전에 동기화되며, 저장소를 연 뒤 추가 `PRAGMA synchronous` 문을 실행하지
+않습니다. SQLite WAL 모드의 `AtBarriers`에서는 배리어가 없는 내부 스텝
+경계 커밋이 `PRAGMA synchronous = NORMAL`로 실행되고, 모든 영속성 배리어(실행
+종료, 스텝 상한 도달, 예산 소진, 인터럽트, 캡처된 safe point,
+`HookPhase::CheckpointPublished` 훅, managed-budget·broker·직접 외부 효과,
+`BeforeToolExecution`/`BeforeProviderRequest` 훅, A2A 호출,
+`ArtifactProvider` start/poll)와 모든 비내부 저장소 쓰기(lease 수명 주기,
+fence 상향, pending write, 인터럽트 저장, 삭제, 명시적
+`CheckpointStore::sync_barrier()` / `sync_barrier_async()`)는
+`PRAGMA synchronous = FULL`로 동기화합니다. 배리어 사이에서 커널이나 전원
+장애가 발생하면 마지막으로 동기화된 체크포인트 이후의 미동기화 내부 스텝
+꼬리 구간은 함께 유실될 수 있으나, 게이트를 통과한 스텝과
+broker·managed-budget 효과는 보존됩니다. `ProgramRuntime`은
+`CheckpointDurability::PerStep`만 허용하며 `AtBarriers` 저장소로 생성하면
+`std::invalid_argument`를 던집니다. `InMemoryCheckpointStore`,
+`PostgresCheckpointStore`, `GrpcCheckpointStore`, WebAssembly/JavaScript
+호스트 체크포인트 저장소 및 WAL 모드로 동작하지 않는 `SqliteCheckpointStore`
+(`JournalMode::Rollback` 또는 `:memory:` 등)는 항상
+`CheckpointDurability::PerStep`을 보고합니다.
 **공개 헤더:**
 [`PostgresCheckpointStore`](../include/neograph/graph/postgres_checkpoint.h) ·
 [`SqliteCheckpointStore`](../include/neograph/graph/sqlite_checkpoint.h).

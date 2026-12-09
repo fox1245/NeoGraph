@@ -1,4 +1,5 @@
 #include "../src/core/canonical_json.h"
+#include "fixtures/canonical_json_golden_vectors.h"
 
 #include <gtest/gtest.h>
 #include <algorithm>
@@ -239,14 +240,8 @@ TEST(CanonicalJsonTest, DuplicateMembersAreReportedInWalkOrder) {
         EXPECT_NE(std::string(error.what()).find("duplicate object field 'x'"), std::string::npos)
             << error.what();
     }
-    try {
-        (void)canonical_json_bytes(value);
-        FAIL() << "duplicate member names were serialized";
-    } catch (const std::invalid_argument& error) {
-        EXPECT_NE(std::string(error.what()).find("duplicate object member names"),
-                  std::string::npos)
-            << error.what();
-    }
+    // Parsed containers keep only the last member per duplicate key.
+    EXPECT_EQ(canonical_json_bytes(value), R"({"a":2,"b":{"x":2}})");
 }
 
 TEST(CanonicalJsonTest, NestingDepthLimitIsUnchanged) {
@@ -272,4 +267,152 @@ TEST(CanonicalJsonTest, InvalidUtf8InANestedKeyIsRejected) {
     auto value = json::object();
     value["outer"] = inner;
     EXPECT_THROW((void)canonical_json_bytes(value), std::invalid_argument);
+}
+
+// A text assembled from canonical parts, checked as the strict parser reads the whole of it: the check accepts a text
+// exactly when the parser does, at the parser's bound and on either side of it, for each way a text reaches a limit.
+namespace {
+using neograph::detail::validate_canonical_json_text_limits;
+
+bool text_check_accepts(const std::string& text) {
+    try {
+        validate_canonical_json_text_limits(text);
+        return true;
+    } catch (const std::invalid_argument&) {
+        return false;
+    }
+}
+
+bool strict_parser_accepts(const std::string& text) {
+    try {
+        (void)parse_json_strict(text);
+        return true;
+    } catch (const std::exception&) {
+        return false;
+    }
+}
+
+std::string repeated(std::string_view part, std::size_t count, std::string_view separator = {}) {
+    std::string out;
+    out.reserve(count * (part.size() + separator.size()));
+    for (std::size_t i = 0; i < count; ++i) {
+        if (i != 0) out += separator;
+        out += part;
+    }
+    return out;
+}
+
+template <class Make>
+void expect_agreement_around_the_parsers_bound(Make make, std::size_t low, std::size_t high) {
+    ASSERT_TRUE(strict_parser_accepts(make(low)));
+    ASSERT_FALSE(strict_parser_accepts(make(high)));
+    while (high - low > 1) {
+        const std::size_t middle = low + (high - low) / 2;
+        (strict_parser_accepts(make(middle)) ? low : high) = middle;
+    }
+    for (const std::size_t size : {low - 1, low, high}) {
+        SCOPED_TRACE(size);
+        EXPECT_EQ(text_check_accepts(make(size)), strict_parser_accepts(make(size)));
+    }
+}
+}  // namespace
+
+TEST(CanonicalJsonTextLimits, TheDepthOfAScalarAtTheBottomIsCountedAsTheParserCountsIt) {
+    for (const std::string_view leaf : {"1", "-1.5e3", "true", "false", "null", "\"x\""}) {
+        SCOPED_TRACE(std::string(leaf));
+        expect_agreement_around_the_parsers_bound(
+            [&](std::size_t levels) { return std::string(levels, '[') + std::string(leaf) + std::string(levels, ']'); },
+            1, 2 * neograph::detail::MAX_JSON_DEPTH);
+    }
+}
+
+TEST(CanonicalJsonTextLimits, TheDepthOfAnEmptyContainerOrAMemberIsCountedAsTheParserCountsIt) {
+    expect_agreement_around_the_parsers_bound(
+        [](std::size_t levels) { return std::string(levels, '[') + std::string(levels, ']'); }, 1,
+        2 * neograph::detail::MAX_JSON_DEPTH);
+    expect_agreement_around_the_parsers_bound(
+        [](std::size_t levels) { return repeated("{\"a\":", levels) + "{}" + std::string(levels, '}'); }, 1,
+        2 * neograph::detail::MAX_JSON_DEPTH);
+    expect_agreement_around_the_parsers_bound(
+        [](std::size_t levels) { return repeated("{\"a\":", levels) + "[0,{\"b\":\"c\"}]" + std::string(levels, '}'); },
+        1, 2 * neograph::detail::MAX_JSON_DEPTH);
+}
+
+TEST(CanonicalJsonTextLimits, ManySmallNumbersAreChargedAsTheParserChargesThem) {
+    for (const std::string_view number : {"1", "-12", "0.5"}) {
+        SCOPED_TRACE(std::string(number));
+        expect_agreement_around_the_parsers_bound(
+            [&](std::size_t count) { return "{\"m\":[" + repeated(number, count, ",") + "],\"z\":\"end\"}"; }, 1,
+            neograph::detail::MAX_JSON_BYTES / 8);
+    }
+}
+
+TEST(CanonicalJsonTextLimits, ALongStringAndALongMemberNameAreChargedAsTheParserChargesThem) {
+    expect_agreement_around_the_parsers_bound(
+        [](std::size_t length) { return "[\"" + std::string(length, 'a') + "\",1]"; }, 1, neograph::detail::MAX_JSON_BYTES);
+    expect_agreement_around_the_parsers_bound(
+        [](std::size_t length) { return "{\"" + std::string(length, 'k') + "\":null}"; }, 1,
+        neograph::detail::MAX_JSON_BYTES);
+}
+
+TEST(CanonicalJsonTextLimits, EscapesAreChargedAsTheParserChargesThem) {
+    for (const std::string_view escape : {"\\n", "\\t", "\\u0001", "\\\"", "\\\\"}) {
+        SCOPED_TRACE(std::string(escape));
+        expect_agreement_around_the_parsers_bound(
+            [&](std::size_t count) { return "[\"" + repeated(escape, count) + "\"]"; }, 1,
+            neograph::detail::MAX_JSON_BYTES / 2);
+    }
+}
+
+// The scan reads canonical text. A text whose string ends inside an escape is not canonical: it is refused as such (an
+// argument error, not a limit), never read past its end, and the strict parser refuses it too.
+TEST(CanonicalJsonTextLimits, AStringThatEndsInsideAnEscapeIsRefusedAsNotCanonical) {
+    for (const std::string text : {std::string("\"\\u\""), std::string("\"\\u00\""), std::string("[\"\\u004"),
+                                   std::string("\"\\"), std::string("{\"k\\u\":1}")}) {
+        SCOPED_TRACE(text);
+        try {
+            validate_canonical_json_text_limits(text);
+            ADD_FAILURE() << "expected a refusal";
+        } catch (const neograph::detail::JsonLimitExceeded&) {
+            ADD_FAILURE() << "refused as a limit";
+        } catch (const std::invalid_argument&) {
+        } catch (const std::exception& error) {
+            ADD_FAILURE() << "expected an argument error, caught: " << error.what();
+        }
+        EXPECT_FALSE(strict_parser_accepts(text));
+    }
+}
+
+TEST(CanonicalJsonTextLimits, ATextOfTheCanonicalWriterIsAcceptedAsItIsParsed) {
+    std::mt19937_64 random(7);
+    for (int round = 0; round < 200; ++round) {
+        const auto text = canonical_json_bytes(random_value(random, 0));
+        EXPECT_TRUE(text_check_accepts(text)) << text;
+    }
+}
+
+// A strict parse leaves the UTF-8 check to json::parse and does not write the canonical bytes again, so json::parse
+// itself must refuse what the canonical writer refuses: malformed UTF-8, surrogates as bytes or as an unpaired
+// escape, and numbers that do not fit a double. This holds however the JSON library is configured.
+TEST(CanonicalJsonTest, TheReaderRefusesWhatTheCanonicalWriterRefuses) {
+    for (const std::string text :
+         {"\"\xc0\x80\"", "\"\xe0\x80\x80\"", "\"\xf0\x80\x80\x80\"", "\"\xed\xa0\x80\"", "\"\xc3\xa9\x80\"",
+          "\"\xff\"", "{\"\xc0\x80\":1}", "\"\\ud800\"", "\"\\udc00\"", "1e400", "-1e400", "NaN", "Infinity"}) {
+        EXPECT_THROW((void)json::parse(text), json::parse_error) << text;
+        EXPECT_THROW((void)parse_json_strict(text), std::exception) << text;
+    }
+}
+
+TEST(CanonicalJsonTest, CrossToolchainGoldenVectorsAndIdentities) {
+    for (const auto& vec : neograph::test_fixtures::kCanonicalJsonGoldenVectors) {
+        SCOPED_TRACE(std::string(vec.name));
+        const json parsed = parse_json_strict(vec.input_json);
+        const std::string encoded = canonical_json_bytes(parsed);
+        EXPECT_EQ(encoded, vec.expected_canonical);
+        EXPECT_EQ(canonical_json_bytes(parse_json_strict(vec.expected_canonical)), vec.expected_canonical);
+        EXPECT_NO_THROW(neograph::detail::validate_canonical_json_text_limits(encoded));
+        const std::string identity = neograph::detail::sha256_identity(vec.preamble, vec.domain, encoded);
+        EXPECT_EQ(identity, vec.expected_identity);
+        EXPECT_TRUE(neograph::detail::is_sha256_identity(identity));
+    }
 }

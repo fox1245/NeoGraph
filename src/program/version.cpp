@@ -1,6 +1,7 @@
 #include <neograph/program/version.h>
 
 #include "canonical_json.h"
+#include "record_v3_typed.h"
 
 #include <algorithm>
 #include <limits>
@@ -196,11 +197,11 @@ void normalize_data(ProgramVersionData& data) {
 }
 
 AdmissionProfile parse_admission(const json& value) {
-    return AdmissionProfile::parse(detail::canonical_json_bytes(value));
+    return detail::AdmissionAccess::parse_admission_json(value);
 }
 
 PolicySnapshot parse_policy(const json& value) {
-    return PolicySnapshot::parse(detail::canonical_json_bytes(value));
+    return detail::AdmissionAccess::parse_policy_json(value);
 }
 
 json encode_dependency(const DependencyReceipt& receipt) {
@@ -386,14 +387,7 @@ ProgramVersion::ProgramVersion(ProgramVersionData data) {
 
 ProgramVersion::ProgramVersion(std::shared_ptr<const Impl> impl) : impl_(std::move(impl)) {}
 
-ProgramVersion ProgramVersion::parse(std::string_view stored_bytes) {
-    json value;
-    try {
-        value = detail::parse_json_strict(stored_bytes);
-    } catch (const std::exception& error) {
-        throw std::invalid_argument(std::string("Invalid stored ProgramVersion JSON: ") +
-                                    error.what());
-    }
+ProgramVersion detail::ProgramVersionAccess::parse_json(const json& value) {
     if (!value.is_object() || require_string(value, "format") != VERSION_FORMAT) {
         throw std::invalid_argument("Stored ProgramVersion has unknown format");
     }
@@ -402,7 +396,8 @@ ProgramVersion ProgramVersion::parse(std::string_view stored_bytes) {
         {"format", "storage_schema_version", "id", "bundle_id", "admission_profile",
          "policy_snapshot", "dependency_receipts", "ownership_scope",
          "core_materialization_receipt", "execution_guarantee"});
-    if (require_uint32(value, "storage_schema_version") != STORAGE_SCHEMA_VERSION) {
+    if (require_uint32(value, "storage_schema_version") !=
+        ProgramVersion::STORAGE_SCHEMA_VERSION) {
         throw std::invalid_argument("Stored ProgramVersion schema version is unsupported");
     }
     ProgramVersion parsed(parse_body(value));
@@ -411,6 +406,17 @@ ProgramVersion ProgramVersion::parse(std::string_view stored_bytes) {
         throw std::invalid_argument("Stored ProgramVersion id does not match its content");
     }
     return parsed;
+}
+
+ProgramVersion ProgramVersion::parse(std::string_view stored_bytes) {
+    json value;
+    try {
+        value = detail::parse_json_strict(stored_bytes);
+    } catch (const std::exception& error) {
+        throw std::invalid_argument(std::string("Invalid stored ProgramVersion JSON: ") +
+                                     error.what());
+    }
+    return detail::ProgramVersionAccess::parse_json(value);
 }
 
 const std::string& ProgramVersion::id() const noexcept {
@@ -439,5 +445,9 @@ ExecutionGuarantee ProgramVersion::execution_guarantee() const noexcept {
 }
 
 std::string ProgramVersion::serialize_canonical() const { return impl_->canonical_bytes; }
+
+std::string_view detail::ProgramVersionAccess::canonical_bytes(const ProgramVersion& value) noexcept {
+    return value.impl_->canonical_bytes;
+}
 
 }  // namespace neograph::program

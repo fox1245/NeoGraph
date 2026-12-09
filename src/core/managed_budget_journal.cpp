@@ -1,5 +1,7 @@
 #include "managed_budget_journal.h"
 #include "canonical_json.h"
+#include "checkpoint_blob_variants.h"
+#include "json_tree.h"
 
 #include <neograph/provider_outcome_codec.h>
 #include <neograph/graph/state.h>
@@ -7,12 +9,15 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <chrono>
 #include <fstream>
 #include <limits>
 #include <mutex>
 #include <stdexcept>
+#include <string_view>
 #include <utility>
+#include <vector>
 
 // The SDK's entropy primitive (crypto/crypto.h, which the SDK does not install; the function is in its libsp_json).
 // It reads the operating system's CSPRNG on every platform, getentropy on WebAssembly hosts, and reports a failure
@@ -178,15 +183,286 @@ json checkpoint_storage_shape(const Checkpoint& checkpoint) {
         {"channel_versions", checkpoint.channel_versions}, {"blob_channels", std::move(blob_channels)}};
 }
 
+namespace detail {
+
+std::map<std::string, std::string> checkpoint_shape_blob_variants(const json& shape) {
+    auto require_shape = [](bool condition) {
+        if (!condition) throw std::runtime_error("Corrupt or unsupported checkpoint state shape");
+    };
+    // The schema string is compared whole: a string that is not one of the two is never read as
+    // either. Each schema has a closed set of members.
+    require_shape(shape.is_object() && shape.contains("schema") && shape.at("schema").is_string());
+    const auto schema = shape.at("schema").get<std::string>();
+    const bool second = schema == kCheckpointStateShapeV2;
+    require_shape(second || schema == kCheckpointStateShapeV1);
+    require_shape(shape.size() == (second ? 5U : 4U) && shape.contains("channel_values") &&
+                  shape.contains("channel_versions") && shape.contains("blob_channels") &&
+                  shape.contains("blob_variants") == second);
+    require_shape(shape.at("blob_channels").is_array());
+    std::map<std::string, std::string> variants;
+    if (!second) return variants;
+    const auto stored = shape.at("blob_variants");
+    require_shape(stored.is_object() && !stored.empty());
+    std::unordered_set<std::string> blob_channels;
+    for (const auto& item : shape.at("blob_channels")) {
+        require_shape(item.is_string());
+        blob_channels.insert(item.get<std::string>());
+    }
+    for (const auto& [name, id] : stored.items()) {
+        // The id is opaque here: a string that names a row. Which algorithm made it is the writer's.
+        require_shape(blob_channels.count(name) == 1 && id.is_string());
+        auto text = id.get<std::string>();
+        require_shape(!text.empty());
+        variants.emplace(name, std::move(text));
+    }
+    return variants;
+}
+
+json checkpoint_storage_shape_with_variants(const Checkpoint& checkpoint,
+                                            const std::map<std::string, std::string>& variants) {
+    auto shape = checkpoint_storage_shape(checkpoint);
+    if (variants.empty()) return shape;
+    auto ids = json::object();
+    for (const auto& [name, id] : variants) ids[name] = id;
+    return {{"schema", kCheckpointStateShapeV2}, {"channel_values", shape.at("channel_values")},
+        {"channel_versions", shape.at("channel_versions")}, {"blob_channels", shape.at("blob_channels")},
+        {"blob_variants", std::move(ids)}};
+}
+
+std::string checkpoint_blob_variant_id(std::string_view stored_text) {
+    return neograph::detail::sha256_identity("NeoGraph", "checkpoint-channel-value-text/v1", stored_text);
+}
+
+namespace {
+
+// The bytes of a string, a member name or a raw number.
+std::string_view value_bytes(neograph::detail::JsonNode value) {
+    return value.is_raw() ? value.as_raw() : value.as_string();
+}
+
+// Two numbers by kind and exact value: a real is the same only as a real with the same bits; two integers are
+// the same when their mathematical value is.
+bool same_number(neograph::detail::JsonNode left, neograph::detail::JsonNode right) {
+    const bool left_real = left.is_real();
+    if (left_real != right.is_real()) return false;
+    if (left_real)
+        return std::bit_cast<std::uint64_t>(left.as_real()) ==
+               std::bit_cast<std::uint64_t>(right.as_real());
+    const bool left_negative  = left.is_signed() && left.as_signed() < 0;
+    const bool right_negative = right.is_signed() && right.as_signed() < 0;
+    if (left_negative != right_negative) return false;
+    if (left_negative) return left.as_signed() == right.as_signed();
+    const auto magnitude = [](neograph::detail::JsonNode value) {
+        return value.is_unsigned() ? value.as_unsigned() : static_cast<std::uint64_t>(value.as_signed());
+    };
+    return magnitude(left) == magnitude(right);
+}
+
+}  // namespace
+
+bool checkpoint_blob_values_equal_nodes(neograph::detail::JsonNode at_left,
+                                        neograph::detail::JsonNode at_right,
+                                        std::uint64_t* walked) {
+    using neograph::detail::JsonNode;
+    // One frame per open pair of containers: the positions of the walk in both. The walk compares a pair,
+    // opens it when it is a pair of containers that hold members, and then takes the next pair of the
+    // innermost open containers; it stops at the first difference. The frames of the first
+    // kCheckpointBlobCompareInlineFrames levels live in this function, deeper ones in a vector.
+    struct Frame {
+        bool object;
+        union {
+            JsonNode::ArrayCursor  arrays[2];
+            JsonNode::ObjectCursor objects[2];
+        };
+    };
+    std::array<Frame, kCheckpointBlobCompareInlineFrames> near;
+    std::vector<Frame>                                    far;
+    std::size_t                                           depth = 0;
+    // A new innermost frame. Each iterator is assigned whole, which makes the member that holds it the one
+    // the union holds.
+    const auto open = [&](bool object) -> Frame& {
+        Frame& frame = depth < near.size() ? near[depth] : far.emplace_back();
+        ++depth;
+        frame.object = object;
+        return frame;
+    };
+    const auto innermost = [&]() -> Frame& {
+        return depth <= near.size() ? near[depth - 1] : far[depth - 1 - near.size()];
+    };
+    const auto close = [&] {
+        if (depth > near.size()) far.pop_back();
+        --depth;
+    };
+    for (;;) {
+        if (walked != nullptr) ++*walked;
+        const auto kind = at_left.kind();
+        if (kind != at_right.kind() && !(at_left.is_number() && at_right.is_number())) return false;
+        switch (kind) {
+        case JsonNode::Kind::Null:
+            break;
+        case JsonNode::Kind::Bool:
+            if (at_left.as_bool() != at_right.as_bool()) return false;
+            break;
+        case JsonNode::Kind::Unsigned:
+        case JsonNode::Kind::Signed:
+        case JsonNode::Kind::Real:
+            if (!same_number(at_left, at_right)) return false;
+            break;
+        case JsonNode::Kind::String:
+        case JsonNode::Kind::RawText:
+            if (value_bytes(at_left) != value_bytes(at_right)) return false;
+            break;
+        case JsonNode::Kind::Array: {
+            const auto size = at_left.size();
+            if (size != at_right.size()) return false;
+            if (size == 0) break;
+            Frame& frame    = open(false);
+            frame.arrays[0] = JsonNode::ArrayCursor(at_left);
+            frame.arrays[1] = JsonNode::ArrayCursor(at_right);
+            break;
+        }
+        case JsonNode::Kind::Object: {
+            const auto size = at_left.size();
+            if (size != at_right.size()) return false;
+            if (size == 0) break;
+            Frame& frame     = open(true);
+            frame.objects[0] = JsonNode::ObjectCursor(at_left);
+            frame.objects[1] = JsonNode::ObjectCursor(at_right);
+            break;
+        }
+        }
+        // The next pair, in order: the next element, or the next member's name and then its value.
+        for (;;) {
+            if (depth == 0) return true;
+            Frame& top = innermost();
+            if (top.object) {
+                std::string_view left_key;
+                std::string_view right_key;
+                const bool       has_left  = top.objects[0].next(left_key, at_left);
+                const bool       has_right = top.objects[1].next(right_key, at_right);
+                if (!has_left && !has_right) {
+                    close();
+                    continue;
+                }
+                if (!has_left || !has_right) return false;
+                if (left_key != right_key) return false;
+            } else {
+                at_left  = top.arrays[0].next();
+                at_right = top.arrays[1].next();
+                if (!at_left && !at_right) {
+                    close();
+                    continue;
+                }
+                if (!at_left || !at_right) return false;
+            }
+            break;
+        }
+    }
+}
+
+bool checkpoint_blob_values_equal(const json& left, const json& right, std::uint64_t* walked) {
+    return checkpoint_blob_values_equal_nodes(
+        neograph::detail::JsonTree::root(left),
+        neograph::detail::JsonTree::root(right),
+        walked);
+}
+
+namespace {
+
+// Match two JSON objects regardless of member order while rejecting any duplicate member names and
+// comparing each matched member's value through `values_equal(key, left_value, right_value)`.
+template <class ValueEqual>
+bool same_unordered_unique_object(neograph::detail::JsonNode left,
+                                  neograph::detail::JsonNode right,
+                                  ValueEqual&&               values_equal) {
+    using neograph::detail::JsonNode;
+    const std::size_t count = left.size();
+    if (count != right.size()) return false;
+    if (count == 0) return true;
+
+    using Entry = std::pair<std::string_view, JsonNode>;
+    constexpr std::size_t             kInlineMembers = 8;
+    std::array<Entry, kInlineMembers> inline_left{};
+    std::array<Entry, kInlineMembers> inline_right{};
+    std::vector<Entry>                heap_left;
+    std::vector<Entry>                heap_right;
+    Entry*                            left_entries  = inline_left.data();
+    Entry*                            right_entries = inline_right.data();
+    if (count > kInlineMembers) {
+        heap_left.resize(count);
+        heap_right.resize(count);
+        left_entries  = heap_left.data();
+        right_entries = heap_right.data();
+    }
+
+    const auto read_sorted = [count](JsonNode obj, Entry* out) -> bool {
+        JsonNode::ObjectCursor cursor(obj);
+        std::string_view       key;
+        JsonNode               value;
+        std::size_t            index = 0;
+        while (cursor.next(key, value)) {
+            if (index >= count) return false;
+            out[index++] = {key, value};
+        }
+        if (index != count) return false;
+        std::sort(out, out + count, [](const Entry& a, const Entry& b) {
+            return a.first < b.first;
+        });
+        for (std::size_t i = 1; i < count; ++i) {
+            if (out[i].first == out[i - 1].first) return false;
+        }
+        return true;
+    };
+
+    if (!read_sorted(left, left_entries) || !read_sorted(right, right_entries)) return false;
+    for (std::size_t i = 0; i < count; ++i) {
+        if (left_entries[i].first != right_entries[i].first) return false;
+        if (!values_equal(left_entries[i].first, left_entries[i].second, right_entries[i].second)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+}  // namespace
+
+bool checkpoint_custody_projections_equal(const json& custody, const json& candidate) {
+    const auto left  = neograph::detail::JsonTree::root(custody);
+    const auto right = neograph::detail::JsonTree::root(candidate);
+    if (!left.is_object() || !right.is_object()) {
+        return checkpoint_blob_values_equal_nodes(left, right);
+    }
+    return same_unordered_unique_object(left, right, [](std::string_view root_key,
+                                                        neograph::detail::JsonNode lval,
+                                                        neograph::detail::JsonNode rval) {
+        if (root_key == "channels" && lval.is_object() && rval.is_object()) {
+            return same_unordered_unique_object(lval, rval, [](std::string_view,
+                                                                neograph::detail::JsonNode lchan,
+                                                                neograph::detail::JsonNode rchan) {
+                if (!lchan.is_object() || !rchan.is_object()) {
+                    return checkpoint_blob_values_equal_nodes(lchan, rchan);
+                }
+                return same_unordered_unique_object(lchan, rchan, [](std::string_view,
+                                                                      neograph::detail::JsonNode lattr,
+                                                                      neograph::detail::JsonNode rattr) {
+                    return checkpoint_blob_values_equal_nodes(lattr, rattr);
+                });
+            });
+        }
+        return checkpoint_blob_values_equal_nodes(lval, rval);
+    });
+}
+
+} // namespace detail
+
 void restore_checkpoint_storage_shape(Checkpoint& checkpoint, const json& shape,
                                       const std::map<std::string, json>& blobs) {
     auto require_shape = [](bool condition) {
         if (!condition) throw std::runtime_error("Corrupt or unsupported checkpoint state shape");
     };
-    require_shape(shape.is_object() && shape.size() == 4 && shape.contains("schema") &&
-        shape.contains("channel_values") && shape.contains("channel_versions") && shape.contains("blob_channels"));
-    require_shape(shape.at("schema").is_string() &&
-                  shape.at("schema") == "neograph.checkpoint-state-shape/v1" && shape.at("blob_channels").is_array());
+    // The schema, its members and the second values it names; `blobs` holds the values the store read
+    // from the addresses the shape names.
+    (void)detail::checkpoint_shape_blob_variants(shape);
     const auto stored_residual = shape.at("channel_values");
     auto residual = neograph::detail::owned_json_copy(stored_residual);
     std::unordered_set<std::string> seen;
@@ -548,8 +824,10 @@ std::string ManagedBudgetJournalAccess::validate_shared_bank_fork(
     require(source.channel_values.is_object() && source.channel_values.contains("provider_managed_budget") &&
             source.channel_values.at("provider_managed_budget").at("data").at("thread_id") == original.thread_id,
             "Managed budget fork source changed its actual native execution thread");
-    require(source.native_history->projection_ == source.channel_values &&
-            forked.native_history->projection_ == forked.channel_values,
+    require(detail::checkpoint_custody_projections_equal(source.native_history->projection_,
+                                                         source.channel_values) &&
+                detail::checkpoint_custody_projections_equal(forked.native_history->projection_,
+                                                             forked.channel_values),
             "Managed budget fork projection differs from its actual C++ custody");
     require(source.metadata.is_object() && forked.metadata.is_object() &&
             source.metadata.contains("_neograph_managed_budget_scope") &&
@@ -812,7 +1090,7 @@ void ManagedBudgetJournalAccess::release(json& head, const std::shared_ptr<Owned
     head["revision"] = next_revision;
 }
 
-void ManagedBudgetJournalAccess::refresh(const std::shared_ptr<OwnedManagedBudgetLease>& lease, const json& head) {
+void ManagedBudgetJournalAccess::validate_refresh(const std::shared_ptr<OwnedManagedBudgetLease>& lease, const json& head) {
     require(static_cast<bool>(lease), "Managed budget refresh requires an owned receipt");
     validate_head(head);
     require(head.at("scope") == scope_json(lease->scope()) && head.at("bank_generation") == lease->bank_generation(),
@@ -823,13 +1101,22 @@ void ManagedBudgetJournalAccess::refresh(const std::shared_ptr<OwnedManagedBudge
     std::lock_guard lock(lease->impl_->mutex);
     const auto current = lease->impl_->revision.load(std::memory_order_relaxed);
     if (revision < current) return;
-    auto id = text(head, "head_checkpoint_id", true);
-    auto commitment = text(head, "head_commitment", true);
+    const auto id = text(head, "head_checkpoint_id", true);
+    const auto commitment = text(head, "head_commitment", true);
     if (revision == current) {
         require(id == lease->impl_->checkpoint_id && commitment == lease->impl_->commitment,
                 "Managed budget head changed without advancing revision");
-        return;
     }
+}
+
+void ManagedBudgetJournalAccess::refresh(const std::shared_ptr<OwnedManagedBudgetLease>& lease, const json& head) {
+    validate_refresh(lease, head);
+    const auto revision = number(head, "revision");
+    auto id = text(head, "head_checkpoint_id", true);
+    auto commitment = text(head, "head_commitment", true);
+    std::lock_guard lock(lease->impl_->mutex);
+    const auto current = lease->impl_->revision.load(std::memory_order_relaxed);
+    if (revision <= current) return;
     lease->impl_->checkpoint_id = std::move(id);
     lease->impl_->commitment = std::move(commitment);
     lease->impl_->revision.store(revision, std::memory_order_release);

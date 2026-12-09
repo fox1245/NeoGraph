@@ -1,16 +1,20 @@
 #include <neograph/program/invocation.h>
 
+#include "canonical_emit.h"
 #include "canonical_json.h"
 #include "../core/json_builder.h"
 #include "node_retry_budget.h"
+#include "record_v3_schema.h"
+#include "record_v3_typed.h"
 
 #include <limits>
+#include <mutex>
 #include <stdexcept>
 #include <utility>
 
 namespace neograph::program {
 namespace {
-constexpr std::string_view INVOCATION_FORMAT = "neograph-program-run-invocation";
+constexpr std::string_view INVOCATION_FORMAT = detail::kRunInvocationFormat;
 constexpr std::string_view TERMINAL_FORMAT = "neograph-program-invocation-terminal";
 
 std::string required_string(const json& value, std::string_view field) {
@@ -46,24 +50,8 @@ json required_value(const json& value, std::string_view field) {
     return value[key];
 }
 
-// Invocation payloads and stored values are built in one document each (#478).
-// Each make() takes the argument the json initializer list took, so the
-// members keep their types.
+// Invocation objects are written directly via MeasuredCanonicalJsonWriter.
 using Builder = ::neograph::detail::JsonBuilder;
-using BV      = Builder::Value;
-BV encode_budget(Builder& j, const RunBudget& budget) {
-    auto* encoded = j.object({{"wall_time_ms", j.make(budget.wall_time_ms)},
-                              {"model_tokens", j.make(budget.model_tokens)},
-                              {"monetary_microunits", j.make(budget.monetary_microunits)},
-                              {"max_concurrency", j.make(budget.max_concurrency)},
-                              {"max_program_operations", j.make(budget.max_program_operations)},
-                              {"max_core_steps", j.make(budget.max_core_steps)},
-                              {"max_dynamic_compiles", j.make(budget.max_dynamic_compiles)},
-                              {"max_child_depth", j.make(budget.max_child_depth)},
-                              {"max_total_children", j.make(budget.max_total_children)}});
-    detail::encode_node_retries(j, encoded, budget);
-    return encoded;
-}
 
 RunBudget decode_budget(const json& value) {
     if (!value.is_object()) throw std::invalid_argument("Invocation budget must be an object");
@@ -92,15 +80,12 @@ RunBudget decode_budget(const json& value) {
     return budget;
 }
 
-BV encode_artifact(Builder& j, const InvocationArtifactReference& artifact) {
-    return j.object({{"artifact_identity", j.make(artifact.artifact_identity)},
-                     {"uri", j.make(artifact.uri)},
-                     {"media_type", j.make(artifact.media_type)},
-                     {"size_bytes", j.make(artifact.size_bytes)}});
-}
 json encode_artifact(const InvocationArtifactReference& artifact) {
     Builder j;
-    auto*   value = encode_artifact(j, artifact);
+    auto*   value = j.object({{"artifact_identity", j.make(artifact.artifact_identity)},
+                              {"uri", j.make(artifact.uri)},
+                              {"media_type", j.make(artifact.media_type)},
+                              {"size_bytes", j.make(artifact.size_bytes)}});
     return std::move(j).finish(value);
 }
 
@@ -114,27 +99,200 @@ InvocationArtifactReference decode_artifact(const json& value) {
                                        required_unsigned(value, "size_bytes")};
 }
 
-json invocation_payload(const RunInvocation& invocation) {
+void validate_invocation_fields(const RunInvocation& invocation) {
+    if (invocation.protocol_revision != RunInvocation::PROTOCOL_REVISION) {
+        throw std::invalid_argument("Unsupported RunInvocation protocol revision");
+    }
+    detail::validate_token(invocation.owner_scope, "RunInvocation owner_scope");
+    detail::validate_token(invocation.agent_id, "RunInvocation agent_id");
+    detail::validate_token(invocation.program_version_id, "RunInvocation program_version_id");
+    detail::validate_token(invocation.run_id, "RunInvocation run_id");
+    if (!invocation.parent_run_id.empty()) {
+        detail::validate_token(invocation.parent_run_id, "RunInvocation parent_run_id");
+    }
+    if (invocation.message_sequence == 0) {
+        throw std::invalid_argument("RunInvocation message_sequence must start at one");
+    }
+    detail::validate_token(invocation.idempotency_key, "RunInvocation idempotency_key");
+    detail::validate_token(invocation.correlation_id, "RunInvocation correlation_id");
+    if (invocation.artifact) {
+        detail::validate_token(invocation.artifact->artifact_identity, "RunInvocation artifact_identity");
+        detail::validate_token(invocation.artifact->uri, "RunInvocation artifact uri");
+        detail::validate_token(invocation.artifact->media_type, "RunInvocation artifact media_type");
+    }
+    if (invocation.selected_activation &&
+        (invocation.selected_activation->owner_scope() != invocation.owner_scope ||
+         invocation.selected_activation->active_version_id() != invocation.program_version_id ||
+         !invocation.parent_run_id.empty())) {
+        throw std::invalid_argument(
+            "RunInvocation activation must bind its exact top-level owner and version");
+    }
+}
+
+void append_artifact_json(detail::MeasuredCanonicalJsonWriter&  w,
+                          const InvocationArtifactReference& artifact) {
+    w.open_object();
+    w.key("artifact_identity");
+    w.str(artifact.artifact_identity);
+    w.comma_key("media_type");
+    w.str(artifact.media_type);
+    w.comma_key("size_bytes");
+    w.u64(artifact.size_bytes);
+    w.comma_key("uri");
+    w.str(artifact.uri);
+    w.close_object();
+}
+
+void emit_invocation_object(detail::MeasuredCanonicalJsonWriter& w,
+                            const RunInvocation&                 invocation,
+                            std::optional<std::string_view>      format_value,
+                            std::optional<std::string_view>      id_value,
+                            std::optional<std::string_view>      idempotency_key_value,
+                            std::optional<std::uint32_t>         version_value,
+                            std::size_t*                         out_after_correlation,
+                            std::size_t*                         out_before_close,
+                            std::size_t*                         out_input_charge) {
+    w.open_object();
+    w.key("agent_id");
+    w.str(invocation.agent_id);
+    w.comma_key("artifact");
+    if (invocation.artifact) append_artifact_json(w, *invocation.artifact);
+    else w.null_val();
+    w.comma_key("budget");
+    detail::append_canonical_budget(w, invocation.budget);
+    w.comma_key("correlation_id");
+    w.str(invocation.correlation_id);
+    if (out_after_correlation) *out_after_correlation = w.out.size();
+    if (format_value) {
+        w.comma_key("format");
+        w.ascii_str(*format_value);
+    }
+    if (id_value) {
+        w.comma_key("id");
+        w.str(*id_value);
+    }
+    if (idempotency_key_value) {
+        w.comma_key("idempotency_key");
+        w.str(*idempotency_key_value);
+    }
+    w.comma_key("input");
+    const std::size_t before_input = w.charge;
+    w.subvalue(invocation.input);
+    if (out_input_charge) *out_input_charge = w.charge - before_input;
+    w.comma_key("message_sequence");
+    w.u64(invocation.message_sequence);
+    w.comma_key("owner_scope");
+    w.str(invocation.owner_scope);
+    w.comma_key("parent_run_id");
+    w.str(invocation.parent_run_id);
+    w.comma_key("program_version_id");
+    w.str(invocation.program_version_id);
+    w.comma_key("protocol_revision");
+    w.u64(invocation.protocol_revision);
+    w.comma_key("run_id");
+    w.str(invocation.run_id);
+    if (invocation.selected_activation) {
+        w.comma_key("selected_activation");
+        w.splice_canonical_text(invocation.selected_activation->serialize_canonical());
+    }
+    if (out_before_close) *out_before_close = w.out.size();
+    if (version_value) {
+        w.comma_key("storage_schema_version");
+        w.u64(*version_value);
+    }
+    w.close_object();
+}
+
+void compute_invocation_canonical(const RunInvocation&                    invocation,
+                                  std::string&                            out_bytes,
+                                  neograph::detail::CanonicalTextMeasure& out_measure,
+                                  std::size_t&                            out_input_charge) {
+    validate_invocation_fields(invocation);
+    detail::MeasuredCanonicalJsonWriter pw(512);
+    std::size_t                         after_corr   = 0;
+    std::size_t                         before_close = 0;
+    std::size_t                         input_charge = 0;
+    emit_invocation_object(pw, invocation, std::nullopt, std::nullopt, std::nullopt, std::nullopt,
+                           &after_corr, &before_close, &input_charge);
+    const std::string identity = detail::sha256_identity("program-run-invocation/v1", pw.out);
+
+    detail::CanonicalJsonWriter mid(192);
+    mid.comma_key("format");
+    mid.ascii_str(INVOCATION_FORMAT);
+    mid.comma_key("id");
+    mid.ascii_str(identity);
+    mid.comma_key("idempotency_key");
+    mid.str(invocation.idempotency_key);
+
+    detail::CanonicalJsonWriter tail(32);
+    tail.comma_key("storage_schema_version");
+    tail.u64(RunInvocation::STORAGE_SCHEMA_VERSION);
+
+    pw.add_charge(mid.charge);
+    pw.add_charge(tail.charge);
+
+    std::string assembled;
+    assembled.reserve(pw.out.size() + mid.out.size() + tail.out.size());
+    assembled.append(pw.out.data(), after_corr);
+    assembled.append(mid.out);
+    assembled.append(pw.out.data() + after_corr, before_close - after_corr);
+    assembled.append(tail.out);
+    assembled.push_back('}');
+    if (assembled.capacity() - assembled.size() > assembled.size()) assembled.shrink_to_fit();
+
+    out_bytes        = std::move(assembled);
+    out_measure      = pw.measure();
+    out_input_charge = input_charge;
+}
+
+std::string compute_invocation_digest(const RunInvocation& invocation) {
+    validate_invocation_fields(invocation);
+    const auto& schema = detail::record_v3::schema_data();
+    const auto* fmt    = detail::record_v3::find_format(schema, INVOCATION_FORMAT);
+    const auto* table  = (fmt != nullptr)
+                             ? detail::record_v3::find_table(
+                                   schema, fmt->code, RunInvocation::STORAGE_SCHEMA_VERSION)
+                             : nullptr;
+    if (fmt == nullptr || table == nullptr || !fmt->own_id || fmt->preamble.empty() ||
+        fmt->content_domain.empty()) {
+        throw std::logic_error("RunInvocation schema lacks a content digest domain");
+    }
+    if (schema.format_member == "format" && fmt->version_member == "storage_schema_version") {
+        detail::MeasuredCanonicalJsonWriter dw(512);
+        emit_invocation_object(dw, invocation, fmt->format, std::nullopt,
+                               invocation.idempotency_key, table->storage_schema_version, nullptr,
+                               nullptr, nullptr);
+        return detail::sha256_identity(fmt->preamble, fmt->content_domain, dw.out);
+    }
     Builder j;
-    auto*   payload = j.object(
-        {{"protocol_revision", j.make(invocation.protocol_revision)},
+    auto*   value = j.object(
+        {{schema.format_member, j.make(fmt->format)},
+         {fmt->version_member, j.make(table->storage_schema_version)},
+         {"protocol_revision", j.make(invocation.protocol_revision)},
          {"owner_scope", j.make(invocation.owner_scope)},
          {"agent_id", j.make(invocation.agent_id)},
          {"program_version_id", j.make(invocation.program_version_id)},
          {"run_id", j.make(invocation.run_id)},
          {"parent_run_id", j.make(invocation.parent_run_id)},
-         {"budget", encode_budget(j, invocation.budget)},
          {"input", j.make(invocation.input)},
          {"message_sequence", j.make(invocation.message_sequence)},
+         {"idempotency_key", j.make(invocation.idempotency_key)},
          {"correlation_id", j.make(invocation.correlation_id)},
          {"artifact",
-          invocation.artifact ? encode_artifact(j, *invocation.artifact) : j.null()}});
+          invocation.artifact ? j.make(encode_artifact(*invocation.artifact)) : j.make(nullptr)}});
+    j.set(value, "budget",
+          j.make(detail::parse_json_strict([&]() {
+              detail::CanonicalJsonWriter bw(256);
+              detail::append_canonical_budget(bw, invocation.budget);
+              return bw.out;
+          }())));
     if (invocation.selected_activation) {
-        j.set(payload, "selected_activation",
-              j.make(detail::parse_json_strict(
-                  invocation.selected_activation->serialize_canonical())));
+        j.set(value, "selected_activation",
+              j.make(detail::ProgramActivationAccess::to_json(*invocation.selected_activation)));
     }
-    return std::move(j).finish(payload);
+    return detail::sha256_identity(
+        fmt->preamble, fmt->content_domain,
+        detail::canonical_json_bytes(std::move(j).finish(value)));
 }
 
 void validate_diagnostic(const InvocationDiagnostic& diagnostic) {
@@ -224,6 +382,27 @@ InvocationTerminal terminal_from_json(const json& value) {
     return terminal;
 }
 
+RunInvocation seal_unwrapped_invocation(std::uint32_t                   storage_schema_version,
+                                        RunInvocation                   invocation,
+                                        const std::optional<json>&      raw_activation,
+                                        std::optional<std::string_view> stored_id) {
+    if (storage_schema_version != RunInvocation::STORAGE_SCHEMA_VERSION) {
+        throw std::invalid_argument("Unsupported RunInvocation format or schema version");
+    }
+    if (raw_activation.has_value()) {
+        invocation.selected_activation =
+            detail::ProgramActivationAccess::parse_json(*raw_activation);
+    }
+    invocation.validate();
+    if (!stored_id.has_value()) {
+        throw std::invalid_argument("Invocation field 'id' must be a string");
+    }
+    if (invocation.canonical_identity() != *stored_id) {
+        throw std::invalid_argument("RunInvocation id does not match its canonical payload");
+    }
+    return invocation;
+}
+
 RunInvocation invocation_from_json(const json& value) {
     if (!value.is_object()) throw std::invalid_argument("RunInvocation must be an object");
     detail::reject_unknown_fields(value,
@@ -244,33 +423,36 @@ RunInvocation invocation_from_json(const json& value) {
                                    "correlation_id",
                                    "artifact",
                                    "selected_activation"});
-    if (required_string(value, "format") != INVOCATION_FORMAT ||
-        required_u32(value, "storage_schema_version") != RunInvocation::STORAGE_SCHEMA_VERSION) {
+    if (required_string(value, "format") != INVOCATION_FORMAT) {
+        throw std::invalid_argument("Unsupported RunInvocation format or schema version");
+    }
+    const auto version = required_u32(value, "storage_schema_version");
+    if (version != RunInvocation::STORAGE_SCHEMA_VERSION) {
         throw std::invalid_argument("Unsupported RunInvocation format or schema version");
     }
     RunInvocation invocation;
-    invocation.protocol_revision = required_u32(value, "protocol_revision");
-    invocation.owner_scope = required_string(value, "owner_scope");
-    invocation.agent_id = required_string(value, "agent_id");
+    invocation.protocol_revision  = required_u32(value, "protocol_revision");
+    invocation.owner_scope        = required_string(value, "owner_scope");
+    invocation.agent_id           = required_string(value, "agent_id");
     invocation.program_version_id = required_string(value, "program_version_id");
-    invocation.run_id = required_string(value, "run_id");
-    invocation.parent_run_id = required_string(value, "parent_run_id");
-    invocation.budget = decode_budget(required_value(value, "budget"));
-    invocation.input = required_value(value, "input");
-    invocation.message_sequence = required_unsigned(value, "message_sequence");
-    invocation.idempotency_key = required_string(value, "idempotency_key");
-    invocation.correlation_id = required_string(value, "correlation_id");
-    const auto& artifact = required_value(value, "artifact");
+    invocation.run_id             = required_string(value, "run_id");
+    invocation.parent_run_id      = required_string(value, "parent_run_id");
+    invocation.budget             = decode_budget(required_value(value, "budget"));
+    invocation.input              = required_value(value, "input");
+    invocation.message_sequence   = required_unsigned(value, "message_sequence");
+    invocation.idempotency_key    = required_string(value, "idempotency_key");
+    invocation.correlation_id     = required_string(value, "correlation_id");
+    const auto& artifact          = required_value(value, "artifact");
     if (!artifact.is_null()) invocation.artifact = decode_artifact(artifact);
+    std::optional<json> raw_activation;
     if (value.contains("selected_activation")) {
-        invocation.selected_activation = ProgramActivation::parse(
-            detail::canonical_json_bytes(value.at("selected_activation")));
+        raw_activation = value.at("selected_activation");
     }
-    invocation.validate();
-    if (invocation.canonical_identity() != required_string(value, "id")) {
-        throw std::invalid_argument("RunInvocation id does not match its canonical payload");
-    }
-    return invocation;
+    const std::optional<std::string> stored_id =
+        (value.contains("id") && value["id"].is_string())
+            ? std::optional<std::string>(value["id"].get<std::string>())
+            : std::nullopt;
+    return seal_unwrapped_invocation(version, std::move(invocation), raw_activation, stored_id);
 }
 
 }  // namespace
@@ -402,37 +584,16 @@ void from_json(const json& value, RunInvocation& invocation) {
 
 
 void RunInvocation::validate() const {
-    if (protocol_revision != PROTOCOL_REVISION) {
-        throw std::invalid_argument("Unsupported RunInvocation protocol revision");
-    }
-    detail::validate_token(owner_scope, "RunInvocation owner_scope");
-    detail::validate_token(agent_id, "RunInvocation agent_id");
-    detail::validate_token(program_version_id, "RunInvocation program_version_id");
-    detail::validate_token(run_id, "RunInvocation run_id");
-    if (!parent_run_id.empty()) detail::validate_token(parent_run_id, "RunInvocation parent_run_id");
-    if (message_sequence == 0) {
-        throw std::invalid_argument("RunInvocation message_sequence must start at one");
-    }
-    detail::validate_token(idempotency_key, "RunInvocation idempotency_key");
-    detail::validate_token(correlation_id, "RunInvocation correlation_id");
-    (void)detail::canonical_json_bytes(input);
-    if (artifact) {
-        detail::validate_token(artifact->artifact_identity, "RunInvocation artifact_identity");
-        detail::validate_token(artifact->uri, "RunInvocation artifact uri");
-        detail::validate_token(artifact->media_type, "RunInvocation artifact media_type");
-    }
-    if (selected_activation &&
-        (selected_activation->owner_scope() != owner_scope ||
-         selected_activation->active_version_id() != program_version_id ||
-         !parent_run_id.empty())) {
-        throw std::invalid_argument(
-            "RunInvocation activation must bind its exact top-level owner and version");
-    }
+    validate_invocation_fields(*this);
+    (void)neograph::detail::canonical_json_value_charge(input);
 }
 
 std::string RunInvocation::canonical_payload() const {
-    validate();
-    return detail::canonical_json_bytes(invocation_payload(*this));
+    validate_invocation_fields(*this);
+    detail::MeasuredCanonicalJsonWriter w(512);
+    emit_invocation_object(w, *this, std::nullopt, std::nullopt, std::nullopt, std::nullopt,
+                           nullptr, nullptr, nullptr);
+    return std::move(w.out);
 }
 
 std::string RunInvocation::canonical_identity() const {
@@ -440,36 +601,75 @@ std::string RunInvocation::canonical_identity() const {
 }
 
 std::string RunInvocation::serialize_canonical() const {
-    const auto payload = invocation_payload(*this);
-    const auto identity = detail::sha256_identity(
-        "program-run-invocation/v1", detail::canonical_json_bytes(payload));
-    Builder j;
-    auto*   value = j.object({{"format", j.make(std::string(INVOCATION_FORMAT))},
-                              {"storage_schema_version", j.make(STORAGE_SCHEMA_VERSION)},
-                              {"id", j.make(identity)},
-                              {"protocol_revision", j.make(protocol_revision)},
-                              {"owner_scope", j.make(owner_scope)},
-                              {"agent_id", j.make(agent_id)},
-                              {"program_version_id", j.make(program_version_id)},
-                              {"run_id", j.make(run_id)},
-                              {"parent_run_id", j.make(parent_run_id)},
-                              {"budget", j.make(payload["budget"])},
-                              {"input", j.make(input)},
-                              {"message_sequence", j.make(message_sequence)},
-                              {"idempotency_key", j.make(idempotency_key)},
-                              {"correlation_id", j.make(correlation_id)},
-                              {"artifact", artifact ? encode_artifact(j, *artifact) : j.null()}});
-    if (selected_activation)
-        j.set(value, "selected_activation", j.make(payload["selected_activation"]));
-    return detail::canonical_json_bytes(std::move(j).finish(value));
+    std::string                            serialized;
+    neograph::detail::CanonicalTextMeasure measure{};
+    std::size_t                            input_charge = 0;
+    compute_invocation_canonical(*this, serialized, measure, input_charge);
+    return serialized;
+}
+
+RunInvocation detail::RunInvocationAccess::seal_parsed(
+    std::uint32_t                   storage_schema_version,
+    RunInvocation                   invocation,
+    const std::optional<json>&      raw_activation,
+    std::optional<std::string_view> stored_id) {
+    try {
+        return seal_unwrapped_invocation(storage_schema_version, std::move(invocation),
+                                         raw_activation, stored_id);
+    } catch (const std::exception& error) {
+        throw std::invalid_argument(std::string("Invalid stored RunInvocation JSON: ") +
+                                    error.what());
+    }
 }
 
 RunInvocation RunInvocation::parse(std::string_view stored_bytes) {
+    json value;
     try {
-        return invocation_from_json(detail::parse_json_strict(stored_bytes));
+        value = detail::parse_json_strict(stored_bytes);
     } catch (const std::exception& error) {
         throw std::invalid_argument(std::string("Invalid stored RunInvocation JSON: ") + error.what());
     }
+    return parse_json(value);
+}
+RunInvocation RunInvocation::parse_json(const json& value) {
+    try {
+        return invocation_from_json(value);
+    } catch (const std::exception& error) {
+        throw std::invalid_argument(std::string("Invalid stored RunInvocation JSON: ") + error.what());
+    }
+}
+RunInvocation detail::RunInvocationAccess::parse_json(const json& value) {
+    return RunInvocation::parse_json(value);
+}
+
+void detail::RunInvocationAccess::validate_fields(const RunInvocation& invocation) {
+    validate_invocation_fields(invocation);
+}
+
+void detail::RunInvocationAccess::ensure_canonical(const RunInvocation&       invocation,
+                                                   const CachedRunInvocation& cached) {
+    std::call_once(cached.canonical_once, [&]() {
+        compute_invocation_canonical(invocation, cached.canonical_bytes, cached.measure,
+                                     cached.input_charge);
+    });
+}
+
+void detail::RunInvocationAccess::ensure_content_digest(const RunInvocation&       invocation,
+                                                        const CachedRunInvocation& cached) {
+    std::call_once(cached.digest_once,
+                   [&]() { cached.content_digest = compute_invocation_digest(invocation); });
+}
+
+std::shared_ptr<const detail::CachedRunInvocation> detail::RunInvocationAccess::build_cached(
+    const RunInvocation& invocation, bool need_canonical, bool need_digest) {
+    auto cached = std::make_shared<CachedRunInvocation>();
+    if (need_canonical) ensure_canonical(invocation, *cached);
+    if (need_digest) ensure_content_digest(invocation, *cached);
+    return cached;
+}
+
+std::string detail::RunInvocationAccess::content_digest(const RunInvocation& invocation) {
+    return compute_invocation_digest(invocation);
 }
 
 

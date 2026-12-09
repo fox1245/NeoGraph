@@ -1,5 +1,5 @@
 // Provider calls that a host-registered custom node makes itself, and what the
-// run's budget sees of them.
+// run's budget sees of them (#86).
 //
 // A built-in llm_call node sends its call through the run's provider broker (or
 // RuntimeInterpositionConsumer::invoke_provider under a bounded token ceiling),
@@ -1297,7 +1297,7 @@ TEST(CustomNodeProviderAccounting, CoreDirectInvokeWithoutCeilingIsCounted) {
 }
 
 // ---------------------------------------------------------------------------
-// 6. Edge Cases
+// 6. Edge Cases (#86)
 // ---------------------------------------------------------------------------
 
 // Edge Case 1: Bounded Core run via RuntimeInterpositionConsumer::invoke_provider.

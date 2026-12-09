@@ -1041,3 +1041,27 @@ TEST(ToolExecutionContract, TheThrowingFacadeKeepsTheTypedResult) {
         EXPECT_EQ(graph::classify_failure(std::current_exception()).code, "NG.Timeout");
     }
 }
+
+// A build without threads (NEOGRAPH_THREADS=OFF) refuses a synchronous tool with this type: the default
+// Tool::execute_async and the BlockingThread policy run Tool::execute on a pool of worker threads that such a build
+// does not have. A threaded build runs the tool there, so the refusal itself is exercised by the WebAssembly checks
+// (wasm/store_checks.cpp, wasm/test/js_stores_test.mjs); here the type is what a caller sees, and what the controller
+// makes of it: the tool did not run, so the call failed without an uncertain effect.
+TEST(SynchronousTool, RefusalIsATypedConfigurationFailureOfACallThatDidNotRun) {
+    const SynchronousToolUnavailable refusal;
+    EXPECT_NE(dynamic_cast<const graph::ConfigurationFailure*>(&refusal), nullptr)
+        << "a deterministic verdict is never retried and never routed to a failure handler";
+    const auto* request_refusal = dynamic_cast<const ToolRequestRefusal*>(&refusal);
+    ASSERT_NE(request_refusal, nullptr);
+    EXPECT_FALSE(request_refusal->retryable());
+
+    ScriptedTool tool([]() -> std::string { throw SynchronousToolUnavailable(); });
+    auto controller = std::make_shared<ToolExecutionController>();
+    const auto result = neograph::async::run_sync(controller->execute_result_async(tool, json::object(), {}));
+    EXPECT_EQ(result.status, ToolTerminalStatus::Failed);
+    EXPECT_TRUE(result.refused);
+    EXPECT_FALSE(result.effect_uncertain);
+    EXPECT_FALSE(result.retryable);
+    EXPECT_EQ(result.error, std::string(SynchronousToolUnavailable().what()));
+    EXPECT_EQ(graph::classify_failure(std::make_exception_ptr(SynchronousToolUnavailable())).code, "NG.ConfigError");
+}

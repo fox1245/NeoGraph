@@ -707,6 +707,7 @@ HarnessWorkerExecutor make_host_agent_executor(HostAgentExecutorConfig config) {
                                             {"provider_effect_uncertain", false}}, correlation);
                 return HarnessWorkerResponse::timeout("host request deadline elapsed before dispatch");
             }
+            ::neograph::detail::ensure_effect_durability_barrier_sync(nullptr);
             // Once a host subprocess may start, an exception or missing usage
             // cannot restore this nonrenewable claim.
             if (call.usage)

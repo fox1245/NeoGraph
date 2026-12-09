@@ -1,4 +1,4 @@
-<!-- neograph-i18n: source=docs/reference-en.md locale=zh-CN source_sha256=35ed1b4f714742a5963ad410dd88bbbfc40bbed427c22a86aa1b9728481dbe99 -->
+<!-- neograph-i18n: source=docs/reference-en.md locale=zh-CN source_sha256=294a4a2ce6acd0b82c7b76ba1564fdea4577b683dc302d55a788359981e15e96 -->
 # NeoGraph API — 叙述式导览
 
 **Languages:** [English](reference-en.md) | [한국어](reference-ko.md) | [日本語](reference-ja.md) | [简体中文](reference-zh-CN.md)
@@ -261,6 +261,8 @@ Python `LocalProgramHost` 析构时，会在 `ProgramRuntime` 取消、排空并
 `RecordedBindingSet` 是 source-bound move-only data，不是调用方提供的 dispatcher。可信 Catalog `recorded_capability_binder` 独立读取真实持久 source event，materialize captured-only capability。`ProgramRuntime::replay_recorded()` 检查原始 selected-source permission，再通过 durable CAS 转移真实剩余 bank；inherited spend 不是新的 model grant。旧 `start_recorded` 续期 API 已删除。InMemory/File/SQLite/PostgreSQL Program store 在整个执行期间保留精确不可变 owned lease，不因 expiry 续期。Controlled JavaScript 仍验证 underlying capability manifest，消费精确 completed command 结果，不重新 dispatch external effect。
 
 **Recorded replay 记账。** Captured command replay 在执行前仅为新的 CPU wall-time/Core work 建立 durable reservation，再通过 result CAS publish 测量 work 与新产生的 Core checkpoint。不消耗新的 model、money、Program-operation allowance，也不重新 dispatch captured external effect。未结算 reservation 保持 debit。Await channel receive、timer wait/cancel、handoff wait 的开始/release 在所属 executor/strand 上串行化。
+
+**Program event sink 持久发件箱。** 绑定到 `ProgramRuntime` 调用（`start`、`resume`、`reconcile`、`fork`、`replace`、`replay_recorded`、`migrate_graph` 及子运行启动）的 `ProgramEventSink`，仅在将其持久化的转换发布提交（`Published` 或 `AlreadyPresent`）之后才接收事件，按控制对象串行化且以严格递增的 `sequence` 顺序每个序号最多投递一次，并与存储的 `ProgramEvent` 完全一致。在尝试（类型化计划或 JavaScript 控制）中暂存但属于被接管、冲突、瞬态存储失败或 `P_TRANSITION_TOO_LARGE` 拒绝发布的事件绝不会投递；因文档大小限制被拒后以缩减形式发布的终态记录仍会将其新持久化的事件投递至 `Terminal`。当另一路径发布了运行的结束（不附加 sink 的恢复 `reconnect()`，或通过 `ProgramHandle::events_after` 暴露存储 `Terminal` 事件的外部记录侧取消）时，被替代尝试的 sink 仅接收其自身尝试已提交的持久事件。从 `on_event` 抛出异常会分离 sink：在终态提交之前（`Started` 或某次中间持久发布之后）会以 `P_EVENT_SINK` 使尝试结束为 `Failed`；在终态提交之后则不会改动已提交的终态结果。直接 Core `GraphEngine::run_stream` / `GraphStreamCallback` 投递不受影响。
 
 ```cpp
 #include <neograph/types.h>
@@ -634,7 +636,7 @@ public:
 | 来自 `ToolGate` 或工具代码的 `NodeInterrupt` | 运行暂停；`llm::Agent` 将其抛给调用方。 |
 | 未知工具，或 gate 的 `Deny` | 状态为 `rejected` 的工具结果。 |
 | 调用将在运行截止时间（`RunContext::deadline`、`ToolExecutionContext::deadline`）当时或之后开始 | 状态为 `expired`、错误为 `run deadline elapsed before the tool started` 的工具结果。工具及其 Hook 都不会运行。 |
-| 工具所在服务在运行前拒绝的请求：MCP JSON-RPC 错误 `-32700`、`-32600`、`-32601`、`-32602`，标记为 `NG.InvalidRequest` 的 MCP `isError` 结果，gRPC `ToolService` 的状态 `NOT_FOUND` 或 `INVALID_ARGUMENT`，或工具代码抛出的 `ToolRequestRejected` | 状态为 `failed`、`retryable` 与 `effect_uncertain` 均为 false 的工具结果；什么都没有运行，因此与执行策略无关。 |
+| 工具所在服务在运行前拒绝的请求：MCP JSON-RPC 错误 `-32700`、`-32600`、`-32601`、`-32602`，标记为 `NG.InvalidRequest` 的 MCP `isError` 结果，gRPC `ToolService` 的状态 `NOT_FOUND` 或 `INVALID_ARGUMENT`，工具代码抛出的 `ToolRequestRejected`，或在没有线程的构建中拒绝同步工具的 `SynchronousToolUnavailable` | 状态为 `failed`、`retryable` 与 `effect_uncertain` 均为 false 的工具结果；什么都没有运行，因此与执行策略无关。 |
 | 工具代码或其查找抛出的其他异常（C++、Python、`-32603` 等其他 MCP `isError` 结果或 JSON-RPC 错误）、无法解析的参数，或超过策略 `output_limit_bytes` 的输出 | 状态为 `failed` 的工具结果；若调用已开始且其执行策略不能排除已产生效果（既非 `ReadOnly`、`ExternalRead`，也非 `Idempotent`），则为 `reconciliation_required`。 |
 | 带类型的控制器状态，如 `timed_out`、`expired`、`killed` 或 `input_required` | 带有该状态的工具结果。因运行截止时间或请求超时而停止的 MCP 调用或 `GrpcRemoteTool` RPC 为 `timed_out`。 |
 | 在 `ToolEffectBroker` 下效果不确定的工具结果 | 运行以 payload `kind` 为 `tool_effect_reconciliation` 的 `NodeInterrupt` 暂停。 |
@@ -1455,6 +1457,18 @@ struct RunConfig {
 | `cancel_token` | `std::shared_ptr<CancelToken>` | `nullptr` | 协作式取消句柄。引擎将其包装到 `RunContext` 中，并通过 `in.ctx.cancel_token` 传递给每个节点的 `run(NodeInput)` 调用 |
 | `usage` | `std::shared_ptr<UsageAccumulator>` | `nullptr` | 可选的 token 累加器。当省略时引擎创建一个，并将活跃累加器暴露为 `in.ctx.usage` |
 | `resume_if_exists` | `bool` | `false` | 如果为 `true` 且 `thread_id` 存在检查点，在应用 `input` 之前从该检查点播种（多轮聊天形态） |
+
+**拥有不止一条历史线的线程。** 在已有检查点的线程上不带 `resume_if_exists` 启动的 run、对更早检查点的 `resume_from`、以及运行两次的旧式子图，都会在该线程中开启第二条历史线，其通道版本从它所接续的检查点开始计数，因此可能与第一条线的版本相同。在 `InMemoryCheckpointStore`、`SqliteCheckpointStore` 和 `PostgresCheckpointStore` 上，每个检查点都会原样读回自己保存的通道值：与存放在 `(thread, channel, version)` 处的值不相同的值，会存放在它旁边，并按保存时的样子读回：成员顺序不同、以 `1.0` 代替 `1`、以 `-0.0` 代替 `0.0`，都是另一个值。早先版本在这样的线上写入的检查点可能持有另一条线的值；由于它本应持有的值从未被存下，所以无法修复。需要与第一条线相互独立的历史时请使用新的线程 ID 或 `fork`，需要接续线程的一轮请使用 `resume_if_exists=true`。
+
+**已存储的数据与旧版二进制。** SQLite 和 PostgreSQL 在打开存储时创建表 `neograph_checkpoint_blob_variants`。持有另一个值的检查点以 shape 模式 `neograph.checkpoint-state-shape/v2` 存储，其他所有检查点仍按原样以 `neograph.checkpoint-state-shape/v1` 存储。只增长的线程的检查点与以前完全一样地存储，旧版二进制可以读取。在创建线程历史的分支（对更早检查点的 `resume_from`、在已使用线程上的新 run、对同一次暂停的第二个回答）之前，请先升级所有共享同一数据库的进程：此变更之前的 0.13.0 及以后的二进制会拒绝持有另一个值的检查点，最新检查点是此类检查点的线程它无法读取，在含有此类检查点的页上 `list()` 会失败，并且它写入时仍会丢弃分支的值。0.13.0 之前的二进制不认识存储的 shape，会无错误地读出键上的第一个值，因此不要用它打开由此版本写入的数据库。更早的二进制删除线程时，会留下该线程的其他值。没有需要迁移的数据。`SqliteCheckpointStore` 需要 SQLite 3.35.0 或更高版本：更旧的 SQLite 会让 configure 失败，运行时加载更旧的库会让构造函数抛出 `SqliteLibraryTooOld`。
+
+**编写把通道值与检查点行分开保存的检查点存储。** 存储可以按 `(thread, channel, version)` 对通道值去重，但无论线程里还有什么（包括同一版本上的另一个值），检查点都必须按保存时的样子读回，用同一 ID 再次保存的检查点必须读回最后一次保存的值。仅用 `(thread, channel, version)` 作键做不到这一点。在任何数据库上，三个步骤即可做到：
+
+1. 仅当基础键 `(thread, channel, version)` 不存在时才向其插入值，绝不覆盖，并在同一个操作中得知该键上是否已有另一个值。仓库内的 SQL 存储使用一种 upsert：其冲突分支不做任何修改，只在已存文本不同时生效并返回该行，因此只增长的线程不会多执行语句。
+2. 如果基础键上的值与新值不相同，就把新值存放在第二个地址，即基础键加上存储为新值保存的精确文本的带算法标签的 id。只写一次、不再改写，并把该 id 记录在检查点自身的行里。行中没有指明 id 的检查点读取基础键。
+3. 读取行所指明的地址。
+
+两个值在文本是相同的字节时，或在一个保持顺序和类型的比较下相等时，才是相同的值：数字按种类和精确值比较（整数与实数即使数值相等也是不同的值；两个整数在值相同时相同，两个实数在位相同时相同，因此 `0.0` 与 `-0.0` 不同），字符串按字节比较，数组和对象按成员依次比较，重复的成员名也包括在内。除此之外没有相同的值，仅凭版本号不能做任何判断：检查点可以在某个通道上保留父检查点的版本号，却持有另一个值。这个比较没有深度、大小或文本编码的限制，因此键上的值绝不会使保存失败。id 由执行保存的进程根据该行所存的文本（只含文本本身）计算，绝不由数据库计算；仓库内的存储使用 `sha256:` 加上该文本的 SHA-256 identity。两个不相同的值文本不同，因此绝不会共用一个 id。在开始保存文本之前写入的 PostgreSQL 行只有 JSONB，它的值就是该 JSONB 文本解析出的值：只有当保持顺序和类型的比较认定保存的值与该值相等时，保存的值才与这样的行相同，也只有这时该行才取用保存的文本；另一个值存放在该行旁边，该行保持原样。请先写值，再写检查点行：为保证正确性并不需要事务，因为被中断的保存只会留下没有任何行指向的值，而不会留下指向缺失值的行。请把原始载荷保存为文本或字节，因为数据库的 JSON 类型可能会规范化成员顺序、数字格式或重复的名称。直接保存完整检查点的存储无需做任何事。`neograph_linear_history_tests` 的存储层用例检验每个检查点读回什么；新的后端只需加入 `tests/fixtures/checkpoint_backends.h` 中的列表即可运行这些用例。存储保存多少个值只对树内的存储进行检验。
 
 ### RunContext（v0.4，通过 `NodeInput.ctx` 暴露给节点）
 
@@ -3105,6 +3119,8 @@ Model Context Protocol（MCP）客户端实现。它连接 MCP 服务器、发�
 - **HTTP** — `MCPClient("http://host:port/mcp")`。URL 是服务器的 MCP 端点，按原样使用，
   包括路径和查询，不附加任何内容（旧版客户端会附加 `/mcp`）。已发现的工具会保留其来源
   Streamable HTTP 会话，包括 `Mcp-Session-Id`、协商的协议版本、超时设置和自定义头。
+  底层经由 `neomcp` 运行在 `libcurl >= 8.5.0` 之上（遵循标准代理环境变量、保持 TLS
+  校验开启，且仅在端点源内跟随 `307`/`308` 重定向），不要求 `NEOGRAPH_BUILD_ASYNC` 或 OpenSSL。
 - **stdio** — `MCPClient({"python", "server.py"})`。客户端在 `fork` 前解析 `PATH`，用
   `execve` 执行子进程，连接双向管道，并在子进程的 stdin/stdout 上交换按行分隔的 JSON-RPC。
   子进程在创建它的 `MCPClient` *或任何 `MCPTool`* 存活期间一直存在。关闭时先关闭其 stdin，
@@ -3287,7 +3303,7 @@ HTTP 上以一个数组应答。之后的修订版去掉了批处理，initializ
 `outputSchema` 未声明 `"type": "object"` 的工具（旧默认值空对象按 `{"type": "object"}` 读取）、
 不是验证器支持的 JSON Schema 2020-12 的模式，以及超出 SEP-986 的 1 到 128 个
 `A-Za-z0-9_.-` 字符的名称。参数用 JSON Schema 2020-12 验证器校验（`$ref`、`anyOf`、
-`minimum`、作为整数的整值 `1.0`，以及 core、applicator 和 validation 词汇的其余部分）。
+`minimum`、作为整数的整值 `1.0`、针对 `pattern` 的线性时间 RE2 匹配——在编译期拒绝反向引用与环视断言等不支持的语法——以及 core、applicator 和 validation 词汇的其余部分）。
 未知工具是 JSON-RPC 错误 `-32602`；错误应答在能读取请求 id 时携带它，否则不带 id，绝不使用
 `null`。`MCPHttpServer`（`<neograph/mcp/http_server.h>`）通过 Streamable HTTP 提供同样的
 功能：会话在以下情况下结束：收到 `DELETE`；`session_idle_timeout`（30 分钟）内没有请求；或
@@ -3743,12 +3759,39 @@ Python 的 `neograph_engine.a2a` 导出 `WireDialect`、`AgentInterface`、`Agen
 **头文件：** `<neograph/graph/postgres_checkpoint.h>`,
 `<neograph/graph/sqlite_checkpoint.h>`
 `PostgresCheckpointStore` — 基于 libpq，使用三张表的 schema（`neograph_*`），
-按 `(thread_id, channel, version)` 对通道 blob 去重；与 LangGraph
+按 `(thread_id, channel, version)` 对通道 blob 去重（同一个键上的另一个值，以其文本的 identity 存放在
+`neograph_checkpoint_blob_variants` 中）；与 LangGraph
 `PostgresSaver` 对等。异步初始/替换连接对所有主机使用一个全局截止时间：
 正数 `connect_timeout` 直接写入连接字符串（最小 2 秒），否则使用 30 秒安全默认值。
 初始连接建立前无法取得环境变量和 service 文件中的超时值，因此使用该默认值。
 同步 libpq 连接的超时行为不变。
-`SqliteCheckpointStore` — 形态相同的单文件后端，适合边缘设备/单主机部署。需要 SQLite 3.35.0 或更高版本（由 CMake 配置、安装包元数据以及运行时构造函数校验并抛出 `SqliteLibraryTooOld`）。
+`SqliteCheckpointStore` — 形态相同的单文件后端，适合边缘设备/单主机部署。
+在该存储先前的写入提交期间，调用方发出的异步 pending write 和 step commit
+共享一个事务和一次 flush（提交队列：所有构造函数都开启它，每个事务最多接收
+`CommitQueueOptions::kDefaultMaxBatchMembers` 个写入和
+`kDefaultMaxBatchBytes` 的负载）。单独的写入立即单独提交。
+`SqliteCheckpointStore::CommitQueueOptions::off()`（C++）或
+`commit_queue=False`（Python）打开没有队列的存储，它单独提交每个写入，不启动线程。
+
+可通过 `CheckpointDurability`（默认为 `PerStep`，也可通过 C++ 的
+`SqliteCheckpointStore::Options::durability` 或 Python 的
+`SqliteCheckpointStore(..., durability=CheckpointDurability.AtBarriers)` 配置
+`AtBarriers`）显式声明持久性模式。在 `PerStep` 下，每次提交在返回前均会同步，
+且打开数据库后不会发出额外的 `PRAGMA synchronous` 语句。在 SQLite WAL 模式的
+`AtBarriers` 下，不带屏障的内部超级步骤边界提交使用 `PRAGMA synchronous = NORMAL`
+运行；而所有持久性屏障（运行结束、步数上限、预算耗尽、中断、已捕获的安全点、
+`HookPhase::CheckpointPublished` 钩子、managed-budget/代理/直接外部副作用、
+`BeforeToolExecution`/`BeforeProviderRequest` 钩子、A2A 调用以及
+`ArtifactProvider` start/poll）与所有非内部存储写入（租约生命周期、围栏提升、
+pending writes、中断保存、删除及显式 `CheckpointStore::sync_barrier()` /
+`sync_barrier_async()`）均使用 `PRAGMA synchronous = FULL` 同步。两次屏障之间
+若发生内核崩溃或断电，最后一个已同步检查点之后未同步的连续内部步骤尾部可能会一并
+丢失，而已通过闸门的步骤及受代理/受管预算保护的副作用仍会保留。`ProgramRuntime`
+要求 `CheckpointDurability::PerStep`，若使用 `AtBarriers` 存储构造会抛出
+`std::invalid_argument`。`InMemoryCheckpointStore`、`PostgresCheckpointStore`、
+`GrpcCheckpointStore`、WebAssembly/JavaScript 宿主检查点存储以及未处于
+WAL 模式的 `SqliteCheckpointStore`（例如 `JournalMode::Rollback` 或
+`:memory:`）始终报告 `CheckpointDurability::PerStep`。
 **公共头文件：**
 [`PostgresCheckpointStore`](../include/neograph/graph/postgres_checkpoint.h) ·
 [`SqliteCheckpointStore`](../include/neograph/graph/sqlite_checkpoint.h)。

@@ -16,6 +16,10 @@
 
 namespace neograph::program {
 
+namespace detail {
+class ProgramVersionAccess;
+}
+
 struct DependencyReceipt {
     std::string dependency_id;
     std::string content_identity;
@@ -92,6 +96,7 @@ public:
     std::string                           serialize_canonical() const;
 
 private:
+    friend class detail::ProgramVersionAccess;
     struct Impl;
     explicit ProgramVersion(std::shared_ptr<const Impl> impl);
     std::shared_ptr<const Impl> impl_;

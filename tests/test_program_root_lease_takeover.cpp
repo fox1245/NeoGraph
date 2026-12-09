@@ -13,15 +13,29 @@
 #include <neograph/graph/engine.h>
 
 #include "../src/core/runtime_clock.h"
+#include "../src/core/host_timer.h"
 #include "../src/program/run_control.h"
+#include "memory_v3_codec.h"
+#include "sqlite_v3_store_shadow.h"
 #include "fixtures/relation_forwarding.h"
+
+#include <asio/cancellation_signal.hpp>
+#include <asio/co_spawn.hpp>
+#include <asio/error.hpp>
+#include <asio/io_context.hpp>
+#include <asio/post.hpp>
+#include <asio/redirect_error.hpp>
+#include <asio/system_error.hpp>
+#include <asio/use_awaitable.hpp>
 
 #include <gtest/gtest.h>
 
 #include <algorithm>
 #include <array>
 #include <condition_variable>
+#include <cstdint>
 #include <future>
+#include <optional>
 
 namespace {
 using namespace neograph;
@@ -159,6 +173,8 @@ struct LeaseWorld final : World {
     std::string gated_work;  // the work value work_gate holds
     /// Runs in the fan node's body, after it is recorded.
     std::function<void()> on_fan;
+    /// Awaited in the fan node's body, after it is recorded.
+    std::function<asio::awaitable<void>()> on_fan_async;
     /// Runs in the tail node's body, after it is recorded.
     std::function<asio::awaitable<void>(const std::string&)> on_tail_async;
 };
@@ -189,6 +205,7 @@ public:
         auto& world = lease_world_of(in.ctx.run_id);
         world.journal.record({in.ctx.thread_id, {}, "fan", {}});
         if (world.on_fan) world.on_fan();
+        if (world.on_fan_async) co_await world.on_fan_async();
         world.fan_gate.pass();
         graph::NodeOutput output;
         for (const auto& value : kSends) output.sends.push_back(graph::Send{"work", json{{"value", value}}});
@@ -257,24 +274,43 @@ private:
 class ProcessView final : public SyncProgramTransitionStore {
 public:
     NG_FORWARD_RELATION_BLOCKING(*inner_)
-    explicit ProcessView(std::shared_ptr<ProgramTransitionStore> inner)
-        : inner_(std::make_shared<BlockingProgramTransitionStore>(std::move(inner))) {}
+    explicit ProcessView(std::shared_ptr<ProgramTransitionStore> inner, bool initial_offload = false)
+        : offload_store_calls(initial_offload),
+          inner_(std::make_shared<BlockingProgramTransitionStore>(std::move(inner))) {}
 
     /// Runs before and after the safe point publication reaches the shared store.
     std::function<void()> before_safe_point, after_safe_point;
     /// Runs before compare_publish / compare_publish_execution reaches the shared store.
     std::function<void(const ProgramTransitionPublication&)> before_compare_publish;
+    /// Answers compare_publish / compare_publish_execution with a verdict of its own instead of forwarding the call;
+    /// `std::nullopt` forwards it.
+    std::function<std::optional<ProgramTransitionPublishResult>(const ProgramTransitionPublication&)>
+        answer_compare_publish;
+    /// Runs after compare_publish / compare_publish_execution published to the shared store, before it returns.
+    std::function<void()> after_compare_publish;
+    /// Runs after compare_publish_execution publishes to the shared store, with the published generation (0 for none).
+    std::function<void(const std::string&, std::uint64_t)> after_compare_publish_execution_meta;
+    /// When true, the awaitable transition store ops offload onto the blocking checkpoint pool.
+    std::atomic<bool> offload_store_calls{false};
+    bool              offloads() const noexcept override { return offload_store_calls.load(); }
     /// Runs before compare_publish_takeover / compare_publish_takeover_execution reaches the shared store.
     std::function<void()> before_takeover;
-    /// Runs when a lineage is read by run id.
-    std::function<void()> on_run_lineage_read;
+    /// Runs before and after a lineage is read by run id.
+    std::function<void()> before_run_lineage_read, on_run_lineage_read;
+    /// Runs before an execution lease is read by run id.
+    std::function<void()> before_execution_lease_read;
     /// Runs when effective runtime state is read by run id.
     std::function<void()> on_effective_runtime_state_read;
     /// While set, reading a run record fails.
     std::atomic<bool> fail_run_reads{false};
     /// While set, takeover CAS returns Conflict without mutating the shared store.
     std::atomic<bool> force_takeover_conflict{false};
+    /// When set, the next publication head read returns no head and clears this switch.
+    mutable std::atomic<bool> drop_next_publication_head{false};
+    mutable std::atomic<int>  dropped_publication_heads{0};
     std::atomic<int>         published_transitions{0};
+    /// The compare_publish, compare_publish_execution and safe point calls this process made, answered or forwarded.
+    std::atomic<int>         publication_compares{0};
     std::atomic<int>         takeover_attempts{0};
     std::atomic<int>         published_takeovers{0};
     mutable std::atomic<int> publication_head_loads{0};
@@ -289,6 +325,10 @@ public:
     std::optional<ProgramRunPublicationHead> load_run_publication_head_sync(std::string_view owner,
                                                                             std::string_view run) const override {
         publication_head_loads.fetch_add(1);
+        if (drop_next_publication_head.exchange(false)) {
+            dropped_publication_heads.fetch_add(1);
+            return std::nullopt;
+        }
         return inner_->load_run_publication_head(owner, run);
     }
     std::vector<ProgramEvent> load_events_sync(std::string_view owner, std::string_view run,
@@ -338,6 +378,7 @@ public:
     }
     std::optional<ProgramRunLineage> load_run_lineage_sync(std::string_view owner,
                                                            std::string_view run) const override {
+        if (before_run_lineage_read) before_run_lineage_read();
         auto lineage = inner_->load_run_lineage(owner, run);
         if (on_run_lineage_read) on_run_lineage_read();
         return lineage;
@@ -361,14 +402,21 @@ public:
     }
     std::optional<ProgramExecutionLease> load_execution_lease_sync(std::string_view owner,
                                                                    std::string_view run) const override {
+        if (before_execution_lease_read) before_execution_lease_read();
         return inner_->load_execution_lease(owner, run);
     }
     ProgramTransitionPublishResult compare_publish_sync(std::string_view owner, std::string_view head,
                                                         std::uint64_t expected_fence,
                                                         ProgramTransitionPublication publication) override {
+        ++publication_compares;
         if (before_compare_publish) before_compare_publish(publication);
+        if (answer_compare_publish)
+            if (const auto answer = answer_compare_publish(publication)) return *answer;
         const auto res = inner_->compare_publish(owner, head, expected_fence, std::move(publication));
-        if (res == ProgramTransitionPublishResult::Published) ++published_transitions;
+        if (res == ProgramTransitionPublishResult::Published) {
+            ++published_transitions;
+            if (after_compare_publish) after_compare_publish();
+        }
         return res;
     }
     ProgramTransitionPublishResult compare_publish_execution_sync(std::string_view owner, std::string_view head,
@@ -376,16 +424,28 @@ public:
                                                                   ProgramTransitionPublication publication,
                                                                   std::optional<ProgramExecutionLease> expected,
                                                                   std::optional<ProgramExecutionLease> next) override {
+        ++publication_compares;
         if (before_compare_publish) before_compare_publish(publication);
+        if (answer_compare_publish)
+            if (const auto answer = answer_compare_publish(publication)) return *answer;
+        const std::string   published_run_id = publication.run_record.run_id();
+        const std::uint64_t published_gen =
+            publication.run_generation ? publication.run_generation->generation() : 0U;
         const auto res = inner_->compare_publish_execution(owner, head, expected_fence, std::move(publication),
                                                            std::move(expected), std::move(next));
-        if (res == ProgramTransitionPublishResult::Published) ++published_transitions;
+        if (res == ProgramTransitionPublishResult::Published) {
+            ++published_transitions;
+            if (after_compare_publish) after_compare_publish();
+            if (after_compare_publish_execution_meta)
+                after_compare_publish_execution_meta(published_run_id, published_gen);
+        }
         return res;
     }
     ProgramTransitionPublishResult compare_publish_graph_safe_point_sync(
         std::string_view owner, std::string_view head, std::uint64_t expected_fence,
         ProgramTransitionPublication publication, const ProgramGraphSafePointEvidence& evidence,
         const GraphMigrationCapsule& capsule, const ProgramExecutionLease& lease) override {
+        ++publication_compares;
         if (before_safe_point) before_safe_point();
         const auto published = inner_->compare_publish_graph_safe_point(owner, head, expected_fence,
                                                                         std::move(publication), evidence, capsule,
@@ -683,17 +743,22 @@ struct ProcessStores {
     std::shared_ptr<graph::CheckpointStore>  checkpoints;
 };
 
-ProcessStores durable_stores(World& world, const std::filesystem::path& directory) {
+ProcessStores durable_stores(World& world, const std::filesystem::path& directory,
+                             std::optional<std::int64_t> write_format = std::nullopt) {
     const auto file = (directory / "durable.sqlite").string();
+    SQLiteProgramTransitionStore::Options options;
+    if (write_format) options.write_format = *write_format;
     return ProcessStores{
         std::make_shared<SQLiteProgramStore>(file),
-        std::make_shared<CountingTransitionStore>(std::make_shared<SQLiteProgramTransitionStore>(file), world.crash),
+        std::make_shared<CountingTransitionStore>(std::make_shared<SQLiteProgramTransitionStore>(file, options),
+                                                  world.crash),
         std::make_shared<CountingCheckpointStore>(std::make_shared<graph::SqliteCheckpointStore>(file), world.crash)};
 }
 
 class LeaseHost {
 public:
-    explicit LeaseHost(ProcessStores stores) : stores_(std::move(stores)), registry_(lease_registry()) {
+    explicit LeaseHost(ProcessStores stores, std::optional<asio::any_io_executor> executor = std::nullopt)
+        : stores_(std::move(stores)), registry_(lease_registry()) {
         AdmissionProfileBuilder profile;
         profile.id("root-lease-profile").semantic_version("1.0.0").registry(registry_)
             .mode(AdmissionMode::MultiTenant).max_program_schema_version(2)
@@ -711,7 +776,8 @@ public:
         runtime.checkpoints       = stores_.checkpoints;
         runtime.transitions       = stores_.transitions;
         runtime.scheduler_threads = 4;
-        runtime_                  = std::make_unique<ProgramRuntime>(std::move(runtime));
+        if (executor) runtime.executor = *executor;
+        runtime_ = std::make_unique<ProgramRuntime>(std::move(runtime));
     }
     ~LeaseHost() {
         runtime_.reset();
@@ -773,6 +839,36 @@ public:
         policy.id("root-lease-par3-policy").semantic_version("1.0.0").owner_scope(kOwner).admission_profile(*profile_)
             .budget_ceiling(BudgetLimits{100000, 10000, 10000, 4, 4, 60, 1, 0, 0});
         return catalog_->admit(bundle, ProgramAdmission{kOwner, *profile_, std::move(policy).build(), {}});
+    }
+
+    ProgramVersion admit_javascript(std::string name, std::string source) {
+        const RunBudget         ceiling{100000, 10000, 10000, 2, 4, 20, 0, 0, 0};
+        AdmissionProfileBuilder js_profile_builder;
+        js_profile_builder.id("root-lease-js-profile").semantic_version("1.0.0").registry(registry_)
+            .mode(AdmissionMode::MultiTenant).max_program_schema_version(PROGRAM_SCHEMA_VERSION_V4)
+            .minimum_execution_guarantee(ExecutionGuarantee::Unmanaged)
+            .allow_source_kind(SourceKind::JavaScript).allow_effect_mode(EffectMode::Brokered);
+        for (const auto& identity : registry_.identities()) js_profile_builder.allow_executable(identity);
+        const auto js_profile = std::move(js_profile_builder).build();
+
+        ProgramCompiler compiler(registry_, {"root-lease/v1"});
+        const auto      bundle = compiler.compile(
+            ProgramSource::from_javascript(std::move(name), std::move(source)),
+            ProgramBudgetBounds{RunBudget{1, 0, 0, 1, 1, 1, 0, 0, 0}, ceiling});
+        PolicySnapshotBuilder policy;
+        policy.id("root-lease-js-policy").semantic_version("1.0.0").owner_scope(kOwner)
+            .admission_profile(js_profile).minimum_execution_guarantee(ExecutionGuarantee::Unmanaged)
+            .budget_ceiling(BudgetLimits{100000, 10000, 10000, 2, 4, 20, 1, 0, 0});
+        try {
+            return catalog_->admit(bundle, ProgramAdmission{kOwner, js_profile, std::move(policy).build(), {}});
+        } catch (const ProgramAdmissionError& error) {
+            std::string message = error.what();
+            for (const auto& diagnostic : error.diagnostics()) {
+                message += "\n" + diagnostic.code + " " + diagnostic.primary.json_pointer + ": " +
+                           diagnostic.message + " " + diagnostic.witness.dump();
+            }
+            throw std::runtime_error(message);
+        }
     }
 
     ProgramHandle start(const ProgramVersion& version, const std::string& run_id) {
@@ -885,7 +981,43 @@ CommittedWork committed_work(const std::filesystem::path& directory, const std::
 
 void drop_lease_rows(const std::filesystem::path& directory) {
     Connection db((directory / "durable.sqlite").string(), SQLITE_OPEN_READWRITE);
+    program::detail::SqliteStoreShadowAccess::register_writer_generation(db.db);
     ASSERT_EQ(sqlite3_exec(db.db, "DELETE FROM program_execution_leases_v1", nullptr, nullptr, nullptr), SQLITE_OK);
+}
+
+void clear_v3_lease_ref_columns(const std::filesystem::path& directory) {
+    Connection db((directory / "durable.sqlite").string(), SQLITE_OPEN_READWRITE);
+    ASSERT_EQ(sqlite3_exec(db.db, "UPDATE run_ref SET lease_id = NULL, lease_segment_sequence = NULL",
+                           nullptr, nullptr, nullptr),
+              SQLITE_OK);
+}
+
+void upsert_lease_row(const std::filesystem::path& directory, const ProgramExecutionLease& lease) {
+    Connection db((directory / "durable.sqlite").string(), SQLITE_OPEN_READWRITE);
+    program::detail::SqliteStoreShadowAccess::register_writer_generation(db.db);
+    sqlite3_stmt* stmt = nullptr;
+    ASSERT_EQ(sqlite3_prepare_v2(
+                  db.db,
+                  "INSERT INTO program_execution_leases_v1"
+                  "(owner_scope, run_id, lease_id, lease_bytes) VALUES(?1, ?2, ?3, ?4) "
+                  "ON CONFLICT(owner_scope, run_id) DO UPDATE SET "
+                  "lease_id = excluded.lease_id, lease_bytes = excluded.lease_bytes",
+                  -1, &stmt, nullptr),
+              SQLITE_OK);
+    struct StmtGuard {
+        sqlite3_stmt* handle = nullptr;
+        ~StmtGuard() {
+            if (handle) sqlite3_finalize(handle);
+        }
+    } guard{stmt};
+    const auto bytes = lease.serialize_canonical();
+    ASSERT_EQ(sqlite3_bind_text(stmt, 1, lease.owner_scope().c_str(), -1, SQLITE_TRANSIENT), SQLITE_OK);
+    ASSERT_EQ(sqlite3_bind_text(stmt, 2, lease.run_id().c_str(), -1, SQLITE_TRANSIENT), SQLITE_OK);
+    ASSERT_EQ(sqlite3_bind_text(stmt, 3, lease.id().c_str(), -1, SQLITE_TRANSIENT), SQLITE_OK);
+    ASSERT_EQ(sqlite3_bind_blob(stmt, 4, bytes.data(), static_cast<int>(bytes.size()), SQLITE_TRANSIENT), SQLITE_OK);
+    ASSERT_EQ(sqlite3_step(stmt), SQLITE_DONE);
+    guard.handle = nullptr;
+    ASSERT_EQ(sqlite3_finalize(stmt), SQLITE_OK);
 }
 
 // ---------------------------------------------------------------------------
@@ -921,10 +1053,10 @@ Probe probe_run() {
 /// Runs the Program to its end in a process whose durable state is copied at operation `at`, and returns the
 /// thread of its Core run (empty when no checkpoint was saved before the copy).
 std::string crash_at(LeaseWorld& world, const std::filesystem::path& live, const std::filesystem::path& image, int at,
-                     bool after = false) {
+                     bool after = false, std::optional<std::int64_t> write_format = std::nullopt) {
     world.crash.reset(live, image, at, after);
     {
-        LeaseHost  host(durable_stores(world, live));
+        LeaseHost  host(durable_stores(world, live, write_format));
         const auto result = host.run(host.admit(), world.run_id());
         EXPECT_EQ(result.status(), ProgramTerminalStatus::Completed) << failure_of(result);
     }
@@ -1122,7 +1254,7 @@ TEST(ProgramRootLeaseTakeover, ARunningRootThatLostItsLeaseBeforeAnyTakeoverIsCo
     const auto probe = probe_run();
     LeaseWorld world(next_world_id());
     TempDir    live("root-lease-live"), image("root-lease-image");
-    (void)crash_at(world, live.path, image.path, probe.operations - 2);
+    (void)crash_at(world, live.path, image.path, probe.operations - 2, false, 2);
     (void)take_runs(world);
     world.crash.alive = true;
     ASSERT_TRUE(stored_run(image.path, world.run_id()).lease);
@@ -1140,6 +1272,124 @@ TEST(ProgramRootLeaseTakeover, ARunningRootThatLostItsLeaseBeforeAnyTakeoverIsCo
     EXPECT_EQ(stored_run(image.path, world.run_id()).record->continuation().fence, 1U);
 }
 
+TEST(ProgramRootLeaseTakeover, ARunningRootWhoseV3LeaseRefIsClearedIsRefusedAsCorrupt) {
+    const auto probe = probe_run();
+    LeaseWorld world(next_world_id());
+    TempDir    live("root-lease-v3-live"), image("root-lease-v3-image");
+    (void)crash_at(world, live.path, image.path, probe.operations - 2);
+    (void)take_runs(world);
+    world.crash.alive = true;
+    ASSERT_TRUE(stored_run(image.path, world.run_id()).lease);
+    clear_v3_lease_ref_columns(image.path);
+
+    world.crash.reset(image.path, image.path / "unused", -1, false);
+    LeaseHost restarted(durable_stores(world, image.path));
+    try {
+        (void)restarted.reconnect(world.run_id());
+        ADD_FAILURE() << "a v3 root whose lease ref columns were cleared was recovered";
+    } catch (const neograph::program::detail::memory_v3::StoredSegmentCorrupt& error) {
+        EXPECT_NE(std::string(error.what()).find("lease"), std::string::npos);
+    }
+    EXPECT_TRUE(take_runs(world).empty());
+}
+
+TEST(ProgramRootLeaseTakeover, ALeaseThatBindsNoRecordOnAnUnchangedHeadIsCorrupt) {
+    const auto probe = probe_run();
+    LeaseWorld world(next_world_id());
+    TempDir    live("root-lease-live"), image("root-lease-image");
+    (void)crash_at(world, live.path, image.path, probe.operations - 2, false, 2);
+    (void)take_runs(world);
+    world.crash.alive = true;
+
+    const auto stored = stored_run(image.path, world.run_id());
+    ASSERT_TRUE(stored.record && !stored.record->terminal_result());
+    auto transition_reader = std::make_shared<BlockingProgramTransitionStore>(
+        std::make_shared<SQLiteProgramTransitionStore>((image.path / "durable.sqlite").string()));
+    const auto events = transition_reader->load_events(kOwner, world.run_id(), 0);
+    const auto started =
+        std::find_if(events.begin(), events.end(), [](const auto& event) { return event.kind == ProgramEventKind::Started; });
+    ASSERT_NE(started, events.end());
+    transition_reader.reset();
+
+    const auto acquired = stored.record->updated_at_ms() + 1;
+    const auto expires =
+        acquired + static_cast<std::int64_t>(stored.record->remaining_budget().wall_time_ms);
+    const ProgramExecutionLease corrupt_lease(ProgramExecutionLeaseData{
+        stored.record->owner_scope(), stored.record->run_id(),
+        stored.record->continuation().attempt, stored.record->program_version_id(),
+        stored.record->bundle_id(), fan_out_core()["name"].get<std::string>(),
+        started->core_generation_id, started->core_run_id,
+        graph::Checkpoint::generate_id(), acquired, expires});
+    // The lease differs from one that binds the record only in its instants: a row that the image holds names the
+    // same Core, generation and thread, and binds the record.
+    if (stored.lease) {
+        EXPECT_EQ(corrupt_lease.core_name(), stored.lease->core_name());
+        EXPECT_EQ(corrupt_lease.core_generation_id(), stored.lease->core_generation_id());
+        EXPECT_EQ(corrupt_lease.core_thread_id(), stored.lease->core_thread_id());
+        EXPECT_EQ(stored.lease->acquired_at_ms(), stored.record->updated_at_ms());
+    }
+    upsert_lease_row(image.path, corrupt_lease);
+
+    world.crash.reset(image.path, image.path / "unused", -1, false);
+    LeaseHost restarted(durable_stores(world, image.path));
+    try {
+        (void)restarted.reconnect(world.run_id());
+        ADD_FAILURE() << "a root whose lease does not bind the record on an unchanged head was recovered";
+    } catch (const ProgramDiagnosticError& error) {
+        EXPECT_EQ(error.diagnostic().code, "P_RUN_LEASE_CORRUPT");
+    }
+    EXPECT_TRUE(take_runs(world).empty());
+    EXPECT_EQ(stored_run(image.path, world.run_id()).record->continuation().fence, 1U);
+}
+
+TEST(ProgramRootLeaseTakeover, AReconnectWhoseHeadReReadFindsNoHeadIsAConflictNotCorruption) {
+    const auto probe = probe_run();
+    LeaseWorld world(next_world_id());
+    TempDir    live("root-lease-live"), image("root-lease-image");
+    (void)crash_at(world, live.path, image.path, probe.operations - 2, false, 2);
+    (void)take_runs(world);
+    world.crash.alive = true;
+
+    const auto stored = stored_run(image.path, world.run_id());
+    ASSERT_TRUE(stored.record && !stored.record->terminal_result() && stored.lease);
+    const auto acquired = stored.record->updated_at_ms() + 1;
+    const auto expires =
+        acquired + static_cast<std::int64_t>(stored.record->remaining_budget().wall_time_ms);
+    const ProgramExecutionLease unbound_lease(ProgramExecutionLeaseData{
+        stored.lease->owner_scope(), stored.lease->run_id(), stored.lease->attempt(),
+        stored.lease->program_version_id(), stored.lease->bundle_id(), stored.lease->core_name(),
+        stored.lease->core_generation_id(), stored.lease->core_thread_id(),
+        stored.lease->holder_id(), acquired, expires});
+    upsert_lease_row(image.path, unbound_lease);
+
+    world.crash.reset(image.path, image.path / "unused", -1, false);
+    auto              stores = durable_stores(world, image.path);
+    auto              view   = std::make_shared<ProcessView>(stores.transitions);
+    std::atomic<bool> state_read{false}, armed{false};
+    std::atomic<int>  loads_at_arm{-1};
+    view->on_effective_runtime_state_read = [&] { state_read.store(true); };
+    view->on_run_lineage_read             = [&] {
+        if (state_read.load() && !armed.exchange(true)) {
+            loads_at_arm.store(view->publication_head_loads.load());
+            view->drop_next_publication_head.store(true);
+        }
+    };
+    stores.transitions = view;
+    LeaseHost restarted(std::move(stores));
+    try {
+        (void)restarted.reconnect(world.run_id());
+        ADD_FAILURE() << "a root whose lease check could not read the publication head was recovered";
+    } catch (const ProgramDiagnosticError& error) {
+        EXPECT_EQ(error.diagnostic().code, "P_RUN_RECOVERY_CONFLICT");
+    }
+    EXPECT_TRUE(armed.load());
+    EXPECT_EQ(view->dropped_publication_heads.load(), 1);
+    EXPECT_FALSE(view->drop_next_publication_head.load());
+    EXPECT_EQ(view->publication_head_loads.load(), loads_at_arm.load() + 1);
+    EXPECT_TRUE(take_runs(world).empty());
+    EXPECT_EQ(stored_run(image.path, world.run_id()).record->continuation().fence, 1U);
+}
+
 // ---------------------------------------------------------------------------
 // Two live processes over shared stores
 // ---------------------------------------------------------------------------
@@ -1152,10 +1402,11 @@ struct SharedBackend {
 };
 
 struct Process {
-    explicit Process(SharedBackend& backend)
-        : view(std::make_shared<ProcessView>(backend.transitions)),
+    explicit Process(SharedBackend& backend, std::optional<asio::any_io_executor> executor = std::nullopt,
+                     bool initial_offload = false)
+        : view(std::make_shared<ProcessView>(backend.transitions, initial_offload)),
           checkpoints(std::make_shared<SaveCountingCheckpointStore>(backend.checkpoints)),
-          host(ProcessStores{backend.programs, view, checkpoints}) {}
+          host(ProcessStores{backend.programs, view, checkpoints}, std::move(executor)) {}
     // A test that stops early leaves no save waiting.
     ~Process() { checkpoints->save_gate.release(); }
     std::shared_ptr<ProcessView>                 view;
@@ -1343,11 +1594,14 @@ private:
     }
 };
 
-/// Starts a migration of `source` on another thread and lets the source past its fan step once the migration's
-/// request is registered (MigrationRequestedGate).
+/// Starts a migration of `source` on another thread and lets the source past the step that `gate` holds (its fan step
+/// unless another gate is given) once the migration's request is registered (MigrationRequestedGate).
 struct MigrationRace {
     MigrationRace(Process& process, LeaseWorld& world, const ProgramVersion& version, ProgramHandle source)
-        : process_(process), world_(world), requested_(world.run_id(), world.fan_gate) {
+        : MigrationRace(process, world, version, std::move(source), world.fan_gate) {}
+    MigrationRace(Process& process, LeaseWorld& world, const ProgramVersion& version, ProgramHandle source,
+                  Gate& gate)
+        : process_(process), world_(world), requested_(world.run_id(), gate) {
         migration = std::async(std::launch::async, [this, &version, source]() -> std::optional<ProgramResult> {
             try {
                 return process_.host.runtime()
@@ -1462,6 +1716,424 @@ TEST(ProgramRootLeaseTakeover, ASourceHeldAtAPublishedSafePointIsNotTakenOver) {
     EXPECT_EQ(stored_fence(backend, world.run_id()), 1U);
 }
 
+TEST(ProgramRootLeaseTakeover, AStaleAnswerToTheEndOfAnExpiredHoldEndsTheRecoveryTakenOverAtTheStoredFence) {
+    // The recovery reads the time from this clock, so the test moves it past the end of the hold that the stored record
+    // and lineage give.
+    ScopedSimulatedClock clock;
+    SharedBackend        backend;
+    Process              original(backend), recovering(backend);
+    LeaseWorld           world(next_world_id());
+    const auto           version = original.host.admit();
+    Gate                 published;
+    published.arm();
+    original.view->after_safe_point = [&] { published.pass(); };
+    world.fan_gate.arm();
+
+    auto              source = original.host.start(version, world.run_id());
+    std::atomic<bool> source_done{false};
+    auto              source_end = std::async(std::launch::async, [&] {
+        const auto result = source.wait();
+        source_done.store(true);
+        published.notify();
+        return result;
+    });
+    std::optional<MigrationRace> race;
+    race.emplace(original, world, version, source);
+    const ReleaseOnExit release_all{[&] {
+        published.release();
+        world.fan_gate.release();
+    }};
+    ASSERT_TRUE(published.wait_entered_or([&] { return source_done.load(); }))
+        << "the source ended before the migration reached a safe point";
+
+    // The hold outlives the run's wall time, so a recovery in another process ends it. The store answers that ending
+    // Stale: another recovery took the run over first, with the lease the original process holds.
+    const auto held         = backend.transitions->load_sync(kOwner, world.run_id());
+    const auto held_lineage = backend.transitions->load_run_lineage_sync(kOwner, world.run_id());
+    ASSERT_TRUE(held && held_lineage);
+    const std::int64_t expires_at_ms =
+        held->updated_at_ms() + static_cast<std::int64_t>(held_lineage->remaining_budget().wall_time_ms);
+    const std::int64_t simulated_now_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(clock.clock.system_now().time_since_epoch()).count();
+    if (expires_at_ms > simulated_now_ms)
+        clock.clock.advance(std::chrono::milliseconds(expires_at_ms - simulated_now_ms));
+    std::atomic<bool> armed{true};
+    std::atomic<bool> peer_took_over{false};
+    std::atomic<int>  publications_at_answer{-1};
+    std::atomic<int>  takeovers_at_answer{-1};
+    recovering.view->answer_compare_publish = [&](const ProgramTransitionPublication& publication)
+        -> std::optional<ProgramTransitionPublishResult> {
+        if (publication.run_record.run_id() != world.run_id() || !armed.exchange(false)) return std::nullopt;
+        const auto record = backend.transitions->load_sync(kOwner, world.run_id());
+        const auto lease  = backend.transitions->load_execution_lease_sync(kOwner, world.run_id());
+        if (record) {
+            const auto taken = lease ? backend.transitions->compare_publish_takeover_execution_sync(
+                                           kOwner, world.run_id(), record->journal_head(),
+                                           record->continuation().fence, *lease)
+                                     : backend.transitions->compare_publish_takeover_sync(
+                                           kOwner, world.run_id(), record->journal_head(),
+                                           record->continuation().fence);
+            peer_took_over.store(taken == ProgramTransitionPublishResult::Published);
+        }
+        publications_at_answer.store(recovering.view->publication_compares.load());
+        takeovers_at_answer.store(recovering.view->takeover_attempts.load());
+        return ProgramTransitionPublishResult::Stale;
+    };
+
+    auto       recovered = recovering.host.reconnect(world.run_id());
+    const auto result    = recovered.wait();
+    ASSERT_FALSE(armed.load()) << "the recovery did not end the expired hold";
+    ASSERT_TRUE(peer_took_over.load()) << "the other recovery did not take the run over";
+    EXPECT_EQ(result.status(), ProgramTerminalStatus::Failed) << failure_of(result);
+    ASSERT_TRUE(result.failure());
+    EXPECT_EQ(result.failure()->code, "P_RUN_TAKEN_OVER");
+    const auto notices = recovered.notices();
+    const auto notice  = std::find_if(notices.begin(), notices.end(),
+                                      [](const auto& candidate) { return candidate.code == "P_RUN_TAKEN_OVER"; });
+    ASSERT_NE(notice, notices.end());
+    EXPECT_EQ(notice->witness.at("stored_fence").get<std::uint64_t>(), 2U);
+    // The run is as the other recovery left it: nothing of the expired hold's ending was written, and the recovery
+    // published nothing after the answer.
+    const auto stored = backend.transitions->load_sync(kOwner, world.run_id());
+    ASSERT_TRUE(stored);
+    EXPECT_EQ(stored->continuation().fence, 2U);
+    EXPECT_EQ(stored->continuation().state, ContinuationState::Running);
+    EXPECT_FALSE(stored->terminal_result());
+    EXPECT_EQ(recovering.view->publication_compares.load(), publications_at_answer.load());
+    EXPECT_EQ(recovering.view->takeover_attempts.load(), takeovers_at_answer.load());
+
+    published.release();
+    (void)race->migration.get();
+    (void)source_end.get();
+    race.reset();
+}
+
+TEST(ProgramRootLeaseTakeover, AReconnectThatLostItsTakeoverToASafePointLeavesTheHeldSourceToItsMigration) {
+    SharedBackend backend;
+    Process       original(backend), recovering(backend);
+    LeaseWorld    world(next_world_id());
+    const auto    version = original.host.admit();
+    Gate          before_sp, after_sp;
+    before_sp.arm();
+    after_sp.arm();
+    original.view->before_safe_point = [&] { before_sp.pass(); };
+    original.view->after_safe_point  = [&] { after_sp.pass(); };
+    world.fan_gate.arm();
+
+    auto              source = original.host.start(version, world.run_id());
+    std::atomic<bool> source_done{false};
+    auto              source_end = std::async(std::launch::async, [&] {
+        const auto result = source.wait();
+        source_done.store(true);
+        before_sp.notify();
+        after_sp.notify();
+        return result;
+    });
+    std::optional<MigrationRace> race;
+    race.emplace(original, world, version, source);
+    // A source taken over while held parks until it is cancelled: the cancellation ends it when the test stops early.
+    const ReleaseOnExit release_all{[&] {
+        before_sp.release();
+        after_sp.release();
+        world.fan_gate.release();
+        (void)source.cancel();
+    }};
+    ASSERT_TRUE(before_sp.wait_entered_or([&] { return source_done.load(); }))
+        << "the source ended before the migration reached a safe point";
+    world.fan_gate.release();
+
+    recovering.view->before_takeover = [&] {
+        if (recovering.view->takeover_attempts.load() == 1) {
+            before_sp.release();
+            ASSERT_TRUE(after_sp.wait_entered_or([&] { return source_done.load(); }));
+        }
+    };
+
+    auto reconnect_future = std::async(std::launch::async, [&]() -> std::string {
+        try {
+            (void)recovering.host.reconnect(world.run_id()).wait();
+            return {};
+        } catch (const ProgramDiagnosticError& error) {
+            return error.diagnostic().code;
+        }
+    });
+    ASSERT_EQ(reconnect_future.get(), "P_GRAPH_MIGRATION_HELD")
+        << "the reconnect took over a source held for its migration; stored fence "
+        << stored_fence(backend, world.run_id());
+    EXPECT_EQ(stored_fence(backend, world.run_id()), 1U);
+    const auto held_lineage = backend.transitions->load_run_lineage_sync(kOwner, world.run_id());
+    ASSERT_TRUE(held_lineage);
+    EXPECT_TRUE(backend.transitions->load_graph_migration_capsule_sync(kOwner, world.run_id(), held_lineage->id()));
+
+    after_sp.release();
+    const auto target = race->migration.get();
+    ASSERT_TRUE(target) << "the migration failed";
+    EXPECT_EQ(target->status(), ProgramTerminalStatus::Completed) << failure_of(*target);
+    (void)source_end.get();
+    race.reset();
+    const auto lineage = backend.transitions->load_run_lineage_sync(kOwner, world.run_id());
+    ASSERT_TRUE(lineage);
+    EXPECT_EQ(lineage->active_generation(), 2U);
+    EXPECT_EQ(stored_fence(backend, world.run_id()), 1U);
+}
+
+TEST(ProgramRootLeaseTakeover, AReconnectThatLostItsTakeoverToACompletedMigrationFollowsGenerationTwo) {
+    SharedBackend backend;
+    Process       original(backend), recovering(backend);
+    LeaseWorld    world(next_world_id());
+    const auto    version = original.host.admit();
+    Gate          before_sp;
+    before_sp.arm();
+    original.view->before_safe_point = [&] { before_sp.pass(); };
+    world.fan_gate.arm();
+
+    auto              source = original.host.start(version, world.run_id());
+    std::atomic<bool> source_done{false};
+    auto              source_end = std::async(std::launch::async, [&] {
+        const auto result = source.wait();
+        source_done.store(true);
+        before_sp.notify();
+        return result;
+    });
+    std::optional<MigrationRace> race;
+    race.emplace(original, world, version, source);
+    const ReleaseOnExit release_all{[&] {
+        before_sp.release();
+        world.fan_gate.release();
+        (void)source.cancel();
+    }};
+    ASSERT_TRUE(before_sp.wait_entered_or([&] { return source_done.load(); }))
+        << "the source ended before the migration reached a safe point";
+    world.fan_gate.release();
+
+    // Release the safe point and let generation 2 finish before the CAS-conflict reload checks the lineage:
+    // the source record stays Running at safe_point_head, so the check catches P_RUN_GENERATION_STALE and
+    // follows the active generation instead of failing.
+    std::atomic<bool> migration_completed_before_cas{false};
+    recovering.view->before_takeover = [&] {
+        if (recovering.view->takeover_attempts.load() == 1) {
+            before_sp.release();
+            const auto migrated = race->migration.get();
+            EXPECT_TRUE(migrated) << "the migration failed";
+            if (migrated) EXPECT_EQ(migrated->status(), ProgramTerminalStatus::Completed) << failure_of(*migrated);
+            migration_completed_before_cas.store(true);
+        }
+    };
+
+    const auto recovered = recovering.host.reconnect(world.run_id()).wait();
+    ASSERT_TRUE(migration_completed_before_cas.load());
+    ASSERT_EQ(recovered.status(), ProgramTerminalStatus::Completed) << failure_of(recovered);
+    (void)source_end.get();
+    race.reset();
+    const auto lineage = backend.transitions->load_run_lineage_sync(kOwner, world.run_id());
+    ASSERT_TRUE(lineage);
+    EXPECT_EQ(lineage->active_generation(), 2U);
+    EXPECT_EQ(stored_fence(backend, world.run_id()), 1U);
+}
+
+TEST(ProgramRootLeaseTakeover, AReconnectThatLostItsTakeoverToASafePointLeavesAReleasedSourceRunningOnce) {
+    SharedBackend backend;
+    Process       original(backend), recovering(backend);
+    LeaseWorld    world(next_world_id());
+    const auto    version = original.host.admit();
+    ASSERT_EQ(original.host.run(version, world.run_id("target")).status(), ProgramTerminalStatus::Completed);
+    (void)take_runs(world);
+
+    Gate before_sp, after_sp;
+    before_sp.arm();
+    after_sp.arm();
+    original.view->before_safe_point = [&] { before_sp.pass(); };
+    original.view->after_safe_point  = [&] { after_sp.pass(); };
+    world.head_gate.arm();
+
+    auto              source = original.host.start(version, world.run_id());
+    std::atomic<bool> source_done{false};
+    auto              source_end = std::async(std::launch::async, [&] {
+        const auto result = source.wait();
+        source_done.store(true);
+        before_sp.notify();
+        after_sp.notify();
+        return result;
+    });
+    std::optional<MigrationRace> race;
+    race.emplace(original, world, version, source, world.head_gate);
+    // A source taken over while held parks until it is cancelled: the cancellation ends it when the test stops early.
+    const ReleaseOnExit release_all{[&] {
+        before_sp.release();
+        after_sp.release();
+        world.head_gate.release();
+        (void)source.cancel();
+    }};
+    ASSERT_TRUE(before_sp.wait_entered_or([&] { return source_done.load(); }))
+        << "the source ended before the migration reached a safe point";
+    world.head_gate.release();
+
+    recovering.view->before_takeover = [&] {
+        if (recovering.view->takeover_attempts.load() == 1) {
+            before_sp.release();
+            ASSERT_TRUE(after_sp.wait_entered_or([&] { return source_done.load(); }));
+        }
+    };
+
+    auto reconnect_future = std::async(std::launch::async, [&]() -> std::string {
+        try {
+            (void)recovering.host.reconnect(world.run_id()).wait();
+            return {};
+        } catch (const ProgramDiagnosticError& error) {
+            return error.diagnostic().code;
+        }
+    });
+    ASSERT_EQ(reconnect_future.get(), "P_GRAPH_MIGRATION_HELD")
+        << "the reconnect took over a source held for its migration; stored fence "
+        << stored_fence(backend, world.run_id());
+    EXPECT_EQ(stored_fence(backend, world.run_id()), 1U);
+    const auto held_lineage = backend.transitions->load_run_lineage_sync(kOwner, world.run_id());
+    ASSERT_TRUE(held_lineage);
+    EXPECT_TRUE(backend.transitions->load_graph_migration_capsule_sync(kOwner, world.run_id(), held_lineage->id()));
+
+    after_sp.release();
+    EXPECT_FALSE(race->migration.get()) << "a migration to an existing target id published a successor";
+    const auto result = source_end.get();
+    race.reset();
+    EXPECT_EQ(result.status(), ProgramTerminalStatus::Completed) << failure_of(result);
+    EXPECT_EQ(items_of(result.output()), std::set<std::string>(kSends.begin(), kSends.end()));
+    EXPECT_EQ(original.view->published_takeovers.load(), 1);
+    const auto runs = take_runs(world);
+    EXPECT_EQ(runs_of(runs, "tail"), 1U);
+    EXPECT_EQ(runs_of(runs, "last"), 1U);
+    for (const auto& value : kSends) {
+        EXPECT_GE(runs_of(runs, "work:" + value), 1U) << value;
+        EXPECT_LE(runs_of(runs, "work:" + value), 2U) << value;
+    }
+    EXPECT_EQ(stored_fence(backend, world.run_id()), 2U);
+    EXPECT_FALSE(backend.transitions->load_execution_lease_sync(kOwner, world.run_id()));
+}
+
+TEST(ProgramRootLeaseTakeover, AReconnectReadsTheRunAgainWhenTheLeaseBindsALaterHead) {
+    ScopedSimulatedClock clock;
+    SharedBackend        backend;
+    Process              original(backend), recovering(backend);
+    LeaseWorld           world(next_world_id());
+    const auto           version = original.host.admit();
+    ASSERT_EQ(original.host.run(version, world.run_id("target")).status(), ProgramTerminalStatus::Completed);
+    (void)take_runs(world);
+
+    world.fan_gate.arm();
+    world.tail_gate.arm();
+    Gate second_armed;
+    second_armed.arm();
+    std::atomic<bool> state_read{false}, moved{false}, second_requested{false}, second_migration_done{false};
+    std::future<std::optional<ProgramResult>> second_migration;
+
+    auto source = original.host.start(version, world.run_id());
+    const ReleaseOnExit release_all{[&] {
+        world.fan_gate.release();
+        world.tail_gate.release();
+        second_armed.release();
+        if (second_migration.valid()) second_migration.wait();
+    }};
+    ASSERT_TRUE(world.fan_gate.wait_entered_or([&] { return static_cast<bool>(source.try_result()); }));
+
+    // The recovering process has read the run record and its runtime state. Its next lineage read returns the
+    // lineage of that record; then, before it reads the lease row, the original process moves the run: a safe point,
+    // a migration that fails after the hold (its target id exists) and the held release that publishes and leases a
+    // later record, then a second migration request while the engine is held inside the tail step.
+    recovering.view->on_effective_runtime_state_read = [&] { state_read.store(true); };
+    recovering.view->on_run_lineage_read             = [&] {
+        if (!state_read.load() || moved.exchange(true)) return;
+        clock.clock.advance(std::chrono::milliseconds(10));
+        {
+            MigrationRace first_migration(original, world, version, source);
+            EXPECT_FALSE(first_migration.migration.get()) << "a migration to an existing target id published a successor";
+        }
+        ASSERT_TRUE(world.tail_gate.wait_entered_or([&] { return static_cast<bool>(source.try_result()); }));
+        clock.clock.advance(std::chrono::milliseconds(10));
+        struct SecondArmObserver {
+            static std::mutex& mutex() {
+                static std::mutex m;
+                return m;
+            }
+            static std::function<void(std::string_view)>& callback() {
+                static std::function<void(std::string_view)> cb;
+                return cb;
+            }
+            static void dispatch(std::string_view run_id) {
+                std::function<void(std::string_view)> fn;
+                {
+                    std::lock_guard lock(mutex());
+                    fn = callback();
+                }
+                if (fn) fn(run_id);
+            }
+            explicit SecondArmObserver(std::function<void(std::string_view)> fn) {
+                {
+                    std::lock_guard lock(mutex());
+                    callback() = std::move(fn);
+                }
+                program::detail::set_graph_migration_requested_observer_for_testing(&SecondArmObserver::dispatch);
+            }
+            ~SecondArmObserver() {
+                program::detail::set_graph_migration_requested_observer_for_testing(nullptr);
+                std::lock_guard lock(mutex());
+                callback() = nullptr;
+            }
+        };
+        SecondArmObserver observer([&](std::string_view run_id) {
+            if (run_id == world.run_id()) {
+                second_requested.store(true);
+                second_armed.notify();
+            }
+        });
+        second_migration = std::async(std::launch::async, [&]() -> std::optional<ProgramResult> {
+            std::optional<ProgramResult> result;
+            try {
+                result = original.host.runtime()
+                             .migrate_graph(source, ProgramGraphMigrationTarget{version.id(), world.run_id("target-2"), {}})
+                             .wait();
+            } catch (const std::exception&) {
+            }
+            second_migration_done.store(true);
+            second_armed.notify();
+            return result;
+        });
+        (void)second_armed.wait_entered_or([&] {
+            return second_requested.load() || second_migration_done.load() || static_cast<bool>(source.try_result());
+        });
+        EXPECT_TRUE(second_requested.load());
+        // The Core stamps its checkpoints with the system clock, which the simulated clock does not drive, and the
+        // safe point's record takes that stamp. The recovering process publishes on the simulated clock, so the clock
+        // is moved up to the stored instant: a record never goes back in time.
+        const auto moved_head = backend.transitions->load_sync(kOwner, world.run_id());
+        ASSERT_TRUE(moved_head);
+        const auto simulated_now =
+            std::chrono::duration_cast<std::chrono::milliseconds>(clock.clock.system_now().time_since_epoch()).count();
+        if (moved_head->updated_at_ms() > simulated_now)
+            clock.clock.advance(std::chrono::milliseconds(moved_head->updated_at_ms() - simulated_now));
+    };
+
+    std::string                  reconnect_error;
+    std::optional<ProgramResult> recovered;
+    try {
+        recovered = recovering.host.reconnect(world.run_id()).wait();
+    } catch (const ProgramDiagnosticError& error) {
+        reconnect_error = error.diagnostic().code;
+    }
+    EXPECT_TRUE(moved.load()) << "the run did not move between the recovering process's reads";
+    EXPECT_EQ(reconnect_error, "") << "the reconnect refused a run whose lease binds a later head";
+    ASSERT_TRUE(recovered);
+    EXPECT_EQ(recovered->status(), ProgramTerminalStatus::Completed) << failure_of(*recovered);
+    EXPECT_EQ(stored_fence(backend, world.run_id()), 2U);
+    EXPECT_FALSE(backend.transitions->load_execution_lease_sync(kOwner, world.run_id()));
+
+    world.tail_gate.release();
+    ASSERT_TRUE(second_migration.valid());
+    EXPECT_FALSE(second_migration.get()) << "a migration of a source that was taken over published a successor";
+    const auto stale = source.wait();
+    EXPECT_EQ(stale.status(), ProgramTerminalStatus::Failed) << failure_of(stale);
+    ASSERT_TRUE(stale.failure());
+    EXPECT_EQ(stale.failure()->code, "P_RUN_TAKEN_OVER");
+}
+
 // ---------------------------------------------------------------------------
 // The store: a takeover and the lease
 // ---------------------------------------------------------------------------
@@ -1505,6 +2177,50 @@ TEST(ProgramRootLeaseTakeover, TheStoreTakesOverALeasedRunOnlyWithItsLeaseAndDel
     EXPECT_EQ(store.compare_publish_takeover_execution_sync(kOwner, world.run_id(), taken->journal_head(), 2, *lease),
               ProgramTransitionPublishResult::Conflict);
     EXPECT_EQ(store.load_sync(kOwner, world.run_id())->continuation().fence, 2U);
+
+    world.fan_gate.release();
+    const auto stale = source.wait();
+    EXPECT_EQ(stale.status(), ProgramTerminalStatus::Failed) << failure_of(stale);
+}
+
+// The fence is compared before the lease: a takeover below the stored fence is Stale even when the lease it names does
+// not bind, and a takeover at the stored fence with that lease is a Conflict.
+TEST(ProgramRootLeaseTakeover, ATakeoverBelowTheStoredFenceIsStaleBeforeItsLeaseIsChecked) {
+    SharedBackend backend;
+    Process       process(backend);
+    LeaseWorld    world(next_world_id());
+    const auto    version = process.host.admit();
+    world.fan_gate.arm();
+    const ReleaseOnExit release_fan{[&] { world.fan_gate.release(); }};
+    auto source = process.host.start(version, world.run_id());
+    ASSERT_TRUE(world.fan_gate.wait_entered_or([&] { return static_cast<bool>(source.try_result()); }));
+
+    auto&      store  = *backend.transitions;
+    const auto record = store.load_sync(kOwner, world.run_id());
+    const auto lease  = store.load_execution_lease_sync(kOwner, world.run_id());
+    ASSERT_TRUE(record && lease);
+    ASSERT_EQ(store.compare_publish_takeover_execution_sync(kOwner, world.run_id(), record->journal_head(), 1, *lease),
+              ProgramTransitionPublishResult::Published);
+    const auto taken = store.load_sync(kOwner, world.run_id());
+    ASSERT_TRUE(taken);
+    ASSERT_EQ(taken->continuation().fence, 2U);
+    ASSERT_FALSE(store.load_execution_lease_sync(kOwner, world.run_id()));
+    const auto head = taken->journal_head();
+
+    // The run holds no lease now, so a takeover that names one does not bind.
+    auto other_data      = ProgramExecutionLeaseData{lease->owner_scope(), lease->run_id(), lease->attempt(),
+                                                lease->program_version_id(), lease->bundle_id(), lease->core_name(),
+                                                lease->core_generation_id(), lease->core_thread_id(),
+                                                "another-holder", lease->acquired_at_ms(), lease->expires_at_ms()};
+    const ProgramExecutionLease other(std::move(other_data));
+    EXPECT_EQ(store.compare_publish_takeover_execution_sync(kOwner, world.run_id(), head, 1, other),
+              ProgramTransitionPublishResult::Stale);
+    EXPECT_EQ(store.compare_publish_takeover_execution_sync(kOwner, world.run_id(), head, 1, *lease),
+              ProgramTransitionPublishResult::Stale);
+    EXPECT_EQ(store.compare_publish_takeover_execution_sync(kOwner, world.run_id(), head, 2, other),
+              ProgramTransitionPublishResult::Conflict);
+    EXPECT_EQ(store.load_sync(kOwner, world.run_id())->continuation().fence, 2U);
+    EXPECT_EQ(store.load_sync(kOwner, world.run_id())->journal_head(), head);
 
     world.fan_gate.release();
     const auto stale = source.wait();
@@ -1985,12 +2701,20 @@ TEST(ProgramRootLeaseTakeover, T7a_TakeoverRetriesCasOnJournalHeadConflictAtSame
     Process       original(backend), recovering(backend);
     LeaseWorld    world(next_world_id());
     const auto    version = original.host.admit();
-    Gate          before_sp, after_sp;
+    // The migration's target id exists, so the migration fails after its safe point and releases the held source:
+    // the release publishes a Running record at fence = 1 and leaves no held capsule at the head.
+    ASSERT_EQ(original.host.run(version, world.run_id("target")).status(), ProgramTerminalStatus::Completed);
+    (void)take_runs(world);
+    Gate before_sp, after_release;
     before_sp.arm();
-    after_sp.arm();
-    original.view->before_safe_point = [&] { before_sp.pass(); };
-    original.view->after_safe_point  = [&] { after_sp.pass(); };
-    world.fan_gate.arm();
+    after_release.arm();
+    original.view->before_safe_point     = [&] { before_sp.pass(); };
+    original.view->after_compare_publish = [&] {
+        if (before_sp.entered()) after_release.pass();
+    };
+    // The source reaches its safe point after the head step, so the step it has in flight when the takeover refuses
+    // its next save is the fan step, before the tail.
+    world.head_gate.arm();
 
     auto              source = original.host.start(version, world.run_id());
     std::atomic<bool> source_done{false};
@@ -1998,15 +2722,15 @@ TEST(ProgramRootLeaseTakeover, T7a_TakeoverRetriesCasOnJournalHeadConflictAtSame
         const auto result = source.wait();
         source_done.store(true);
         before_sp.notify();
-        after_sp.notify();
+        after_release.notify();
         return result;
     });
     std::optional<MigrationRace> race;
-    race.emplace(original, world, version, source);
+    race.emplace(original, world, version, source, world.head_gate);
     const ReleaseOnExit release_all{[&] {
         before_sp.release();
-        after_sp.release();
-        world.fan_gate.release();
+        after_release.release();
+        world.head_gate.release();
     }};
     ASSERT_TRUE(before_sp.wait_entered_or([&] { return source_done.load(); }))
         << "the source ended before the migration reached a safe point";
@@ -2016,17 +2740,23 @@ TEST(ProgramRootLeaseTakeover, T7a_TakeoverRetriesCasOnJournalHeadConflictAtSame
     const auto initial_head = initial_record->journal_head();
 
     // Between recovering's single raise_fence(2) and its first takeover CAS, release original's safe-point
-    // publication so the stored run record's journal_head genuinely advances at fence = 1 in the shared store.
+    // publication; its held release then commits and stays inside its store call, so the stored run record's
+    // journal_head genuinely advances at fence = 1 in the shared store and the original process stays where it is.
     recovering.view->before_takeover = [&] {
         if (recovering.view->takeover_attempts.load() == 1) {
             EXPECT_EQ(backend.checkpoints->load_fence(kOwner, world.run_id()), 2U);
             EXPECT_EQ(stored_fence(backend, world.run_id()), 1U);
             before_sp.release();
-            ASSERT_TRUE(after_sp.wait_entered_or([&] { return source_done.load(); }));
+            ASSERT_TRUE(after_release.wait_entered_or([&] { return source_done.load(); }));
             const auto advanced = backend.transitions->load_sync(kOwner, world.run_id());
             ASSERT_TRUE(advanced.has_value());
             EXPECT_EQ(advanced->continuation().fence, 1U);
+            EXPECT_EQ(advanced->continuation().state, ContinuationState::Running);
             EXPECT_NE(advanced->journal_head(), initial_head);
+            const auto advanced_lineage = backend.transitions->load_run_lineage_sync(kOwner, world.run_id());
+            ASSERT_TRUE(advanced_lineage);
+            EXPECT_FALSE(
+                backend.transitions->load_graph_migration_capsule_sync(kOwner, world.run_id(), advanced_lineage->id()));
         }
     };
 
@@ -2039,8 +2769,86 @@ TEST(ProgramRootLeaseTakeover, T7a_TakeoverRetriesCasOnJournalHeadConflictAtSame
         << "reconnect_core must not call raise_fence a second time on CAS retry";
     EXPECT_EQ(stored_fence(backend, world.run_id()), 2U);
 
-    after_sp.release();
-    EXPECT_FALSE(race->migration.get()) << "a migration of a source that was taken over published a successor";
+    after_release.release();
+    EXPECT_FALSE(race->migration.get()) << "a migration to an existing target id published a successor";
+    const auto stale = source_end.get();
+    EXPECT_EQ(stale.status(), ProgramTerminalStatus::Failed) << failure_of(stale);
+    ASSERT_TRUE(stale.failure());
+    EXPECT_EQ(stale.failure()->code, "P_RUN_TAKEN_OVER");
+    race.reset();
+    const auto runs = take_runs(world);
+    EXPECT_EQ(runs_of(runs, "tail"), 1U);
+    EXPECT_EQ(runs_of(runs, "last"), 1U);
+}
+
+TEST(ProgramRootLeaseTakeover, AReconnectCasRetryReloadsWhenSameGenerationAdvancesBeforeLineageCheck) {
+    SharedBackend backend;
+    Process       original(backend), recovering(backend);
+    LeaseWorld    world(next_world_id());
+    const auto    version = original.host.admit();
+    ASSERT_EQ(original.host.run(version, world.run_id("target")).status(), ProgramTerminalStatus::Completed);
+    (void)take_runs(world);
+
+    Gate before_sp, after_sp, after_release;
+    before_sp.arm();
+    after_sp.arm();
+    after_release.arm();
+    original.view->before_safe_point     = [&] { before_sp.pass(); };
+    original.view->after_safe_point      = [&] { after_sp.pass(); };
+    original.view->after_compare_publish = [&] {
+        if (after_sp.entered()) after_release.pass();
+    };
+    world.head_gate.arm();
+
+    auto              source = original.host.start(version, world.run_id());
+    std::atomic<bool> source_done{false};
+    auto              source_end = std::async(std::launch::async, [&] {
+        const auto result = source.wait();
+        source_done.store(true);
+        before_sp.notify();
+        after_sp.notify();
+        after_release.notify();
+        return result;
+    });
+    std::optional<MigrationRace> race;
+    race.emplace(original, world, version, source, world.head_gate);
+    const ReleaseOnExit release_all{[&] {
+        before_sp.release();
+        after_sp.release();
+        after_release.release();
+        world.head_gate.release();
+    }};
+    ASSERT_TRUE(before_sp.wait_entered_or([&] { return source_done.load(); }))
+        << "the source ended before the migration reached a safe point";
+
+    // On the first takeover attempt, commit the safe point (H1) and hold original right after it. Then, inside the
+    // CAS-conflict reload before load_run_lineage runs, release after_sp so the failed migration releases the held
+    // source to H2 while the retry loop still inspects r_run = H1.
+    recovering.view->before_takeover = [&] {
+        if (recovering.view->takeover_attempts.load() == 1) {
+            before_sp.release();
+            ASSERT_TRUE(after_sp.wait_entered_or([&] { return source_done.load(); }));
+        }
+    };
+    std::atomic<bool> released_before_lineage{false};
+    recovering.view->before_run_lineage_read = [&] {
+        if (recovering.view->takeover_attempts.load() >= 1 && !released_before_lineage.exchange(true)) {
+            after_sp.release();
+            ASSERT_TRUE(after_release.wait_entered_or([&] { return source_done.load(); }));
+        }
+    };
+
+    const auto recovered = recovering.host.reconnect(world.run_id()).wait();
+    EXPECT_TRUE(released_before_lineage.load());
+    ASSERT_EQ(recovered.status(), ProgramTerminalStatus::Completed) << failure_of(recovered);
+    EXPECT_EQ(recovering.view->takeover_attempts.load(), 2);
+    EXPECT_EQ(recovering.view->published_takeovers.load(), 1);
+    EXPECT_EQ(recovering.checkpoints->raised_fences(), (std::vector<std::uint64_t>{2U}))
+        << "reloading the same-generation head inside the CAS loop must not call raise_fence a second time";
+    EXPECT_EQ(stored_fence(backend, world.run_id()), 2U);
+
+    after_release.release();
+    EXPECT_FALSE(race->migration.get()) << "a migration to an existing target id published a successor";
     const auto stale = source_end.get();
     EXPECT_EQ(stale.status(), ProgramTerminalStatus::Failed) << failure_of(stale);
     ASSERT_TRUE(stale.failure());
@@ -2401,8 +3209,10 @@ TEST(ProgramRootLeaseTakeover, ReconnectDoesNotHangWhileControlIsInRefusal) {
     world.tail_gate.arm();
     const ReleaseOnExit release_tail{[&] { world.tail_gate.release(); }};
 
-    // Part 1: self_takeover -> reconnect_core(..., transition_lock_held=true) waiting on an existing unfinished control.
-    // Start control_a (attempt = 1, fence = 1) on original and hold it in "tail".
+    // Part 1: self_takeover -> reconnect_core(..., transition_lock_held=true) while another process moves the record to
+    // Interrupted at fence = 3 and control_b (fence = 2) is still live and unfinished. reconnect_core answers from the
+    // record without waiting on control_b; the record's fence is above control_a's successor fence, so control_a ends
+    // taken over. Start control_a (attempt = 1, fence = 1) on original and hold it in "tail".
     auto source_a = original.host.start(version, world.run_id());
     ASSERT_TRUE(world.tail_gate.wait_entered_or([&] { return static_cast<bool>(source_a.try_result()); }));
 
@@ -2431,7 +3241,7 @@ TEST(ProgramRootLeaseTakeover, ReconnectDoesNotHangWhileControlIsInRefusal) {
         [&](std::string_view run_id, std::uint64_t attempt, std::uint64_t, bool transition_mutex_locked) {
             if (run_id == world.run_id() && attempt == 2U) {
                 b_self_takeover_locked.store(transition_mutex_locked);
-                return !transition_mutex_locked && b_wait_parked.load() && !b_wait_parked_while_locked.load();
+                return !transition_mutex_locked && !b_wait_parked.load() && !b_wait_parked_while_locked.load();
             }
             return true;
         });
@@ -2476,10 +3286,10 @@ TEST(ProgramRootLeaseTakeover, ReconnectDoesNotHangWhileControlIsInRefusal) {
     world.tail_gate.release();
 
     const auto result_a = source_a.wait();
+    EXPECT_FALSE(b_wait_parked.load());
     tail_b_entered.release();
     ASSERT_TRUE(resumed_b.has_value());
     const auto result_b = resumed_b->wait();
-    EXPECT_TRUE(b_wait_parked.load());
     EXPECT_FALSE(b_wait_parked_while_locked.load());
     EXPECT_FALSE(b_self_takeover_locked.load());
     EXPECT_EQ(result_a.status(), ProgramTerminalStatus::Failed) << failure_of(result_a);
@@ -2519,7 +3329,7 @@ TEST(ProgramRootLeaseTakeover, ReconnectDoesNotHangWhileControlIsInRefusal) {
         [&](std::string_view run_id, std::uint64_t attempt, std::uint64_t, bool transition_mutex_locked) {
             if (run_id == world_top.run_id() && attempt == 1U) {
                 top_self_takeover_locked.store(transition_mutex_locked);
-                return !transition_mutex_locked && top_wait_parked.load() && !top_wait_parked_while_locked.load();
+                return !transition_mutex_locked && !top_wait_parked.load() && !top_wait_parked_while_locked.load();
             }
             return true;
         });
@@ -2545,24 +3355,865 @@ TEST(ProgramRootLeaseTakeover, ReconnectDoesNotHangWhileControlIsInRefusal) {
     EXPECT_EQ(stored_fence(backend, world_top.run_id()), 2U);
 
     // Calling the public top-level original.host.reconnect(world_top.run_id()) finds the Interrupted record at fence = 2
-    // and the live, unfinished source_top control on original, unlocks reconnect_lock before awaiting
-    // handle.control_->wait_async(), and lets source_top finish its refusal self_takeover without deadlocking.
+    // and answers from the record without waiting on the fenced-out source_top control on original.
     ProgramHandle reconnected_top = original.host.reconnect(world_top.run_id());
+    EXPECT_FALSE(top_wait_parked.load());
     top_reconnect_done.store(true);
     tail_top_entered.release();
 
     const auto result_reconnected_top = reconnected_top.wait();
     const auto result_source_top      = source_top->wait();
-    EXPECT_TRUE(top_wait_parked.load());
     EXPECT_FALSE(top_wait_parked_while_locked.load());
     EXPECT_FALSE(top_self_takeover_locked.load());
-    EXPECT_EQ(result_reconnected_top.status(), ProgramTerminalStatus::Failed) << failure_of(result_reconnected_top);
-    ASSERT_TRUE(result_reconnected_top.failure().has_value());
-    EXPECT_EQ(result_reconnected_top.failure()->code, "P_RUN_TAKEN_OVER");
+    EXPECT_EQ(result_reconnected_top.status(), ProgramTerminalStatus::Interrupted) << failure_of(result_reconnected_top);
+    EXPECT_EQ(result_reconnected_top.id(), paused_top.id());
     EXPECT_EQ(result_source_top.status(), ProgramTerminalStatus::Failed) << failure_of(result_source_top);
     ASSERT_TRUE(result_source_top.failure().has_value());
     EXPECT_EQ(result_source_top.failure()->code, "P_RUN_TAKEN_OVER");
     EXPECT_EQ(stored_fence(backend, world_top.run_id()), 2U);
+}
+
+TEST(ProgramRootLeaseTakeover, SelfTakeoverReportsTakenOverWhenPeerTakesOverAndSettlesAtSuccessorFence) {
+    std::atomic<bool>            hooked{false};
+    std::optional<ProgramResult> peer_result;
+    SharedBackend                backend;
+    Process                      original(backend), peer(backend);
+    LeaseWorld                   world(next_world_id());
+    const auto                   version = original.host.admit();
+    world.tail_gate.arm();
+    const ReleaseOnExit release_all{[&] {
+        original.view->before_run_lineage_read = nullptr;
+        world.tail_gate.release();
+    }};
+
+    auto source = original.host.start(version, world.run_id());
+    ASSERT_TRUE(world.tail_gate.wait_entered_or([&] { return static_cast<bool>(source.try_result()); }));
+
+    // While self_takeover read Running at fence = 1 and skipped Interrupted takeover, a peer takes over to
+    // fence = 2 and completes before reconnect_core reads the record: source must report P_RUN_TAKEN_OVER rather
+    // than retiring into the peer attempt's settled fence = 2 record.
+    original.view->before_run_lineage_read = [&] {
+        if (hooked.exchange(true)) return;
+        peer_result.emplace(peer.host.reconnect(world.run_id()).wait());
+    };
+    original.checkpoints->inject_refusal_stored_fence.store(2U);
+    world.tail_gate.release();
+
+    const auto result = source.wait();
+    EXPECT_TRUE(hooked.load());
+    ASSERT_TRUE(peer_result.has_value());
+    EXPECT_EQ(peer_result->status(), ProgramTerminalStatus::Completed) << failure_of(*peer_result);
+    EXPECT_EQ(stored_fence(backend, world.run_id()), 2U);
+    EXPECT_EQ(result.status(), ProgramTerminalStatus::Failed) << failure_of(result);
+    ASSERT_TRUE(result.failure().has_value());
+    EXPECT_EQ(result.failure()->code, "P_RUN_TAKEN_OVER");
+}
+
+TEST(ProgramRootLeaseTakeover, AReconnectRetriesInsteadOfReportingMissingLeaseWhenHeadMovesAndDeletesLease) {
+    std::atomic<bool>            lease_hook_ran{false};
+    std::optional<ProgramResult> live_result;
+    std::atomic<bool>            lease_absent_after_publish{false};
+    SharedBackend                backend;
+    Process                      owner(backend), reader(backend);
+    LeaseWorld                   world(next_world_id());
+    const auto                   version = owner.host.admit();
+    world.tail_gate.arm();
+    const ReleaseOnExit release_all{[&] {
+        reader.view->before_execution_lease_read = nullptr;
+        world.tail_gate.release();
+    }};
+
+    auto live = owner.host.start(version, world.run_id());
+    ASSERT_TRUE(world.tail_gate.wait_entered_or([&] { return static_cast<bool>(live.try_result()); }));
+    ASSERT_TRUE(owner.view->load_execution_lease_sync(kOwner, world.run_id()).has_value());
+
+    // After reader observes Running at fence = 1 and before it loads the execution lease, owner finishes at
+    // fence = 1 and deletes the lease row. Re-reading the head reveals the moved journal_head so reader retries
+    // instead of failing with P_RUN_LEASE_MISSING.
+    reader.view->before_execution_lease_read = [&] {
+        if (lease_hook_ran.exchange(true)) return;
+        world.tail_gate.release();
+        live_result.emplace(live.wait());
+        lease_absent_after_publish.store(!owner.view->load_execution_lease_sync(kOwner, world.run_id()).has_value());
+    };
+
+    const auto reconnected = reader.host.reconnect(world.run_id()).wait();
+    EXPECT_TRUE(lease_hook_ran.load());
+    ASSERT_TRUE(live_result.has_value());
+    EXPECT_EQ(live_result->status(), ProgramTerminalStatus::Completed) << failure_of(*live_result);
+    EXPECT_TRUE(lease_absent_after_publish.load());
+    EXPECT_EQ(reconnected.status(), ProgramTerminalStatus::Completed) << failure_of(reconnected);
+    EXPECT_EQ(reconnected.id(), live_result->id());
+    EXPECT_EQ(stored_fence(backend, world.run_id()), 1U);
+    EXPECT_EQ(reader.view->takeover_attempts.load(), 0);
+}
+
+TEST(ProgramRootLeaseTakeover, AReconnectWithMissingLeaseAndUnreadableHeadReportsConflictNotMissing) {
+    const auto probe = probe_run();
+    LeaseWorld world(next_world_id());
+    TempDir    live("root-lease-live"), image("root-lease-image");
+    (void)crash_at(world, live.path, image.path, probe.operations - 2, false, 2);
+    (void)take_runs(world);
+    world.crash.alive = true;
+    ASSERT_TRUE(stored_run(image.path, world.run_id()).lease);
+    drop_lease_rows(image.path);
+
+    world.crash.reset(image.path, image.path / "unused", -1, false);
+    std::atomic<bool>            armed{false};
+    auto                         stores = durable_stores(world, image.path);
+    auto                         view   = std::make_shared<ProcessView>(stores.transitions);
+    stores.transitions                  = view;
+    view->before_execution_lease_read   = [&] {
+        if (!armed.exchange(true)) view->drop_next_publication_head.store(true);
+    };
+    LeaseHost           restarted(std::move(stores));
+    const ReleaseOnExit clear_hook{[&] { view->before_execution_lease_read = nullptr; }};
+    try {
+        (void)restarted.reconnect(world.run_id());
+        ADD_FAILURE() << "a missing-lease reconnect whose head re-read found no head recovered or failed wrong";
+    } catch (const ProgramDiagnosticError& error) {
+        EXPECT_EQ(error.diagnostic().code, "P_RUN_RECOVERY_CONFLICT");
+    }
+    EXPECT_TRUE(armed.load());
+    EXPECT_EQ(view->dropped_publication_heads.load(), 1);
+    EXPECT_TRUE(take_runs(world).empty());
+    EXPECT_EQ(stored_run(image.path, world.run_id()).record->continuation().fence, 1U);
+}
+
+TEST(ProgramRootLeaseTakeover, SelfTakeoverReportsTakenOverWhenPeerReplacesToSuccessorGeneration) {
+    std::atomic<bool>            hooked{false};
+    std::atomic<bool>            peer_entered_last{false};
+    std::optional<ProgramResult> replaced_result;
+    std::optional<ProgramResult> peer_result;
+    std::string                  peer_error;
+    SharedBackend                backend;
+    Process                      original(backend), peer(backend);
+    LeaseWorld                   world(next_world_id());
+    const auto                   source_version = original.host.admit_javascript(
+        "root-lease-js-source.js",
+        R"JS(
+export function define() {
+  const graph = ng.graph("main");
+  graph.channel("started", {reducer: "overwrite", initial: false});
+  graph.channel("done", {reducer: "overwrite", initial: false});
+  graph.channel("finished", {reducer: "overwrite", initial: false});
+  graph.node("head", {type: "lt.head"});
+  graph.node("tail", {type: "lt.tail"});
+  graph.node("last", {type: "lt.last"});
+  graph.entry("head");
+  graph.edge("head", "tail");
+  graph.edge("tail", "last");
+  graph.exit("last");
+  return graph;
+}
+
+export function* main(input) {
+  yield ng.callCore("main", {}, "self-takeover:core");
+  yield ng.checkpoint({cursor: 1}, "self-takeover:handoff");
+  return {generation: 1};
+}
+)JS");
+    const auto target_version = original.host.admit_javascript(
+        "root-lease-js-target.js",
+        R"JS(
+export function define() {
+  const graph = ng.graph("main");
+  graph.channel("started", {reducer: "overwrite", initial: false});
+  graph.node("head", {type: "lt.head"});
+  graph.entry("head");
+  graph.exit("head");
+  return graph;
+}
+
+export function* main(input) {
+  return {generation: 2, handoff: input.handoff};
+}
+)JS");
+    world.tail_gate.arm();
+    const ReleaseOnExit release_all{[&] {
+        original.view->before_run_lineage_read = nullptr;
+        world.tail_gate.release();
+        world.last_gate.release();
+    }};
+
+    ProgramInvocation invocation{
+        json::object(), RunBudget{kWallMs, 1'000, 1'000, 2, 4, 20, 0, 0, 0}, "trace-" + world.run_id(), {}};
+    invocation.requested_run_id = world.run_id();
+    auto source                 = original.host.runtime().start(kOwner, source_version, std::move(invocation));
+    ASSERT_TRUE(world.tail_gate.wait_entered_or([&] { return static_cast<bool>(source.try_result()); }));
+
+    // While self_takeover read Running at fence = 1 and skipped Interrupted takeover, a peer takes over from
+    // head's committed checkpoint to fence = 2, pauses before ng.checkpoint, arms a handoff, and replaces the run
+    // into generation 2 (completed at fence = 1) before self_takeover's reconnect_core reads the lineage: source must
+    // complete as P_RUN_TAKEN_OVER rather than calling retire_to across run ids and deadlocking wait().
+    original.view->before_run_lineage_read = [&] {
+        if (hooked.exchange(true)) return;
+        std::async(std::launch::async, [&] {
+            try {
+                world.last_gate.arm();
+                const ReleaseOnExit release_peer{[&] { world.last_gate.release(); }};
+                auto                peer_handle = peer.host.reconnect(world.run_id());
+                const bool          entered =
+                    world.last_gate.wait_entered_or([&] { return static_cast<bool>(peer_handle.try_result()); });
+                peer_entered_last.store(entered);
+                if (entered) {
+                    auto handoff = peer_handle.next_handoff();
+                    world.last_gate.release();
+                    const auto        value    = handoff.value();
+                    const auto        boundary = peer_handle.snapshot();
+                    ProgramInvocation target_invocation{
+                        json{{"handoff", value}, {"previous_run_id", world.run_id()}},
+                        boundary.remaining_budget(),
+                        "trace-js-target",
+                        {}};
+                    target_invocation.requested_run_id = world.run_id("target");
+                    replaced_result.emplace(peer.host.runtime()
+                                                .replace(kOwner, std::move(handoff), target_version,
+                                                         std::move(target_invocation))
+                                                .wait());
+                }
+                world.last_gate.release();
+                peer_result.emplace(peer_handle.wait());
+            } catch (const std::exception& error) {
+                peer_error = error.what();
+            }
+        }).get();
+    };
+
+    original.checkpoints->inject_refusal_stored_fence.store(2U);
+    world.tail_gate.release();
+
+    const auto result = source.wait();
+    EXPECT_TRUE(hooked.load());
+    EXPECT_TRUE(peer_error.empty()) << peer_error;
+    EXPECT_TRUE(peer_entered_last.load())
+        << (peer_result ? failure_of(*peer_result) : std::string("no peer result"));
+    ASSERT_TRUE(replaced_result.has_value());
+    EXPECT_EQ(replaced_result->status(), ProgramTerminalStatus::Completed) << failure_of(*replaced_result);
+    const auto lineage = backend.transitions->load_run_lineage_sync(kOwner, world.run_id());
+    ASSERT_TRUE(lineage);
+    EXPECT_EQ(lineage->active_generation(), 2U);
+    EXPECT_EQ(stored_fence(backend, world.run_id()), 2U);
+    EXPECT_EQ(stored_fence(backend, world.run_id("target")), 1U);
+    EXPECT_EQ(result.status(), ProgramTerminalStatus::Failed) << failure_of(result);
+    ASSERT_TRUE(result.failure().has_value());
+    EXPECT_EQ(result.failure()->code, "P_RUN_TAKEN_OVER");
+}
+
+struct IoRunner {
+    asio::io_context                                           io;
+    asio::executor_work_guard<asio::io_context::executor_type> work{asio::make_work_guard(io)};
+    std::thread                                                thread{[this] { io.run(); }};
+    ~IoRunner() {
+        work.reset();
+        if (thread.joinable()) thread.join();
+    }
+};
+
+struct AsyncStepHold {
+    explicit AsyncStepHold(const asio::any_io_executor& executor)
+        : timer(std::make_shared<async::HostTimer>(executor)) {
+        entered_gate.arm();
+        timer->arm_never();
+    }
+    asio::awaitable<void> wait() {
+        bool should_wait = false;
+        {
+            std::lock_guard lock(mutex);
+            if (!released) {
+                entered     = true;
+                should_wait = true;
+            }
+        }
+        if (!should_wait) co_return;
+        entered_gate.notify();
+        asio::error_code ec;
+        co_await timer->async_wait(asio::redirect_error(asio::use_awaitable, ec));
+    }
+    bool entered_now() {
+        std::lock_guard lock(mutex);
+        return entered;
+    }
+    void release() {
+        {
+            std::lock_guard lock(mutex);
+            if (released) return;
+            released = true;
+        }
+        entered_gate.release();
+        asio::post(timer->get_executor(), [t = timer] {
+            t->arm_at((async::RuntimeClock::time_point::min)());
+        });
+    }
+    std::mutex                        mutex;
+    bool                              entered  = false;
+    bool                              released = false;
+    Gate                              entered_gate;
+    std::shared_ptr<async::HostTimer> timer;
+};
+
+struct CancellableSpawnHandler {
+    using cancellation_slot_type = asio::cancellation_slot;
+    asio::cancellation_slot                 slot;
+    std::function<void(std::exception_ptr)> on_done;
+    cancellation_slot_type get_cancellation_slot() const noexcept { return slot; }
+    void operator()(std::exception_ptr ep) { on_done(std::move(ep)); }
+};
+
+void emit_cancel_on(IoRunner& runner, asio::cancellation_signal& signal) {
+    Gate              applied_gate;
+    std::atomic<bool> applied{false};
+    applied_gate.arm();
+    asio::post(runner.io, [&] {
+        signal.emit(asio::cancellation_type::all);
+        asio::post(runner.io, [&] {
+            applied.store(true);
+            applied_gate.notify();
+        });
+    });
+    (void)applied_gate.wait_entered_or([&] { return applied.load(); });
+}
+
+std::string describe_exception(std::exception_ptr ep) {
+    if (!ep) return {};
+    try {
+        std::rethrow_exception(ep);
+    } catch (const std::exception& error) {
+        return error.what();
+    } catch (...) {
+        return "unknown exception";
+    }
+}
+
+struct ScopedMigrationRequestedObserver {
+    static std::mutex& mutex() {
+        static std::mutex m;
+        return m;
+    }
+    static std::function<void(std::string_view)>& callback() {
+        static std::function<void(std::string_view)> cb;
+        return cb;
+    }
+    static void dispatch(std::string_view run_id) {
+        std::function<void(std::string_view)> fn;
+        {
+            std::lock_guard lock(mutex());
+            fn = callback();
+        }
+        if (fn) fn(run_id);
+    }
+    explicit ScopedMigrationRequestedObserver(std::function<void(std::string_view)> fn) {
+        {
+            std::lock_guard lock(mutex());
+            callback() = std::move(fn);
+        }
+        program::detail::set_graph_migration_requested_observer_for_testing(
+            &ScopedMigrationRequestedObserver::dispatch);
+    }
+    ~ScopedMigrationRequestedObserver() {
+        program::detail::set_graph_migration_requested_observer_for_testing(nullptr);
+        std::lock_guard lock(mutex());
+        callback() = nullptr;
+    }
+    ScopedMigrationRequestedObserver(const ScopedMigrationRequestedObserver&)            = delete;
+    ScopedMigrationRequestedObserver& operator=(const ScopedMigrationRequestedObserver&) = delete;
+};
+
+TEST(ProgramRootLeaseTakeover, AMigrationCancelledDuringTargetPublicationCompletesRetirementAndTargetRun) {
+    SharedBackend                backend;
+    IoRunner                     runner;
+    Process                      original(backend, runner.io.get_executor());
+    LeaseWorld                   world(next_world_id());
+    const auto                   version = original.host.admit();
+    AsyncStepHold                hold_fan(runner.io.get_executor()), hold_tail(runner.io.get_executor());
+    Gate                         in_target, release_target, migrate1_done, follow_done;
+    std::atomic<bool>            entered_target{false}, paused_target{false};
+    std::atomic<bool>            migrate1_started{false}, migrate1_finished{false};
+    std::atomic<bool>            follow_started{false}, follow_finished{false};
+    std::optional<ProgramHandle> target_handle, source;
+    std::exception_ptr           migrate1_error, follow_error;
+    asio::cancellation_signal    cancel1;
+    in_target.arm();
+    release_target.arm();
+    migrate1_done.arm();
+    follow_done.arm();
+
+    const ReleaseOnExit release_all{[&] {
+        original.view->before_compare_publish = nullptr;
+        original.view->offload_store_calls.store(false);
+        in_target.release();
+        release_target.release();
+        hold_fan.release();
+        hold_tail.release();
+        if (migrate1_started.load() && !migrate1_finished.load()) {
+            emit_cancel_on(runner, cancel1);
+            (void)migrate1_done.wait_entered_or([&] { return migrate1_finished.load(); });
+        }
+        if (follow_started.load()) {
+            (void)follow_done.wait_entered_or([&] { return follow_finished.load(); });
+        }
+        if (source) {
+            if (!source->try_result()) (void)source->cancel();
+            (void)source->wait();
+        }
+        if (target_handle && !target_handle->try_result()) {
+            (void)target_handle->cancel();
+            (void)target_handle->wait();
+        }
+    }};
+
+    world.on_fan_async  = [&]() -> asio::awaitable<void> { co_await hold_fan.wait(); };
+    world.on_tail_async = [&](const std::string&) -> asio::awaitable<void> { co_await hold_tail.wait(); };
+    source.emplace(original.host.start(version, world.run_id()));
+    (void)hold_fan.entered_gate.wait_entered_or(
+        [&] { return hold_fan.entered_now() || static_cast<bool>(source->try_result()); });
+    ASSERT_TRUE(hold_fan.entered_now());
+
+    original.view->before_compare_publish = [&](const ProgramTransitionPublication& publication) {
+        if (publication.run_generation && publication.run_generation->generation() == 2U &&
+            !paused_target.exchange(true)) {
+            entered_target.store(true);
+            in_target.notify();
+            release_target.pass();
+        }
+    };
+    original.view->offload_store_calls.store(true);
+
+    {
+        Gate              requested_gate;
+        std::atomic<bool> requested{false};
+        requested_gate.arm();
+        ScopedMigrationRequestedObserver observer([&](std::string_view run_id) {
+            if (run_id == world.run_id()) {
+                requested.store(true);
+                requested_gate.notify();
+                hold_fan.release();
+            }
+        });
+        migrate1_started.store(true);
+        asio::post(runner.io, [&] {
+            asio::co_spawn(
+                runner.io,
+                [&]() -> asio::awaitable<void> {
+                    target_handle.emplace(co_await original.host.runtime().migrate_graph_async(
+                        *source, ProgramGraphMigrationTarget{version.id(), world.run_id("target"), {}}));
+                },
+                CancellableSpawnHandler{cancel1.slot(), [&](std::exception_ptr ep) {
+                                            migrate1_error = std::move(ep);
+                                            migrate1_finished.store(true);
+                                            migrate1_done.notify();
+                                        }});
+        });
+        (void)requested_gate.wait_entered_or([&] { return requested.load() || migrate1_finished.load(); });
+    }
+
+    (void)in_target.wait_entered_or([&] { return entered_target.load() || migrate1_finished.load(); });
+    ASSERT_TRUE(entered_target.load()) << describe_exception(migrate1_error);
+
+    emit_cancel_on(runner, cancel1);
+    release_target.release();
+    (void)migrate1_done.wait_entered_or([&] { return migrate1_finished.load(); });
+    ASSERT_TRUE(migrate1_finished.load());
+    ASSERT_FALSE(migrate1_error) << describe_exception(migrate1_error);
+    ASSERT_TRUE(target_handle.has_value());
+    EXPECT_EQ(target_handle->run_id(), world.run_id("target"));
+
+    const auto source_res = source->wait();
+    EXPECT_EQ(source_res.status(), ProgramTerminalStatus::Cancelled) << failure_of(source_res);
+    EXPECT_FALSE(source_res.failure().has_value()) << failure_of(source_res);
+    EXPECT_FALSE(backend.transitions->load_execution_lease_sync(kOwner, world.run_id()));
+    const auto lineage_mid = backend.transitions->load_run_lineage_sync(kOwner, world.run_id());
+    ASSERT_TRUE(lineage_mid);
+    EXPECT_EQ(lineage_mid->active_generation(), 2U);
+
+    // Follow-up migration against the retired source rejects cleanly as P_GRAPH_MIGRATION_STALE, not as parked hold.
+    follow_started.store(true);
+    asio::post(runner.io, [&] {
+        asio::co_spawn(
+            runner.io,
+            [&]() -> asio::awaitable<void> {
+                (void)co_await original.host.runtime().migrate_graph_async(
+                    *source, ProgramGraphMigrationTarget{version.id(), world.run_id("target-2"), {}});
+            },
+            [&](std::exception_ptr ep) {
+                follow_error = std::move(ep);
+                follow_finished.store(true);
+                follow_done.notify();
+            });
+    });
+    (void)follow_done.wait_entered_or([&] { return follow_finished.load(); });
+    ASSERT_TRUE(follow_error);
+    try {
+        std::rethrow_exception(follow_error);
+    } catch (const ProgramDiagnosticError& err) {
+        EXPECT_EQ(err.diagnostic().code, "P_GRAPH_MIGRATION_STALE");
+    }
+
+    hold_tail.release();
+    const auto target_res = target_handle->wait();
+    EXPECT_EQ(target_res.status(), ProgramTerminalStatus::Completed) << failure_of(target_res);
+    EXPECT_EQ(items_of(target_res.output()), std::set<std::string>(kSends.begin(), kSends.end()));
+    EXPECT_EQ(stored_fence(backend, world.run_id("target")), 1U);
+    EXPECT_FALSE(backend.transitions->load_execution_lease_sync(kOwner, world.run_id("target")));
+}
+
+TEST(ProgramRootLeaseTakeover, AMigrationCancelledWithThrownPublishAfterCommitFinishesRetirementAndTargetRun) {
+    SharedBackend                backend;
+    IoRunner                     runner;
+    Process                      original(backend, runner.io.get_executor());
+    LeaseWorld                   world(next_world_id());
+    const auto                   version = original.host.admit();
+    AsyncStepHold                hold_fan(runner.io.get_executor()), hold_tail(runner.io.get_executor());
+    Gate                         in_target, release_target, migrate1_done;
+    std::atomic<bool>            entered_target{false}, paused_target{false};
+    std::atomic<bool>            migrate1_started{false}, migrate1_finished{false};
+    std::optional<ProgramHandle> target_handle, source;
+    std::exception_ptr           migrate1_error;
+    asio::cancellation_signal    cancel1;
+    in_target.arm();
+    release_target.arm();
+    migrate1_done.arm();
+
+    const ReleaseOnExit release_all{[&] {
+        original.view->before_compare_publish               = nullptr;
+        original.view->after_compare_publish_execution_meta = nullptr;
+        original.view->offload_store_calls.store(false);
+        in_target.release();
+        release_target.release();
+        hold_fan.release();
+        hold_tail.release();
+        if (migrate1_started.load() && !migrate1_finished.load()) {
+            emit_cancel_on(runner, cancel1);
+            (void)migrate1_done.wait_entered_or([&] { return migrate1_finished.load(); });
+        }
+        if (source) {
+            if (!source->try_result()) (void)source->cancel();
+            (void)source->wait();
+        }
+        if (target_handle && !target_handle->try_result()) {
+            (void)target_handle->cancel();
+            (void)target_handle->wait();
+        }
+    }};
+
+    world.on_fan_async  = [&]() -> asio::awaitable<void> { co_await hold_fan.wait(); };
+    world.on_tail_async = [&](const std::string&) -> asio::awaitable<void> { co_await hold_tail.wait(); };
+    source.emplace(original.host.start(version, world.run_id()));
+    (void)hold_fan.entered_gate.wait_entered_or(
+        [&] { return hold_fan.entered_now() || static_cast<bool>(source->try_result()); });
+    ASSERT_TRUE(hold_fan.entered_now());
+
+    original.view->before_compare_publish = [&](const ProgramTransitionPublication& publication) {
+        if (publication.run_generation && publication.run_generation->generation() == 2U &&
+            !paused_target.exchange(true)) {
+            entered_target.store(true);
+            in_target.notify();
+            release_target.pass();
+        }
+    };
+    original.view->after_compare_publish_execution_meta = [&](const std::string&, std::uint64_t gen) {
+        if (gen == 2U) throw asio::system_error(asio::error::operation_aborted);
+    };
+    original.view->offload_store_calls.store(true);
+
+    {
+        Gate              requested_gate;
+        std::atomic<bool> requested{false};
+        requested_gate.arm();
+        ScopedMigrationRequestedObserver observer([&](std::string_view run_id) {
+            if (run_id == world.run_id()) {
+                requested.store(true);
+                requested_gate.notify();
+                hold_fan.release();
+            }
+        });
+        migrate1_started.store(true);
+        asio::post(runner.io, [&] {
+            asio::co_spawn(
+                runner.io,
+                [&]() -> asio::awaitable<void> {
+                    target_handle.emplace(co_await original.host.runtime().migrate_graph_async(
+                        *source, ProgramGraphMigrationTarget{version.id(), world.run_id("target"), {}}));
+                },
+                CancellableSpawnHandler{cancel1.slot(), [&](std::exception_ptr ep) {
+                                            migrate1_error = std::move(ep);
+                                            migrate1_finished.store(true);
+                                            migrate1_done.notify();
+                                        }});
+        });
+        (void)requested_gate.wait_entered_or([&] { return requested.load() || migrate1_finished.load(); });
+    }
+
+    (void)in_target.wait_entered_or([&] { return entered_target.load() || migrate1_finished.load(); });
+    ASSERT_TRUE(entered_target.load()) << describe_exception(migrate1_error);
+
+    emit_cancel_on(runner, cancel1);
+    release_target.release();
+    (void)migrate1_done.wait_entered_or([&] { return migrate1_finished.load(); });
+    ASSERT_TRUE(migrate1_finished.load());
+    ASSERT_FALSE(migrate1_error) << describe_exception(migrate1_error);
+    ASSERT_TRUE(target_handle.has_value());
+
+    const auto source_res = source->wait();
+    EXPECT_EQ(source_res.status(), ProgramTerminalStatus::Cancelled) << failure_of(source_res);
+    EXPECT_FALSE(source_res.failure().has_value()) << failure_of(source_res);
+    EXPECT_FALSE(backend.transitions->load_execution_lease_sync(kOwner, world.run_id()));
+    const auto lineage_mid = backend.transitions->load_run_lineage_sync(kOwner, world.run_id());
+    ASSERT_TRUE(lineage_mid);
+    EXPECT_EQ(lineage_mid->active_generation(), 2U);
+
+    hold_tail.release();
+    const auto target_res = target_handle->wait();
+    EXPECT_EQ(target_res.status(), ProgramTerminalStatus::Completed) << failure_of(target_res);
+    EXPECT_EQ(items_of(target_res.output()), std::set<std::string>(kSends.begin(), kSends.end()));
+    EXPECT_EQ(stored_fence(backend, world.run_id("target")), 1U);
+}
+
+TEST(ProgramRootLeaseTakeover, AMigrationCancelledBeforeTargetCommitReleasesSourceHoldBeforeReturning) {
+    SharedBackend                backend;
+    IoRunner                     runner;
+    Process                      original(backend, runner.io.get_executor(), true);
+    LeaseWorld                   world(next_world_id());
+    const auto                   version = original.host.admit();
+    AsyncStepHold                hold_fan(runner.io.get_executor()), hold_tail(runner.io.get_executor());
+    Gate                         in_target, release_target, migrate1_done, second_gate, migrate2_done;
+    std::atomic<bool>            entered_target{false}, paused_target{false}, track_release{false};
+    std::atomic<bool>            release_published{false}, released_at_completion{false};
+    std::atomic<bool>            migrate1_started{false}, migrate1_finished{false};
+    std::atomic<bool>            migrate2_started{false}, migrate2_finished{false}, second_armed{false};
+    std::optional<ProgramHandle> source;
+    std::exception_ptr           migrate1_error, migrate2_error;
+    asio::cancellation_signal    cancel1, cancel2;
+    in_target.arm();
+    release_target.arm();
+    migrate1_done.arm();
+    second_gate.arm();
+    migrate2_done.arm();
+
+    const ReleaseOnExit release_all{[&] {
+        original.view->before_compare_publish               = nullptr;
+        original.view->after_compare_publish_execution_meta = nullptr;
+        original.view->offload_store_calls.store(false);
+        in_target.release();
+        release_target.release();
+        second_gate.release();
+        hold_fan.release();
+        hold_tail.release();
+        if (migrate1_started.load() && !migrate1_finished.load()) {
+            emit_cancel_on(runner, cancel1);
+            (void)migrate1_done.wait_entered_or([&] { return migrate1_finished.load(); });
+        }
+        if (migrate2_started.load() && !migrate2_finished.load()) {
+            emit_cancel_on(runner, cancel2);
+            (void)migrate2_done.wait_entered_or([&] { return migrate2_finished.load(); });
+        }
+        if (source) {
+            if (!source->try_result()) (void)source->cancel();
+            (void)source->wait();
+        }
+    }};
+
+    world.on_fan_async  = [&]() -> asio::awaitable<void> { co_await hold_fan.wait(); };
+    world.on_tail_async = [&](const std::string&) -> asio::awaitable<void> { co_await hold_tail.wait(); };
+    source.emplace(original.host.start(version, world.run_id()));
+    (void)hold_fan.entered_gate.wait_entered_or(
+        [&] { return hold_fan.entered_now() || static_cast<bool>(source->try_result()); });
+    ASSERT_TRUE(hold_fan.entered_now());
+
+    original.view->before_compare_publish = [&](const ProgramTransitionPublication& publication) {
+        if (publication.run_generation && publication.run_generation->generation() == 2U &&
+            !paused_target.exchange(true)) {
+            entered_target.store(true);
+            in_target.notify();
+            release_target.pass();
+            track_release.store(true);
+            throw asio::system_error(asio::error::operation_aborted);
+        }
+    };
+    original.view->after_compare_publish_execution_meta = [&](const std::string& run_id, std::uint64_t gen) {
+        if (track_release.load() && run_id == world.run_id() && gen == 0U) {
+            release_published.store(true);
+        }
+    };
+    original.view->offload_store_calls.store(true);
+
+    {
+        Gate              requested_gate;
+        std::atomic<bool> requested{false};
+        requested_gate.arm();
+        ScopedMigrationRequestedObserver observer([&](std::string_view run_id) {
+            if (run_id == world.run_id()) {
+                requested.store(true);
+                requested_gate.notify();
+                hold_fan.release();
+            }
+        });
+        migrate1_started.store(true);
+        asio::post(runner.io, [&] {
+            asio::co_spawn(
+                runner.io,
+                [&]() -> asio::awaitable<void> {
+                    (void)co_await original.host.runtime().migrate_graph_async(
+                        *source, ProgramGraphMigrationTarget{version.id(), world.run_id("target"), {}});
+                },
+                CancellableSpawnHandler{cancel1.slot(), [&](std::exception_ptr ep) {
+                                            released_at_completion.store(release_published.load());
+                                            migrate1_error = std::move(ep);
+                                            migrate1_finished.store(true);
+                                            migrate1_done.notify();
+                                        }});
+        });
+        (void)requested_gate.wait_entered_or([&] { return requested.load() || migrate1_finished.load(); });
+    }
+
+    (void)in_target.wait_entered_or([&] { return entered_target.load() || migrate1_finished.load(); });
+    ASSERT_TRUE(entered_target.load()) << describe_exception(migrate1_error);
+
+    emit_cancel_on(runner, cancel1);
+    release_target.release();
+    (void)migrate1_done.wait_entered_or([&] { return migrate1_finished.load(); });
+    ASSERT_TRUE(migrate1_finished.load());
+    ASSERT_TRUE(released_at_completion.load());
+    ASSERT_TRUE(migrate1_error);
+    try {
+        std::rethrow_exception(migrate1_error);
+    } catch (const asio::system_error& err) {
+        EXPECT_EQ(err.code(), asio::error::operation_aborted);
+    }
+
+    EXPECT_FALSE(backend.transitions->load_sync(kOwner, world.run_id("target")));
+    const auto lineage = backend.transitions->load_run_lineage_sync(kOwner, world.run_id());
+    ASSERT_TRUE(lineage);
+    EXPECT_EQ(lineage->active_generation(), 1U);
+    EXPECT_TRUE(backend.transitions->load_execution_lease_sync(kOwner, world.run_id()));
+
+    {
+        ScopedMigrationRequestedObserver observer([&](std::string_view run_id) {
+            if (run_id == world.run_id()) {
+                second_armed.store(true);
+                second_gate.notify();
+            }
+        });
+        migrate2_started.store(true);
+        asio::post(runner.io, [&] {
+            asio::co_spawn(
+                runner.io,
+                [&]() -> asio::awaitable<void> {
+                    (void)co_await original.host.runtime().migrate_graph_async(
+                        *source, ProgramGraphMigrationTarget{version.id(), world.run_id("target-2"), {}});
+                },
+                CancellableSpawnHandler{cancel2.slot(), [&](std::exception_ptr ep) {
+                                            migrate2_error = std::move(ep);
+                                            migrate2_finished.store(true);
+                                            second_gate.notify();
+                                            migrate2_done.notify();
+                                        }});
+        });
+        (void)second_gate.wait_entered_or([&] { return second_armed.load() || migrate2_finished.load(); });
+    }
+    if (second_armed.load()) emit_cancel_on(runner, cancel2);
+    (void)migrate2_done.wait_entered_or([&] { return migrate2_finished.load(); });
+    const auto second_error = second_armed.load() ? std::string{} : describe_exception(migrate2_error);
+    EXPECT_EQ(second_error.find("already has an outstanding migration request"), std::string::npos) << second_error;
+
+    hold_tail.release();
+    const auto result = source->wait();
+    EXPECT_EQ(result.status(), ProgramTerminalStatus::Completed) << failure_of(result);
+    EXPECT_EQ(items_of(result.output()), std::set<std::string>(kSends.begin(), kSends.end()));
+    EXPECT_FALSE(backend.transitions->load_execution_lease_sync(kOwner, world.run_id()));
+}
+
+TEST(ProgramRootLeaseTakeover, AMigrationCancelledOnMultiThreadPoolCompletesRetirementAndTargetRun) {
+    SharedBackend                backend;
+    IoRunner                     runner;
+    Process                      original(backend);
+    LeaseWorld                   world(next_world_id());
+    const auto                   version = original.host.admit();
+    Gate                         in_target, release_target, migrate1_done;
+    std::atomic<bool>            entered_target{false}, paused_target{false};
+    std::atomic<bool>            migrate1_started{false}, migrate1_finished{false};
+    std::optional<ProgramHandle> target_handle, source;
+    std::exception_ptr           migrate1_error;
+    asio::cancellation_signal    cancel1;
+    world.fan_gate.arm();
+    world.tail_gate.arm();
+    in_target.arm();
+    release_target.arm();
+    migrate1_done.arm();
+
+    const ReleaseOnExit release_all{[&] {
+        original.view->before_compare_publish = nullptr;
+        original.view->offload_store_calls.store(false);
+        in_target.release();
+        release_target.release();
+        world.fan_gate.release();
+        world.tail_gate.release();
+        if (migrate1_started.load() && !migrate1_finished.load()) {
+            emit_cancel_on(runner, cancel1);
+            (void)migrate1_done.wait_entered_or([&] { return migrate1_finished.load(); });
+        }
+        if (source) {
+            if (!source->try_result()) (void)source->cancel();
+            (void)source->wait();
+        }
+        if (target_handle && !target_handle->try_result()) {
+            (void)target_handle->cancel();
+            (void)target_handle->wait();
+        }
+    }};
+
+    source.emplace(original.host.start(version, world.run_id()));
+    ASSERT_TRUE(world.fan_gate.wait_entered_or([&] { return static_cast<bool>(source->try_result()); }));
+
+    original.view->before_compare_publish = [&](const ProgramTransitionPublication& publication) {
+        if (publication.run_generation && publication.run_generation->generation() == 2U &&
+            !paused_target.exchange(true)) {
+            entered_target.store(true);
+            in_target.notify();
+            release_target.pass();
+        }
+    };
+    original.view->offload_store_calls.store(true);
+
+    {
+        MigrationRequestedGate requested(world.run_id(), world.fan_gate);
+        migrate1_started.store(true);
+        asio::post(runner.io, [&] {
+            asio::co_spawn(
+                runner.io,
+                [&]() -> asio::awaitable<void> {
+                    target_handle.emplace(co_await original.host.runtime().migrate_graph_async(
+                        *source, ProgramGraphMigrationTarget{version.id(), world.run_id("target"), {}}));
+                },
+                CancellableSpawnHandler{cancel1.slot(), [&](std::exception_ptr ep) {
+                                            migrate1_error = std::move(ep);
+                                            migrate1_finished.store(true);
+                                            migrate1_done.notify();
+                                        }});
+        });
+        (void)in_target.wait_entered_or([&] { return entered_target.load() || migrate1_finished.load(); });
+    }
+    ASSERT_TRUE(entered_target.load()) << describe_exception(migrate1_error);
+
+    emit_cancel_on(runner, cancel1);
+    release_target.release();
+    (void)migrate1_done.wait_entered_or([&] { return migrate1_finished.load(); });
+    ASSERT_TRUE(migrate1_finished.load());
+    ASSERT_FALSE(migrate1_error) << describe_exception(migrate1_error);
+    ASSERT_TRUE(target_handle.has_value());
+
+    const auto source_res = source->wait();
+    EXPECT_EQ(source_res.status(), ProgramTerminalStatus::Cancelled) << failure_of(source_res);
+    EXPECT_FALSE(source_res.failure().has_value()) << failure_of(source_res);
+
+    world.tail_gate.release();
+    const auto target_res = target_handle->wait();
+    EXPECT_EQ(target_res.status(), ProgramTerminalStatus::Completed) << failure_of(target_res);
+    EXPECT_EQ(items_of(target_res.output()), std::set<std::string>(kSends.begin(), kSends.end()));
+    const auto lineage = backend.transitions->load_run_lineage_sync(kOwner, world.run_id());
+    ASSERT_TRUE(lineage);
+    EXPECT_EQ(lineage->active_generation(), 2U);
+    EXPECT_EQ(stored_fence(backend, world.run_id("target")), 1U);
 }
 
 }  // namespace

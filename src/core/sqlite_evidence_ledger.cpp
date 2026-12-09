@@ -3,6 +3,7 @@
 #include "process_generation.h"
 
 #include "own_json.h"
+#include "sqlite_wal.h"
 
 #include <sqlite3.h>
 
@@ -632,7 +633,10 @@ struct SqliteEvidenceLedger::Impl {
             if (sqlite3_busy_timeout(db, static_cast<int>(busy_timeout.count())) != SQLITE_OK) {
                 throw_sqlite_error(db, "configure busy timeout failed");
             }
-            execute(db, "PRAGMA foreign_keys = ON");
+            if (std::string fk_error;
+                !neograph::detail::sqlite_enable_and_verify_foreign_keys(db, &fk_error)) {
+                throw std::runtime_error("SqliteEvidenceLedger: " + fk_error);
+            }
             execute(db, kSchema);
         } catch (...) {
             sqlite3_close(db);

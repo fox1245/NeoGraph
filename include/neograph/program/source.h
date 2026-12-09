@@ -15,6 +15,10 @@
 
 namespace neograph::program {
 
+namespace detail {
+class ProgramSourceAccess;
+}
+
 /**
  * Source identity carried by Program values. CanonicalJson is retained only
  * for decoding already-stored legacy artifacts; it is not a new-authoring
@@ -148,6 +152,8 @@ public:
     std::string        serialize_canonical() const;
 
 private:
+    friend class detail::ProgramSourceAccess;
+
     struct Impl;
     explicit ProgramSource(std::shared_ptr<const Impl> impl);
     std::shared_ptr<const Impl> impl_;

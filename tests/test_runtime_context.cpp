@@ -2,11 +2,15 @@
 #include "fixtures/typed_provider.h"
 #include <neograph/provider_outcome_codec.h>
 
+#include "../src/core/context_json_access.h"
+
 #include <gtest/gtest.h>
 
 #include <algorithm>
 #include <stdexcept>
 #include <string>
+#include <typeinfo>
+#include <utility>
 
 using namespace neograph;
 
@@ -321,4 +325,135 @@ TEST(RuntimeContext, PublicFactoriesRejectInvalidEnumValues) {
     artifact.media_type = "application/json";
     artifact.content = json::object();
     EXPECT_THROW(ContextArtifact::create(std::move(artifact)), std::invalid_argument);
+}
+
+TEST(RuntimeContext, JsonEntryPointsMatchStoredTextParsers) {
+    const auto refusal = [](auto&& fn) -> std::pair<std::string, std::string> {
+        try {
+            fn();
+        } catch (const std::exception& err) {
+            return {typeid(err).name(), err.what()};
+        }
+        return {"no-throw", "no-throw"};
+    };
+    const auto expect_same_refusal = [](const auto& json_outcome, const auto& text_outcome) {
+        EXPECT_EQ(json_outcome.first, text_outcome.first);
+        EXPECT_EQ(json_outcome.second, text_outcome.second);
+    };
+
+    const auto artifact = required_skill();
+    const std::string artifact_text = artifact.serialize_canonical();
+    const auto artifact_from_json =
+        detail::ContextArtifactAccess::parse_json(json::parse(artifact_text));
+    const auto artifact_from_text = ContextArtifact::parse(artifact_text);
+    EXPECT_EQ(artifact_from_json.id(), artifact_from_text.id());
+    EXPECT_EQ(artifact_from_json.serialize_canonical(),
+              artifact_from_text.serialize_canonical());
+    expect_same_refusal(refusal([&] { (void)detail::ContextArtifactAccess::parse_json(
+                                           json::parse("{}")); }),
+                        refusal([&] { (void)ContextArtifact::parse("{}"); }));
+
+    ContextEpochData epoch_data;
+    epoch_data.run_id             = "run_json";
+    epoch_data.sequence           = 1;
+    epoch_data.feed_id            = "hist_json";
+    epoch_data.raw_from_sequence  = 1;
+    epoch_data.raw_through_sequence = 42;
+    epoch_data.raw_window_digest  = sha('7');
+    epoch_data.artifact_ids       = {artifact.id()};
+    epoch_data.guarantee_profile  = RuntimeGuaranteeProfile::Strict;
+    const auto epoch = ContextEpoch::create(std::move(epoch_data));
+    const std::string epoch_text = epoch.serialize_canonical();
+    const auto epoch_from_json = detail::ContextEpochAccess::parse_json(json::parse(epoch_text));
+    const auto epoch_from_text = ContextEpoch::parse(epoch_text);
+    EXPECT_EQ(epoch_from_json.id(), epoch_from_text.id());
+    EXPECT_EQ(epoch_from_json.serialize_canonical(), epoch_from_text.serialize_canonical());
+    expect_same_refusal(
+        refusal([&] { (void)detail::ContextEpochAccess::parse_json(json::parse("{}")); }),
+        refusal([&] { (void)ContextEpoch::parse("{}"); }));
+
+    ContextAssemblyReceiptData receipt_data;
+    receipt_data.context_epoch_id           = epoch.id();
+    receipt_data.normalized_request_digest  = sha('2');
+    receipt_data.message_window_digest      = sha('3');
+    receipt_data.artifact_ids               = {artifact.id()};
+    receipt_data.required_skill_artifact_ids = {artifact.id()};
+    receipt_data.raw_from_sequence          = 1;
+    receipt_data.raw_through_sequence       = 42;
+    receipt_data.estimated_input_tokens     = 900;
+    receipt_data.mandatory_input_tokens     = 200;
+    const auto receipt = ContextAssemblyReceipt::create(receipt_data, epoch, {artifact});
+    const std::string receipt_text = receipt.serialize_canonical();
+    const auto receipt_from_json = detail::ContextAssemblyReceiptAccess::parse_json(
+        json::parse(receipt_text), epoch, {artifact});
+    const auto receipt_from_text =
+        ContextAssemblyReceipt::parse(receipt_text, epoch, {artifact});
+    EXPECT_EQ(receipt_from_json.id(), receipt_from_text.id());
+    EXPECT_EQ(receipt_from_json.serialize_canonical(),
+              receipt_from_text.serialize_canonical());
+    expect_same_refusal(
+        refusal([&] {
+            (void)detail::ContextAssemblyReceiptAccess::parse_json(json::parse("{}"), epoch,
+                                                                   {artifact});
+        }),
+        refusal([&] { (void)ContextAssemblyReceipt::parse("{}", epoch, {artifact}); }));
+}
+
+TEST(RuntimeContext, ContextEpochParseRefusesStoredIdMismatch) {
+    const auto skill = required_skill();
+    ContextEpochData data;
+    data.run_id                    = "run_epoch_id";
+    data.sequence                  = 1;
+    data.feed_id                   = "hist_epoch_id";
+    data.raw_from_sequence         = 1;
+    data.raw_through_sequence      = 42;
+    data.raw_window_digest         = sha('8');
+    data.artifact_ids              = {skill.id()};
+    data.guarantee_profile         = RuntimeGuaranteeProfile::Strict;
+    const auto epoch               = ContextEpoch::create(std::move(data));
+
+    json tampered = json::parse(epoch.serialize_canonical());
+    tampered["id"] = sha('0');
+    try {
+        (void)ContextEpoch::parse(tampered.dump());
+        FAIL() << "a stored ContextEpoch whose id differs from its content must be refused";
+    } catch (const std::invalid_argument& err) {
+        EXPECT_EQ(std::string(err.what()), "Stored ContextEpoch id mismatch");
+    }
+}
+
+TEST(RuntimeContext, ContextAssemblyReceiptParseRefusesStoredIdMismatch) {
+    const auto skill = required_skill();
+    ContextEpochData epoch_data;
+    epoch_data.run_id               = "run_receipt_id";
+    epoch_data.sequence             = 1;
+    epoch_data.feed_id              = "hist_receipt_id";
+    epoch_data.raw_from_sequence    = 1;
+    epoch_data.raw_through_sequence = 42;
+    epoch_data.raw_window_digest    = sha('9');
+    epoch_data.artifact_ids         = {skill.id()};
+    epoch_data.guarantee_profile    = RuntimeGuaranteeProfile::Strict;
+    const auto epoch                = ContextEpoch::create(std::move(epoch_data));
+
+    ContextAssemblyReceiptData data;
+    data.context_epoch_id            = epoch.id();
+    data.normalized_request_digest   = sha('2');
+    data.message_window_digest       = sha('3');
+    data.artifact_ids                = {skill.id()};
+    data.required_skill_artifact_ids = {skill.id()};
+    data.raw_from_sequence           = 1;
+    data.raw_through_sequence        = 42;
+    data.estimated_input_tokens      = 900;
+    data.mandatory_input_tokens      = 200;
+    const auto receipt               = ContextAssemblyReceipt::create(data, epoch, {skill});
+
+    json tampered = json::parse(receipt.serialize_canonical());
+    tampered["id"] = sha('0');
+    try {
+        (void)ContextAssemblyReceipt::parse(tampered.dump(), epoch, {skill});
+        FAIL() << "a stored ContextAssemblyReceipt whose id differs from its content must be "
+                  "refused";
+    } catch (const std::invalid_argument& err) {
+        EXPECT_EQ(std::string(err.what()), "Stored ContextAssemblyReceipt id mismatch");
+    }
 }

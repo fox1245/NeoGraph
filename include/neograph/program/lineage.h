@@ -18,6 +18,11 @@
 
 namespace neograph::program {
 
+namespace detail {
+class RunGenerationAccess;
+class RunLineageAccess;
+}
+
 class ProgramRunRecord;
 
 /** Exact durable hook head retained across a runtime-state transfer. */
@@ -49,7 +54,8 @@ struct ProgramRuntimeStateTransferReceiptData {
 /** Immutable content-addressed runtime-state evidence for a successor generation. */
 class NEOGRAPH_PROGRAM_API ProgramRuntimeStateTransferReceipt final {
 public:
-    static constexpr std::uint32_t STORAGE_SCHEMA_VERSION = 1;
+    static constexpr std::uint32_t MIN_STORAGE_SCHEMA_VERSION = 1;
+    static constexpr std::uint32_t STORAGE_SCHEMA_VERSION     = 1;
 
     explicit ProgramRuntimeStateTransferReceipt(ProgramRuntimeStateTransferReceiptData data);
     static ProgramRuntimeStateTransferReceipt parse(std::string_view stored_bytes);
@@ -101,7 +107,8 @@ struct ProgramRunGenerationData {
 /** Immutable identity of one admitted topology generation in a run lineage. */
 class NEOGRAPH_PROGRAM_API ProgramRunGeneration final {
 public:
-    static constexpr std::uint32_t STORAGE_SCHEMA_VERSION = 4;
+    static constexpr std::uint32_t MIN_STORAGE_SCHEMA_VERSION = 1;
+    static constexpr std::uint32_t STORAGE_SCHEMA_VERSION     = 4;
 
     static ProgramRunGeneration create(ProgramRunGenerationData data);
     static ProgramRunGeneration parse(std::string_view stored_bytes);
@@ -124,6 +131,15 @@ public:
     std::string                       serialize_canonical() const;
 
 private:
+    friend class detail::RunGenerationAccess;
+
+    /// Reads the stored generation body of @p value.
+    static ProgramRunGeneration parse_json(const json& value);
+    static ProgramRunGeneration seal_parsed(std::uint32_t                   storage_schema_version,
+                                            ProgramRunGenerationData        data,
+                                            std::optional<std::string_view> stored_id,
+                                            std::string                     canonical_bytes);
+
     struct Impl;
     explicit ProgramRunGeneration(std::shared_ptr<const Impl> impl);
     std::shared_ptr<const Impl> impl_;
@@ -171,6 +187,15 @@ public:
     std::string                       serialize_canonical() const;
 
 private:
+    friend class detail::RunLineageAccess;
+
+    /// Reads the stored lineage body of @p value.
+    static ProgramRunLineage parse_json(const json& value);
+    static ProgramRunLineage seal_parsed(std::uint32_t                   storage_schema_version,
+                                         ProgramRunLineageData           data,
+                                         std::optional<std::string_view> stored_id,
+                                         std::string                     canonical_bytes);
+
     struct Impl;
     explicit ProgramRunLineage(std::shared_ptr<const Impl> impl);
     std::shared_ptr<const Impl> impl_;

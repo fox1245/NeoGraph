@@ -109,7 +109,8 @@ class NEOGRAPH_PROGRAM_API ProgramPendingInput {
 public:
     /// Version 2 adds the Core interrupt id (#388); a value without one keeps
     /// version 1, its bytes and its id.
-    static constexpr std::uint32_t STORAGE_SCHEMA_VERSION = 2;
+    static constexpr std::uint32_t MIN_STORAGE_SCHEMA_VERSION = 1;
+    static constexpr std::uint32_t STORAGE_SCHEMA_VERSION     = 2;
 
     explicit ProgramPendingInput(ProgramPendingInputData data);
     static ProgramPendingInput parse(std::string_view stored_bytes);
@@ -160,7 +161,8 @@ struct ProgramPendingInputUpdate {
 class NEOGRAPH_PROGRAM_API ProgramPendingEffect {
 public:
     /// Version 2 adds the Core interrupt id (#388), as for ProgramPendingInput.
-    static constexpr std::uint32_t STORAGE_SCHEMA_VERSION = 2;
+    static constexpr std::uint32_t MIN_STORAGE_SCHEMA_VERSION = 1;
+    static constexpr std::uint32_t STORAGE_SCHEMA_VERSION     = 2;
 
     explicit ProgramPendingEffect(ProgramPendingEffectData data);
     static ProgramPendingEffect parse(std::string_view stored_bytes);

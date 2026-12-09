@@ -84,6 +84,16 @@ struct NEOGRAPH_PROGRAM_API ProgramEvent {
     std::string         serialize_canonical() const;
 };
 
+/**
+ * @brief Durable outbox observer for one Program run attempt.
+ *
+ * `on_event` receives events only after the transition publication that persisted them has
+ * committed, serialized per control in strictly increasing `sequence` order, at most once per
+ * sequence number, matching the stored `ProgramEvent`. Every durable terminal transition
+ * committed by that attempt (including a reduced terminal record after `P_TRANSITION_TOO_LARGE`)
+ * delivers its newly durable events through `Terminal` unless an earlier `on_event` call threw.
+ * Direct Core `GraphEngine` streaming is unaffected.
+ */
 class NEOGRAPH_PROGRAM_API ProgramEventSink {
 public:
     virtual ~ProgramEventSink()                      = default;

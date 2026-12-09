@@ -20,7 +20,10 @@
 #include <core/native_archive.h>
 
 namespace neograph::graph {
-namespace detail { class ManagedBudgetJournalAccess; }
+namespace detail {
+class ManagedBudgetJournalAccess;
+struct GraphStateInternalAccess;
+}
 class NativeGraphCheckpoint final {
 private:
     struct History {
@@ -43,6 +46,7 @@ private:
     NativeGraphCheckpoint() = default;
     friend class GraphState;
     friend class detail::ManagedBudgetJournalAccess;
+    friend struct detail::GraphStateInternalAccess;
 };
 
 /**
@@ -107,6 +111,7 @@ public:
     std::optional<std::vector<sp::Message>> captured_provider_messages(
         const std::string& channel = "messages") const;
     void set_native_history_archive(std::shared_ptr<sp::NativeArchive> archive);
+    void set_portable_provider_history_without_archive(bool enabled) noexcept;
     void copy_provider_history_from(const GraphState& source);
     void set_provider_run_history(std::shared_ptr<ProviderLoopHistory> loops,
                                   std::shared_ptr<ProviderOutcomes> outcomes);
@@ -214,11 +219,21 @@ public:
     // without a serialize/restore hop).
 
 private:
-    std::map<std::string, Channel> channels_;
+    friend struct detail::GraphStateInternalAccess;
+    struct ChannelSlot {
+        Channel       channel;
+        std::uint64_t revision = 0;
+    };
+    static std::uint64_t next_state_id() noexcept;
+
+    std::map<std::string, ChannelSlot, std::less<>> channels_;
     uint64_t global_version_ = 0;
+    std::uint64_t state_id_ = next_state_id();
     using ProviderHistory = NativeGraphCheckpoint::History;
-    std::map<std::string, ProviderHistory> provider_histories_;
+    std::map<std::string, std::shared_ptr<const ProviderHistory>> provider_histories_;
+    std::map<std::string, uint64_t> provider_history_synced_versions_;
     std::shared_ptr<sp::NativeArchive> native_history_archive_;
+    bool portable_provider_history_without_archive_ = false;
     std::shared_ptr<ProviderLoopHistory> provider_loops_;
     std::shared_ptr<ProviderOutcomes> provider_outcomes_;
     std::optional<NativeGraphCheckpoint::BudgetBinding> provider_budget_;
@@ -229,10 +244,12 @@ private:
                               std::optional<UsageAccumulator::AuthoritySnapshot> authority);
     json managed_budget_projection_locked() const;
     void update_provider_history_locked(const std::string& channel, const json& before, const json& incoming,
-        const json& after, const std::shared_ptr<const std::vector<sp::Message>>& native);
+        const json& after, const std::shared_ptr<const std::vector<sp::Message>>& native,
+        bool projection_in_sync = false, bool builtin_unbounded_append = false);
     void save_provider_history_locked(json& snapshot, bool durable = true, bool include_budget = true) const;
     json serialize_runtime_locked(bool include_budget) const;
     void restore_provider_history_locked(const json& snapshot, bool trusted_runtime_copy = false);
+    void write_locked(std::map<std::string, ChannelSlot, std::less<>>::iterator it, const json& value);
     mutable std::shared_mutex mutex_;
 };
 

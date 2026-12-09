@@ -1,6 +1,7 @@
 #include <neograph/program/fork.h>
 
 #include "canonical_json.h"
+#include "record_v3_typed.h"
 
 #include <algorithm>
 #include <limits>
@@ -13,8 +14,7 @@ namespace neograph::program {
 namespace {
 
 constexpr std::string_view FORK_RECEIPT_FORMAT = "neograph-program-fork-compatibility";
-constexpr std::uint32_t    LEGACY_FORK_RECEIPT_SCHEMA_VERSION = 1;
-constexpr std::string_view FORK_RESUME_VALUE_DOMAIN           = "program-fork-resume-value/v1";
+constexpr std::string_view FORK_RESUME_VALUE_DOMAIN = "program-fork-resume-value/v1";
 
 std::string require_string(const json& value, std::string_view key) {
     const std::string owned_key(key);
@@ -328,25 +328,18 @@ ForkCompatibilityReceipt::ForkCompatibilityReceipt(ForkCompatibilityReceiptData 
 ForkCompatibilityReceipt::ForkCompatibilityReceipt(std::shared_ptr<const Impl> impl)
     : impl_(std::move(impl)) {}
 
-ForkCompatibilityReceipt ForkCompatibilityReceipt::parse(std::string_view stored_bytes) {
-    json value;
-    try {
-        value = detail::parse_json_strict(stored_bytes);
-    } catch (const std::exception& error) {
-        throw std::invalid_argument(std::string("Invalid stored fork receipt JSON: ") +
-                                    error.what());
-    }
+ForkCompatibilityReceipt ForkCompatibilityReceipt::parse_json(const json& value) {
     if (!value.is_object() || require_string(value, "format") != FORK_RECEIPT_FORMAT) {
         throw std::invalid_argument("Stored fork receipt has unknown format");
     }
     const auto schema_version = require_uint32(value, "storage_schema_version");
-    if (schema_version == LEGACY_FORK_RECEIPT_SCHEMA_VERSION) {
+    if (schema_version == ForkCompatibilityReceipt::MIN_STORAGE_SCHEMA_VERSION) {
     detail::reject_unknown_fields(
         value, "Stored fork receipt",
         {"format", "storage_schema_version", "id", "owner_scope", "source_run_id",
              "source_program_version_id", "source_checkpoint_id", "target_program_version_id",
              "status", "witnesses"});
-    } else if (schema_version == STORAGE_SCHEMA_VERSION) {
+    } else if (schema_version == ForkCompatibilityReceipt::STORAGE_SCHEMA_VERSION) {
         detail::reject_unknown_fields(
             value, "Stored fork receipt",
             {"format", "storage_schema_version", "id", "owner_scope", "source_run_id",
@@ -356,7 +349,7 @@ ForkCompatibilityReceipt ForkCompatibilityReceipt::parse(std::string_view stored
         throw std::invalid_argument("Stored fork receipt schema version is unsupported");
     }
     auto data    = parse_receipt_body(value);
-    auto binding = schema_version == STORAGE_SCHEMA_VERSION
+    auto binding = schema_version == ForkCompatibilityReceipt::STORAGE_SCHEMA_VERSION
                        ? parse_resume_binding(require_value(value, "initial_resume_binding"))
                        : std::nullopt;
     auto impl    = std::make_shared<Impl>(std::move(data), schema_version, std::move(binding));
@@ -369,6 +362,21 @@ ForkCompatibilityReceipt ForkCompatibilityReceipt::parse(std::string_view stored
         throw std::invalid_argument("Stored fork receipt id does not match its content");
     }
     return parsed;
+}
+
+ForkCompatibilityReceipt ForkCompatibilityReceipt::parse(std::string_view stored_bytes) {
+    json value;
+    try {
+        value = detail::parse_json_strict(stored_bytes);
+    } catch (const std::exception& error) {
+        throw std::invalid_argument(std::string("Invalid stored fork receipt JSON: ") +
+                                    error.what());
+    }
+    return parse_json(value);
+}
+
+ForkCompatibilityReceipt detail::ForkCompatibilityAccess::parse_json(const json& value) {
+    return ForkCompatibilityReceipt::parse_json(value);
 }
 
 const std::string& ForkCompatibilityReceipt::id() const noexcept {

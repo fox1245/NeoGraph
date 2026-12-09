@@ -2,8 +2,11 @@
 
 #include <neograph/graph/checkpoint.h>
 #include <neograph/graph/run_context.h>
+#include <neograph/graph/state.h>
 #include <neograph/graph/provider_call_broker.h>
 #include <neograph/graph/scheduler.h>
+
+#include <asio/awaitable.hpp>
 
 #include <atomic>
 #include <cstddef>
@@ -42,9 +45,9 @@ struct RunStatusMarks {
 struct StepStartState {
     /// Whether to capture it: the run saves checkpoints.
     bool enabled = false;
-    /// GraphState::serialize_runtime() at the start of the step; reset by the
+    /// Runtime clone of GraphState at the start of the step; reset by the
     /// engine at every step.
-    std::optional<json> state;
+    std::unique_ptr<GraphState> state;
 };
 
 /// #385: the super-step a batch of Sends belongs to. A Send that interrupts
@@ -69,17 +72,67 @@ struct StepInterrupts {
     std::string checkpoint_id;
 };
 
-/// The three per-run records above, allocated once per run: RunContextRuntime
+/// Staged pending write of an unretried single-node step that emitted no
+/// Sends. On the path that succeeds, the step's commit is its first durable
+/// record; if a process failure escapes after the node returns and before the
+/// step's checkpoint commits, the engine persists this record under
+/// `parent_cp_id` before rethrowing so resume replays the node.
+struct DeferredStepWrite {
+    bool                      allow_defer = false;
+    bool                      staged      = false;
+    std::string               parent_cp_id;
+    std::string               task_id;
+    std::string               node_name;
+    int                       step = 0;
+    std::optional<NodeResult> result;
+
+    void reset() noexcept {
+        allow_defer = false;
+        staged      = false;
+        parent_cp_id.clear();
+        task_id.clear();
+        node_name.clear();
+        step = 0;
+        result.reset();
+    }
+};
+
+/// The per-run records above, allocated once per run: RunContextRuntime
 /// points at each through a shared_ptr that aliases this block.
 struct RunBookkeeping {
-    RunStatusMarks status;
-    StepStartState step_start;
-    StepInterrupts interrupts;
+    RunStatusMarks    status;
+    StepStartState    step_start;
+    StepInterrupts    interrupts;
+    DeferredStepWrite deferred_write;
 };
 
 struct SubgraphWriteJournal {
     std::vector<ChannelWrite> writes;
     std::string parent_call_id;
+    std::string persisted_checkpoint_id;
+    std::size_t persisted_write_count = 0;
+};
+
+/// Per-run durability coordination for `CheckpointDurability::AtBarriers`.
+/// Null when the run uses `PerStep` durability without an `AtBarriers` parent.
+struct StepDurabilityBarrier {
+    std::shared_ptr<CheckpointStore>       store;
+    std::atomic<bool>                      step_had_effect{false};
+    std::shared_ptr<StepDurabilityBarrier> parent;
+
+    void mark_effect() noexcept {
+        for (auto* cur = this; cur != nullptr; cur = cur->parent.get()) {
+            cur->step_had_effect.store(true, std::memory_order_release);
+        }
+    }
+
+    bool take_step_had_effect() noexcept {
+        return step_had_effect.exchange(false, std::memory_order_acq_rel);
+    }
+
+    void reset_step() noexcept {
+        step_had_effect.store(false, std::memory_order_release);
+    }
 };
 
 // Execution-only state deliberately lives outside the public RunContext ABI.
@@ -87,6 +140,7 @@ struct SubgraphWriteJournal {
 struct RunContextRuntime {
     std::shared_ptr<CheckpointStore> checkpoint_store;
     std::shared_ptr<SubgraphWriteJournal> subgraph_write_journal;
+    std::shared_ptr<StepDurabilityBarrier> step_durability_barrier;
     /// Persisted when this graph directly owns an opt-in stateful child.
     std::string graph_invocation_id;
     std::shared_ptr<ProviderCallBroker> provider_call_broker;
@@ -108,6 +162,8 @@ struct RunContextRuntime {
     std::shared_ptr<StepStartState> step_start;
     /// #388: the NodeInterrupts of the current step; null outside a run.
     std::shared_ptr<StepInterrupts> step_interrupts;
+    /// Deferred single-task step write; null outside a run.
+    std::shared_ptr<DeferredStepWrite> deferred_write;
     /// #388, #393, #396: the invocations of `answered_step`, the step a
     /// resume re-enters, that have an answer, by task id, with the value each
     /// receives (none when its answer carried none): the paused invocation of
@@ -217,10 +273,24 @@ std::vector<GateAnswer> recorded_gate_answers(const json& metadata);
 json managed_budget_scope_metadata(const std::shared_ptr<OwnedManagedBudgetLease>& lease);
 CheckpointPhase checkpoint_resume_phase(const Checkpoint& checkpoint);
 
-void restore_subgraph_write_journal(
+asio::awaitable<void> restore_subgraph_write_journal_async(
+    CheckpointStore& store,
     const Checkpoint& checkpoint,
     const std::shared_ptr<SubgraphWriteJournal>& journal,
     const std::shared_ptr<sp::NativeArchive>& archive);
+
+std::vector<ChannelWrite> load_subgraph_write_journal_sync(
+    CheckpointStore& store,
+    const Checkpoint& checkpoint,
+    const std::shared_ptr<sp::NativeArchive>& archive);
+
+void materialize_subgraph_journal_for_fork(
+    CheckpointStore& store,
+    const Checkpoint& source_cp,
+    Checkpoint& forked,
+    bool retains_native,
+    const std::shared_ptr<sp::NativeArchive>& archive,
+    bool portable_without_archive = false);
 
 /// Binds a run's own context to the state the whole run shares.
 class ScopedRunContextRuntime {
@@ -281,37 +351,49 @@ private:
 /// (the Python GIL, for one).
 class AttemptQuiescence {
 public:
-    void enter() {
-        std::lock_guard lock(mutex_);
-        ++active_;
+    void enter() noexcept {
+        active_.fetch_add(1, std::memory_order_acq_rel);
     }
     void leave() {
-        std::vector<std::shared_ptr<void>> released;
-        {
-            std::lock_guard lock(mutex_);
-            if (active_ > 0 && --active_ == 0) released.swap(remains_);
+        std::size_t cur = active_.load(std::memory_order_acquire);
+        while (cur > 0 && !active_.compare_exchange_weak(
+                              cur, cur - 1, std::memory_order_seq_cst, std::memory_order_acquire)) {}
+        if (cur != 1) return;
+        if (has_remains_.load(std::memory_order_seq_cst)) {
+            std::vector<std::shared_ptr<void>> released;
+            {
+                std::lock_guard lock(mutex_);
+                if (active_.load(std::memory_order_seq_cst) == 0) {
+                    released.swap(remains_);
+                    has_remains_.store(false, std::memory_order_release);
+                }
+            }
+            // Released here, outside the lock, on the last attempt's thread.
         }
-        // Released here, outside the lock, on the last attempt's thread.
     }
     /// Keeps `remains` alive until no dispatched attempt is running.
     void adopt(std::shared_ptr<void> remains) {
         {
             std::lock_guard lock(mutex_);
-            if (active_ > 0) {
+            has_remains_.store(true, std::memory_order_seq_cst);
+            if (active_.load(std::memory_order_seq_cst) > 0) {
                 remains_.push_back(std::move(remains));
                 return;
+            }
+            if (remains_.empty()) {
+                has_remains_.store(false, std::memory_order_release);
             }
         }
         // Nothing runs any more: released here.
     }
-    std::size_t active() const {
-        std::lock_guard lock(mutex_);
-        return active_;
+    std::size_t active() const noexcept {
+        return active_.load(std::memory_order_acquire);
     }
 
 private:
     mutable std::mutex                 mutex_;
-    std::size_t                        active_ = 0;
+    std::atomic<std::size_t>           active_{0};
+    std::atomic<bool>                  has_remains_{false};
     std::vector<std::shared_ptr<void>> remains_;
 };
 

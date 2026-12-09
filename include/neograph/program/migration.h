@@ -16,6 +16,10 @@
 
 namespace neograph::program {
 
+namespace detail {
+class MigrationPlanAccess;
+}  // namespace detail
+
 /**
  * Classification of a retained legacy source artifact at the authoring
  * cutover boundary.  These values are deliberately independent from
@@ -201,6 +205,8 @@ public:
 private:
     struct Impl;
     explicit MigrationPlan(std::shared_ptr<const Impl> impl);
+    static MigrationPlan parse_json(const json& value);
+    friend class detail::MigrationPlanAccess;
     std::shared_ptr<const Impl> impl_;
 };
 

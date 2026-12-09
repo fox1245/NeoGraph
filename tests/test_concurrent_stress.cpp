@@ -17,6 +17,7 @@
 #include <gtest/gtest.h>
 
 #include <neograph/neograph.h>
+#include <neograph/graph/executor.h>
 
 #include <asio/co_spawn.hpp>
 #include <asio/detached.hpp>
@@ -30,6 +31,7 @@
 #include <chrono>
 #include <fstream>
 #include <future>
+#include <memory>
 #include <sstream>
 #include <thread>
 #include <vector>
@@ -245,4 +247,80 @@ TEST(ConcurrentStress, RssBoundedOverHundredsOfConcurrentRuns) {
         << "RSS grew " << growth << " kB over 5 bursts of 200 concurrent runs — "
         << "suggests a per-run leak. warmup=" << rss_at_warmup
         << " end=" << rss_at_end;
+}
+
+TEST(ConcurrentStress, AttemptQuiescenceAndWaitForNodeAttemptsUnderDestructionRace) {
+    static std::atomic<int> live_quiesce_nodes{0};
+    struct QuiesceDetachedNode final : public GraphNode {
+        QuiesceDetachedNode() { live_quiesce_nodes.fetch_add(1, std::memory_order_relaxed); }
+        ~QuiesceDetachedNode() override { live_quiesce_nodes.fetch_sub(1, std::memory_order_relaxed); }
+        std::string get_name() const override { return "quiesce_detached"; }
+        asio::awaitable<NodeOutput> run(NodeInput) override {
+            // Brief non-cancellable work on the attempt pool so timeout detaches the body
+            // and races AttemptQuiescence::adopt during engine destruction with leave().
+            std::this_thread::sleep_for(std::chrono::milliseconds(150));
+            co_return NodeOutput{};
+        }
+    };
+
+    NodeFactory::instance().register_type(
+        "quiesce_detached",
+        [](const std::string&, const json&, const NodeContext&) {
+            return std::make_unique<QuiesceDetachedNode>();
+        });
+
+    const json def = {
+        {"name", "quiesce-stress"},
+        {"channels", {{"x", {{"reducer", "overwrite"}}}}},
+        {"nodes", {{"worker", {{"type", "quiesce_detached"}}}}},
+        {"edges", json::array({
+            json{{"from", "__start__"}, {"to", "worker"}},
+            json{{"from", "worker"}, {"to", "__end__"}}
+        })}
+    };
+
+    ASSERT_TRUE(neograph::graph::wait_for_node_attempts(std::chrono::seconds(10)));
+    ASSERT_EQ(live_quiesce_nodes.load(std::memory_order_acquire), 0);
+
+    std::atomic<bool> stop_polling{false};
+    std::thread poller([&] {
+        while (!stop_polling.load(std::memory_order_acquire)) {
+            (void)neograph::graph::wait_for_node_attempts(std::chrono::milliseconds(0));
+            std::this_thread::yield();
+        }
+    });
+
+    constexpr int kWorkers = 4;
+    constexpr int kEnginesPerWorker = 4;
+    std::vector<std::thread> workers;
+    workers.reserve(kWorkers);
+    for (int w = 0; w < kWorkers; ++w) {
+        workers.emplace_back([&, w] {
+            for (int iter = 0; iter < kEnginesPerWorker; ++iter) {
+                NodeContext ctx;
+                auto engine = std::shared_ptr<GraphEngine>(GraphEngine::compile(def, ctx).release());
+                engine->set_node_attempt_timeout_ms("worker", 100);
+
+                asio::io_context io;
+                RunConfig cfg;
+                cfg.thread_id = "q-" + std::to_string(w) + "-" + std::to_string(iter);
+                auto fut = asio::co_spawn(io.get_executor(), engine->run_async(std::move(cfg)), asio::use_future);
+                std::thread driver([&] { io.run(); });
+                try {
+                    (void)fut.get();
+                } catch (const NodeExecutionError&) {
+                }
+                driver.join();
+                // Destroy the engine immediately while the detached body may still hold QuiescenceLease.
+                engine.reset();
+            }
+        });
+    }
+
+    for (auto& t : workers) t.join();
+    stop_polling.store(true, std::memory_order_release);
+    poller.join();
+
+    EXPECT_TRUE(neograph::graph::wait_for_node_attempts(std::chrono::seconds(10)));
+    EXPECT_EQ(live_quiesce_nodes.load(std::memory_order_acquire), 0);
 }

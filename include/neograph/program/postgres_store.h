@@ -5,6 +5,7 @@
 #pragma once
 
 #include <neograph/program/store.h>
+#include <neograph/store_opened_in_another_process.h>
 
 #include <memory>
 #include <string>
@@ -18,6 +19,10 @@ namespace neograph::program {
  * The store owns one libpq connection guarded by a mutex. Every mutating
  * operation uses an explicit transaction, so a process crash cannot expose a
  * partially published bundle/version or activation pointer.
+ *
+ * A child made by fork opens a store of its own: the copy it inherited refuses
+ * every operation, synchronous or awaitable, with StoreOpenedInAnotherProcess,
+ * and destroying or assigning to the copy leaves the parent's connection alone.
  */
 class NEOGRAPH_PROGRAM_API PostgreSQLProgramStore final : public SyncProgramStore {
 public:
@@ -50,7 +55,7 @@ public:
 
 protected:
     /** libpq blocks for long: an awaited operation runs on a thread of the bounded pool (#556). */
-    bool offloads() const noexcept override { return true; }
+    bool offloads() const noexcept override;
 
 private:
     struct Impl;

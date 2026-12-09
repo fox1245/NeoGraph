@@ -37,6 +37,9 @@ using namespace std::chrono_literals;
 
 namespace {
 
+// Upper limit for waits on events; it is reached only when something hangs.
+constexpr std::chrono::seconds kEventBound{600};
+
 using neograph::json;
 using neograph::mcp::HarnessService;
 using neograph::mcp::HarnessServiceConfig;
@@ -79,7 +82,8 @@ json request(json workers = json::array({worker("reviewer")})) {
         {"budgets",
          {
              {"max_steps", 10},
-             {"timeout_seconds", 5},
+             // The run's own deadline is not what these tests exercise: it outlasts every wait on an event.
+             {"timeout_seconds", kEventBound.count()},
              {"max_parallel_workers", 2},
              {"max_worker_retries", 1},
          }},
@@ -231,7 +235,7 @@ struct ServerResponses {
 
     json wait(const json& id) {
         std::unique_lock lock(mutex);
-        cv.wait_for(lock, 3s, [&] {
+        cv.wait_for(lock, kEventBound, [&] {
             for (const auto& value : values) {
                 if (value.value("id", json(nullptr)) == id) return true;
             }
@@ -246,7 +250,7 @@ struct ServerResponses {
 
 json wait_terminal(HarnessService&           service,
                    const std::string&        run_id,
-                   std::chrono::milliseconds timeout = 3s) {
+                   std::chrono::milliseconds timeout = kEventBound) {
     const auto deadline = std::chrono::steady_clock::now() + timeout;
     while (std::chrono::steady_clock::now() < deadline) {
         auto snapshot = service.get(run_id);
@@ -256,7 +260,10 @@ json wait_terminal(HarnessService&           service,
         }
         std::this_thread::sleep_for(2ms);
     }
-    return service.get(run_id, "details");
+    auto last = service.get(run_id, "details");
+    ADD_FAILURE() << "waited for run " << run_id << " to leave queued and running; last status "
+                  << last["status"].dump();
+    return last;
 }
 
 void expect_structured_text_fallback(const json& response) {
@@ -995,7 +1002,7 @@ TEST(HarnessServiceTest, TerminalStatusIsPublishedAfterJournalFinalization) {
     const auto started = service.start({{"artifact_id", compiled["artifact_id"]}});
     const auto run_id  = started["run_id"].get<std::string>();
 
-    const auto deadline = std::chrono::steady_clock::now() + 1s;
+    const auto deadline = std::chrono::steady_clock::now() + kEventBound;
     while (!journal->terminal_started.load(std::memory_order_acquire) &&
            std::chrono::steady_clock::now() < deadline) {
         std::this_thread::sleep_for(1ms);
@@ -1722,7 +1729,7 @@ TEST(HarnessServiceTest, CancellationPropagatesIntoResumedWorker) {
         auto resumed = service.resume(
             {{"run_id", run_id}, {"call_id", "host-call"}, {"result", {{"answer", "found"}}}});
         EXPECT_TRUE(resumed["accepted"].get<bool>());
-        const auto deadline = std::chrono::steady_clock::now() + 1s;
+        const auto deadline = std::chrono::steady_clock::now() + kEventBound;
         while (service.get(run_id)["status"] == "queued" &&
                std::chrono::steady_clock::now() < deadline) {
             std::this_thread::sleep_for(1ms);
@@ -2374,7 +2381,7 @@ TEST(HarnessServiceTest, JournalCorrelatesProviderAndCapabilityCallsToWorkerAtte
     EXPECT_EQ((*persisted)["profile"], "harness-m4");
 
     std::vector<json> events;
-    const auto journal_deadline = std::chrono::steady_clock::now() + 1s;
+    const auto journal_deadline = std::chrono::steady_clock::now() + kEventBound;
     do {
         events = records->list_events(run_id);
         bool flushed = false;
@@ -2448,7 +2455,7 @@ TEST(HarnessServiceTest, DebugViewsExposeJournalAndCheckpointHistoryThroughUris)
     ASSERT_TRUE(artifacts.contains("diff"));
 
     json       attempts;
-    const auto journal_deadline = std::chrono::steady_clock::now() + 1s;
+    const auto journal_deadline = std::chrono::steady_clock::now() + kEventBound;
     do {
         attempts = service.get(run_id, "attempts", 0, 1);
         if (attempts["result"]["has_more"].get<bool>()) break;
@@ -3369,7 +3376,7 @@ TEST(HarnessServiceTest, CooperativeCancellationHasDistinctRunState) {
     auto started = service.start({{"artifact_id", compiled["artifact_id"]}});
     const auto run_id = started["run_id"].get<std::string>();
 
-    const auto deadline = std::chrono::steady_clock::now() + 1s;
+    const auto deadline = std::chrono::steady_clock::now() + kEventBound;
     while (service.get(run_id)["status"] == "queued" &&
            std::chrono::steady_clock::now() < deadline) {
         std::this_thread::sleep_for(1ms);

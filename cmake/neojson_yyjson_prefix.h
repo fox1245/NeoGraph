@@ -1,0 +1,73 @@
+/**
+ * @file neojson_yyjson_prefix.h
+ * @brief Isolate neojson's vendored yyjson C symbols from SchemaProvider's yyjson.
+ *
+ * SchemaProvider compiles NeoGraph's deps/yyjson/yyjson.c into libsp_json.
+ * neojson v0.1.0 compiles its own vendored yyjson 0.13.0 with custom entry
+ * points into libneojson. On static builds (BUILD_SHARED_LIBS=OFF), both
+ * archives participate in the final link, so their non-static C symbols would
+ * collide unless neojson's private copy uses a dedicated symbol prefix.
+ *
+ * Force-included ONLY on neojson_yyjson and neojson targets. Only non-inline
+ * symbols exported by neojson's vendor/yyjson/yyjson.c are renamed here;
+ * yyjson_api_inline helpers retain their upstream inline definitions.
+ */
+#ifndef NEOGRAPH_NEOJSON_YYJSON_PREFIX_H
+#define NEOGRAPH_NEOJSON_YYJSON_PREFIX_H
+
+#define unsafe_yyjson_equals neograph_neojson_unsafe_yyjson_equals
+#define unsafe_yyjson_mut_equals neograph_neojson_unsafe_yyjson_mut_equals
+#define unsafe_yyjson_mut_ptr_getx neograph_neojson_unsafe_yyjson_mut_ptr_getx
+#define unsafe_yyjson_mut_ptr_putx neograph_neojson_unsafe_yyjson_mut_ptr_putx
+#define unsafe_yyjson_mut_ptr_removex neograph_neojson_unsafe_yyjson_mut_ptr_removex
+#define unsafe_yyjson_mut_ptr_replacex neograph_neojson_unsafe_yyjson_mut_ptr_replacex
+#define unsafe_yyjson_ptr_getx neograph_neojson_unsafe_yyjson_ptr_getx
+#define unsafe_yyjson_str_pool_grow neograph_neojson_unsafe_yyjson_str_pool_grow
+#define unsafe_yyjson_val_pool_grow neograph_neojson_unsafe_yyjson_val_pool_grow
+#define yyjson_alc_dyn_free neograph_neojson_yyjson_alc_dyn_free
+#define yyjson_alc_dyn_new neograph_neojson_yyjson_alc_dyn_new
+#define yyjson_alc_pool_init neograph_neojson_yyjson_alc_pool_init
+#define yyjson_doc_mut_copy neograph_neojson_yyjson_doc_mut_copy
+#define yyjson_incr_free neograph_neojson_yyjson_incr_free
+#define yyjson_incr_new neograph_neojson_yyjson_incr_new
+#define yyjson_incr_read neograph_neojson_yyjson_incr_read
+#define yyjson_locate_pos neograph_neojson_yyjson_locate_pos
+#define yyjson_merge_patch neograph_neojson_yyjson_merge_patch
+#define yyjson_mut_doc_free neograph_neojson_yyjson_mut_doc_free
+#define yyjson_mut_doc_imut_copy neograph_neojson_yyjson_mut_doc_imut_copy
+#define yyjson_mut_doc_mut_copy neograph_neojson_yyjson_mut_doc_mut_copy
+#define yyjson_mut_doc_new neograph_neojson_yyjson_mut_doc_new
+#define yyjson_mut_doc_set_str_pool_size neograph_neojson_yyjson_mut_doc_set_str_pool_size
+#define yyjson_mut_doc_set_val_pool_size neograph_neojson_yyjson_mut_doc_set_val_pool_size
+#define yyjson_mut_merge_patch neograph_neojson_yyjson_mut_merge_patch
+#define yyjson_mut_patch neograph_neojson_yyjson_mut_patch
+#define yyjson_mut_val_imut_copy neograph_neojson_yyjson_mut_val_imut_copy
+#define yyjson_mut_val_mut_copy neograph_neojson_yyjson_mut_val_mut_copy
+#define yyjson_mut_val_write_buf neograph_neojson_yyjson_mut_val_write_buf
+#define yyjson_mut_val_write_file neograph_neojson_yyjson_mut_val_write_file
+#define yyjson_mut_val_write_fp neograph_neojson_yyjson_mut_val_write_fp
+#define yyjson_mut_val_write_opts neograph_neojson_yyjson_mut_val_write_opts
+#define yyjson_mut_write_buf neograph_neojson_yyjson_mut_write_buf
+#define yyjson_mut_write_file neograph_neojson_yyjson_mut_write_file
+#define yyjson_mut_write_fp neograph_neojson_yyjson_mut_write_fp
+#define yyjson_mut_write_opts neograph_neojson_yyjson_mut_write_opts
+#define yyjson_patch neograph_neojson_yyjson_patch
+#define yyjson_read_file neograph_neojson_yyjson_read_file
+#define yyjson_read_fp neograph_neojson_yyjson_read_fp
+#define yyjson_read_number neograph_neojson_yyjson_read_number
+#define yyjson_read_opts neograph_neojson_yyjson_read_opts
+#define yyjson_read_opts_max_depth neograph_neojson_yyjson_read_opts_max_depth
+#define yyjson_val_mut_copy neograph_neojson_yyjson_val_mut_copy
+#define yyjson_val_write_buf neograph_neojson_yyjson_val_write_buf
+#define yyjson_val_write_file neograph_neojson_yyjson_val_write_file
+#define yyjson_val_write_fp neograph_neojson_yyjson_val_write_fp
+#define yyjson_val_write_opts neograph_neojson_yyjson_val_write_opts
+#define yyjson_version neograph_neojson_yyjson_version
+#define yyjson_write_buf neograph_neojson_yyjson_write_buf
+#define yyjson_write_f64_neojson neograph_neojson_yyjson_write_f64_neojson
+#define yyjson_write_file neograph_neojson_yyjson_write_file
+#define yyjson_write_fp neograph_neojson_yyjson_write_fp
+#define yyjson_write_number neograph_neojson_yyjson_write_number
+#define yyjson_write_opts neograph_neojson_yyjson_write_opts
+
+#endif /* NEOGRAPH_NEOJSON_YYJSON_PREFIX_H */

@@ -3,6 +3,7 @@
 #include <neograph/graph/node.h>
 #include <neograph/graph/registry.h>
 #include <neograph/graph/state.h>
+#include "builtin_reducers.h"
 #include "endpoint_nodes.h"
 
 #include <algorithm>
@@ -21,25 +22,6 @@
 namespace neograph::graph {
 
 // =========================================================================
-// Built-in reducer functions
-// =========================================================================
-
-static json reducer_overwrite(const json& /*current*/, const json& incoming) {
-    return incoming;
-}
-
-static json reducer_append(const json& current, const json& incoming) {
-    json result = current.is_array() ? current : json::array();
-    if (incoming.is_array()) {
-        for (const auto& item : incoming)
-            result.push_back(item);
-    } else {
-        result.push_back(incoming);
-    }
-    return result;
-}
-
-// =========================================================================
 // ReducerRegistry
 // =========================================================================
 
@@ -49,8 +31,8 @@ ReducerRegistry& ReducerRegistry::instance() {
 }
 
 ReducerRegistry::ReducerRegistry() {
-    register_reducer("overwrite", reducer_overwrite);
-    register_reducer("append",   reducer_append);
+    register_reducer("overwrite", detail::builtin_reducer_overwrite);
+    register_reducer("append",   detail::builtin_reducer_append);
 }
 
 void ReducerRegistry::register_reducer(const std::string& name, ReducerFn fn) {

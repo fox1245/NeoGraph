@@ -27,6 +27,8 @@ struct InMemoryProgramStore::Impl {
     mutable std::mutex                                              mutex;
     std::map<std::string, StoredValue<ProgramBundle>, std::less<>>  bundles;
     std::map<std::string, StoredValue<ProgramVersion>, std::less<>> versions;
+    // bundle_id -> (owner_scope -> version count), kept in lockstep with `versions` for O(1)-owner lookup & GC.
+    std::map<std::string, std::map<std::string, std::size_t, std::less<>>, std::less<>> bundle_owners;
     std::map<std::string, StoredValue<ProgramActivation>, std::less<>> activations;
 };
 
@@ -76,12 +78,24 @@ void InMemoryProgramStore::publish_admitted_sync(const ProgramBundle&  bundle,
         }
     }
 
+    auto inserted_version = impl_->versions.end();
     try {
         if (existing_version == impl_->versions.end()) {
-            impl_->versions.try_emplace(
+            auto [position, inserted] = impl_->versions.try_emplace(
                 version_id, StoredValue<ProgramVersion>{version, std::move(version_bytes)});
+            if (inserted) {
+                inserted_version = position;
+                ++impl_->bundle_owners[bundle_id][version.ownership_scope()];
+            }
         }
     } catch (...) {
+        if (inserted_version != impl_->versions.end()) {
+            impl_->versions.erase(inserted_version);
+        }
+        if (const auto owners_it = impl_->bundle_owners.find(bundle_id);
+            owners_it != impl_->bundle_owners.end() && owners_it->second.empty()) {
+            impl_->bundle_owners.erase(owners_it);
+        }
         if (inserted_bundle != impl_->bundles.end()) {
             impl_->bundles.erase(inserted_bundle);
         }
@@ -123,13 +137,11 @@ InMemoryProgramStore::get_bundle_sync(std::string_view owner_scope, std::string_
     std::lock_guard lock(impl_->mutex);
     const auto bundle = impl_->bundles.find(id);
     if (bundle == impl_->bundles.end()) return std::nullopt;
-    for (const auto& [version_id, stored] : impl_->versions) {
-        (void)version_id;
-        if (stored.value.ownership_scope() == owner_scope &&
-            stored.value.bundle_id() == id)
-            return bundle->second.value;
+    const auto owners = impl_->bundle_owners.find(id);
+    if (owners == impl_->bundle_owners.end() || !owners->second.contains(owner_scope)) {
+        return std::nullopt;
     }
-    return std::nullopt;
+    return bundle->second.value;
 }
 
 std::optional<ProgramActivation>
@@ -225,24 +237,25 @@ ProgramRetentionReport InMemoryProgramStore::collect_garbage_sync(
         keep.insert(active->second.value.active_version_id());
         report.references.push_back({active->second.value.active_version_id(), "active_pointer"});
     }
-    std::set<std::string, std::less<>> bundles_to_check;
     for (auto it = impl_->versions.begin(); it != impl_->versions.end();) {
         if (it->second.value.ownership_scope() == owner_scope && !keep.contains(it->first)) {
-            bundles_to_check.insert(it->second.value.bundle_id());
+            const std::string erased_bundle_id = it->second.value.bundle_id();
             it = impl_->versions.erase(it);
             ++report.versions_removed;
+            const auto owners_it = impl_->bundle_owners.find(erased_bundle_id);
+            if (owners_it != impl_->bundle_owners.end()) {
+                const auto scope_it = owners_it->second.find(owner_scope);
+                if (scope_it != owners_it->second.end() && --scope_it->second == 0) {
+                    owners_it->second.erase(scope_it);
+                }
+                if (owners_it->second.empty()) {
+                    impl_->bundle_owners.erase(owners_it);
+                    if (impl_->bundles.erase(erased_bundle_id) != 0) ++report.bundles_removed;
+                }
+            }
         } else {
             ++it;
         }
-    }
-    for (const auto& bundle_id : bundles_to_check) {
-        bool referenced = false;
-        for (const auto& [id, version] : impl_->versions)
-            if (version.value.bundle_id() == bundle_id) {
-                referenced = true;
-                break;
-            }
-        if (!referenced && impl_->bundles.erase(bundle_id) != 0) ++report.bundles_removed;
     }
     std::sort(report.references.begin(), report.references.end(),
               [](const auto& lhs, const auto& rhs) {

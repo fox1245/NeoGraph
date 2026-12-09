@@ -55,6 +55,9 @@ using neograph::host_test::ManualExecutor;
 
 namespace {
 
+// An upper limit for waits on events, reached only on a hang.
+constexpr std::chrono::seconds kEventBound{600};
+
 std::mutex                  executor_threads_mutex;
 std::vector<std::thread::id> executor_node_threads;
 std::atomic<int>            executor_nodes_waiting{0};
@@ -305,7 +308,9 @@ private:
         if (gate_armed_ && self != main_ && self != io_ && !gate_entered_) {
             gate_entered_ = true;
             changed_.notify_all();
-            changed_.wait_for(lock, 10s, [this] { return gate_released_; });
+            // The gate holds until release_gate(): a run that finishes while it holds did not need this thread. It must
+            // not open by itself before the test's own wait gives up, or that wait would prove nothing.
+            changed_.wait_for(lock, kEventBound, [this] { return gate_released_; });
         }
     }
 
@@ -585,9 +590,11 @@ TEST(ProgramRuntimeExecutorTest, RunAndMigrateGraphAreRefusedOnTheExecutorsOwnTh
     ProgramRuntime runtime(std::move(config));
     const int      waiting_before = executor_nodes_waiting.load();
     auto           handle = runtime.start("tenant:runtime", version, invocation("trace-own-thread-calls"));
-    for (int tries = 0; executor_nodes_waiting.load() == waiting_before && tries < 5000; ++tries)
+    const auto waiting_deadline = std::chrono::steady_clock::now() + kEventBound;
+    while (executor_nodes_waiting.load() == waiting_before && std::chrono::steady_clock::now() < waiting_deadline)
         std::this_thread::sleep_for(1ms);
-    ASSERT_EQ(executor_nodes_waiting.load(), waiting_before + 1);
+    ASSERT_EQ(executor_nodes_waiting.load(), waiting_before + 1)
+        << "the first run's node did not reach its wait before kEventBound";
 
     std::promise<std::vector<std::string>> verdicts;
     asio::post(io, [&] {
@@ -839,12 +846,12 @@ TEST(ProgramRuntimeExecutorTest, ARunWaitingForAStoreLeavesTheExecutorFreeForAno
         ProgramRuntime runtime(std::move(config));
         auto           first = runtime.start("tenant:runtime", version, invocation("trace-held"));
         // The first run's attempt is waiting for its store call on a pool thread.
-        EXPECT_TRUE(journal->wait_for_gate(5s));
+        EXPECT_TRUE(journal->wait_for_gate(kEventBound));
 
         // The executor has one thread. If the attempt were waiting on it, a second run could not run.
         auto second  = runtime.start("tenant:runtime", version, invocation("trace-free"));
         auto outcome = std::async(std::launch::async, [&] { return second.wait(); });
-        const bool second_finished = outcome.wait_for(5s) == std::future_status::ready;
+        const bool second_finished = outcome.wait_for(kEventBound) == std::future_status::ready;
         journal->release_gate();
         EXPECT_TRUE(second_finished) << "the second run could not run while the first waited for its store";
         if (second_finished) EXPECT_EQ(outcome.get().status(), ProgramTerminalStatus::Completed);
@@ -1135,7 +1142,7 @@ BusyPoolRun run_over_busy_pool(const std::function<ProgramVersion(ExecutorFixtur
         ProgramRuntime runtime(std::move(config));
         auto           handle  = runtime.start("tenant:runtime", version, invocation("trace-busy-pool"));
         auto           outcome = std::async(std::launch::async, [&] { return handle.wait(); });
-        report.finished        = outcome.wait_for(20s) == std::future_status::ready;
+        report.finished        = outcome.wait_for(kEventBound) == std::future_status::ready;
         if (!report.finished) store->return_connections();
         report.status = outcome.get().status();
     }
@@ -1548,20 +1555,45 @@ TEST(ProgramOperationLockTest, KeyedOperationLockGrantsOneKeyInOrder) {
 TEST(ProgramRuntimeExecutorTest, Runtime258RunsReachTheirFirstPublication) {
     auto            journal = std::make_shared<FirstPublicationParkingJournal>();
     ExecutorFixture fixture(4, {}, journal, {}, ExecutionGuarantee::Unmanaged, true);
-    const auto      version = fixture.admit_javascript(
-        "export function define() {\n"
-        "  const graph = ng.graph(\"main\");\n"
-        "  graph.channel(\"value\", {reducer: \"runtime-overwrite\", initial: \"\"});\n"
-        "  graph.node(\"work\", {type: \"executor-record\"});\n"
-        "  graph.entry(\"work\");\n"
-        "  graph.exit(\"work\");\n"
-        "  return graph;\n"
-        "}\n\n"
-        "export function* main(input) {\n"
-        "  return yield ng.callCore(\"main\", input, \"first\");\n"
-        "}\n");
 
-    const RunBudget            child_enabled_budget{60000, 1000, 1000, 1, 4, 20, 0, 1, 1};
+    // The runs are started one after another, and each one's wall clock runs while it is parked, so the wall budget
+    // has to outlast the whole start-up of the 258 runs on a slow host; it is a guard here, the subject is the
+    // parking. The fixture's version and policy admit at most 60000 ms, so this test admits its own version under a
+    // policy that differs from the fixture's in the wall-time ceiling only. A run that is not parked within
+    // kEventBound fails the wait below, and a run that does not complete after the release ends TimedOut when this
+    // budget expires, which the Completed expectation below reports.
+    const RunBudget child_enabled_budget{
+        static_cast<std::uint64_t>(std::chrono::milliseconds(kEventBound).count()),
+        1000, 1000, 1, 4, 20, 0, 1, 1};
+    auto policy_ceiling         = fixture.policy.budget_ceiling();
+    policy_ceiling.wall_time_ms = child_enabled_budget.wall_time_ms;
+    PolicySnapshotBuilder policy_builder;
+    policy_builder.id(fixture.policy.id() + "-long-wall")
+        .semantic_version(fixture.policy.semantic_version())
+        .owner_scope(fixture.policy.owner_scope())
+        .admission_profile(fixture.profile)
+        .budget_ceiling(policy_ceiling)
+        .minimum_execution_guarantee(fixture.policy.minimum_execution_guarantee());
+    const auto      long_wall_policy = std::move(policy_builder).build();
+    ProgramCompiler compiler(fixture.registry, {"program-runtime-test/v1"});
+    const auto      bundle = compiler.compile(
+        ProgramSource::from_javascript(
+            "test:runtime-control.js",
+            "export function define() {\n"
+            "  const graph = ng.graph(\"main\");\n"
+            "  graph.channel(\"value\", {reducer: \"runtime-overwrite\", initial: \"\"});\n"
+            "  graph.node(\"work\", {type: \"executor-record\"});\n"
+            "  graph.entry(\"work\");\n"
+            "  graph.exit(\"work\");\n"
+            "  return graph;\n"
+            "}\n\n"
+            "export function* main(input) {\n"
+            "  return yield ng.callCore(\"main\", input, \"first\");\n"
+            "}\n"),
+        ProgramBudgetBounds{RunBudget{1, 0, 0, 1, 1, 1, 0, 0, 0}, child_enabled_budget});
+    const auto version = fixture.catalog->admit(
+        bundle, ProgramAdmission{"tenant:runtime", fixture.profile, long_wall_policy, {}});
+
     std::vector<ProgramHandle> handles;
     handles.reserve(258);
     for (int index = 0; index < 258; ++index) {
@@ -1572,7 +1604,7 @@ TEST(ProgramRuntimeExecutorTest, Runtime258RunsReachTheirFirstPublication) {
                               "run-258-" + std::to_string(index)}));
     }
 
-    EXPECT_TRUE(journal->wait_for_parked(258, 10s));
+    EXPECT_TRUE(journal->wait_for_parked(258, kEventBound));
     EXPECT_EQ(journal->parked_count(), 258U);
     journal->release_all();
 

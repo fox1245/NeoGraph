@@ -1,4 +1,4 @@
-<!-- neograph-i18n: source=README.md locale=ja source_sha256=2e603ab47da37f91761cc2888b40c1f72dcceeff6f60aad43f49635ea6edec79 -->
+<!-- neograph-i18n: source=README.md locale=ja source_sha256=369e5d2adda07d5640c7a21bf10589be5a812f18272df7f605497e51da51809a -->
 <div align="center">
 
 <img src="docs/images/logo.svg" alt="NeoGraph" width="160">
@@ -84,7 +84,7 @@ PyPI のホイールは、リリース 0.16.0 からビルドされたもので�
 
 ### C++
 
-C++20 コンパイラ、CMake 3.20 以降、git、libcurl の開発ファイル(libcurl 7.88 以降。Debian と Ubuntu では `libcurl4-openssl-dev`)が必要です。最初の configure で、固定されたバージョンの SchemaProvider SDK をダウンロードします。モデル呼び出しをしない場合でも、Core にはこの SDK が必要です。オフラインの環境については、下の[ビルドと実行](#build-and-run)を参照してください。
+C++20 コンパイラ、CMake 3.20 以降、git、libcurl の開発ファイル(SchemaProvider には libcurl 7.88 以降、`NEOGRAPH_BUILD_MCP_CLIENT` が有効な場合は 8.5.0 以降。Debian と Ubuntu では `libcurl4-openssl-dev`)が必要です。最初の configure で、固定されたバージョンの SchemaProvider SDK をダウンロードします。モデル呼び出しをしない場合でも、Core にはこの SDK が必要です。オフラインの環境については、下の[ビルドと実行](#build-and-run)を参照してください。
 
 このドキュメントに対応するタグ付きリリースはまだないため、以下のプロジェクトは `master` ブランチを取得します。ビルドを再現可能にするには、`master` をコミットハッシュに置き換えてください。
 
@@ -241,7 +241,7 @@ Output channel:  text = "HELLO"
 
 `NEOGRAPH_BUILD_LLM=OFF` の場合でも、SchemaProvider は必須の外部 SDK です。Core が型付き provider の契約をエクスポートしているためです。以下のコマンドは、インストール済みの [SchemaProvider ランタイムパッケージ](https://github.com/fox1245/SchemaProvider)を使うもので、`SCHEMAPROVIDER_PREFIX` にそのインストール先を指定します。`-DNEOGRAPH_SCHEMAPROVIDER_SOURCE_DIR=../SchemaProvider` で指定したチェックアウトが最優先されます。それ以外の場合、CMake はまずインストール済みのパッケージを探し、見つからなければ固定された公開 SDK のアーカイブをダウンロードします。インストール済みのパッケージや指定したチェックアウトでオフラインビルドをするには、`NEOGRAPH_FETCH_SCHEMAPROVIDER=OFF` を指定します。CMake は隣のディレクトリのチェックアウトを推測せず、削除されたバンドル版インタープリターも使いません。
 
-必要なのは、C++20 コンパイラ、CMake 3.20 以降、そして SDK のランタイム依存である libcurl 7.88 以降です。SDK の TLS は libcurl のバックエンドを使うため、SDK 自体に OpenSSL は不要です。NeoGraph の HTTPS コンポーネントを含む完全なビルドには、OpenSSL 3 が必要です。既定のビルドでは SQLite と PostgreSQL の連携も有効になるため、下のコマンドは不要な NeoGraph のコンポーネントを無効にします。SDK の依存は残ります。プラットフォームとビルドの制約は[トラブルシューティング](docs/troubleshooting.md)を参照してください。
+必要なのは、C++20 コンパイラ、CMake 3.20 以降、そして libcurl の開発ファイル(SchemaProvider 用に 7.88 以降、`NEOGRAPH_BUILD_MCP_CLIENT` が有効な場合は 8.5.0 以降)です。SDK の TLS は libcurl のバックエンドを使うため、SDK 自体に OpenSSL は不要です。NeoGraph の OpenSSL ベースの HTTPS コンポーネントを含む完全なビルドには OpenSSL 3 が必要です。MCP ビルドは既定で固定された `neomcp` を取得します(オフラインでは `NEOGRAPH_NEOMCP_SOURCE_DIR` と `NEOGRAPH_FETCH_NEOMCP=OFF` を指定するか、MCP を無効にします)。既定のビルドでは SQLite と PostgreSQL の連携も有効になるため、下のコマンドは不要な NeoGraph のコンポーネントを無効にします。SDK の依存は残ります。プラットフォームとビルドの制約は[トラブルシューティング](docs/troubleshooting.md)を参照してください。
 
 ```bash
 git clone https://github.com/fox1245/NeoGraph.git
@@ -351,6 +351,8 @@ NeoGraph は、状態遷移が明示されていて、分岐やループ、並�
 |---|---|
 | `NEOGRAPH_SCHEMAPROVIDER_SOURCE_DIR` | 指定した SDK のチェックアウト。インストール済みパッケージの探索とダウンロードより優先されます。 |
 | `NEOGRAPH_FETCH_SCHEMAPROVIDER` | インストール済みのパッケージがないとき、固定された公開 SDK のアーカイブをダウンロードします。既定はオンで、オフラインビルドではオフにします。 |
+| `NEOGRAPH_NEOMCP_SOURCE_DIR` | MCP が有効なときに使う明示的な `neomcp` チェックアウト。ダウンロードより優先されます。 |
+| `NEOGRAPH_FETCH_NEOMCP` | チェックアウトが指定されていないとき、固定された `neomcp` アーカイブをダウンロードします。既定はオンで、オフラインビルドではオフにします。 |
 | `NEOGRAPH_BUILD_PROGRAM` | Program ランタイム、カタログ、系譜、移行。既定はオフ。 |
 | `NEOGRAPH_BUILD_QUICKJS_CONTROL` | 組み込みの QuickJS による Program 記述。既定はオフ。 |
 | `NEOGRAPH_BUILD_PYBIND` | Python 拡張。既定はオフ。 |

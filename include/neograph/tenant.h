@@ -171,6 +171,37 @@ public:
     get_writes(const std::string& thread_id, const std::string& parent_checkpoint_id) override;
     void clear_writes(const std::string& thread_id,
                       const std::string& parent_checkpoint_id) override;
+    using graph::CheckpointStore::commit_step;
+    using graph::CheckpointStore::commit_step_async;
+    void commit_step(const graph::Checkpoint& checkpoint,
+                     const std::shared_ptr<graph::OwnedManagedBudgetLease>& managed_budget_lease = {},
+                     const std::string& clear_writes_parent_id = {}) override;
+    asio::awaitable<void> commit_step_async(
+        graph::Checkpoint checkpoint,
+        std::shared_ptr<graph::OwnedManagedBudgetLease> managed_budget_lease = {},
+        std::string clear_writes_parent_id = {}) override;
+    bool commits_step_atomically() const noexcept override;
+    graph::CheckpointDurability durability() const noexcept override;
+    void commit_step_interior(
+        const graph::Checkpoint& checkpoint,
+        const std::shared_ptr<graph::OwnedManagedBudgetLease>& managed_budget_lease = {},
+        const std::string& clear_writes_parent_id = {}) override;
+    void commit_step_interior(
+        const graph::Checkpoint& checkpoint,
+        const std::shared_ptr<graph::OwnedManagedBudgetLease>& managed_budget_lease,
+        const std::string& clear_writes_parent_id,
+        const graph::CheckpointWriteFence& fence) override;
+    asio::awaitable<void> commit_step_interior_async(
+        graph::Checkpoint checkpoint,
+        std::shared_ptr<graph::OwnedManagedBudgetLease> managed_budget_lease = {},
+        std::string clear_writes_parent_id = {}) override;
+    asio::awaitable<void> commit_step_interior_async(
+        graph::Checkpoint checkpoint,
+        std::shared_ptr<graph::OwnedManagedBudgetLease> managed_budget_lease,
+        std::string clear_writes_parent_id,
+        graph::CheckpointWriteFence fence) override;
+    void sync_barrier() override;
+    asio::awaitable<void> sync_barrier_async() override;
     bool requires_managed_budget(const std::string& thread_id) override;
     asio::awaitable<bool> requires_managed_budget_async(std::string thread_id) override;
     std::shared_ptr<graph::OwnedManagedBudgetLease> acquire_managed_budget_lease(

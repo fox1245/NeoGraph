@@ -3,7 +3,9 @@
 #include "typed_provider.h"
 #include <neograph/async/run_sync.h>
 #include <neograph/graph/cancel.h>
+#ifdef NEOGRAPH_TESTS_HAVE_OPENSSL
 #define CPPHTTPLIB_OPENSSL_SUPPORT
+#endif
 #include <httplib.h>
 #include <asio/co_spawn.hpp>
 #include <asio/use_future.hpp>

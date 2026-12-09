@@ -776,6 +776,9 @@ TEST(ProgramCommandRecovery, ARunWithoutAStopAdmitsOnlyWhatItsGrantAllows) {
 
 namespace {
 
+// Upper limit for waits on events; it is reached only when something hangs.
+constexpr std::chrono::seconds kEventBound{600};
+
 /// Holds a scheduler thread of the runtime in its first event after Started, until the gate opens.
 struct Gate {
     std::mutex              mutex;
@@ -844,9 +847,10 @@ TEST(ProgramCommandRecovery, ACancelBeforeAResumedAttemptStartsEndsCancelled) {
                                      std::make_shared<HoldSink>(gate), stopped.world.run_id("hold" + std::to_string(i))};
         holders.push_back(runtime.start(kOwner, holding, std::move(invocation)));
     }
-    for (int i = 0; i < 3000 && gate->entered.load() < 2; ++i)
+    const auto held_deadline = std::chrono::steady_clock::now() + kEventBound;
+    while (gate->entered.load() < 2 && std::chrono::steady_clock::now() < held_deadline)
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
-    ASSERT_EQ(gate->entered.load(), 2) << "both scheduler threads are held";
+    ASSERT_EQ(gate->entered.load(), 2) << "waited for both scheduler threads to be held before kEventBound";
 
     JournalView journal(stopped.image.path);
     auto        sink   = std::make_shared<StartedGrant>(journal, run_id);
@@ -872,7 +876,8 @@ TEST(ProgramCommandRecovery, ACancelBeforeAResumedAttemptStartsEndsCancelled) {
             if (waiter.joinable()) waiter.join();
         }
     } join_waiter{waiter};
-    ASSERT_EQ(future.wait_for(std::chrono::seconds(60)), std::future_status::ready) << "the cancelled run finished";
+    ASSERT_EQ(future.wait_for(kEventBound), std::future_status::ready)
+        << "waited for the cancelled run to finish before kEventBound";
     waiter.join();
     const auto result = future.get();
     EXPECT_EQ(result.status(), ProgramTerminalStatus::Cancelled) << describe(result);

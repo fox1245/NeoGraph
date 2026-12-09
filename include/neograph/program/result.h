@@ -22,6 +22,7 @@ namespace neograph::program {
 
 namespace detail {
 class RunControl;
+class ProgramResultAccess;
 }
 
 enum class ProgramTerminalStatus : std::uint8_t {
@@ -214,6 +215,7 @@ struct ProgramResultData {
 
 class NEOGRAPH_PROGRAM_API ProgramResult {
 public:
+    static constexpr std::uint32_t STORAGE_SCHEMA_VERSION = 2;
     /**
      * @brief Construct an empty failed value for Asio completion-token interoperability.
      *
@@ -251,15 +253,19 @@ private:
     using ConstructionData = ProgramResultData;
 
     struct Impl;
+    explicit ProgramResult(std::shared_ptr<const Impl> impl);
     explicit ProgramResult(ConstructionData data, bool persistable = true);
     ProgramResult restore_provider_failure(
         std::string_view owner_scope, const std::shared_ptr<sp::NativeArchive>& archive) const;
     static ProgramResult create_for_runtime(
         ConstructionData data, std::string_view owner_scope,
         const std::shared_ptr<sp::NativeArchive>& archive);
+    /// Reads the stored result body of @p value.
+    static ProgramResult parse_json(const json& value);
     std::shared_ptr<const Impl> impl_;
 
     friend class detail::RunControl;
+    friend class detail::ProgramResultAccess;
 };
 
 }  // namespace neograph::program

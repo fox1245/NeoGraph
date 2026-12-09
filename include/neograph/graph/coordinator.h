@@ -42,7 +42,11 @@ namespace neograph::graph {
 
 class GraphState;
 class CancelToken;
-namespace detail { struct SubgraphWriteJournal; }
+namespace detail {
+struct SubgraphWriteJournal;
+struct CoordinatorDeltaState;
+struct CoordinatorDeltaAccess;
+}
 
 /// Per-attempt host identity and control inherited by checkpoint hook delivery.
 struct CheckpointHookContext {
@@ -138,7 +142,8 @@ public:
                           std::shared_ptr<::neograph::HookRuntime> hook_runtime = {},
                           CheckpointHookContext hook_context = {},
                           std::shared_ptr<sp::NativeArchive> native_archive = {},
-                          std::shared_ptr<detail::SubgraphWriteJournal> native_journal = {});
+                          std::shared_ptr<detail::SubgraphWriteJournal> native_journal = {},
+                          bool portable_provider_history_without_archive = false);
 
     void set_managed_budget_lease(std::shared_ptr<OwnedManagedBudgetLease> lease);
 
@@ -242,11 +247,19 @@ public:
         int step,
         const std::string& parent_id,
         const BarrierState& barrier_state,
-        const json& metadata) const;
+        const json& metadata,
+        bool* store_committed = nullptr) const;
 
     /**
      * Persist one completed super-step, settle the prior pending-write bucket,
      * and return the exact deeply owned checkpoint only after both succeed.
+     *
+     * When `store_committed` is given it is set to true the moment the store's
+     * commit has returned (before the checkpoint-published Hook starts), so a
+     * caller that sees an exception knows whether the step was committed.
+     * When `barrier` is false (interior step), stores configured with
+     * `CheckpointDurability::AtBarriers` may defer the durability sync unless a
+     * `CheckpointPublished` Hook forces a barrier.
      */
     asio::awaitable<Checkpoint> commit_super_step_async(
         const GraphState& state,
@@ -255,7 +268,33 @@ public:
         int step,
         const std::string& parent_id,
         const BarrierState& barrier_state,
-        const json& metadata = json()) const;
+        const json& metadata = json(),
+        bool* store_committed = nullptr,
+        bool barrier = true) const;
+
+    /**
+     * commit_super_step_async for a caller that needs only the committed checkpoint's id: the checkpoint is
+     * handed to the store as it is built, and no copy of it is made unless the checkpoint-published Hook or
+     * `retained` needs it after the commit. `checkpoint_id` is assigned the id of the checkpoint this call
+     * builds, before the store sees it (a caller that keeps one string across steps pays no allocation for
+     * it); it names a committed checkpoint only when the call returns normally. When `retained` is given it
+     * receives the exact checkpoint that was committed. `checkpoint_id` must not be the string passed as
+     * `parent_id` (std::logic_error). When `barrier` is false, stores configured with
+     * `CheckpointDurability::AtBarriers` may defer the durability sync unless a `CheckpointPublished` Hook
+     * forces a barrier.
+     */
+    asio::awaitable<void> commit_super_step_id_async(
+        const GraphState& state,
+        const std::string& current_node,
+        const std::vector<std::string>& next_nodes,
+        int step,
+        const std::string& parent_id,
+        const BarrierState& barrier_state,
+        const json& metadata,
+        bool* store_committed,
+        std::string& checkpoint_id,
+        Checkpoint* retained = nullptr,
+        bool barrier = true) const;
 
     asio::awaitable<void> record_pending_write_async(
         const std::string& parent_cp_id,
@@ -277,9 +316,13 @@ private:
     std::shared_ptr<::neograph::HookRuntime> hook_runtime_;
     CheckpointHookContext hook_context_;
     std::shared_ptr<sp::NativeArchive> native_archive_;
+    bool portable_provider_history_without_archive_ = false;
     std::shared_ptr<detail::SubgraphWriteJournal> native_journal_;
     std::shared_ptr<OwnedManagedBudgetLease> managed_budget_lease_;
+    mutable std::shared_ptr<detail::CoordinatorDeltaState> delta_state_;
     bool native_memory_ = false;
+
+    friend struct detail::CoordinatorDeltaAccess;
 };
 
 } // namespace neograph::graph

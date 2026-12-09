@@ -1108,3 +1108,94 @@ TEST(A2AConformance, AttemptTimeoutIsAFailedTaskOfARetryableClass) {
     EXPECT_EQ(task["metadata"]["neograph/failure"]["retryable_by_class"], true) << r.body;
     EXPECT_EQ(r.body.find("timed out after"), std::string::npos) << "what() text on the wire";
 }
+
+TEST(A2AConformance, ListTasksOrderedIndexHandlesTiesUpdatesAndPagination) {
+    Server srv;
+    GateScope gate;
+
+    auto send_in_ctx = [&](const std::string& text, const std::string& ctx, bool immediate = false) {
+        json params = {{"message", v1_message(text, "", ctx)}};
+        if (immediate) params["configuration"] = {{"returnImmediately", true}};
+        return rpc(srv, "SendMessage", params).envelope["result"]["task"];
+    };
+
+    const auto t0 = send_in_ctx("echo zero", "ctx-alpha");
+    const auto t1 = send_in_ctx("interrupt first", "ctx-beta");
+    const auto t2 = send_in_ctx("echo two", "ctx-alpha");
+    const auto t3 = send_in_ctx("gate cancel-me", "ctx-alpha", true);
+    const auto t4 = send_in_ctx("echo four", "ctx-gamma");
+
+    const std::string paused_id = t1["id"].get<std::string>();
+    const std::string canceled_id = t3["id"].get<std::string>();
+
+    // Resume the interrupted task and cancel the gated task so both re-index
+    // cleanly without leaving stale sort keys behind.
+    const auto resumed = rpc(srv, "SendMessage",
+                             {{"message", v1_message("approved", paused_id, "ctx-beta")}})
+                             .envelope["result"]["task"];
+    ASSERT_EQ(resumed["status"]["state"], "TASK_STATE_COMPLETED");
+
+    const auto canceled = rpc(srv, "CancelTask", {{"id", canceled_id}}).envelope["result"];
+    ASSERT_EQ(canceled["status"]["state"], "TASK_STATE_CANCELED");
+
+    // Collect full ground truth with a large page, then verify multi-page cursor
+    // traversal, tie ordering (descending (timestamp, id)), totalSize, and filters.
+    const auto full = rpc(srv, "ListTasks", {{"pageSize", 20}}).envelope["result"];
+    ASSERT_EQ(full["totalSize"], 5);
+    ASSERT_EQ(full["tasks"].size(), 5u);
+
+    auto key_of = [](const json& t) {
+        return std::make_pair(t["status"].value("timestamp", std::string{}),
+                              t["id"].get<std::string>());
+    };
+    std::vector<std::string> expected_order;
+    for (std::size_t i = 0; i < full["tasks"].size(); ++i) {
+        expected_order.push_back(full["tasks"][i]["id"].get<std::string>());
+        if (i > 0) {
+            EXPECT_GT(key_of(full["tasks"][i - 1]), key_of(full["tasks"][i]));
+        }
+    }
+
+    std::vector<std::string> paged_order;
+    std::string token;
+    for (int iter = 0; iter < 5; ++iter) {
+        json params = {{"pageSize", 2}};
+        if (!token.empty()) params["pageToken"] = token;
+        const auto page = rpc(srv, "ListTasks", params).envelope["result"];
+        EXPECT_EQ(page["totalSize"], 5);
+        for (const auto& item : page["tasks"]) {
+            paged_order.push_back(item["id"].get<std::string>());
+        }
+        token = page["nextPageToken"].get<std::string>();
+        if (token.empty()) break;
+    }
+    EXPECT_TRUE(token.empty());
+    EXPECT_EQ(paged_order, expected_order);
+
+    const auto alpha_page1 = rpc(srv, "ListTasks",
+                                 {{"contextId", "ctx-alpha"}, {"pageSize", 2}})
+                                 .envelope["result"];
+    EXPECT_EQ(alpha_page1["totalSize"], 3);
+    ASSERT_EQ(alpha_page1["tasks"].size(), 2u);
+    const std::string alpha_token = alpha_page1["nextPageToken"].get<std::string>();
+    ASSERT_FALSE(alpha_token.empty());
+    const auto alpha_page2 = rpc(srv, "ListTasks",
+                                 {{"contextId", "ctx-alpha"}, {"pageSize", 2}, {"pageToken", alpha_token}})
+                                 .envelope["result"];
+    EXPECT_EQ(alpha_page2["totalSize"], 3);
+    ASSERT_EQ(alpha_page2["tasks"].size(), 1u);
+    EXPECT_EQ(alpha_page2["nextPageToken"], "");
+
+    const auto only_canceled = rpc(srv, "ListTasks", {{"status", "TASK_STATE_CANCELED"}})
+                                   .envelope["result"];
+    EXPECT_EQ(only_canceled["totalSize"], 1);
+    ASSERT_EQ(only_canceled["tasks"].size(), 1u);
+    EXPECT_EQ(only_canceled["tasks"][0]["id"], canceled_id);
+
+    const auto only_completed = rpc(srv, "ListTasks",
+                                    {{"contextId", "ctx-beta"}, {"status", "TASK_STATE_COMPLETED"}})
+                                    .envelope["result"];
+    EXPECT_EQ(only_completed["totalSize"], 1);
+    ASSERT_EQ(only_completed["tasks"].size(), 1u);
+    EXPECT_EQ(only_completed["tasks"][0]["id"], paused_id);
+}

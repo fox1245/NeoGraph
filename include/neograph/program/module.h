@@ -21,6 +21,10 @@
 
 namespace neograph::program {
 
+namespace detail {
+class ModuleLinkReceiptAccess;
+}
+
 enum class ModuleLifecycle : std::uint8_t {
     Active,
     Deprecated,
@@ -217,8 +221,14 @@ public:
 private:
     struct Impl;
     explicit ModuleLinkReceipt(std::shared_ptr<const Impl> impl);
+    static ModuleLinkReceipt seal_parsed(
+        std::uint32_t         storage_schema_version,
+        std::string_view      stored_id,
+        ModuleLinkReceiptData data,
+        std::string_view      minimum_execution_guarantee);
 
     std::shared_ptr<const Impl> impl_;
+    friend class detail::ModuleLinkReceiptAccess;
 };
 
 /** Runtime-only immutable child binding supplied by an owning resolver. */

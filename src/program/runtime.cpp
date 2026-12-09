@@ -7,6 +7,7 @@
 #include <neograph/build_config.h>
 #include <neograph/provider.h>
 
+#include "bundle_access.h"
 #include "canonical_json.h"
 #include "child_pause.h"
 #include "transition_validator.h"
@@ -17,8 +18,16 @@
 #include "lock_audit.h"
 #include "operation_lock.h"
 #include "provider_failure.h"
+#include "record_v3_typed.h"
 #include "run_control.h"
+#include "transition_publish_result.h"
+#include "../core/checkpoint_delta_internal.h"
+#include "../core/process_owned.h"
 #include "../core/runtime_clock.h"
+#include "../core/text_safety.h"
+#include "../core/v3_layer_work_counts.h"
+#include <asio/bind_cancellation_slot.hpp>
+#include <asio/cancellation_signal.hpp>
 #include <asio/co_spawn.hpp>
 #include <asio/detached.hpp>
 #include <asio/dispatch.hpp>
@@ -36,12 +45,15 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <compare>
 #include <cstdint>
 #include <exception>
 #include <functional>
 #include <initializer_list>
 #include <iostream>
+#include <iterator>
 #include <limits>
+#include <map>
 #include <mutex>
 #include <random>
 #include <set>
@@ -50,12 +62,18 @@
 #include <type_traits>
 #include <unordered_map>
 #include <utility>
+#include <variant>
 
 namespace neograph::program {
 namespace {
 
 using detail::RuntimeClock;
 using detail::system_now;
+
+asio::thread_pool& process_waiter_pool() {
+    static auto* const holder = new ::neograph::detail::ProcessOwned<asio::thread_pool>();
+    return holder->get([] { return std::make_unique<asio::thread_pool>(2); });
+}
 
 std::int64_t now_ms() {
     return std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -197,7 +215,7 @@ ProgramTransitionPublication continuing_running_publication(
     data.created_at_ms = previous.created_at_ms();
     data.updated_at_ms = timestamp;
     return ProgramTransitionPublication{
-        ProgramRunRecord::create(std::move(data)), std::move(journal), {}, {}};
+        detail::RunRecordAccess::create_derived(previous, std::move(data)), std::move(journal), {}, {}};
 }
 
 RunBudget debit_budget(RunBudget available, const RunBudget& debit) noexcept {
@@ -312,14 +330,21 @@ asio::awaitable<ProgramTransitionPublication> attach_run_lineage_async(
     co_return attach_run_lineage_from(std::move(publication), lineage_id, current, generation);
 }
 
-asio::awaitable<ProgramTransitionPublishResult> compare_publish_with_lineage_async(
-    ProgramTransitionStore&       transitions,
-    std::string_view              owner_scope,
-    std::string_view              expected_journal_head,
-    std::uint64_t                 expected_fence,
-    ProgramTransitionPublication publication) {
-    auto attached = co_await attach_run_lineage_async(transitions, std::move(publication));
-    co_return co_await transitions.compare_publish(
+ProgramTransitionPublication attach_speculative_initial_lineage(ProgramTransitionPublication publication) {
+    if (publication.run_lineage) return publication;
+    const auto& run = publication.run_record;
+    const auto lineage_id = program_run_lineage_id(run.owner_scope(), run.run_id());
+    return attach_run_lineage_from(std::move(publication), lineage_id, std::nullopt, std::nullopt);
+}
+
+asio::awaitable<ProgramTransitionPublishResult> publish_with_lineage_async(
+    const detail::CheckedTransitions& transitions,
+    std::string_view                  owner_scope,
+    std::string_view                  expected_journal_head,
+    std::uint64_t                     expected_fence,
+    ProgramTransitionPublication      publication) {
+    auto attached = co_await attach_run_lineage_async(*transitions, std::move(publication));
+    co_return co_await transitions.publish(
         owner_scope, expected_journal_head, expected_fence, std::move(attached));
 }
 
@@ -360,6 +385,57 @@ asio::awaitable<std::optional<ActiveRunLineage>> load_active_run_lineage_async(
     auto generation = co_await transitions.load_generation(run.owner_scope(), lineage->lineage_id(),
                                                            lineage->active_generation());
     co_return bind_active_run_lineage(run, std::move(lineage), std::move(generation));
+}
+
+constexpr int kMaxStaleSnapshotRetries = 4;
+
+struct LoadedActiveRun {
+    ProgramRunRecord                record;
+    std::optional<ActiveRunLineage> active_lineage;
+};
+
+asio::awaitable<LoadedActiveRun> load_consistent_active_run_async(
+    const ProgramTransitionStore& transitions,
+    std::string_view              owner_scope,
+    std::string_view              run_id,
+    const char*                   conflict_code,
+    const char*                   conflict_message,
+    bool                          conflict_taken = false) {
+    auto record = (co_await transitions.load(owner_scope, run_id));
+    if (!record) {
+        throw_runtime_diagnostic("P_RUN_NOT_FOUND", "Program run was not found");
+    }
+    for (int attempt = 0;; ++attempt) {
+        std::optional<ActiveRunLineage> active_lineage;
+        std::exception_ptr              stale_error;
+        std::string                     stale_active_run_id;
+        try {
+            active_lineage = (co_await load_active_run_lineage_async(transitions, *record));
+            co_return LoadedActiveRun{std::move(*record), std::move(active_lineage)};
+        } catch (const ProgramDiagnosticError& error) {
+            if (error.diagnostic().code != "P_RUN_GENERATION_STALE") throw;
+            stale_error         = std::current_exception();
+            const auto& witness = error.diagnostic().witness;
+            if (witness.is_object() && witness.contains("active_run_id") &&
+                witness.at("active_run_id").is_string()) {
+                stale_active_run_id = witness.at("active_run_id").get<std::string>();
+            }
+        }
+        auto latest = (co_await transitions.load(owner_scope, run_id));
+        const bool moved =
+            latest && (latest->id() != record->id() || latest->journal_head() != record->journal_head());
+        if (!moved) std::rethrow_exception(stale_error);
+        if (attempt < kMaxStaleSnapshotRetries) {
+            record = std::move(latest);
+            continue;
+        }
+        if (stale_active_run_id == run_id) {
+            throw_runtime_diagnostic(
+                conflict_code, conflict_message,
+                conflict_taken ? json{{"taken", true}} : json::object());
+        }
+        std::rethrow_exception(stale_error);
+    }
 }
 
 bool fork_resume_matches(const ForkCompatibilityReceipt& receipt,
@@ -455,7 +531,7 @@ std::string core_thread_identity(std::string_view run_id,
 // repeats, as the fork's attempts replay them from the source's journal: the
 // source's attempt at the fork is the one before the fork's first.
 asio::awaitable<std::optional<detail::RunControl::ForkProviderReplay>> fork_provider_replay_of(
-    ProgramTransitionStore& transitions, graph::CheckpointStore& checkpoints,
+    const ProgramTransitionStore& transitions, graph::CheckpointStore& checkpoints,
     std::string owner_scope, ProgramRunRecord record) {
     const auto source_run_id = record.fork_source_run_id();
     const auto source_checkpoint_id = record.fork_source_checkpoint_id();
@@ -657,19 +733,19 @@ std::optional<std::string> javascript_call_core_operation_for_thread(
                    ? std::optional<std::string>{std::move(operation_id)}
                    : std::nullopt;
     }
-    const auto arguments = command.arguments();
     if (command.kind() == JavaScriptCommandKind::Await) {
-        return javascript_call_core_operation_for_thread(
-            JavaScriptCommand::from_json(arguments.at("command")), operation_id + "/await", run_id,
-            generation_id, thread_id, depth + 1);
+        const auto* child = detail::JavaScriptCommandAccess::await_child(command);
+        return child ? javascript_call_core_operation_for_thread(
+                           *child, operation_id + "/await", run_id, generation_id, thread_id,
+                           depth + 1)
+                     : std::nullopt;
     }
     if (command.kind() == JavaScriptCommandKind::Join) {
-        const auto& members = arguments.at("members");
+        const auto& members = detail::JavaScriptCommandAccess::join_members(command);
         for (std::size_t index = 0; index < members.size(); ++index) {
             auto found = javascript_call_core_operation_for_thread(
-                JavaScriptCommand::from_json(members.at(index)),
-                operation_id + "/member/" + std::to_string(index), run_id, generation_id, thread_id,
-                depth + 1);
+                members[index], operation_id + "/member/" + std::to_string(index), run_id,
+                generation_id, thread_id, depth + 1);
             if (found) return found;
         }
     }
@@ -683,18 +759,18 @@ std::optional<JavaScriptCommand> javascript_command_at_operation(
     std::size_t              depth = 0) {
     if (depth > 32) return std::nullopt;
     if (operation_id == target_operation_id) return command;
-    const auto arguments = command.arguments();
     if (command.kind() == JavaScriptCommandKind::Await) {
-        return javascript_command_at_operation(
-            JavaScriptCommand::from_json(arguments.at("command")), operation_id + "/await",
-            target_operation_id, depth + 1);
+        const auto* child = detail::JavaScriptCommandAccess::await_child(command);
+        return child ? javascript_command_at_operation(*child, operation_id + "/await",
+                                                       target_operation_id, depth + 1)
+                     : std::nullopt;
     }
     if (command.kind() == JavaScriptCommandKind::Join) {
-        const auto& members = arguments.at("members");
+        const auto& members = detail::JavaScriptCommandAccess::join_members(command);
         for (std::size_t index = 0; index < members.size(); ++index) {
             auto found = javascript_command_at_operation(
-                JavaScriptCommand::from_json(members.at(index)),
-                operation_id + "/member/" + std::to_string(index), target_operation_id, depth + 1);
+                members[index], operation_id + "/member/" + std::to_string(index),
+                target_operation_id, depth + 1);
             if (found) return found;
         }
     }
@@ -1047,6 +1123,38 @@ void launch_failure_after(const std::shared_ptr<const detail::RuntimeScheduler>&
     }
 }
 
+asio::awaitable<void> run_posted_host_admitted_attempt(
+    asio::any_io_executor                    attempts,
+    std::shared_ptr<detail::RunControl>      control,
+    json                                     input,
+    std::optional<std::string>               checkpoint_id,
+    std::shared_ptr<HostAdmissionController> host_admission,
+    ProgramHostAdmissionResolver             resolver,
+    std::shared_ptr<async::HostTimer>        deadline_wait,
+    std::optional<json>                      javascript_core_resume_value,
+    detail::CoalescerWriterGuard             writer_scope) {
+    (void)writer_scope;
+    co_await asio::post(attempts, asio::use_awaitable);
+    co_await execute_host_admitted_attempt(
+        std::move(control), std::move(input), std::move(checkpoint_id),
+        std::move(host_admission), std::move(resolver), std::move(deadline_wait),
+        std::move(javascript_core_resume_value));
+}
+
+asio::awaitable<void> run_posted_attempt(
+    asio::any_io_executor               attempts,
+    std::shared_ptr<detail::RunControl> control,
+    json                                input,
+    std::optional<std::string>          checkpoint_id,
+    std::optional<json>                 javascript_core_resume_value,
+    detail::CoalescerWriterGuard        writer_scope) {
+    (void)writer_scope;
+    co_await asio::post(attempts, asio::use_awaitable);
+    co_await detail::execute_run_attempt(
+        std::move(control), std::move(input), std::move(checkpoint_id),
+        std::move(javascript_core_resume_value));
+}
+
 // `keepalive` is the runtime's state: the attempt may outlive the ProgramRuntime object on an injected executor, and
 // the runtime's callbacks that it calls need that state.
 void spawn_run_attempt(const std::shared_ptr<const detail::RuntimeScheduler>& scheduler,
@@ -1056,15 +1164,20 @@ void spawn_run_attempt(const std::shared_ptr<const detail::RuntimeScheduler>& sc
                        std::optional<std::string>                 checkpoint_id,
                        std::shared_ptr<HostAdmissionController>   host_admission          = {},
                        ProgramHostAdmissionResolver               host_admission_resolver = {},
-                       std::optional<json> javascript_core_resume_value = std::nullopt) noexcept {
+                       std::optional<json> javascript_core_resume_value = std::nullopt,
+                       std::optional<detail::CoalescerWriterGuard> writer_scope = std::nullopt) noexcept {
     try {
+        auto attempts = scheduler->attempts();
+        detail::CoalescerWriterGuard scope =
+            writer_scope ? std::move(*writer_scope) : control->transitions.acquire_writer_slot();
         if (host_admission) {
             auto deadline_wait = arm_host_admission_deadline(control);
-            asio::co_spawn(scheduler->attempts(),
-                           execute_host_admitted_attempt(
-                               control, std::move(input), checkpoint_id, std::move(host_admission),
-                               std::move(host_admission_resolver), std::move(deadline_wait),
-                               std::move(javascript_core_resume_value)),
+            asio::co_spawn(attempts,
+                           run_posted_host_admitted_attempt(
+                               attempts, control, std::move(input), checkpoint_id,
+                               std::move(host_admission), std::move(host_admission_resolver),
+                               std::move(deadline_wait), std::move(javascript_core_resume_value),
+                               std::move(scope)),
                            [scheduler, control, checkpoint_id, keepalive](std::exception_ptr error) {
                                if (error)
                                    launch_failure_after(scheduler, control, checkpoint_id, error);
@@ -1073,9 +1186,9 @@ void spawn_run_attempt(const std::shared_ptr<const detail::RuntimeScheduler>& sc
                            });
             return;
         }
-        asio::co_spawn(scheduler->attempts(),
-                       detail::execute_run_attempt(control, std::move(input), checkpoint_id,
-                                                   std::move(javascript_core_resume_value)),
+        asio::co_spawn(attempts,
+                       run_posted_attempt(attempts, control, std::move(input), checkpoint_id,
+                                          std::move(javascript_core_resume_value), std::move(scope)),
                        [scheduler, control, checkpoint_id, keepalive](std::exception_ptr error) {
                            if (error)
                                launch_failure_after(scheduler, control, checkpoint_id, error);
@@ -1123,20 +1236,15 @@ void validate_invocation(const detail::MaterializedProgram& materialized,
         throw_runtime_diagnostic("P_START_INPUT", "Program invocation input must be an object");
     }
     try {
-        validate_contract_value(invocation.input, materialized.bundle.input_contract());
+        detail::ProgramBundleAccess::validate_admitted_contract_value(
+            invocation.input, detail::ProgramBundleAccess::input_contract_ref(materialized.bundle));
     } catch (const std::exception& error) {
         throw_runtime_diagnostic("P_START_INPUT_CONTRACT",
                                  "Program invocation input violates its admitted contract",
                                  json{{"detail", error.what()}});
     }
     const auto& budget = invocation.budget;
-    const bool  has_dynamic_expansion =
-        materialized.bundle.program_schema_version() >= PROGRAM_SCHEMA_VERSION_V4 &&
-        std::any_of(materialized.bundle.typed_orchestration_plan().nodes().begin(),
-                    materialized.bundle.typed_orchestration_plan().nodes().end(),
-                    [](const auto& node) {
-                        return node.operation() == ProgramOperationKind::ExpandTaskGraph;
-                    });
+    const bool has_dynamic_expansion = materialized.has_dynamic_expansion;
     constexpr auto max_safe_wall_time_ms =
         static_cast<std::uint64_t>(std::numeric_limits<std::chrono::milliseconds::rep>::max()) / 2;
     // Name the first rule the invocation budget breaks.
@@ -1195,13 +1303,6 @@ void validate_invocation(const detail::MaterializedProgram& materialized,
                                           {"granted", granted}});
         }
     }
-}
-
-std::string contract_fingerprint(const ContractRecord& contract) {
-    return detail::sha256_identity(
-        "program-module-port-contract/v1",
-        detail::canonical_json_bytes(
-            json{{"schema_version", contract.schema_version}, {"schema", contract.schema}}));
 }
 
 bool contains_all(const std::vector<std::string>& available,
@@ -1339,10 +1440,10 @@ RunBudget granted_child_budget(const ModuleLinkReceipt&             receipt,
 
 // What a run's children hold, from its relation head: the budget that a command it resumes must leave out of its
 // reservation. A run whose grant allows no children has none and reads nothing.
-asio::awaitable<RunBudget> children_held_by(std::shared_ptr<ProgramTransitionStore> store,
-                                            std::string                             owner_scope,
-                                            std::string                             logical_run_id,
-                                            RunBudget                               attempt_budget) {
+asio::awaitable<RunBudget> children_held_by(detail::CheckedTransitions store,
+                                            std::string               owner_scope,
+                                            std::string               logical_run_id,
+                                            RunBudget                 attempt_budget) {
     if (attempt_budget.max_total_children == 0) co_return RunBudget{};
     const auto head = co_await store->load_child_relation_head(owner_scope, logical_run_id);
     co_return head ? head->committed_budget() : RunBudget{};
@@ -1399,10 +1500,8 @@ void validate_child_link(const detail::MaterializedProgram& materialized,
     if (link.dependency_merkle_root() != materialized.bundle.module_dependency_merkle_root())
         throw_runtime_diagnostic("P_CHILD_MODULE_ROOT",
                                  "Child link dependency closure does not match the bundle");
-    if (link.child_input_contract_fingerprint() !=
-            contract_fingerprint(materialized.bundle.input_contract()) ||
-        link.child_output_contract_fingerprint() !=
-            contract_fingerprint(materialized.bundle.output_contract())) {
+    if (link.child_input_contract_fingerprint() != materialized.input_contract_fingerprint ||
+        link.child_output_contract_fingerprint() != materialized.output_contract_fingerprint) {
         throw_runtime_diagnostic("P_CHILD_PORT_CONTRACT",
                                  "Child link ports do not match the admitted bundle contracts");
     }
@@ -1412,9 +1511,7 @@ void validate_child_link(const detail::MaterializedProgram& materialized,
         throw_runtime_diagnostic("P_CHILD_AUTHORITY",
                                  "Child link does not cover the executable capability closure");
     }
-    const auto policy = materialized.version.policy_snapshot();
-    if (!contains_all(policy.allowed_capabilities(), closure.capabilities) ||
-        !contains_all(policy.allowed_effects(), closure.effects)) {
+    if (!materialized.policy_covers_closure) {
         throw_runtime_diagnostic("P_CHILD_AUTHORITY",
                                  "Child policy does not cover the executable closure");
     }
@@ -1474,6 +1571,8 @@ bool checkpointless_replay_safe(const ProgramPlan& plan) {
             case ProgramOperationKind::Emit:
             case ProgramOperationKind::Checkpoint:
             case ProgramOperationKind::Cancel:
+            case ProgramOperationKind::ParallelMap:
+            case ProgramOperationKind::ExpandTaskGraph:
                 return false;
         }
         return false;
@@ -1512,17 +1611,14 @@ std::optional<JavaScriptPendingCommand> javascript_pending_command(
     const auto expected_operation_id = "root.javascript." + std::to_string(ordinal);
     if (pending.operation_id() != expected_operation_id || effect_identity != pending.effect_id() ||
         effect_identity != pending.call_id() ||
-        detail::canonical_json_bytes(command.to_json()) !=
+        detail::JavaScriptCommandAccess::canonical_bytes(command) !=
             detail::canonical_json_bytes(pending.core_interrupt_value())) {
         throw_runtime_diagnostic(
             "P_JS_COMMAND_JOURNAL_MISMATCH",
             "JavaScript pending effect coordinate disagrees with its command payload");
     }
     const auto expected_effect_identity =
-        detail::sha256_identity("program-javascript-command-effect/v1",
-                                detail::canonical_json_bytes(json{{"bundle_id", bundle_id},
-                                                                  {"command_ordinal", ordinal},
-                                                                  {"command", command.to_json()}}));
+        detail::javascript_command_effect_identity(bundle_id, ordinal, command);
     if (effect_identity != expected_effect_identity) {
         throw_runtime_diagnostic(
             "P_JS_COMMAND_JOURNAL_MISMATCH",
@@ -1551,8 +1647,8 @@ ProgramJavaScriptCommandJournalEntry javascript_completion_entry(
         return entry.command_ordinal() == pending.ordinal;
     });
     if (found == entries.rend() || !found->pending() || found->bundle_id() != pending.bundle_id ||
-        detail::canonical_json_bytes(found->command().to_json()) !=
-            detail::canonical_json_bytes(pending.command.to_json()) ||
+        detail::JavaScriptCommandAccess::canonical_bytes(found->command()) !=
+            detail::JavaScriptCommandAccess::canonical_bytes(pending.command) ||
         found->effect_identity() != std::optional<std::string>(pending.effect_identity)) {
         throw_runtime_diagnostic(
             "P_JS_COMMAND_JOURNAL_MISMATCH",
@@ -1568,7 +1664,8 @@ ProgramChildRecord child_record_for(std::string_view         child_run_id,
                                     const ProgramInvocation& invocation,
                                     ProgramChildState        state) {
     return ProgramChildRecord{
-        std::string(child_run_id), link.id(), link.serialize_canonical(),
+        std::string(child_run_id), link.id(),
+        std::string(detail::ModuleLinkReceiptAccess::canonical_bytes(link)),
         ProgramPersistedInvocation{invocation.input, invocation.budget, invocation.trace_id,
                                    invocation.parent_run_id, invocation.child_depth},
         state};
@@ -1582,7 +1679,9 @@ bool same_child_metadata(const ProgramChildRecord& lhs, const ProgramChildRecord
 bool same_child_result(const std::optional<ProgramResult>& lhs,
                        const std::optional<ProgramResult>& rhs) {
     if (lhs.has_value() != rhs.has_value()) return false;
-    return !lhs || lhs->serialize_canonical() == rhs->serialize_canonical();
+    return !lhs || (lhs->id() == rhs->id() &&
+                    detail::ProgramResultAccess::canonical_bytes(*lhs) ==
+                        detail::ProgramResultAccess::canonical_bytes(*rhs));
 }
 
 bool valid_child_state_transition(ProgramChildState previous, ProgramChildState next) {
@@ -1615,21 +1714,121 @@ ProgramChildState child_state_for_result(ProgramTerminalStatus status) {
     }
 }
 
-struct ProcessRuntimeState {
-    struct ControlEntry {
-        std::string                       owner_scope;
-        std::string                       run_id;
-        std::weak_ptr<detail::RunControl> control;
-    };
+struct RunControlKey {
+    std::string owner_scope;
+    std::string run_id;
+};
 
+struct RunControlKeyView {
+    std::string_view owner_scope;
+    std::string_view run_id;
+};
+
+struct RunControlKeyLess {
+    using is_transparent = void;
+
+    static std::pair<std::string_view, std::string_view> view(const RunControlKey& key) noexcept {
+        return {key.owner_scope, key.run_id};
+    }
+    static std::pair<std::string_view, std::string_view> view(const RunControlKeyView& key) noexcept {
+        return {key.owner_scope, key.run_id};
+    }
+
+    template <typename Lhs, typename Rhs>
+    bool operator()(const Lhs& lhs, const Rhs& rhs) const noexcept {
+        return view(lhs) < view(rhs);
+    }
+};
+
+inline bool control_weak_expired(const std::weak_ptr<detail::RunControl>& weak) noexcept {
+    return weak.expired();
+}
+
+inline bool control_weak_finished(const std::weak_ptr<detail::RunControl>& weak) noexcept {
+    const auto live = weak.lock();
+    return !live || live->has_successor() || live->aborted_for_store_failure() ||
+           live->try_result().has_value();
+}
+
+inline bool control_weak_inactive(const std::weak_ptr<detail::RunControl>& weak) noexcept {
+    const auto live = weak.lock();
+    return !live || live->has_successor() || live->refusal_claimed() ||
+           live->aborted_for_store_failure() || live->try_result().has_value();
+}
+
+struct RunControlMap {
+    using Bucket = std::vector<std::weak_ptr<detail::RunControl>>;
+    using Map    = std::map<RunControlKey, Bucket, RunControlKeyLess>;
+
+    Map                          buckets;
+    std::optional<RunControlKey> sweep_cursor;
+
+    Bucket* find_bucket(std::string_view owner_scope, std::string_view run_id) noexcept {
+        const auto it = buckets.find(RunControlKeyView{owner_scope, run_id});
+        return it == buckets.end() ? nullptr : &it->second;
+    }
+
+    template <typename Pred>
+    Bucket* prune_key(std::string_view owner_scope, std::string_view run_id, const Pred& pred) {
+        const auto it = buckets.find(RunControlKeyView{owner_scope, run_id});
+        if (it == buckets.end()) return nullptr;
+        std::erase_if(it->second, pred);
+        if (!it->second.empty()) return &it->second;
+        if (sweep_cursor && sweep_cursor->owner_scope == owner_scope && sweep_cursor->run_id == run_id) {
+            const auto next = std::next(it);
+            if (next != buckets.end())
+                sweep_cursor = next->first;
+            else if (it != buckets.begin())
+                sweep_cursor = buckets.begin()->first;
+            else
+                sweep_cursor.reset();
+        }
+        buckets.erase(it);
+        return nullptr;
+    }
+
+    template <typename Pred>
+    void sweep_step(const Pred& pred, std::size_t budget = 2) {
+        if (buckets.empty() || budget == 0) return;
+        const std::size_t limit = std::min(budget, buckets.size());
+        auto it = sweep_cursor ? buckets.lower_bound(*sweep_cursor) : buckets.begin();
+        if (it == buckets.end()) it = buckets.begin();
+        for (std::size_t visited = 0; visited < limit && !buckets.empty(); ++visited) {
+            if (it == buckets.end()) it = buckets.begin();
+            std::erase_if(it->second, pred);
+            if (it->second.empty())
+                it = buckets.erase(it);
+            else
+                ++it;
+        }
+        if (buckets.empty()) {
+            sweep_cursor.reset();
+        } else {
+            if (it == buckets.end()) it = buckets.begin();
+            sweep_cursor = it->first;
+        }
+    }
+
+    void insert(std::string_view owner_scope, std::string_view run_id,
+                std::weak_ptr<detail::RunControl> control) {
+        if (auto* bucket = find_bucket(owner_scope, run_id)) {
+            bucket->push_back(std::move(control));
+            return;
+        }
+        buckets.emplace(RunControlKey{std::string(owner_scope), std::string(run_id)},
+                        Bucket{std::move(control)});
+    }
+};
+
+struct ProcessRuntimeState {
     std::shared_ptr<detail::ReentrantOperationLock> transition_mutex =
         std::make_shared<detail::ReentrantOperationLock>();
     detail::KeyedOperationLock child_relation_publication_locks;
     detail::PureMutex          controls_mutex;
-    std::vector<ControlEntry>  controls;
+    RunControlMap              controls;
     // Every control that is still held by a handle, finished or not (it holds weakly): where a notice about a paused
     // run goes when nothing else in this process can say why the run was not continued (#658).
-    std::vector<ControlEntry> held_controls;
+    RunControlMap              held_controls;
     // Notices for runs that had no held control in memory when an asynchronous continuation or descendant action
     // failed: delivered to the next control created for that run (#658).
     std::map<std::pair<std::string, std::string>, std::vector<ProgramNotice>> pending_notices;
@@ -1690,9 +1889,9 @@ asio::awaitable<detail::KeyedOperationLock::Guard> lock_child_relation_publicati
 }
 
 asio::awaitable<std::optional<ProgramRunRecord>> load_active_agent_run(
-    std::shared_ptr<ProgramTransitionStore> transitions,
-    std::string                             owner,
-    std::string                             run) {
+    detail::CheckedTransitions transitions,
+    std::string                owner,
+    std::string                run) {
     const auto lineage = co_await transitions->load_run_lineage(owner, run);
     if (!lineage) co_return co_await transitions->load(owner, run);
     const auto generation =
@@ -1730,43 +1929,64 @@ asio::awaitable<ChildRecordPublication> publish_child_record_unlocked(
     std::string                             owner_scope,
     std::string                             parent_run_id,
     std::uint64_t                           expected_parent_fence,
-    std::shared_ptr<ProgramTransitionStore> transitions,
+    detail::CheckedTransitions              transitions,
     ProgramChildRecord                      child,
     const std::function<bool()>&            stopping       = {},
     std::shared_ptr<detail::RunControl>     parent_control = {}) {
     for (int attempt = 0; attempt < detail::kRunPublicationAttempts; ++attempt) {
-        const auto existing = co_await transitions->load_child_relation(owner_scope, parent_run_id, child.child_run_id);
+        const bool                  tried_direct_insert =
+            (attempt == 0 && child.state == ProgramChildState::Publishing);
         ProgramChildRelationOutcome outcome;
-        if (!existing) {
-            outcome = co_await transitions->insert_child_relation(owner_scope, parent_run_id,
-                                                                  expected_parent_fence, child);
+        if (tried_direct_insert) {
+            try {
+                outcome = co_await transitions.insert_child_relation(
+                    owner_scope, parent_run_id, expected_parent_fence, child);
+            } catch (...) {
+                detail::rethrow_as_store_write_failure_if_transient(std::current_exception());
+            }
         } else {
-            const auto& stored = existing->child();
-            if (!same_child_metadata(stored, child)) {
-                throw_runtime_diagnostic("P_CHILD_CONFLICT",
-                                         "Durable child identity is already bound to different metadata",
-                                         json{{"child_run_id", child.child_run_id}});
+            const auto existing =
+                co_await transitions->load_child_relation(owner_scope, parent_run_id, child.child_run_id);
+            if (!existing) {
+                try {
+                    outcome = co_await transitions.insert_child_relation(
+                        owner_scope, parent_run_id, expected_parent_fence, child);
+                } catch (...) {
+                    detail::rethrow_as_store_write_failure_if_transient(std::current_exception());
+                }
+            } else {
+                const auto& stored = existing->child();
+                if (!same_child_metadata(stored, child)) {
+                    throw_runtime_diagnostic("P_CHILD_CONFLICT",
+                                             "Durable child identity is already bound to different metadata",
+                                             json{{"child_run_id", child.child_run_id}});
+                }
+                if (stored.state == child.state && same_child_result(stored.terminal_result, child.terminal_result))
+                    co_return ChildRecordPublication{ProgramTransitionPublishResult::AlreadyPresent, stored};
+                // A duplicate dispatch can race the first caller after it has advanced the durable relation. Publishing
+                // is the pre-dispatch state, so an already-dispatched/terminal child is an idempotent success for this
+                // metadata-only operation; callers re-read the child and reuse its durable run instead of regressing it.
+                if (child.state == ProgramChildState::Publishing)
+                    co_return ChildRecordPublication{ProgramTransitionPublishResult::AlreadyPresent, stored};
+                if (!valid_child_state_transition(stored.state, child.state)) {
+                    throw_runtime_diagnostic("P_CHILD_CONFLICT",
+                                             "Durable child state transition is not monotonic",
+                                             json{{"child_run_id", child.child_run_id},
+                                                  {"from", std::string(to_string(stored.state))},
+                                                  {"to", std::string(to_string(child.state))}});
+                }
+                auto next                = stored;
+                next.state               = child.state;
+                next.terminal_result     = child.terminal_result;
+                next.terminal_generation = child.terminal_generation;
+                try {
+                    outcome = co_await transitions.update_child_relation(
+                        owner_scope, parent_run_id, expected_parent_fence,
+                        existing->row_version(), std::move(next));
+                } catch (...) {
+                    detail::rethrow_as_store_write_failure_if_transient(std::current_exception());
+                }
             }
-            if (stored.state == child.state && same_child_result(stored.terminal_result, child.terminal_result))
-                co_return ChildRecordPublication{ProgramTransitionPublishResult::AlreadyPresent, stored};
-            // A duplicate dispatch can race the first caller after it has advanced the durable relation. Publishing
-            // is the pre-dispatch state, so an already-dispatched/terminal child is an idempotent success for this
-            // metadata-only operation; callers re-read the child and reuse its durable run instead of regressing it.
-            if (child.state == ProgramChildState::Publishing)
-                co_return ChildRecordPublication{ProgramTransitionPublishResult::AlreadyPresent, stored};
-            if (!valid_child_state_transition(stored.state, child.state)) {
-                throw_runtime_diagnostic("P_CHILD_CONFLICT",
-                                         "Durable child state transition is not monotonic",
-                                         json{{"child_run_id", child.child_run_id},
-                                              {"from", std::string(to_string(stored.state))},
-                                              {"to", std::string(to_string(child.state))}});
-            }
-            auto next                = stored;
-            next.state               = child.state;
-            next.terminal_result     = child.terminal_result;
-            next.terminal_generation = child.terminal_generation;
-            outcome = co_await transitions->update_child_relation(owner_scope, parent_run_id, expected_parent_fence,
-                                                                  existing->row_version(), std::move(next));
         }
         if (outcome.status == ProgramChildRelationStatus::Applied)
             co_return ChildRecordPublication{ProgramTransitionPublishResult::Published, outcome.relation->child()};
@@ -1796,6 +2016,13 @@ asio::awaitable<ChildRecordPublication> publish_child_record_unlocked(
                 throw_runtime_diagnostic("P_CHILD_BUDGET", "Child budget exceeds the parent's unspent allocation",
                                          json{{"child_run_id", child.child_run_id}});
             case ProgramChildRelationRefusal::RowConflict:
+                if (tried_direct_insert) {
+                    if (stopping && stopping()) co_return ChildRecordPublication{};
+                    continue;
+                }
+                throw_runtime_diagnostic("P_CHILD_CONFLICT", "Durable child relation refused the change",
+                                         json{{"child_run_id", child.child_run_id},
+                                              {"refusal", std::string(to_string(outcome.refusal))}});
             case ProgramChildRelationRefusal::InvalidTransition:
                 throw_runtime_diagnostic("P_CHILD_CONFLICT", "Durable child relation refused the change",
                                          json{{"child_run_id", child.child_run_id},
@@ -1812,7 +2039,7 @@ asio::awaitable<ChildRecordPublication> publish_child_record(
     std::string                             owner_scope,
     std::string                             parent_run_id,
     std::uint64_t                           expected_parent_fence,
-    std::shared_ptr<ProgramTransitionStore> transitions,
+    detail::CheckedTransitions              transitions,
     ProgramChildRecord                      child,
     std::function<bool()>                   stopping       = {},
     std::shared_ptr<detail::RunControl>     parent_control = {}) {
@@ -1838,7 +2065,7 @@ asio::awaitable<ChildRecordPublication> publish_child_record(std::shared_ptr<det
 // there, the child is not the active generation, the parent was taken over, a permanent rejection); it never throws.
 // `parent_interrupted` is set when the parent is paused after the write: the end of a child continues a parent that is
 // paused on it.
-asio::awaitable<bool> publish_child_completion(std::shared_ptr<ProgramTransitionStore> transitions,
+asio::awaitable<bool> publish_child_completion(detail::CheckedTransitions               transitions,
                                                std::string                             owner_scope,
                                                std::string                             parent_run_id,
                                                std::string                             child_run_id,
@@ -1864,7 +2091,9 @@ asio::awaitable<bool> publish_child_completion(std::shared_ptr<ProgramTransition
         if (!existing) co_return false;
         const auto state = child_state_for_result(result.status());
         bool       recorded = existing->child().state == state && existing->child().terminal_result &&
-                        existing->child().terminal_result->serialize_canonical() == result.serialize_canonical();
+                        existing->child().terminal_result->id() == result.id() &&
+                        detail::ProgramResultAccess::canonical_bytes(*existing->child().terminal_result) ==
+                            detail::ProgramResultAccess::canonical_bytes(result);
         if (!recorded) {
             const auto& stored = existing->child();
             const auto  publication = co_await publish_child_record_unlocked(
@@ -1872,8 +2101,31 @@ asio::awaitable<bool> publish_child_completion(std::shared_ptr<ProgramTransition
                 ProgramChildRecord{stored.child_run_id, stored.link_id, stored.link_receipt, stored.invocation,
                                    state, result, terminal_generation},
                 stopping, parent_control);
-            recorded = publication.result == ProgramTransitionPublishResult::Published ||
-                       publication.result == ProgramTransitionPublishResult::AlreadyPresent;
+            switch (publication.result) {
+                case ProgramTransitionPublishResult::Published:
+                case ProgramTransitionPublishResult::AlreadyPresent:
+                    recorded = true;
+                    break;
+                case ProgramTransitionPublishResult::Conflict:
+                    recorded = false;
+                    break;
+                case ProgramTransitionPublishResult::Stale: {
+                    if (parent_control) {
+                        const auto current =
+                            co_await load_active_agent_run(transitions, owner_scope, parent_run_id);
+                        parent_control->mark_taken_over(
+                            current ? current->continuation().fence : parent_control->fence);
+                    }
+                    recorded = false;
+                    break;
+                }
+                case ProgramTransitionPublishResult::Collected:
+                case ProgramTransitionPublishResult::RetryableConflict:
+                    recorded = false;
+                    break;
+                case ProgramTransitionPublishResult::Unknown:
+                    throw_publish_result_unknown();
+            }
         }
         // Every end owes the parent a wake, whatever state the parent is in: the child reads no parent head, and the
         // wake step drops a wake the parent does not wait for. A parent may wait on some of its children only, so the
@@ -1888,7 +2140,7 @@ asio::awaitable<bool> publish_child_completion(std::shared_ptr<ProgramTransition
 
 // The child record a parent's relation row holds, if the parent has a row for the child.
 asio::awaitable<std::optional<ProgramChildRecord>> load_child_record(
-    const std::shared_ptr<ProgramTransitionStore>& transitions,
+    const detail::CheckedTransitions&              transitions,
     std::string_view                               owner_scope,
     std::string_view                               parent_run_id,
     std::string_view                               child_run_id) {
@@ -1911,6 +2163,11 @@ void bind_child_completion(const std::shared_ptr<detail::RunControl>& child,
     child->set_completion_callback(
         [transitions, owner, parent, child_id, child_fence = child->fence, weak_child,
          after_publication = std::move(after_publication)](ProgramResult result) -> asio::awaitable<void> {
+            if (const auto live_child = weak_child.lock();
+                live_child && live_child->terminal_completion_attached_published()) {
+                if (after_publication) after_publication();
+                co_return;
+            }
             auto stopping = [weak_child]() noexcept { return is_runtime_stopping(weak_child.lock()); };
             const bool published = co_await publish_child_completion(transitions, owner, parent, child_id,
                                                                      std::move(result), nullptr,
@@ -1920,8 +2177,15 @@ void bind_child_completion(const std::shared_ptr<detail::RunControl>& child,
         });
 }
 
+// Exception text for a notice: each byte outside printable ASCII becomes '?', so the text is valid whatever what() held.
+std::string notice_text(std::string text) {
+    for (auto& c : text)
+        if (static_cast<unsigned char>(c) < 0x20 || static_cast<unsigned char>(c) > 0x7e) c = '?';
+    return text;
+}
+
 // Whether `record` is a child run that was published and never dispatched: its Started transition, and nothing after.
-asio::awaitable<bool> is_unstarted_child_dispatch(std::shared_ptr<ProgramTransitionStore> transitions,
+asio::awaitable<bool> is_unstarted_child_dispatch(detail::CheckedTransitions               transitions,
                                                   std::string                             owner_scope,
                                                   ProgramRunRecord                        record) {
     const auto child_run_id = record.run_id();
@@ -1942,7 +2206,7 @@ asio::awaitable<bool> is_unstarted_child_dispatch(std::shared_ptr<ProgramTransit
            events.front().kind == ProgramEventKind::Started;
 }
 
-asio::awaitable<bool> is_unstarted_child_dispatch(std::shared_ptr<ProgramTransitionStore> transitions,
+asio::awaitable<bool> is_unstarted_child_dispatch(detail::CheckedTransitions               transitions,
                                                   std::string                             owner_scope,
                                                   std::string                             child_run_id) {
     auto record = co_await transitions->load(owner_scope, child_run_id);
@@ -2001,7 +2265,8 @@ ProgramTransitionPublication initial_publication(
     data.event_sequence                   = started.sequence;
     data.created_at_ms                    = journal.timestamp_ms;
     data.updated_at_ms                    = journal.timestamp_ms;
-    auto run_record                       = ProgramRunRecord::create(std::move(data));
+    // A first record is written with its measure, which the room of the run's barest end reads (end_room_by_model).
+    auto run_record                       = detail::RunRecordAccess::create_measured(std::move(data));
     return ProgramTransitionPublication{std::move(run_record), std::move(journal), {started}, {}};
 }
 
@@ -2088,9 +2353,1615 @@ enum class TerminalPublicationResult : std::uint8_t {
     JournalFailure,
 };
 
-asio::awaitable<TerminalPublicationResult> publish_terminal_record(const detail::RunControl& control,
-                                                                  const ProgramResult&      result,
-                                                                  std::exception_ptr&       cause) {
+}  // namespace
+
+#if defined(NEOGRAPH_PROGRAM_TESTING)
+namespace detail {
+namespace {
+std::mutex   end_build_seam_mutex;
+EndBuildSeam end_build_seam;
+}  // namespace
+
+void set_end_build_seam_for_testing(EndBuildSeam seam) {
+    std::lock_guard lock(end_build_seam_mutex);
+    end_build_seam = std::move(seam);
+}
+
+// A step that builds the content of an end of `run_id`, handed to the seam.
+void end_build_step(std::string_view run_id, EndBuildStep step) {
+    EndBuildSeam seam;
+    {
+        std::lock_guard lock(end_build_seam_mutex);
+        seam = end_build_seam;
+    }
+    if (seam) seam(run_id, step);
+}
+
+namespace {
+std::mutex            barest_end_room_mutex;
+BarestEndRoomObserver barest_end_room_observer;
+std::atomic<bool>     admitting_before_the_room_rule{false};
+BarestEndRoomObserver      barest_end_reference_observer;
+std::atomic<std::uint64_t> barest_ends_built{0};
+std::atomic<std::uint64_t> status_ends_built{0};
+std::optional<std::size_t> end_room_spare;
+bool                       end_room_registry_on = false;
+// A remembered run: its room, the measure of its barest ends with given settled parts, and the text of its barest end of
+// a status and a limit with every part at its bound.
+struct RememberedEndRoom {
+    std::weak_ptr<EndRoomAccount> room;
+    std::function<std::optional<std::size_t>(const std::vector<ProgramMonetaryRecord>&,
+                                             const UsageAccumulator::AuthoritySnapshot&)>
+        with_settled_parts;
+    std::function<std::optional<std::string>(ProgramTerminalStatus, neograph::detail::JsonLimit)> at_bounds;
+};
+std::map<std::string, RememberedEndRoom, std::less<>> end_room_registry;
+std::atomic<bool>                                      end_room_calibration_fails{false};
+std::atomic<std::size_t>                               end_room_models_kept{0};
+TerminalPublicationObserver                            terminal_publication_observer;
+std::atomic<std::uint64_t>                             end_room_record_text_copies{0};
+std::atomic<std::uint64_t>                             end_room_record_walks{0};
+std::atomic<std::uint64_t>                             end_room_input_walks{0};
+std::atomic<std::uint64_t>                             end_room_shape_keys_built{0};
+std::atomic<std::uint64_t>                             end_room_models_measured{0};
+std::atomic<std::uint64_t>                             end_room_value_walks{0};
+std::atomic<std::uint64_t>                             end_room_value_counts_measured{0};
+EndRoomModelSeam                                       end_room_model_seam;
+std::atomic<bool>                                      end_room_measure_work_counted{false};
+EndRoomMeasureWork                                     end_room_measure_work;
+std::atomic<bool>                                      end_room_measure_oracle_on{false};
+EndRoomMeasureOracle                                   end_room_measure_oracle;
+}  // namespace
+
+void set_terminal_publication_observer_for_testing(TerminalPublicationObserver observer) {
+    std::lock_guard lock(barest_end_room_mutex);
+    terminal_publication_observer = std::move(observer);
+}
+
+// The terminal publication of `run_id`, as it is handed to the store, told to the observer.
+void report_terminal_publication(std::string_view run_id, const ProgramTransitionPublication& publication) {
+    TerminalPublicationObserver observer;
+    {
+        std::lock_guard lock(barest_end_room_mutex);
+        observer = terminal_publication_observer;
+    }
+    if (observer) observer(run_id, publication);
+}
+
+EndRoomStartCosts end_room_start_costs_for_testing() noexcept {
+    return EndRoomStartCosts{end_room_record_text_copies.load(), end_room_record_walks.load(),
+                             end_room_input_walks.load(),        end_room_shape_keys_built.load(),
+                             end_room_models_measured.load(),    end_room_value_walks.load(),
+                             end_room_value_counts_measured.load()};
+}
+
+void note_end_room_record_text_copy() noexcept { end_room_record_text_copies.fetch_add(1); }
+void note_end_room_record_walk() noexcept { end_room_record_walks.fetch_add(1); }
+void note_end_room_input_walk() noexcept { end_room_input_walks.fetch_add(1); }
+void note_end_room_model_measured() noexcept { end_room_models_measured.fetch_add(1); }
+void note_end_room_value_walk() noexcept { end_room_value_walks.fetch_add(1); }
+void note_end_room_value_counts_measured() noexcept { end_room_value_counts_measured.fetch_add(1); }
+
+void set_end_room_model_seam_for_testing(EndRoomModelSeam seam) {
+    std::lock_guard lock(barest_end_room_mutex);
+    end_room_model_seam = std::move(seam);
+}
+
+// The step `step` of the admission of `run_id` that found no model of its run's room, told to the seam.
+void at_end_room_model_step(std::string_view run_id, EndRoomModelStep step) {
+    EndRoomModelSeam seam;
+    {
+        std::lock_guard lock(barest_end_room_mutex);
+        seam = end_room_model_seam;
+    }
+    if (seam) seam(run_id, step);
+}
+
+void set_end_room_measure_work_counted_for_testing(bool counted) {
+    std::lock_guard lock(barest_end_room_mutex);
+    end_room_measure_work = {};
+    end_room_measure_work_counted.store(counted);
+}
+
+EndRoomMeasureWork end_room_measure_work_for_testing() {
+    std::lock_guard lock(barest_end_room_mutex);
+    return end_room_measure_work;
+}
+
+// Which side of a model's measure a part of its work is done for: the run's own barest ends, or the stand-ins.
+enum class EndRoomWorkSide : std::uint8_t { Run, StandIns };
+
+// `total` with the work done between `before` and `after` added to it.
+void add_work(neograph::detail::CanonicalJsonWorkCounts& total, const neograph::detail::CanonicalJsonWorkCounts& before,
+              const neograph::detail::CanonicalJsonWorkCounts& after) {
+    using Counts = neograph::detail::CanonicalJsonWorkCounts;
+    for (const auto member :
+         {&Counts::object_sorts, &Counts::member_name_sets, &Counts::string_byte_passes, &Counts::text_byte_passes,
+          &Counts::text_measures, &Counts::text_measure_bytes, &Counts::identities_hashed,
+          &Counts::identity_bytes_hashed, &Counts::strict_reads, &Counts::strict_read_bytes, &Counts::canonical_writes,
+          &Counts::canonical_write_bytes})
+        total.*member += after.*member - before.*member;
+}
+
+// While it lives, and while the work is counted, counts the work this thread does for one side of a model's measure.
+class EndRoomWorkPart {
+public:
+    explicit EndRoomWorkPart(EndRoomWorkSide side) : side_(side) {
+        if (!end_room_measure_work_counted.load()) return;
+        scope_.emplace();
+        before_   = neograph::detail::canonical_json_work_counts();
+        ends_     = barest_ends_built.load();
+        statuses_ = status_ends_built.load();
+    }
+    ~EndRoomWorkPart() {
+        if (!scope_) return;
+        const auto      after = neograph::detail::canonical_json_work_counts();
+        const auto      ends  = barest_ends_built.load() - ends_;
+        std::lock_guard lock(barest_end_room_mutex);
+        end_room_measure_work.status_ends += status_ends_built.load() - statuses_;
+        if (side_ == EndRoomWorkSide::Run) {
+            add_work(end_room_measure_work.run, before_, after);
+            end_room_measure_work.run_ends += ends;
+        } else {
+            add_work(end_room_measure_work.stand_ins, before_, after);
+            end_room_measure_work.stand_in_ends += ends;
+            ++end_room_measure_work.models;
+        }
+    }
+    EndRoomWorkPart(const EndRoomWorkPart&)            = delete;
+    EndRoomWorkPart& operator=(const EndRoomWorkPart&) = delete;
+
+private:
+    EndRoomWorkSide                                   side_;
+    std::optional<neograph::detail::V3LayerWorkScope> scope_;
+    neograph::detail::CanonicalJsonWorkCounts         before_;
+    std::uint64_t                                     ends_     = 0;
+    std::uint64_t                                     statuses_ = 0;
+};
+
+void set_end_room_measure_oracle_for_testing(bool on) {
+    std::lock_guard lock(barest_end_room_mutex);
+    end_room_measure_oracle = {};
+    end_room_measure_oracle_on.store(on);
+}
+
+EndRoomMeasureOracle end_room_measure_oracle_for_testing() {
+    std::lock_guard lock(barest_end_room_mutex);
+    return end_room_measure_oracle;
+}
+
+bool end_room_measure_oracle_is_on() { return end_room_measure_oracle_on.load(); }
+
+// One comparison of the oracle, whether it compared two refusals, and the difference it found, if any.
+void note_end_room_measure_comparison(bool refusals, std::optional<std::string> difference) {
+    std::lock_guard lock(barest_end_room_mutex);
+    ++end_room_measure_oracle.comparisons;
+    if (refusals) ++end_room_measure_oracle.refusals;
+    if (difference) end_room_measure_oracle.differences.push_back(std::move(*difference));
+}
+
+std::optional<std::string> barest_end_at_bounds_text_for_testing(std::string_view run_id, ProgramTerminalStatus status,
+                                                                 neograph::detail::JsonLimit limit) {
+    std::function<std::optional<std::string>(ProgramTerminalStatus, neograph::detail::JsonLimit)> at_bounds;
+    {
+        std::lock_guard lock(barest_end_room_mutex);
+        const auto found = end_room_registry.find(run_id);
+        if (found == end_room_registry.end()) return std::nullopt;
+        at_bounds = found->second.at_bounds;
+    }
+    return at_bounds ? at_bounds(status, limit) : std::nullopt;
+}
+
+void set_end_room_calibration_failure_for_testing(bool fails) { end_room_calibration_fails.store(fails); }
+
+bool end_room_calibration_fails_for_testing() { return end_room_calibration_fails.load(); }
+
+void set_end_room_spare_for_testing(std::optional<std::size_t> spare) {
+    std::lock_guard lock(barest_end_room_mutex);
+    end_room_spare = spare;
+}
+
+std::optional<std::size_t> end_room_spare_for_testing() {
+    std::lock_guard lock(barest_end_room_mutex);
+    return end_room_spare;
+}
+
+void set_end_room_registry_for_testing(bool remember) {
+    std::lock_guard lock(barest_end_room_mutex);
+    end_room_registry_on = remember;
+    if (!remember) end_room_registry.clear();
+}
+
+void remember_end_room_for_testing(std::string_view run_id, RememberedEndRoom remembered) {
+    std::lock_guard lock(barest_end_room_mutex);
+    if (end_room_registry_on) end_room_registry[std::string(run_id)] = std::move(remembered);
+}
+
+std::optional<RememberedEndRoom> remembered_end_room(std::string_view run_id) {
+    std::lock_guard lock(barest_end_room_mutex);
+    const auto found = end_room_registry.find(run_id);
+    if (found == end_room_registry.end()) return std::nullopt;
+    return found->second;
+}
+
+std::shared_ptr<EndRoomAccount> end_room_for_testing(std::string_view run_id) {
+    const auto remembered = remembered_end_room(run_id);
+    return remembered ? remembered->room.lock() : nullptr;
+}
+
+std::optional<std::size_t> end_room_used_for_testing(std::string_view run_id) {
+    const auto remembered = remembered_end_room(run_id);
+    const auto room       = remembered ? remembered->room.lock() : nullptr;
+    return room ? std::optional<std::size_t>(room->used()) : std::nullopt;
+}
+
+std::optional<std::size_t> end_room_largest_debit_for_testing(std::string_view run_id) {
+    const auto remembered = remembered_end_room(run_id);
+    const auto room       = remembered ? remembered->room.lock() : nullptr;
+    return room ? std::optional<std::size_t>(room->largest_debit_for_testing()) : std::nullopt;
+}
+
+std::optional<std::size_t> barest_end_with_settled_parts_for_testing(
+    std::string_view run_id, const std::vector<ProgramMonetaryRecord>& records,
+    const UsageAccumulator::AuthoritySnapshot& authority) {
+    const auto remembered = remembered_end_room(run_id);
+    return remembered ? remembered->with_settled_parts(records, authority) : std::nullopt;
+}
+
+void set_admission_before_the_room_rule_for_testing(bool before) { admitting_before_the_room_rule.store(before); }
+
+void set_barest_end_reference_observer_for_testing(BarestEndRoomObserver observer) {
+    std::lock_guard lock(barest_end_room_mutex);
+    barest_end_reference_observer = std::move(observer);
+}
+
+std::uint64_t barest_ends_built_for_testing() noexcept { return barest_ends_built.load(); }
+
+void note_barest_end_built() noexcept { barest_ends_built.fetch_add(1); }
+void note_status_end_built() noexcept { status_ends_built.fetch_add(1); }
+
+BarestEndRoomObserver barest_end_reference() {
+    std::lock_guard lock(barest_end_room_mutex);
+    return barest_end_reference_observer;
+}
+
+bool admits_before_the_room_rule() { return admitting_before_the_room_rule.load(); }
+
+void set_barest_end_room_observer_for_testing(BarestEndRoomObserver observer) {
+    std::lock_guard lock(barest_end_room_mutex);
+    barest_end_room_observer = std::move(observer);
+}
+
+// The room an admission measured for the barest end of `run_id`, handed to the observer.
+void report_barest_end_room(std::string_view run_id, std::optional<std::size_t> largest) {
+    BarestEndRoomObserver observer;
+    {
+        std::lock_guard lock(barest_end_room_mutex);
+        observer = barest_end_room_observer;
+    }
+    if (observer) observer(run_id, largest);
+}
+}  // namespace detail
+// The step a call that builds an end's content names, as the argument it adds in a testing build. An ordinary build
+// names no step: the seam, its steps and these arguments exist in testing builds only.
+#define NEOGRAPH_END_BUILD_STEP(step) , std::optional<detail::EndBuildStep>(step)
+#else
+#define NEOGRAPH_END_BUILD_STEP(step)
+#endif
+
+namespace {
+
+// The refusal for a document limit that `error` is, when it is one: the typed limit a document raised while it was built
+// (neograph::detail::JsonLimitExceeded), or the transition limit's diagnostic a store raised for it. Decided by the
+// error's type and the diagnostic's code; any other failure is none.
+std::optional<Diagnostic> document_limit_refusal(const std::exception_ptr& error) {
+    if (!error) return std::nullopt;
+    try {
+        std::rethrow_exception(error);
+    } catch (const neograph::detail::JsonLimitExceeded& limit) {
+        return transition_too_large_error(limit.limit()).diagnostic();
+    } catch (const ProgramDiagnosticError& diagnostic) {
+        if (is_transition_too_large(diagnostic)) return diagnostic.diagnostic();
+    } catch (...) {
+    }
+    return std::nullopt;
+}
+
+// What follows a refusal of `control`'s end for a document limit, read from the store: the refusal does not say whether
+// this attempt still owns the run, so an attempt that another took over is told the takeover, and a record that another
+// path ended Cancelled in this attempt's fence and attempt is handed back in `ended_cancelled`.
+asio::awaitable<TerminalPublicationResult> after_limit_refusal(const detail::RunControl&        control,
+                                                               std::optional<ProgramRunRecord>& ended_cancelled) {
+    try {
+        const auto current = co_await control.transitions->load(control.owner_scope, control.run_id);
+        if (current && current->continuation().fence != control.fence) {
+            const_cast<detail::RunControl&>(control).mark_taken_over(current->continuation().fence);
+            co_return TerminalPublicationResult::TransitionConflict;
+        }
+        if (current && current->continuation().state == ContinuationState::Cancelled &&
+            current->continuation().attempt == control.attempt)
+            ended_cancelled = *current;
+    } catch (...) {
+    }
+    co_return TerminalPublicationResult::JournalFailure;
+}
+
+// The content of an end of `control` built from `outcome` (its result), after `step` when the end has one (testing
+// builds). A failure of size while it is built is that end's refusal for the document limit, as a store's refusal at its
+// publication is: nothing is returned and `refusal` holds the limit's diagnostic. Any other failure is thrown.
+std::optional<ProgramResult> end_content(const detail::RunControl& control, detail::RunOutcome outcome,
+                                         std::exception_ptr& refusal
+#if defined(NEOGRAPH_PROGRAM_TESTING)
+                                         ,
+                                         std::optional<detail::EndBuildStep> step = std::nullopt
+#endif
+) {
+    try {
+#if defined(NEOGRAPH_PROGRAM_TESTING)
+        if (step) detail::end_build_step(control.run_id, *step);
+#endif
+        return control.make_result(std::move(outcome));
+    } catch (...) {
+        auto limit = document_limit_refusal(std::current_exception());
+        if (!limit) throw;
+        refusal = std::make_exception_ptr(ProgramDiagnosticError(std::move(*limit)));
+        return std::nullopt;
+    }
+}
+
+// The members of the barest end's witness that name the failure it leaves out: by the failure's code, or by the code's
+// identity when the code is longer than its identity.
+constexpr const char* kOmittedCodeMember         = "omitted_failure_code";
+constexpr const char* kOmittedCodeIdentityMember = "omitted_failure_code_identity";
+
+// The identity of a failure code, in the SHA-256 identity form of the codebase's other ids.
+std::string failure_code_identity(std::string_view code) {
+    return neograph::detail::sha256_identity("NeoGraph Program failure code v1", "omitted-failure-code/v1", code);
+}
+
+// Names the left-out failure's `code` in `witness`: by the code when its canonical text is no longer than the canonical
+// text of its identity, else by its identity. The member is never longer than the identity's.
+void name_left_out_code(json& witness, const std::string& code) {
+    auto       identity      = failure_code_identity(code);
+    const auto identity_text = neograph::detail::canonical_json_bytes(json(identity));
+    // A canonical string is longer than its value, so a value as long as the identity's text needs no writing.
+    if (code.size() < identity_text.size() &&
+        neograph::detail::canonical_json_bytes(json(code)).size() <= identity_text.size())
+        witness[kOmittedCodeMember] = code;
+    else
+        witness[kOmittedCodeIdentityMember] = std::move(identity);
+}
+
+// The barest end of `end`: its own status, usage, budget, checkpoint and budget settlement records; no output and no
+// trace; a failure with only the limit's code and message and a witness that names the limit and the failure left out
+// (`omitted_code`, or its identity; name_left_out_code). Where its size comes from: the identity fields (run, version,
+// bundle, operation, the checkpoint's Core and thread) are those of the run, which its stored record already holds;
+// usage and budget are fixed-width numbers; the limit's code, message and witness are constants; the left-out failure's
+// member is at most an identity long; the budget settlement records (a monetary record per priced call, a provider
+// effect per provider call) are those the run's budget allowed.
+detail::RunOutcome barest_end(detail::RunOutcome end, const Diagnostic& limit,
+                              const std::optional<std::string>& omitted_code) {
+    end.output = json();
+    end.execution_trace.clear();
+    json witness = limit.witness.is_object() ? limit.witness : json::object();
+    if (omitted_code) name_left_out_code(witness, *omitted_code);
+    end.failure = ProgramFailure{limit.code, limit.message, "root", "", 0, std::move(witness)};
+    return end;
+}
+
+// The diagnostic that `error` carries, when it carries one: a refusal for a document limit, or a ProgramDiagnosticError.
+std::optional<Diagnostic> diagnostic_of(const std::exception_ptr& error) {
+    if (auto limit = document_limit_refusal(error)) return limit;
+    if (!error) return std::nullopt;
+    try {
+        std::rethrow_exception(error);
+    } catch (const ProgramDiagnosticError& diagnostic) {
+        return diagnostic.diagnostic();
+    } catch (...) {
+    }
+    return std::nullopt;
+}
+
+// Why an end was not stored, as the answer for it names it: another attempt took the run over; the end was refused with
+// a diagnostic (a refusal for a document limit among them); the store failed; or the record was not as the attempt read
+// it (another writer moved it, or it already holds an end).
+enum class EndNotStoredKind : std::uint8_t { TakenOver, Refused, JournalFailure, Conflict };
+
+std::string_view end_not_stored_kind_name(EndNotStoredKind kind) noexcept {
+    switch (kind) {
+        case EndNotStoredKind::TakenOver: return "taken_over";
+        case EndNotStoredKind::Refused: return "refused";
+        case EndNotStoredKind::JournalFailure: return "journal";
+        case EndNotStoredKind::Conflict: return "conflict";
+    }
+    return "conflict";
+}
+
+// The cause an answer for an end that was not stored names, and its code: the takeover's code, the refusal's diagnostic
+// code, or the code of the publication's result. Its size is bounded: the kind is one of four names and the code is a
+// runtime constant or a diagnostic's code; no message or other text of the failure is part of it.
+struct EndNotStored {
+    EndNotStoredKind kind;
+    std::string      code;
+};
+
+EndNotStored end_not_stored(bool taken_over, const std::optional<Diagnostic>& refusal,
+                            TerminalPublicationResult publication) {
+    if (taken_over) return {EndNotStoredKind::TakenOver, "P_RUN_TAKEN_OVER"};
+    if (refusal) return {EndNotStoredKind::Refused, refusal->code};
+    if (publication == TerminalPublicationResult::JournalFailure)
+        return {EndNotStoredKind::JournalFailure, "P_JOURNAL_CONFLICT"};
+    return {EndNotStoredKind::Conflict, "P_TRANSITION_CONFLICT"};
+}
+
+// The member of an answer's failure witness that says the end was not stored, and why.
+constexpr const char* kEndNotStoredMember = "end_not_stored";
+// The member that keeps a failure's own witness that is not an object, once members are added to the witness.
+constexpr const char* kOwnWitnessMember = "own_witness";
+
+// The witness of `failure` as an object that members can be added to. A witness that is neither an object nor null is
+// kept under kOwnWitnessMember, so that what the failure carried stays with it.
+void witness_as_object(ProgramFailure& failure) {
+    if (failure.witness.is_object()) return;
+    json witness = json::object();
+    if (!failure.witness.is_null()) witness[kOwnWitnessMember] = std::move(failure.witness);
+    failure.witness = std::move(witness);
+}
+
+// The result a caller is told for `failed`, an end that was not stored. It is built as an end is: when its content passes
+// a document limit, without its output and its trace, then as the barest end of its status. Only a failure of size moves
+// to the next form; any other is thrown. Every form names `why` under kEndNotStoredMember, the barest one included; a
+// stored end never does (barest_end does not add it). Every caller passes a failure.
+ProgramResult report_of(const detail::RunControl& control, detail::RunOutcome failed, const EndNotStored& why) {
+    const json marker = json{{"kind", std::string(end_not_stored_kind_name(why.kind))}, {"code", why.code}};
+    if (failed.failure) {
+        witness_as_object(*failed.failure);
+        failed.failure->witness[kEndNotStoredMember] = marker;
+    }
+    std::exception_ptr refusal;
+    if (auto full = end_content(control, failed, refusal NEOGRAPH_END_BUILD_STEP(detail::EndBuildStep::Report)))
+        return std::move(*full);
+    auto without   = std::move(failed);
+    without.output = json();
+    without.execution_trace.clear();
+    const auto own_code = without.failure ? std::optional<std::string>(without.failure->code) : std::nullopt;
+    if (auto smaller =
+            end_content(control, without, refusal NEOGRAPH_END_BUILD_STEP(detail::EndBuildStep::ReportWithoutOutput)))
+        return std::move(*smaller);
+    auto barest = barest_end(std::move(without), *document_limit_refusal(refusal), own_code);
+    barest.failure->witness[kEndNotStoredMember] = marker;
+    return control.make_result(std::move(barest));
+}
+
+// The run whose end a terminal publication records: the identity, attempt and fence it binds.
+struct EndingRun {
+    std::string_view owner_scope;
+    std::string_view run_id;
+    std::string_view logical_run_id;
+    std::string_view program_version_id;
+    std::string_view bundle_id;
+    std::uint64_t    attempt = 0;
+    std::uint64_t    fence   = 0;
+};
+
+EndingRun ending_run_of(const detail::RunControl& control) {
+    return EndingRun{control.owner_scope,        control.run_id,    control.logical_run_id,
+                     control.program_version_id, control.bundle_id, control.attempt,
+                     control.fence};
+}
+
+// What a terminal record takes from the run's stored record and journal besides what it repeats of them unchanged: the
+// numbers that grow over a run's life, and the checkpoint's content identity when the end keeps the stored checkpoint.
+struct TerminalRecordNumbers {
+    std::uint64_t              journal_sequence = 0;  // the terminal journal record's: the stored head's + 1
+    std::uint64_t              effect_sequence  = 0;  // the stored record's
+    std::int64_t               created_at_ms    = 0;  // the stored record's
+    std::int64_t               written_at_ms    = 0;  // when the end is written
+    std::optional<std::string> checkpoint_content_id;
+};
+
+// The terminal publication of `result`, the end of `who` after its stored record `previous`: its journal record and run
+// record, `events` and, for an end that keeps a pending effect, that effect's outbox entry. Its lineage
+// (attach_run_lineage_from) and a child's relation part (child_completion_part) are added to it. publish_terminal_record
+// publishes it; barest_end_room measures the barest end built by it.
+ProgramTransitionPublication terminal_publication(const EndingRun& who, const ProgramRunRecord& previous,
+                                                  const TerminalRecordNumbers& numbers, RunBudget terminal_reservation,
+                                                  std::vector<ProgramEvent> events, const ProgramResult& result,
+                                                  std::optional<json> settled_branches,
+                                                  bool emit_effect_outbox = true) {
+    auto journal = ProgramJournalRecord::create(ProgramJournalRecordData{
+        previous.journal_head(), std::string(who.run_id), std::string(who.program_version_id),
+        std::string(who.bundle_id), numbers.journal_sequence,
+        ProgramContinuation{"root", continuation_state(result.status()), who.attempt, who.fence},
+        result.remaining_budget(), std::move(terminal_reservation), result.checkpoint(), numbers.written_at_ms});
+    ProgramRunRecordData data;
+    data.owner_scope                 = std::string(who.owner_scope);
+    data.run_id                      = std::string(who.run_id);
+    data.logical_run_id              = std::string(who.logical_run_id);
+    data.program_version_id          = std::string(who.program_version_id);
+    data.bundle_id                   = std::string(who.bundle_id);
+    data.binding_fingerprint         = previous.binding_fingerprint();
+    data.invocation                  = previous.invocation();
+    data.child_depth                 = previous.child_depth();
+    data.continuation                = journal.continuation;
+    data.remaining_budget            = result.remaining_budget();
+    data.exact_checkpoint            = result.checkpoint();
+    data.exact_checkpoint_content_id = numbers.checkpoint_content_id;
+    data.pending_input               = previous.pending_input();
+    data.pending_effect              = previous.pending_effect();
+    const auto interrupt             = result.interrupt();
+    if (interrupt) {
+        data.pending_input  = interrupt->pending_input;
+        data.pending_effect = interrupt->pending_effect;
+    }
+    data.settled_branches                 = std::move(settled_branches);
+    data.terminal_result                  = result;
+    data.fork_receipt                     = previous.fork_receipt();
+    data.fork_source_run_id               = previous.fork_source_run_id();
+    data.fork_source_program_version_id   = previous.fork_source_program_version_id();
+    data.fork_source_checkpoint_id        = previous.fork_source_checkpoint_id();
+    data.recorded_binding_set_fingerprint = previous.recorded_binding_set_fingerprint();
+    data.journal_head                     = journal.id;
+    data.event_sequence                   = events.empty() ? previous.event_sequence() : events.back().sequence;
+    std::vector<ProgramEffectOutboxEntry> effects;
+    data.effect_sequence = numbers.effect_sequence;
+    if (emit_effect_outbox && interrupt && interrupt->pending_effect) {
+        ++data.effect_sequence;
+        effects.emplace_back(data.effect_sequence, *interrupt->pending_effect);
+    }
+    data.created_at_ms = numbers.created_at_ms;
+    data.updated_at_ms = journal.timestamp_ms;
+    return ProgramTransitionPublication{detail::RunRecordAccess::create_derived(previous, std::move(data)),
+                                        std::move(journal), std::move(events), std::move(effects)};
+}
+
+// Whether `control`'s end is also recorded in its parent's relation row: a child, ending as its own logical run.
+bool ends_in_parent_row(const detail::RunControl& control) {
+    return !control.invocation.parent_run_id.empty() && control.run_id == control.logical_run_id;
+}
+
+// The part of a child's terminal publication that records `result`, its end, in the parent's relation row whose child
+// record is `row_child`; `child_fence` is the fence of the child's attempt.
+ProgramChildRelationPart child_completion_part(ProgramChildRecord row_child, std::string parent_run_id,
+                                               std::uint64_t child_fence, const ProgramResult& result,
+                                               std::uint64_t terminal_generation = 0) {
+    row_child.state               = child_state_for_result(result.status());
+    row_child.terminal_result     = result;
+    row_child.terminal_generation = terminal_generation;
+    ProgramChildRelationPart ends;
+    ends.completion =
+        ProgramChildRelationCompletion{std::move(parent_run_id), child_fence, std::nullopt, std::move(row_child)};
+    return ends;
+}
+
+asio::awaitable<std::optional<std::uint64_t>> resolve_child_terminal_generation(
+    const detail::CheckedTransitions&       transitions,
+    std::string_view                        owner_scope,
+    std::string_view                        run_id,
+    std::string_view                        logical_run_id,
+    const std::optional<ProgramRunLineage>& attached_lineage) {
+    if (run_id == logical_run_id) co_return std::uint64_t{0};
+    if (!attached_lineage || attached_lineage->active_generation() < 2) co_return std::nullopt;
+    const auto gen = co_await transitions->load_generation(
+        owner_scope, attached_lineage->lineage_id(), attached_lineage->active_generation());
+    if (gen && gen->run_id() == run_id && gen->replacement_receipt().has_value()) {
+        co_return gen->generation();
+    }
+    co_return std::nullopt;
+}
+
+// ---- The room of a run's barest end, checked when a run or a child starts ----
+// When a run's end is refused for a document limit, its barest end follows (complete_async), and that end has to fit.
+// Its room is checked when the run or a child starts, as a log reserves the space of the records an abort writes: the
+// barest end the run could reach is built, with every part that grows over the run's life at its bound, by the same
+// functions that build the end (barest_end, make_result, terminal_publication, attach_run_lineage_from,
+// child_completion_part), and the store's own check of a publication decides whether it fits
+// (ProgramTransitionPublication::serialize_canonical). The bounds: every number is the largest its type holds (a
+// timestamp, which must not be negative, the largest of its type too); every optional member is present; a checkpoint
+// is named, with its content identity; the left-out failure is named by its identity (name_left_out_code), the larger
+// of its two forms; both limit diagnostics and every status a barest end can have are built. What the run repeats (its
+// invocation with the input, its pending values, its fork receipt) is the run's own first record; what it carries that
+// is settled (the monetary records, the provider authority) is taken as it is at the start.
+// Open: an end that keeps a pending effect (Interrupted, AmbiguousEffect) is never replaced by a smaller end and is not
+// covered; the provider's usage reports are counted as they are when the room is checked.
+
+// The status of the end that replaces an end of status `own` refused for a document limit (complete_async): the own
+// status, a Completed end's being Failed; none for an end that keeps a pending effect, which is not replaced, and none
+// for a value that names no status. The switch names every status and has no default: the Program libraries compile
+// with -Werror=switch (NEOGRAPH_ENUM_SWITCH_ERROR_OPTIONS), so a status added to the enumeration fails the build until
+// it is named here, and replacing_end_statuses finds it.
+std::optional<ProgramTerminalStatus> replacing_end_status(ProgramTerminalStatus own) noexcept {
+    switch (own) {
+        case ProgramTerminalStatus::Completed:
+            return ProgramTerminalStatus::Failed;
+        case ProgramTerminalStatus::Failed:
+        case ProgramTerminalStatus::Cancelled:
+        case ProgramTerminalStatus::BudgetExhausted:
+        case ProgramTerminalStatus::TimedOut:
+        case ProgramTerminalStatus::CheckpointIncompatible:
+            return own;
+        case ProgramTerminalStatus::Interrupted:
+        case ProgramTerminalStatus::AmbiguousEffect:
+            return std::nullopt;
+    }
+    return std::nullopt;
+}
+
+// Every status a barest end can have, once: found over every value of the status enumeration's type, so that no list
+// written by hand can leave a status out.
+std::vector<ProgramTerminalStatus> replacing_end_statuses() {
+    using Value = std::underlying_type_t<ProgramTerminalStatus>;
+    std::vector<ProgramTerminalStatus> statuses;
+    for (unsigned value = 0; value <= std::numeric_limits<Value>::max(); ++value) {
+        const auto status = replacing_end_status(static_cast<ProgramTerminalStatus>(value));
+        if (status && std::find(statuses.begin(), statuses.end(), *status) == statuses.end())
+            statuses.push_back(*status);
+    }
+    return statuses;
+}
+
+template <class Number>
+constexpr Number widest() noexcept {
+    return std::numeric_limits<Number>::max();
+}
+
+// A budget whose every amount is the largest its type holds, its retry ceiling included.
+RunBudget widest_budget() noexcept {
+    RunBudget budget;
+    budget.wall_time_ms           = widest<decltype(budget.wall_time_ms)>();
+    budget.model_tokens           = widest<decltype(budget.model_tokens)>();
+    budget.monetary_microunits    = widest<decltype(budget.monetary_microunits)>();
+    budget.max_concurrency        = widest<decltype(budget.max_concurrency)>();
+    budget.max_program_operations = widest<decltype(budget.max_program_operations)>();
+    budget.max_core_steps         = widest<decltype(budget.max_core_steps)>();
+    budget.max_dynamic_compiles   = widest<decltype(budget.max_dynamic_compiles)>();
+    budget.max_child_depth        = widest<decltype(budget.max_child_depth)>();
+    budget.max_total_children     = widest<decltype(budget.max_total_children)>();
+    budget.max_node_retries       = widest<std::uint64_t>();
+    return budget;
+}
+
+// Usage whose every count is the largest its type holds, node retries included.
+ProgramUsage widest_usage() noexcept {
+    ProgramUsage usage;
+    usage.wall_time_ms        = widest<decltype(usage.wall_time_ms)>();
+    usage.model_tokens        = widest<decltype(usage.model_tokens)>();
+    usage.monetary_microunits = widest<decltype(usage.monetary_microunits)>();
+    usage.program_operations  = widest<decltype(usage.program_operations)>();
+    usage.core_steps          = widest<decltype(usage.core_steps)>();
+    usage.peak_concurrency    = widest<decltype(usage.peak_concurrency)>();
+    usage.node_retries        = widest<decltype(usage.node_retries)>();
+    return usage;
+}
+
+// What the run carries into its barest end that is settled when the room is measured: its monetary records, and its
+// provider authority with the provider effects and usage reports it holds (the amounts are taken at their bound).
+struct SettledEndParts {
+    std::vector<ProgramMonetaryRecord>            monetary_records;
+    UsageAccumulator::AuthoritySnapshot           authority;
+};
+
+// The barest end of `control`'s run with status `status` and the refusal `limit`, every growing part at its bound
+// (above), after the run's first publication `first`; `relation_child` is the child record of the parent's relation row
+// of a child run. Building it throws what building the end would throw, a document over a limit included.
+ProgramTransitionPublication barest_end_at_bounds(const detail::RunControl&                control,
+                                                  const ProgramTransitionPublication&      first,
+                                                  const std::optional<ProgramChildRecord>& relation_child,
+                                                  const SettledEndParts& settled, ProgramTerminalStatus status,
+                                                  const Diagnostic& limit) {
+#if defined(NEOGRAPH_PROGRAM_TESTING)
+    detail::note_barest_end_built();
+#endif
+    const auto attempt   = widest<std::uint64_t>();
+    const auto fence     = widest<std::uint64_t>();
+    const auto sequence  = widest<std::uint64_t>();
+    const auto timestamp = widest<std::int64_t>();
+    detail::RunOutcome end;
+    end.status           = status;
+    end.usage            = widest_usage();
+    end.remaining_budget = widest_budget();
+    if (control.materialized)
+        end.checkpoint = CoreCheckpointIdentity{
+            control.materialized->root->core_name, control.materialized->root->compiled_plan_identity,
+            control.core_thread_id, graph::Checkpoint::generate_id(), widest<std::uint32_t>()};
+    end.provider_budget_authority          = settled.authority;
+    end.provider_budget_authority->charged = widest<std::uint64_t>();
+    end.provider_budget_authority->reserved = widest<std::uint64_t>();
+    end.monetary_records                   = settled.monetary_records;
+    // A code longer than its identity: the left-out failure is named by the identity, the larger of its two forms.
+    const auto identity = failure_code_identity({});
+    end = barest_end(std::move(end), limit, identity + identity);
+    const auto result = control.make_result(end, attempt);
+
+    std::vector<ProgramEvent> events;
+    if (result.checkpoint())
+        events.push_back(control.preview_event_at(sequence - 1, attempt, timestamp, control.operation_id,
+                                                  ProgramEventKind::CheckpointPublished,
+                                                  ProgramCheckpointEvent{*result.checkpoint()}));
+    events.push_back(control.preview_event_at(sequence, attempt, timestamp, control.operation_id,
+                                              ProgramEventKind::Terminal, ProgramTerminalEvent{result.status()}));
+    const auto& previous = first.run_record;
+    TerminalRecordNumbers numbers;
+    numbers.journal_sequence = sequence;
+    numbers.effect_sequence  = sequence;
+    numbers.created_at_ms    = timestamp;
+    numbers.written_at_ms    = timestamp;
+    // Every content identity has the width of the record's own identities.
+    if (result.checkpoint()) numbers.checkpoint_content_id = previous.journal_head();
+    auto who    = ending_run_of(control);
+    who.attempt = attempt;
+    who.fence   = fence;
+    auto publication =
+        terminal_publication(who, previous, numbers, RunBudget{}, std::move(events), result, std::nullopt);
+
+    // The lineage the end's lineage head follows: the run's, at its bound (a predecessor named, every number widest).
+    if (!first.run_lineage) throw std::logic_error("The room of a run's end is measured after its lineage is attached");
+    const auto& lineage = *first.run_lineage;
+    const auto  current = ProgramRunLineage::create(ProgramRunLineageData{
+        lineage.owner_scope(), lineage.lineage_id(), lineage.root_run_id(), widest<std::uint64_t>(),
+        lineage.active_generation_id(), lineage.active_run_record_id(), lineage.active_journal_head(),
+        widest_budget(), widest_budget(), lineage.id(), timestamp, timestamp, widest_budget()});
+    publication = attach_run_lineage_from(std::move(publication), lineage.lineage_id(), current, std::nullopt);
+    if (relation_child)
+        publication.child_relations =
+            child_completion_part(*relation_child, control.invocation.parent_run_id, fence, result);
+    return publication;
+}
+
+using neograph::detail::CanonicalTextMeasure;
+
+// The measure (the store's own: the charge of the text, never less than its length, and its depth) of a document.
+CanonicalTextMeasure measure_of(std::string_view text) { return neograph::detail::canonical_json_text_measure(text); }
+
+// The measure of the canonical text of `end`, as the store measures it, or the limit's refusal thrown as its write
+// throws it: taken by the walk that checks the text as it is written.
+CanonicalTextMeasure end_measure(const ProgramTransitionPublication& end) {
+    const auto measure = detail::TransitionPublicationAccess::measure(end);
+    return CanonicalTextMeasure{measure.charge, measure.depth};
+}
+
+// The measure of the canonical text of a run's first record, kept from its write (initial_publication writes it
+// measured).
+CanonicalTextMeasure first_record_measure(const ProgramRunRecord& record) {
+    const auto measure = detail::RunRecordAccess::text_measure(record);
+    return CanonicalTextMeasure{measure.charge, measure.depth};
+}
+
+#if defined(NEOGRAPH_PROGRAM_TESTING)
+// What a measure gave: the measure, or the limit the refusal it threw names (a failure of any other kind is thrown).
+using MeasureOutcome = std::variant<CanonicalTextMeasure, neograph::detail::JsonLimit>;
+MeasureOutcome measure_outcome(const std::function<CanonicalTextMeasure()>& measure) {
+    try {
+        return measure();
+    } catch (const neograph::detail::JsonLimitExceeded& refusal) {
+        return refusal.limit();
+    }
+}
+std::string outcome_text(const MeasureOutcome& outcome) {
+    if (const auto* measure = std::get_if<CanonicalTextMeasure>(&outcome))
+        return "charge " + std::to_string(measure->charge) + " depth " + std::to_string(measure->depth);
+    return std::get<neograph::detail::JsonLimit>(outcome) == neograph::detail::JsonLimit::Bytes ? "refused for bytes"
+                                                                                                 : "refused for depth";
+}
+// The oracle's comparison of the measure `cheap` takes of `what` with the measure `full` takes of it.
+void compare_measures(const std::string& what, const std::function<CanonicalTextMeasure()>& cheap,
+                      const std::function<CanonicalTextMeasure()>& full) {
+    const auto by_cheap = measure_outcome(cheap);
+    const auto by_full  = measure_outcome(full);
+    const auto* left    = std::get_if<CanonicalTextMeasure>(&by_cheap);
+    const auto* right   = std::get_if<CanonicalTextMeasure>(&by_full);
+    const bool  same    = left && right ? left->charge == right->charge && left->depth == right->depth
+                          : !left && !right
+                              ? std::get<neograph::detail::JsonLimit>(by_cheap) == std::get<neograph::detail::JsonLimit>(by_full)
+                              : false;
+    detail::note_end_room_measure_comparison(
+        !left && !right,
+        same ? std::nullopt
+             : std::optional<std::string>(what + ": " + outcome_text(by_cheap) + " against " + outcome_text(by_full) +
+                                          " in full"));
+}
+#endif
+
+// Both limits a barest end can be refused for, in the order their ends have always been built.
+std::vector<neograph::detail::JsonLimit> both_limits() {
+    return {neograph::detail::JsonLimit::Depth, neograph::detail::JsonLimit::Bytes};
+}
+
+// The limits whose barest ends are built for each status, in that order. The end of one limit and the end of the other
+// differ only by their failure's message and witness (barest_end), which an end names as often whichever limit it is
+// of: so the end of a limit whose message and witness are each no smaller in charge and in depth than the other's is no
+// smaller than the other end, and it is built alone. Both limits, when neither limit's are.
+std::vector<neograph::detail::JsonLimit> choose_barest_end_limits() {
+    const auto limits  = both_limits();
+    const auto measure = [](const json& value) {
+        return neograph::detail::canonical_json_bytes_measured(value, nullptr).measure;
+    };
+    const auto no_smaller = [&](neograph::detail::JsonLimit one, neograph::detail::JsonLimit other) {
+        const auto mine   = transition_too_large_error(one).diagnostic();
+        const auto theirs = transition_too_large_error(other).diagnostic();
+        if (mine.code != theirs.code) return false;
+        const auto message = measure(json(mine.message)), other_message = measure(json(theirs.message));
+        const auto witness = measure(mine.witness), other_witness = measure(theirs.witness);
+        return message.charge >= other_message.charge && message.depth >= other_message.depth &&
+               witness.charge >= other_witness.charge && witness.depth >= other_witness.depth;
+    };
+    if (no_smaller(limits.front(), limits.back())) return {limits.front()};
+    if (no_smaller(limits.back(), limits.front())) return {limits.back()};
+    return limits;
+}
+std::vector<neograph::detail::JsonLimit> barest_end_limits() {
+    // The diagnostics are the same for the process's life: the limits are chosen once.
+    static const auto chosen = choose_barest_end_limits();
+    return chosen;
+}
+
+// The measure of the largest barest end `end_of(status, limit)` builds, over every status a barest end can have and the
+// limits of barest_end_limits (`seen` told each end's measure), or the refusal of the first end that does not fit in the
+// order of every status and both limits, as the room has always refused: an end refused among the ends built makes the
+// search go over both limits' ends. A failure other than a document over a limit is thrown: the room is not known then.
+template <class EndOf>
+std::variant<CanonicalTextMeasure, Diagnostic> largest_barest_end(
+    const EndOf& end_of, std::string_view whose,
+    const std::function<void(ProgramTerminalStatus, neograph::detail::JsonLimit, const CanonicalTextMeasure&)>& seen =
+        {}) {
+    const auto over = [&](const std::vector<neograph::detail::JsonLimit>& limits)
+        -> std::variant<CanonicalTextMeasure, Diagnostic> {
+        CanonicalTextMeasure largest;
+        for (const auto status : replacing_end_statuses()) {
+            for (const auto limit : limits) {
+                try {
+#if defined(NEOGRAPH_PROGRAM_TESTING)
+                    detail::note_status_end_built();
+#endif
+                    const auto end = end_of(status, limit);
+#if defined(NEOGRAPH_PROGRAM_TESTING)
+                    if (detail::end_room_measure_oracle_is_on())
+                        compare_measures("the barest end of " + std::string(whose) + " of status " +
+                                             std::to_string(static_cast<int>(status)) + " and limit " +
+                                             std::to_string(static_cast<int>(limit)),
+                                         [&] { return end_measure(end); },
+                                         [&] { return measure_of(end.serialize_canonical()); });
+#endif
+                    const auto measure = end_measure(end);
+                    if (seen) seen(status, limit, measure);
+                    largest.charge = std::max(largest.charge, measure.charge);
+                    largest.depth  = std::max(largest.depth, measure.depth);
+                } catch (...) {
+                    auto refusal = document_limit_refusal(std::current_exception());
+                    if (!refusal) throw;
+                    return std::move(*refusal);
+                }
+            }
+        }
+        return largest;
+    };
+    const auto limits = barest_end_limits();
+    auto       built  = over(limits);
+    if (std::holds_alternative<Diagnostic>(built) && limits.size() < both_limits().size()) return over(both_limits());
+    return built;
+}
+
+// The measure of the largest of every barest end of `control`'s run (barest_end_at_bounds, every status a barest end can
+// have and both limits), or the limit's refusal when one of them does not fit (largest_barest_end).
+std::variant<CanonicalTextMeasure, Diagnostic> barest_end_room(const detail::RunControl&                control,
+                                                               const ProgramTransitionPublication&      first,
+                                                               const std::optional<ProgramChildRecord>& relation_child,
+                                                               const SettledEndParts&                   settled) {
+    return largest_barest_end(
+        [&](ProgramTerminalStatus status, neograph::detail::JsonLimit limit) {
+            return barest_end_at_bounds(control, first, relation_child, settled, status,
+                                        transition_too_large_error(limit).diagnostic());
+        },
+        control.run_id);
+}
+
+// ---- The room as an account, from a number each version keeps ----
+// The measure is additive: the charge of a document is the charge of its members and their punctuation, and every number
+// is charged alike whatever its value. So the largest barest end of a run that starts or of a child is, in charge, the
+// charge of the text of its first record (which the end repeats; the store writes that text anyway), plus each of the
+// run's own values below as often as the end names it beyond that record, plus the input as often again (a child's
+// relation row repeats it), plus a number that depends on the admitted version and the shape of the record only. That
+// number and how often each value is named are measured once per version and shape, with the builders above on stand-ins
+// of the run (end_room_model); no start after that builds a barest end. The depth is not additive: the room keeps the
+// depth of the deepest barest end without the input and how much deeper than in the first record the input sits in it.
+
+// The values a model counts, the model, and the table of a materialization's models (end_room.h).
+using detail::EndRoomModel;
+using detail::EndRoomShape;
+using detail::EndRoomSlot;
+using detail::kEndRoomSlotCount;
+using detail::kEndRoomSlots;
+
+// The value `slot` holds for `control`'s run, `relation_child` being the child record of its parent's relation row.
+std::string_view slot_value(const detail::RunControl& control, const std::optional<ProgramChildRecord>& relation_child,
+                            EndRoomSlot slot) noexcept {
+    switch (slot) {
+        case EndRoomSlot::OwnerScope:
+            return control.owner_scope;
+        case EndRoomSlot::RunId:
+            return control.run_id;
+        case EndRoomSlot::TraceId:
+            return control.trace_id;
+        case EndRoomSlot::ParentRunId:
+            return control.invocation.parent_run_id;
+        case EndRoomSlot::CoreThread:
+            return control.core_thread_id;
+        case EndRoomSlot::RelationTraceId:
+            return relation_child ? std::string_view(relation_child->invocation.trace_id) : std::string_view();
+        case EndRoomSlot::LinkReceipt:
+            return relation_child ? std::string_view(relation_child->link_receipt) : std::string_view();
+    }
+    return {};
+}
+
+// Whether the barest end of `control`'s run has a place for `slot` at all. A run without a parent has no parent id (its
+// records leave the member out) and no relation row; whether it has them is fixed by its shape (a start has none, a
+// child both). Every other value has its place in every run, and is counted whatever it holds, the empty value too.
+bool slot_has_place(const detail::RunControl& control, const std::optional<ProgramChildRecord>& relation_child,
+                    EndRoomSlot slot) noexcept {
+    switch (slot) {
+        case EndRoomSlot::ParentRunId:
+            return !control.invocation.parent_run_id.empty();
+        case EndRoomSlot::RelationTraceId:
+        case EndRoomSlot::LinkReceipt:
+            return relation_child.has_value();
+        case EndRoomSlot::OwnerScope:
+        case EndRoomSlot::RunId:
+        case EndRoomSlot::TraceId:
+        case EndRoomSlot::CoreThread:
+            return true;
+    }
+    return false;
+}
+
+// A measure of the room of a run's barest end that cannot be made: the measure was not additive in a value of the run.
+// The admission it was made for is refused with the limit's diagnostic, as one without room is, and no model is kept.
+struct EndRoomNotMeasured : std::logic_error {
+    using std::logic_error::logic_error;
+};
+
+// A value one whole character shorter (its last code point removed), for a stand-in that measures how often the end
+// names the value without building an end larger than the run's own. How much the value's charge changes is measured,
+// not assumed. An empty value has no shorter form.
+std::string shortened(std::string_view value) {
+    return neograph::detail::truncate_utf8(value, value.size() - 1, neograph::detail::InvalidUtf8Policy::Reject);
+}
+
+// A stand-in of a run as the room measures it: its control, through which nothing of the run is read or written, and
+// the child record of its parent's relation row when the run is a child.
+struct EndRoomStandIn {
+    std::shared_ptr<detail::RunControl> control;
+    std::optional<ProgramChildRecord>   relation_child;
+};
+
+// A value that a stand-in holds in place of the run's own in one slot.
+struct ReplacedValue {
+    EndRoomSlot slot;
+    std::string value;
+};
+
+// A stand-in of `control`'s run with `input` as its input and, when `replaced` names a slot, that slot holding the
+// value it gives. `relation_child` is the child record of the real run's relation row: the stand-in's row is that record
+// with the stand-in's own values in their places (its run id, input and parent; its trace and its link's receipt the
+// row's own), and everything else the real row holds.
+EndRoomStandIn end_room_stand_in(const detail::RunControl& control, const std::optional<ProgramChildRecord>& relation_child,
+                                 const std::optional<ReplacedValue>& replaced, const json& input) {
+    const auto value = [&](EndRoomSlot slot) {
+        if (replaced && replaced->slot == slot) return replaced->value;
+        return std::string(slot_value(control, relation_child, slot));
+    };
+    RunInvocation invocation          = control.invocation;
+    invocation.owner_scope            = value(EndRoomSlot::OwnerScope);
+    invocation.run_id                 = value(EndRoomSlot::RunId);
+    invocation.input                  = input;
+    invocation.correlation_id         = value(EndRoomSlot::TraceId);
+    invocation.parent_run_id          = value(EndRoomSlot::ParentRunId);
+    // The selected activation binds the run's own owner; the stand-in's record repeats its invocation as the run's does,
+    // so leaving it out changes nothing beyond the record's text.
+    invocation.selected_activation.reset();
+    ProgramPersistedInvocation persisted = control.persisted_invocation;
+    persisted.input                   = input;
+    persisted.trace_id                = invocation.correlation_id;
+    persisted.parent_run_id           = invocation.parent_run_id;
+    // The stand-in is the run's first attempt, whose first record names no Core checkpoint yet (journal.cpp,
+    // checkpoint_required): a fork's own attempt follows its source's. The attempt a barest end names is taken at its
+    // bound (barest_end_at_bounds), so the stand-in's own changes nothing it measures.
+    constexpr std::uint64_t kFirstAttempt = 1;
+    EndRoomStandIn          stand_in;
+    stand_in.control = std::make_shared<detail::RunControl>(
+        invocation.owner_scope, invocation.run_id, kFirstAttempt, control.materialized, control.binding_fingerprint,
+        std::move(persisted), invocation, value(EndRoomSlot::CoreThread), 0, nullptr, control.scheduler, nullptr,
+        nullptr, control.transitions, std::nullopt, value(EndRoomSlot::RunId), control.fence);
+    if (relation_child) {
+        auto child                     = *relation_child;
+        child.child_run_id             = invocation.run_id;
+        child.invocation.input         = input;
+        child.invocation.parent_run_id = invocation.parent_run_id;
+        child.invocation.trace_id      = value(EndRoomSlot::RelationTraceId);
+        child.link_receipt             = value(EndRoomSlot::LinkReceipt);
+        stand_in.relation_child        = std::move(child);
+    }
+    return stand_in;
+}
+
+// The first publication of a stand-in, with its lineage, as a run's start makes it.
+ProgramTransitionPublication stand_in_first_publication(const detail::RunControl& stand_in) {
+    const auto started = stand_in.preview_event_at(1, stand_in.attempt, now_ms(), stand_in.operation_id,
+                                                   ProgramEventKind::Started, ProgramStartedEvent{stand_in.granted_budget});
+    return attach_run_lineage_from(initial_publication(stand_in, started),
+                                   program_run_lineage_id(stand_in.owner_scope, stand_in.run_id), std::nullopt,
+                                   std::nullopt);
+}
+
+// The status and the limit of the end every stand-in but those of the statuses is measured by: how often a value is
+// named does not depend on them. The first status, and the first of barest_end_limits.
+ProgramTerminalStatus stand_in_status() { return replacing_end_statuses().front(); }
+neograph::detail::JsonLimit stand_in_limit() { return barest_end_limits().front(); }
+
+// The measures of the barest end of a stand-in of a run (at stand_in_status and stand_in_limit) and of the text of the
+// stand-in's first record.
+// How a stand-in is measured: as the room measures it (Cheap), or in full, its texts written again and walked whole
+// (Full: what the cheap measure must equal).
+enum class StandInMeasure : std::uint8_t { Cheap, Full };
+// `built_first`, when given, is the stand-in's first publication built already (stand_in_first_publication): the same
+// values give the same publication, so it is not built again.
+std::pair<CanonicalTextMeasure, CanonicalTextMeasure> stand_in_measures_as(
+    const EndRoomStandIn& stand_in_run, const SettledEndParts& settled, StandInMeasure how,
+    const ProgramTransitionPublication* built_first) {
+    const auto&                                 stand_in = *stand_in_run.control;
+    std::optional<ProgramTransitionPublication> own_first;
+    const auto& first = built_first ? *built_first : own_first.emplace(stand_in_first_publication(stand_in));
+    const auto  end   = barest_end_at_bounds(stand_in, first, stand_in_run.relation_child, settled, stand_in_status(),
+                                                transition_too_large_error(stand_in_limit()).diagnostic());
+    if (how == StandInMeasure::Cheap) return {end_measure(end), first_record_measure(first.run_record)};
+    return {measure_of(end.serialize_canonical()), measure_of(first.run_record.serialize_canonical())};
+}
+
+// The measures of a stand-in's largest barest end over every status (largest_barest_end), of its end at stand_in_status
+// and stand_in_limit and of its first record's text (as stand_in_measures gives them); or the refusal when one of its
+// ends does not fit. Every end follows one first publication of the stand-in.
+struct StandInEnds {
+    CanonicalTextMeasure                                  largest;
+    std::pair<CanonicalTextMeasure, CanonicalTextMeasure> base;
+};
+std::variant<StandInEnds, Diagnostic> stand_in_ends(const EndRoomStandIn&               stand_in_run,
+                                                    const ProgramTransitionPublication& first) {
+    const auto&                         stand_in = *stand_in_run.control;
+    std::optional<CanonicalTextMeasure> base_end;
+    auto                                largest  = largest_barest_end(
+        [&](ProgramTerminalStatus status, neograph::detail::JsonLimit limit) {
+            return barest_end_at_bounds(stand_in, first, stand_in_run.relation_child, SettledEndParts{}, status,
+                                        transition_too_large_error(limit).diagnostic());
+        },
+        stand_in.run_id,
+        [&](ProgramTerminalStatus status, neograph::detail::JsonLimit limit, const CanonicalTextMeasure& measure) {
+            if (status == stand_in_status() && limit == stand_in_limit()) base_end = measure;
+        });
+    if (auto* refusal = std::get_if<Diagnostic>(&largest)) return std::move(*refusal);
+    if (!base_end) throw EndRoomNotMeasured("The stand-ins of a run's room name no end of their status and limit");
+#if defined(NEOGRAPH_PROGRAM_TESTING)
+    if (detail::end_room_measure_oracle_is_on())
+        compare_measures("the first record of a stand-in " + stand_in.run_id,
+                         [&] { return first_record_measure(first.run_record); },
+                         [&] { return measure_of(first.run_record.serialize_canonical()); });
+#endif
+    return StandInEnds{std::get<CanonicalTextMeasure>(largest), {*base_end, first_record_measure(first.run_record)}};
+}
+
+std::pair<CanonicalTextMeasure, CanonicalTextMeasure> stand_in_measures(
+    const EndRoomStandIn& stand_in_run, const SettledEndParts& settled = {},
+    const ProgramTransitionPublication* built_first = nullptr) {
+#if defined(NEOGRAPH_PROGRAM_TESTING)
+    if (detail::end_room_measure_oracle_is_on()) {
+        const auto what = "a stand-in " + stand_in_run.control->run_id + " with " +
+                          std::to_string(settled.monetary_records.size()) + " records and " +
+                          std::to_string(settled.authority.provider_effects.size()) + " effects, input charge " +
+                          std::to_string(neograph::detail::canonical_json_value_charge(stand_in_run.control->invocation.input));
+        compare_measures(
+            what + ", its end",
+            [&] { return stand_in_measures_as(stand_in_run, settled, StandInMeasure::Cheap, built_first).first; },
+            [&] { return stand_in_measures_as(stand_in_run, settled, StandInMeasure::Full, built_first).first; });
+        compare_measures(
+            what + ", its first record",
+            [&] { return stand_in_measures_as(stand_in_run, settled, StandInMeasure::Cheap, built_first).second; },
+            [&] { return stand_in_measures_as(stand_in_run, settled, StandInMeasure::Full, built_first).second; });
+    }
+#endif
+    return stand_in_measures_as(stand_in_run, settled, StandInMeasure::Cheap, built_first);
+}
+
+// How often a change of a value by `changed` in charge changes the end beyond the record, from the measures of a stand-in
+// before and after the change.
+std::size_t times_named(const std::pair<CanonicalTextMeasure, CanonicalTextMeasure>& before,
+                        const std::pair<CanonicalTextMeasure, CanonicalTextMeasure>& after, std::size_t changed) {
+    const auto end_grew    = after.first.charge - before.first.charge;
+    const auto record_grew = after.second.charge - before.second.charge;
+    if (after.first.charge < before.first.charge || after.second.charge < before.second.charge ||
+        end_grew < record_grew || changed == 0 || (end_grew - record_grew) % changed != 0)
+        throw EndRoomNotMeasured("The room of a run's barest end is not additive in a value of the run");
+    return (end_grew - record_grew) / changed;
+}
+
+// How often a barest end carries its result, from the charge `before` of an end with the settled parts `settled` and
+// the charge `end_with` gives with one more provider effect among them (a list of the result's, like its records).
+template <class EndCharge>
+std::size_t result_copies_of(std::size_t before, const EndCharge& end_with, SettledEndParts settled) {
+    const auto effect   = failure_code_identity(settled.authority.provider_effects.empty()
+                                                    ? std::string_view()
+                                                    : std::string_view(settled.authority.provider_effects.back()));
+    const auto separate = !settled.authority.provider_effects.empty();
+    auto&      effects  = settled.authority.provider_effects;
+    effects.insert(std::lower_bound(effects.begin(), effects.end(), effect), effect);
+    const auto after  = end_with(settled);
+    const auto listed = neograph::detail::canonical_json_string_charge(effect) +
+                        (separate ? neograph::detail::CANONICAL_JSON_SEPARATOR_CHARGE : 0);
+    if (after < before || (after - before) % listed != 0)
+        throw EndRoomNotMeasured("The room of a run's barest end is not additive in the parts its result settles");
+    return (after - before) / listed;
+}
+
+// A monetary record that stands for one in a measure of the room: valid, and named after the run.
+ProgramMonetaryRecord end_room_stand_in_record(const detail::RunControl& control) {
+    ProgramMonetaryRecord record;
+    record.call_id = record.operation_id = record.node = control.operation_id;
+    record.evidence                                    = ProgramMonetaryEvidence::Held;
+    record.catalog_version = record.catalog_digest = control.program_version_id;
+    record.pricing                                     = json::object();
+    return record;
+}
+
+// What the first monetary record of a result takes besides its own charge, in each of the `result_copies` copies of the
+// result (the result names its list of records only when it holds one), from the charge `before` of an end with the
+// settled parts `settled`, which hold no record, and the charge `end_with` gives with `record` among them.
+template <class EndCharge>
+std::size_t record_list_charge_of(std::size_t before, const EndCharge& end_with, SettledEndParts settled,
+                                  std::size_t result_copies, const ProgramMonetaryRecord& record) {
+    if (!settled.monetary_records.empty() || result_copies == 0)
+        throw EndRoomNotMeasured("The room of a run's barest end is measured before its records settle");
+    settled.monetary_records.push_back(record);
+    const auto after  = end_with(settled);
+    const auto charge = neograph::detail::canonical_json_value_charge(detail::encode_monetary_record(record));
+    if (after < before || (after - before) % result_copies != 0 || (after - before) / result_copies < charge)
+        throw EndRoomNotMeasured("The room of a run's barest end is not additive in the records its result settles");
+    return (after - before) / result_copies - charge;
+}
+
+// The model of `control`'s run's shape, measured on stand-ins of the run with an empty input, or the refusal when a
+// barest end of such a stand-in does not fit (then no run of the shape fits: its values are the run's own). The room is
+// affine in the charge of the run's values and its input: the largest barest end of a stand-in with an empty input,
+// every status and both limits, less what the stand-in's record and input weigh in it, is what every run of the shape
+// weighs beyond its own record and input while its values have the stand-in's charges; how often the end names a value
+// is measured when a run holds that value at another charge (end_room_value_counts). No barest end of the run itself is
+// built, so none writes its input.
+std::variant<EndRoomModel, Diagnostic> end_room_model(const detail::RunControl&                control,
+                                                      const std::optional<ProgramChildRecord>& relation_child) {
+#if defined(NEOGRAPH_PROGRAM_TESTING)
+    detail::note_end_room_model_measured();
+    if (detail::end_room_calibration_fails_for_testing())
+        throw EndRoomNotMeasured("The room of a run's barest end is not additive in a value of the run");
+#endif
+    EndRoomModel model;
+    const auto   empty = json::object();
+    // One stand-in with an empty input and its first publication: its ends of every status, of one more effect and of
+    // one record all follow that publication.
+    const auto base_stand_in = end_room_stand_in(control, relation_child, std::nullopt, empty);
+    const auto base_first    = stand_in_first_publication(*base_stand_in.control);
+    auto       ends          = stand_in_ends(base_stand_in, base_first);
+    if (auto* refusal = std::get_if<Diagnostic>(&ends)) return std::move(*refusal);
+    const auto& [largest, base] = std::get<StandInEnds>(ends);
+    model.largest               = largest.charge;
+    model.base_end              = base.first.charge;
+    model.base_record           = base.second.charge;
+    model.base_input            = neograph::detail::canonical_json_value_charge(empty);
+    for (std::size_t index = 0; index < kEndRoomSlotCount; ++index)
+        if (slot_has_place(control, relation_child, kEndRoomSlots[index]))
+            model.base_value[index] = neograph::detail::canonical_json_string_charge(
+                slot_value(control, relation_child, kEndRoomSlots[index]));
+    const auto stand_in_end = [&](const SettledEndParts& settled) {
+        return stand_in_measures(base_stand_in, settled, &base_first).first.charge;
+    };
+    model.result_copies      = result_copies_of(base.first.charge, stand_in_end, SettledEndParts{});
+    model.record_list_charge = record_list_charge_of(base.first.charge, stand_in_end, SettledEndParts{},
+                                                     model.result_copies, end_room_stand_in_record(control));
+    // The depth of the deepest end of every status without the input. An input deeper than every other part of both
+    // documents is their deepest value in each: it gives how much deeper the input sits in the end than in the record,
+    // and its charge against the empty input's how often the end repeats the input beyond the record.
+    model.constant_depth = largest.depth;
+    auto deep            = json::array();
+    for (std::size_t depth = 1; depth <= std::max(largest.depth, base.second.depth); ++depth)
+        deep = json::array({deep});
+    const auto deepest = stand_in_measures(end_room_stand_in(control, relation_child, std::nullopt, deep));
+    if (deepest.first.depth < deepest.second.depth)
+        throw EndRoomNotMeasured("The input of a run sits less deep in its barest end than in its first record");
+    model.input_depth_offset = deepest.first.depth - deepest.second.depth;
+    model.input_copies =
+        times_named(base, deepest, neograph::detail::canonical_json_value_charge(deep) - model.base_input);
+    if (model.base_record + model.input_copies * model.base_input > model.largest)
+        throw EndRoomNotMeasured("The room of a run's barest end weighs less than the run's own values");
+    return model;
+}
+
+// A charge or a count as a signed number, for the terms of values smaller in charge than a model's stand-in's.
+std::int64_t signed_charge(std::size_t charge) {
+    if (charge > static_cast<std::size_t>(std::numeric_limits<std::int64_t>::max()))
+        throw EndRoomNotMeasured("A charge of a run's barest end is out of the range the room counts");
+    return static_cast<std::int64_t>(charge);
+}
+
+// The charge of the value `slot` holds in `control`'s run, against the charge it held in `model`'s stand-in: zero
+// when they are equal (or the shape has no place for it).
+std::int64_t value_charge_change(const EndRoomModel& model, const detail::RunControl& control,
+                                 const std::optional<ProgramChildRecord>& relation_child, std::size_t index) {
+    if (!slot_has_place(control, relation_child, kEndRoomSlots[index])) return 0;
+    const auto charge =
+        neograph::detail::canonical_json_string_charge(slot_value(control, relation_child, kEndRoomSlots[index]));
+    return signed_charge(charge) - signed_charge(model.base_value[index]);
+}
+
+// Whether `control`'s run holds a value at another charge than `model`'s stand-in whose count the model lacks.
+bool lacks_value_counts(const EndRoomModel& model, const detail::RunControl& control,
+                        const std::optional<ProgramChildRecord>& relation_child) {
+    for (std::size_t index = 0; index < kEndRoomSlotCount; ++index)
+        if (!model.per_value[index] && value_charge_change(model, control, relation_child, index) != 0) return true;
+    return false;
+}
+
+// Measures on stand-ins of `control`'s run the counts `model` lacks for the run's values at another charge than its
+// stand-in's, and keeps them in `model`. Every end it builds is no larger than the run's own barest end: the run's
+// stand-in with an empty input (a run's input is an object, `{}` at the least), whose growth beyond its first record
+// against the model's stand-in's is the sum of every value's term (T); and that stand-in with a value one character
+// shorter, whose difference gives that value's count. The count of one value is the rest of T. Values that have no
+// shorter form (empty, or a stand-in that a shorter value does not make), when there are two or more, keep no count:
+// the sum of their terms is returned, for this run's room alone; nothing is returned when every count is kept.
+std::optional<std::int64_t> end_room_value_counts(EndRoomModel& model, const detail::RunControl& control,
+                                   const std::optional<ProgramChildRecord>& relation_child) {
+#if defined(NEOGRAPH_PROGRAM_TESTING)
+    detail::note_end_room_value_counts_measured();
+#endif
+    const auto empty     = json::object();
+    const auto run_stand = end_room_stand_in(control, relation_child, std::nullopt, empty);
+    const auto run_first = stand_in_first_publication(*run_stand.control);
+    const auto run_ends  = stand_in_measures(run_stand, SettledEndParts{}, &run_first);
+    if (run_ends.first.charge < run_ends.second.charge || model.base_end < model.base_record)
+        throw EndRoomNotMeasured("A barest end of a run weighs less than its first record");
+    const auto total = (signed_charge(run_ends.first.charge) - signed_charge(run_ends.second.charge)) -
+                       (signed_charge(model.base_end) - signed_charge(model.base_record));
+    std::vector<std::size_t> unshortened;
+    std::vector<std::size_t> lacking;
+    for (std::size_t index = 0; index < kEndRoomSlotCount; ++index)
+        if (!model.per_value[index] && value_charge_change(model, control, relation_child, index) != 0)
+            lacking.push_back(index);
+    // Each lacking value but the last with a shorter form is counted by its own shorter stand-in; the last one left is
+    // counted by the rest of the sum.
+    for (std::size_t position = 0; position < lacking.size(); ++position) {
+        const auto index = lacking[position];
+        const auto value = std::string(slot_value(control, relation_child, kEndRoomSlots[index]));
+        const bool last  = position + 1 == lacking.size() && unshortened.empty();
+        if (value.empty() || last) {
+            unshortened.push_back(index);
+            continue;
+        }
+        const auto shorter = shortened(value);
+        std::optional<std::pair<CanonicalTextMeasure, CanonicalTextMeasure>> shorter_ends;
+        try {
+            shorter_ends = stand_in_measures(
+                end_room_stand_in(control, relation_child, ReplacedValue{kEndRoomSlots[index], shorter}, empty));
+        } catch (const neograph::detail::JsonLimitExceeded&) {
+            throw;
+        } catch (const std::invalid_argument&) {
+            // A stand-in that the shorter value does not make (a value its record refuses): no shorter form.
+        }
+        if (!shorter_ends) {
+            unshortened.push_back(index);
+            continue;
+        }
+        model.per_value[index] =
+            times_named(*shorter_ends, run_ends,
+                        neograph::detail::canonical_json_string_charge(value) -
+                            neograph::detail::canonical_json_string_charge(shorter));
+    }
+    // What the values counted now and before take of the sum; the rest is the sum of the terms of those left.
+    auto rest = total;
+    for (std::size_t index = 0; index < kEndRoomSlotCount; ++index)
+        if (model.per_value[index])
+            rest -= signed_charge(*model.per_value[index]) * value_charge_change(model, control, relation_child, index);
+    if (unshortened.size() == 1) {
+        const auto change = value_charge_change(model, control, relation_child, unshortened.front());
+        if (rest % change != 0 || rest / change < 0)
+            throw EndRoomNotMeasured("The room of a run's barest end is not additive in a value of the run");
+        model.per_value[unshortened.front()] = static_cast<std::size_t>(rest / change);
+        rest                                 = 0;
+    }
+    // The constant the counts leave must not be negative, as a model measured with every count.
+    auto own = model.base_record + model.input_copies * model.base_input;
+    for (std::size_t index = 0; index < kEndRoomSlotCount; ++index)
+        if (model.per_value[index]) own += *model.per_value[index] * model.base_value[index];
+    if (own > model.largest)
+        throw EndRoomNotMeasured("The room of a run's barest end weighs less than the run's own values");
+    if (unshortened.size() > 1) return rest;
+    return std::nullopt;
+}
+
+// The measure of the largest barest end of `control`'s run after its first publication `first`, by `model`: in charge,
+// the stand-in's largest end with the text of the run's first record and the input as often again in place of the
+// stand-in's, and each value at another charge counted as often as the model says (`unkept`, when given: the sum of the
+// terms of the values whose counts the model does not keep, measured for this run); in depth, the deepest of the model's and the
+// record's depth with the input's offset.
+CanonicalTextMeasure end_room_by_model(const EndRoomModel& model, const detail::RunControl& control,
+                                       const std::optional<ProgramChildRecord>& relation_child,
+                                       const ProgramTransitionPublication& first,
+                                       std::optional<std::int64_t>         unkept) {
+    // The record's text was measured when it was written (RunRecordAccess::create_measured), the charge of the input in
+    // it with it: nothing here copies or walks the text or the input.
+    const auto  record = detail::RunRecordAccess::text_measure(first.run_record);
+    std::size_t added  = model.largest + record.charge + model.input_copies * record.input_charge;
+    std::size_t taken  = model.base_record + model.input_copies * model.base_input;
+    for (std::size_t index = 0; index < kEndRoomSlotCount; ++index) {
+        if (!slot_has_place(control, relation_child, kEndRoomSlots[index])) continue;
+#if defined(NEOGRAPH_PROGRAM_TESTING)
+        detail::note_end_room_value_walk();
+#endif
+        const auto change = value_charge_change(model, control, relation_child, index);
+        if (change == 0) continue;
+        if (!model.per_value[index]) {
+            if (!unkept) throw std::logic_error("A run's room by its model lacks the count of one of its values");
+            continue;
+        }
+        const auto term = *model.per_value[index] * static_cast<std::size_t>(change > 0 ? change : -change);
+        (change > 0 ? added : taken) += term;
+    }
+    if (unkept) (*unkept > 0 ? added : taken) += static_cast<std::size_t>(*unkept > 0 ? *unkept : -*unkept);
+    if (taken > added) throw EndRoomNotMeasured("The room of a run's barest end weighs less than the run's own values");
+    return CanonicalTextMeasure{added - taken, std::max(model.constant_depth, record.depth + model.input_depth_offset)};
+}
+
+// How the room of a run's barest end is established when the run's first record is made.
+enum class EndRoomEstablishment : std::uint8_t {
+    /// By its version's number (a run's start and a child's): once the version has one, no barest end is built.
+    FromVersion,
+    /// By building the run's barest ends from its first record (an admission whose record repeats more than a start's).
+    ByMeasure,
+};
+
+// The room of a run's barest end: the measure of its largest barest end and how often it carries its result.
+struct EndRoom {
+    CanonicalTextMeasure measure;
+    std::size_t          result_copies      = 0;
+    std::size_t          record_list_charge = 0;
+};
+
+// The refusal of an admission whose room failed as `error`: the limit's refusal of a document over a limit, and the
+// same refusal when the room could not be measured (EndRoomNotMeasured); none for any other failure.
+std::optional<Diagnostic> end_room_refusal(const std::exception_ptr& error) {
+    try {
+        std::rethrow_exception(error);
+    } catch (const EndRoomNotMeasured&) {
+        return transition_too_large_error(neograph::detail::JsonLimit::Bytes).diagnostic();
+    } catch (...) {
+    }
+    return document_limit_refusal(error);
+}
+
+// The room of `control`'s run's barest end after its first publication `first`, or the limit's refusal when one of its
+// barest ends does not fit or its room cannot be measured.
+std::variant<EndRoom, Diagnostic> end_room_of(const detail::RunControl&                control,
+                                              const ProgramTransitionPublication&      first,
+                                              const std::optional<ProgramChildRecord>& relation_child,
+                                              const SettledEndParts& settled, EndRoomEstablishment how) {
+    if (how == EndRoomEstablishment::ByMeasure || !control.materialized || control.logical_run_id != control.run_id) {
+        auto built = barest_end_room(control, first, relation_child, settled);
+        if (auto* refusal = std::get_if<Diagnostic>(&built)) return std::move(*refusal);
+        try {
+            // How often the end carries its result, and what its first record of the result's list takes, do not depend
+            // on the run's input or on what its first record repeats: they are measured on a stand-in of the run with an
+            // empty input, so that an admission whose barest end fits is not refused by a measuring end one part larger.
+            std::optional<EndRoomStandIn> stand_in;
+            if (control.materialized)
+                stand_in = end_room_stand_in(control, relation_child, std::nullopt, json::object());
+            const auto one_end = [&](const SettledEndParts& parts) {
+                if (stand_in) return stand_in_measures(*stand_in, parts).first.charge;
+                return measure_of(barest_end_at_bounds(control, first, relation_child, parts,
+                                                       replacing_end_statuses().front(),
+                                                       transition_too_large_error(neograph::detail::JsonLimit::Bytes)
+                                                           .diagnostic())
+                                      .serialize_canonical())
+                    .charge;
+            };
+            const auto before = one_end(settled);
+            const auto copies = result_copies_of(before, one_end, settled);
+            return EndRoom{std::get<CanonicalTextMeasure>(built), copies,
+                           record_list_charge_of(before, one_end, settled, copies, end_room_stand_in_record(control))};
+        } catch (...) {
+            auto refusal = end_room_refusal(std::current_exception());
+            if (!refusal) throw;
+            return std::move(*refusal);
+        }
+    }
+    // The models live with the materialization of the run's version (MaterializedProgram), as long as it does.
+    auto&                               models = *control.materialized->end_room_models;
+    const EndRoomShape                  shape{relation_child.has_value(),
+                                              control.granted_budget.max_node_retries.has_value()};
+    std::optional<EndRoomModel>         model = models.find(shape);
+    std::optional<CanonicalTextMeasure> measure;
+    try {
+        std::unique_lock<std::mutex> measuring;
+        if (!model) {
+#if defined(NEOGRAPH_PROGRAM_TESTING)
+            detail::at_end_room_model_step(control.run_id, detail::EndRoomModelStep::NotFound);
+#endif
+            // One measure at a time: a start of the shape that measured while this one waited kept its model.
+            measuring = models.measure_lock();
+            model     = models.find(shape);
+        }
+        if (!model) {
+#if defined(NEOGRAPH_PROGRAM_TESTING)
+            detail::at_end_room_model_step(control.run_id, detail::EndRoomModelStep::Measuring);
+#endif
+            // The first run of its version and shape: the version keeps the model of the shape, measured on stand-ins of
+            // the run with an empty input; the model counts every value of the run at its own place.
+            auto measured = [&] {
+#if defined(NEOGRAPH_PROGRAM_TESTING)
+                detail::EndRoomWorkPart work(detail::EndRoomWorkSide::StandIns);
+#endif
+                return end_room_model(control, relation_child);
+            }();
+            if (auto* refusal = std::get_if<Diagnostic>(&measured)) return std::move(*refusal);
+            model = models.keep(shape, std::get<EndRoomModel>(measured));
+        }
+        // A run that holds a value at another charge than the model's stand-in needs how often the end names it: the
+        // counts the model lacks are measured on this run's stand-ins, one measure at a time, after looking again.
+        std::optional<std::int64_t> unkept;
+        if (lacks_value_counts(*model, control, relation_child)) {
+            if (!measuring) {
+                measuring = models.measure_lock();
+                model     = models.find(shape);
+            }
+            if (lacks_value_counts(*model, control, relation_child)) {
+                auto counted = *model;
+                unkept       = end_room_value_counts(counted, control, relation_child);
+                model        = models.keep(shape, counted);
+            }
+        }
+        if (measuring) measuring.unlock();
+        measure = end_room_by_model(*model, control, relation_child, first, unkept);
+    } catch (...) {
+        auto refusal = end_room_refusal(std::current_exception());
+        if (!refusal) throw;
+        return std::move(*refusal);
+    }
+    if (measure->depth > neograph::detail::MAX_JSON_DEPTH)
+        return transition_too_large_error(neograph::detail::JsonLimit::Depth).diagnostic();
+    if (measure->charge > neograph::detail::MAX_JSON_BYTES)
+        return transition_too_large_error(neograph::detail::JsonLimit::Bytes).diagnostic();
+    return EndRoom{*measure, model->result_copies, model->record_list_charge};
+}
+
+#if defined(NEOGRAPH_PROGRAM_TESTING)
+// The oracle's comparison of the room an admission established by its version's model with every barest end of its run
+// built (every status, both limits) and measured in full: the same charge and a depth no less, or a refusal on both
+// sides.
+void compare_room_with_built_ends(const detail::RunControl& control, const ProgramTransitionPublication& first,
+                                  const std::optional<ProgramChildRecord>& relation_child, const SettledEndParts& settled,
+                                  const std::variant<EndRoom, Diagnostic>& room) {
+    std::optional<CanonicalTextMeasure> built = CanonicalTextMeasure{};
+    for (const auto status : replacing_end_statuses()) {
+        for (const auto limit : {neograph::detail::JsonLimit::Depth, neograph::detail::JsonLimit::Bytes}) {
+            try {
+                const auto measure = measure_of(barest_end_at_bounds(control, first, relation_child, settled, status,
+                                                                     transition_too_large_error(limit).diagnostic())
+                                                    .serialize_canonical());
+                if (built) {
+                    built->charge = std::max(built->charge, measure.charge);
+                    built->depth  = std::max(built->depth, measure.depth);
+                }
+            } catch (...) {
+                if (!document_limit_refusal(std::current_exception())) throw;
+                built.reset();
+            }
+        }
+    }
+    const auto*                kept = std::get_if<EndRoom>(&room);
+    std::optional<std::string> difference;
+    const auto                 text = [](std::size_t charge, std::size_t depth) {
+        return "charge " + std::to_string(charge) + " depth " + std::to_string(depth);
+    };
+    if (kept && !built)
+        difference = "the room of " + control.run_id + " (" + text(kept->measure.charge, kept->measure.depth) +
+                     ") kept although a barest end of its run does not fit";
+    else if (!kept && built)
+        difference = "the room of " + control.run_id + " refused although its largest barest end (" +
+                     text(built->charge, built->depth) + ") fits";
+    else if (kept && (kept->measure.charge != built->charge || kept->measure.depth < built->depth))
+        difference = "the room of " + control.run_id + " (" + text(kept->measure.charge, kept->measure.depth) +
+                     ") against its largest barest end built (" + text(built->charge, built->depth) + ")";
+    detail::note_end_room_measure_comparison(!kept && !built, difference);
+}
+#endif
+
+// Establishes the room of `control`'s run's barest end when its first record `first` is made: the refusal of the
+// admission when the run would have no room, else nothing, the run keeping the room as its account.
+std::optional<Diagnostic> establish_end_room(detail::RunControl& control, const ProgramTransitionPublication& first,
+                                             const std::optional<ProgramChildRecord>& relation_child,
+                                             const SettledEndParts& settled, EndRoomEstablishment how) {
+#if defined(NEOGRAPH_PROGRAM_TESTING)
+    if (detail::admits_before_the_room_rule()) {
+        control.set_end_room(std::make_shared<detail::EndRoomAccount>(0, neograph::detail::MAX_JSON_BYTES,
+                                                                      detail::EndRoomState::WithoutRoom, 0, 0));
+        return std::nullopt;
+    }
+#endif
+    auto room    = end_room_of(control, first, relation_child, settled, how);
+    auto refusal = std::get_if<Diagnostic>(&room);
+#if defined(NEOGRAPH_PROGRAM_TESTING)
+    if (detail::end_room_measure_oracle_is_on() && how == EndRoomEstablishment::FromVersion && control.materialized &&
+        control.logical_run_id == control.run_id)
+        compare_room_with_built_ends(control, first, relation_child, settled, room);
+    detail::report_barest_end_room(control.run_id, refusal ? std::nullopt
+                                                           : std::optional<std::size_t>(
+                                                                 std::get<EndRoom>(room).measure.charge));
+    if (const auto reference = detail::barest_end_reference()) {
+        // The measure the first record kept from its write is the measure of its text, and its input's charge is the
+        // run's input's.
+        const auto kept_measure = detail::RunRecordAccess::text_measure(first.run_record);
+        const auto text_measure = measure_of(first.run_record.serialize_canonical());
+        if (kept_measure.charge != text_measure.charge || kept_measure.depth != text_measure.depth ||
+            kept_measure.input_charge != neograph::detail::canonical_json_value_charge(control.invocation.input))
+            throw std::logic_error("A first record's kept measure is not the measure of its text");
+        const auto built = barest_end_room(control, first, relation_child, settled);
+        const auto* measure = std::get_if<CanonicalTextMeasure>(&built);
+        reference(control.run_id, measure ? std::optional<std::size_t>(measure->charge) : std::nullopt);
+    }
+#endif
+    if (refusal) return std::move(*refusal);
+    const auto& kept  = std::get<EndRoom>(room);
+    auto        limit = neograph::detail::MAX_JSON_BYTES;
+#if defined(NEOGRAPH_PROGRAM_TESTING)
+    if (const auto spare = detail::end_room_spare_for_testing()) limit = kept.measure.charge + *spare;
+#endif
+    auto account = std::make_shared<detail::EndRoomAccount>(kept.measure.charge, limit, detail::EndRoomState::Fits,
+                                                            kept.result_copies, kept.record_list_charge);
+#if defined(NEOGRAPH_PROGRAM_TESTING)
+    detail::remember_end_room_for_testing(
+        control.run_id,
+        detail::RememberedEndRoom{
+            account, [control = control.shared_from_this(), first, relation_child](
+                         const std::vector<ProgramMonetaryRecord>&  records,
+                         const UsageAccumulator::AuthoritySnapshot& authority) -> std::optional<std::size_t> {
+                const auto built = barest_end_room(*control, first, relation_child, SettledEndParts{records, authority});
+                const auto* measure = std::get_if<CanonicalTextMeasure>(&built);
+                return measure ? std::optional<std::size_t>(measure->charge) : std::nullopt;
+            },
+            [control = control.shared_from_this(), first, relation_child, settled](
+                ProgramTerminalStatus status, neograph::detail::JsonLimit limit) -> std::optional<std::string> {
+                try {
+                    return barest_end_at_bounds(*control, first, relation_child, settled, status,
+                                                transition_too_large_error(limit).diagnostic())
+                        .serialize_canonical();
+                } catch (...) {
+                    if (!document_limit_refusal(std::current_exception())) throw;
+                    return std::nullopt;
+                }
+            }});
+#endif
+    control.set_end_room(std::move(account));
+    return std::nullopt;
+}
+
+// `ended_cancelled` receives the run's record when the publication is refused because the record, read from the store,
+// is already Cancelled in this fence and attempt (another path ended it: the parent's end, or the cancellation of an
+// ancestor); every other outcome leaves it empty. complete_async decides from it whether that end is this attempt's.
+// `record_step` (testing builds) names the step that builds the end's terminal record, when the end has one.
+asio::awaitable<TerminalPublicationResult> publish_terminal_record(const detail::RunControl&        control,
+                                                                  const ProgramResult&             result,
+                                                                  std::exception_ptr&              cause,
+                                                                  std::optional<ProgramRunRecord>& ended_cancelled,
+                                                                  std::vector<ProgramEvent>*       committed_events = nullptr
+#if defined(NEOGRAPH_PROGRAM_TESTING)
+                                                                  ,
+                                                                  std::optional<detail::EndBuildStep> record_step =
+                                                                      std::nullopt
+#endif
+) {
     // The head this store instance last published for the run stands in for the read of it while no decision below
     // leaves the publication: a decision that would is taken again from the stored head, and a head that moved since
     // fails the compare-and-swap like any read that raced.
@@ -2101,6 +3972,7 @@ asio::awaitable<TerminalPublicationResult> publish_terminal_record(const detail:
         std::optional<ProgramRunRecord> loaded_previous;
         const ProgramRunRecord* previous = nullptr;
         bool head_from_hint = false;
+        bool limit_refused  = false;
         const auto stale_hint = [&]() -> bool {
             if (!head_from_hint) return false;
             control.transitions->forget_own_head(control.owner_scope, control.run_id);
@@ -2144,6 +4016,9 @@ asio::awaitable<TerminalPublicationResult> publish_terminal_record(const detail:
         if (!previous || previous->continuation().state != ContinuationState::Running ||
             previous->continuation().attempt != control.attempt) {
             if (stale_hint()) continue;
+            if (previous && previous->continuation().state == ContinuationState::Cancelled &&
+                previous->continuation().attempt == control.attempt)
+                ended_cancelled = *previous;
             co_return TerminalPublicationResult::TransitionConflict;
         }
         // A control that decided from a record it loaded ends only that record, not a run that has moved on from it.
@@ -2181,7 +4056,14 @@ asio::awaitable<TerminalPublicationResult> publish_terminal_record(const detail:
         }
 
         try {
-            auto events               = control.events_after(previous->event_sequence());
+#if defined(NEOGRAPH_PROGRAM_TESTING)
+            if (record_step) detail::end_build_step(control.run_id, *record_step);
+#endif
+            auto                events   = control.events_after(previous->event_sequence());
+            const std::uint64_t prev_seq = previous->event_sequence();
+            const std::uint64_t end_seq  = events.empty() ? prev_seq : events.back().sequence;
+            std::vector<ProgramEvent> candidate_events;
+            if (committed_events && control.has_sink()) candidate_events = events;
             auto terminal_reservation = RunBudget{};
             if (result.status() == ProgramTerminalStatus::Interrupted ||
                 result.status() == ProgramTerminalStatus::AmbiguousEffect) {
@@ -2218,92 +4100,113 @@ asio::awaitable<TerminalPublicationResult> publish_terminal_record(const detail:
                     terminal_reservation = RunBudget{};
                 }
             }
-            auto                 journal = ProgramJournalRecord::create(ProgramJournalRecordData{
-                previous->journal_head(), control.run_id, control.program_version_id,
-                control.bundle_id, previous_journal->sequence + 1,
-                ProgramContinuation{"root", continuation_state(result.status()), control.attempt,
-                                    control.fence},
-                result.remaining_budget(), terminal_reservation, result.checkpoint(), now_ms()});
-            ProgramRunRecordData data;
-            data.owner_scope         = control.owner_scope;
-            data.run_id              = control.run_id;
-            data.logical_run_id      = control.logical_run_id;
-            data.program_version_id  = control.program_version_id;
-            data.bundle_id           = control.bundle_id;
-            data.binding_fingerprint = previous->binding_fingerprint();
-            data.invocation          = previous->invocation();
-            data.child_depth         = previous->child_depth();
-            data.continuation        = journal.continuation;
-            data.remaining_budget    = result.remaining_budget();
-            data.exact_checkpoint    = result.checkpoint();
-            if (result.checkpoint() == previous->exact_checkpoint()) {
-                data.exact_checkpoint_content_id =
-                    previous->exact_checkpoint_content_id();
-            }
-            data.pending_input       = previous->pending_input();
-            data.pending_effect      = previous->pending_effect();
-            const auto interrupt     = result.interrupt();
-            if (interrupt) {
-                data.pending_input  = interrupt->pending_input;
-                data.pending_effect = interrupt->pending_effect;
-            }
+            TerminalRecordNumbers numbers;
+            numbers.journal_sequence = previous_journal->sequence + 1;
+            numbers.effect_sequence  = previous->effect_sequence();
+            numbers.created_at_ms    = previous->created_at_ms();
+            numbers.written_at_ms    = now_ms();
+            if (result.checkpoint() == previous->exact_checkpoint())
+                numbers.checkpoint_content_id = previous->exact_checkpoint_content_id();
             // #384, #386: what the paused plan recorded, which the attempt
             // that resumes the run replays.
-            if (result.status() == ProgramTerminalStatus::Interrupted && result.checkpoint())
-                data.settled_branches = control.settled_branches();
-            data.terminal_result                  = result;
-            data.fork_receipt                     = previous->fork_receipt();
-            data.fork_source_run_id               = previous->fork_source_run_id();
-            data.fork_source_program_version_id   = previous->fork_source_program_version_id();
-            data.fork_source_checkpoint_id        = previous->fork_source_checkpoint_id();
-            data.recorded_binding_set_fingerprint = previous->recorded_binding_set_fingerprint();
-            data.journal_head                     = journal.id;
-            data.event_sequence =
-                events.empty() ? previous->event_sequence() : events.back().sequence;
-            std::vector<ProgramEffectOutboxEntry> effects;
-            data.effect_sequence = previous->effect_sequence();
-            if (interrupt && interrupt->pending_effect) {
-                ++data.effect_sequence;
-                effects.emplace_back(data.effect_sequence, *interrupt->pending_effect);
+            std::optional<json> settled_branches;
+            if ((result.status() == ProgramTerminalStatus::Interrupted ||
+                 result.status() == ProgramTerminalStatus::AmbiguousEffect) &&
+                result.checkpoint()) {
+                settled_branches = control.settled_branches();
             }
-            data.created_at_ms = previous->created_at_ms();
-            data.updated_at_ms = journal.timestamp_ms;
-            auto publication   = ProgramTransitionPublication{
-                ProgramRunRecord::create(std::move(data)), std::move(journal), std::move(events),
-                std::move(effects)};
+            bool emit_effect_outbox = true;
+            if (const auto interrupt = result.interrupt();
+                interrupt && interrupt->pending_effect && previous->effect_sequence() > 0) {
+                const auto prior_effects =
+                    co_await control.transitions->load_effects(control.owner_scope, control.run_id, 0);
+                const auto& target_effect_id = interrupt->pending_effect->effect_id();
+                for (const auto& entry : prior_effects) {
+                    if (entry.effect().effect_id() == target_effect_id) {
+                        emit_effect_outbox = false;
+                        break;
+                    }
+                }
+            }
+            auto publication = terminal_publication(ending_run_of(control), *previous, numbers, terminal_reservation,
+                                                    std::move(events), result, std::move(settled_branches),
+                                                    emit_effect_outbox);
             publication = co_await attach_run_lineage_async(*control.transitions, std::move(publication));
             // A child's end is recorded in its parent's relation row in the same transaction as its own terminal
             // record (when the row is still open), so the end is one write. The store admits the part or skips it; the
             // child's record commits either way, and the completion callback repairs a skipped row.
-            if (!control.invocation.parent_run_id.empty() && control.run_id == control.logical_run_id &&
-                detail::transition::is_final(publication.run_record.continuation().state)) {
-                const auto row = co_await control.transitions->load_child_relation(
-                    control.owner_scope, control.invocation.parent_run_id, control.logical_run_id);
-                if (row && row->is_open()) {
-                    auto next                = row->child();
-                    next.state               = child_state_for_result(result.status());
-                    next.terminal_result     = result;
-                    next.terminal_generation = 0;
-                    ProgramChildRelationPart ends;
-                    ends.completion = ProgramChildRelationCompletion{control.invocation.parent_run_id, control.fence,
-                                                                     std::nullopt, std::move(next)};
-                    publication.child_relations = std::move(ends);
+            bool attached_child_completion = false;
+            const auto published_state = publication.run_record.continuation().state;
+            if (!control.invocation.parent_run_id.empty() &&
+                ((control.run_id == control.logical_run_id &&
+                  detail::transition::is_final(published_state)) ||
+                 published_state == ContinuationState::AmbiguousEffect)) {
+                const auto terminal_generation = co_await resolve_child_terminal_generation(
+                    control.transitions, control.owner_scope, control.run_id, control.logical_run_id,
+                    publication.run_lineage);
+                if (terminal_generation) {
+                    if (const auto cached_child = *terminal_generation == 0
+                                                      ? control.known_child_relation_record()
+                                                      : std::nullopt) {
+                        publication.child_relations =
+                            child_completion_part(*cached_child, control.invocation.parent_run_id,
+                                                  control.fence, result, *terminal_generation);
+                        attached_child_completion = true;
+                    } else {
+                        const auto row = co_await control.transitions->load_child_relation(
+                            control.owner_scope, control.invocation.parent_run_id,
+                            control.logical_run_id);
+                        if (row && row->is_open()) {
+                            publication.child_relations = child_completion_part(
+                                row->child(), control.invocation.parent_run_id, control.fence, result,
+                                *terminal_generation);
+                            attached_child_completion = true;
+                        }
+                    }
                 }
             }
+#if defined(NEOGRAPH_PROGRAM_TESTING)
+            detail::report_terminal_publication(control.run_id, publication);
+#endif
             const auto execution_lease = control.execution_lease();
             ProgramTransitionPublishResult published;
             if (execution_lease)
-                published = (co_await control.transitions->compare_publish_execution(
+                published = co_await control.transitions.publish_execution(
                       control.owner_scope, previous->journal_head(), control.fence,
-                      std::move(publication), execution_lease, std::nullopt));
+                      std::move(publication), execution_lease, std::nullopt);
             else
-                published = (co_await control.transitions->compare_publish(
+                published = co_await control.transitions.publish(
                       control.owner_scope, previous->journal_head(), control.fence,
-                      std::move(publication)));
-            if (published == ProgramTransitionPublishResult::Published ||
-                published == ProgramTransitionPublishResult::AlreadyPresent) {
-                if (execution_lease) control.clear_execution_lease(execution_lease->id());
-                co_return TerminalPublicationResult::Published;
+                      std::move(publication));
+            switch (published) {
+                case ProgramTransitionPublishResult::Published:
+                case ProgramTransitionPublishResult::AlreadyPresent:
+                    if (attached_child_completion) control.mark_terminal_completion_attached_published();
+                    if (execution_lease) control.clear_execution_lease(execution_lease->id());
+                    if (committed_events) {
+                        if (candidate_events.empty() && control.has_sink() && end_seq > prev_seq) {
+                            candidate_events = control.events_in_range(prev_seq, end_seq);
+                        }
+                        *committed_events = std::move(candidate_events);
+                    }
+                    co_return TerminalPublicationResult::Published;
+                case ProgramTransitionPublishResult::Conflict:
+                    break;
+                case ProgramTransitionPublishResult::Stale: {
+                    const auto current_after_stale =
+                        co_await control.transitions->load(control.owner_scope, control.run_id);
+                    const_cast<detail::RunControl&>(control).mark_taken_over(
+                        current_after_stale ? current_after_stale->continuation().fence
+                                            : control.fence);
+                    co_return TerminalPublicationResult::TransitionConflict;
+                }
+                case ProgramTransitionPublishResult::Collected:
+                    co_return TerminalPublicationResult::JournalFailure;
+                case ProgramTransitionPublishResult::RetryableConflict:
+                    (void)stale_hint();
+                    continue;
+                case ProgramTransitionPublishResult::Unknown:
+                    throw_publish_result_unknown();
             }
             const auto current_after_conflict =
                 co_await control.transitions->load(control.owner_scope, control.run_id);
@@ -2313,6 +4216,9 @@ asio::awaitable<TerminalPublicationResult> publish_terminal_record(const detail:
                     current_after_conflict->continuation().fence);
                 co_return TerminalPublicationResult::TransitionConflict;
             }
+            if (current_after_conflict && current_after_conflict->continuation().state == ContinuationState::Cancelled &&
+                current_after_conflict->continuation().attempt == control.attempt)
+                ended_cancelled = *current_after_conflict;
             // A stopping runtime retries only a refusal that another writer's progress explains; a store that refused
             // while the run's head stayed where this attempt read it is left to recovery, and the run stays as stored.
             // The head is one read of the record: the paired read of record and journal gives up while other writers
@@ -2322,6 +4228,19 @@ asio::awaitable<TerminalPublicationResult> publish_terminal_record(const detail:
                     current_after_conflict->journal_head() == previous->journal_head())
                     co_return TerminalPublicationResult::TransitionConflict;
             }
+        } catch (const ProgramDiagnosticError& error) {
+            cause = std::current_exception();
+            if (!is_transition_too_large(error)) {
+                std::cerr << "terminal publication exception run=" << control.run_id
+                          << " error=" << error.what() << '\n';
+                co_return TerminalPublicationResult::JournalFailure;
+            }
+            limit_refused = true;
+        } catch (const neograph::detail::JsonLimitExceeded& limit) {
+            // A record of the terminal publication (its run record, carrying the input and the output) passed a limit
+            // while it was built: the same refusal as a publication the store refused for it.
+            cause         = std::make_exception_ptr(transition_too_large_error(limit.limit()));
+            limit_refused = true;
         } catch (const std::exception& error) {
             cause = std::current_exception();
             std::cerr << "terminal publication exception run=" << control.run_id
@@ -2332,8 +4251,40 @@ asio::awaitable<TerminalPublicationResult> publish_terminal_record(const detail:
             std::cerr << "terminal publication unknown exception run=" << control.run_id << '\n';
             co_return TerminalPublicationResult::JournalFailure;
         }
+        // A publication refused for a limit is refused before the store reads the run.
+        if (limit_refused) co_return co_await after_limit_refusal(control, ended_cancelled);
     }
     co_return TerminalPublicationResult::TransitionConflict;
+}
+
+// Whether an attempt whose terminal publication found its record already ended Cancelled in its own fence and attempt
+// (`stored`, the record that refusal read) reports that stored end instead of a conflict. Only when the attempt's own
+// outcome is that end and the attempt holds nothing the store does not have: it dispatched nothing (no operation passed
+// its dispatch checks, RunControl::dispatched; and no Core call, Program operation, Core step, node retry, model token
+// or money was counted; its wall time is a clock, not a spend), it brings no
+// checkpoint of its own other than the record's, no pending effect, no provider outcome, no settlement, and its control
+// is the attempt's own, not one that ends a record it loaded. `own_checkpoint` says whether the attempt reported a
+// checkpoint before complete_async made the terminal one. Anything else stays a conflict.
+bool adopts_stored_cancellation(const detail::RunControl& control, const detail::RunOutcome& outcome,
+                                ProgramTerminalStatus status, bool own_checkpoint, const ProgramRunRecord& stored) {
+    const auto& continuation = stored.continuation();
+    if (continuation.fence != control.fence || continuation.attempt != control.attempt ||
+        continuation.state != ContinuationState::Cancelled || !stored.terminal_result() ||
+        stored.terminal_result()->status() != ProgramTerminalStatus::Cancelled)
+        return false;
+    if (status != ProgramTerminalStatus::Cancelled || control.taken_over() ||
+        control.expected_terminal_head().has_value() || control.dispatched())
+        return false;
+    auto spent         = outcome.usage;
+    spent.wall_time_ms = 0;
+    if (spent != ProgramUsage{}) return false;
+    if (own_checkpoint && outcome.checkpoint != stored.exact_checkpoint()) return false;
+    if (outcome.interrupt || (outcome.failure && outcome.failure->provider_outcome) ||
+        !outcome.monetary_records.empty())
+        return false;
+    const auto& authority = outcome.provider_budget_authority;
+    return !authority || (authority->charged == 0 && authority->reserved == 0 && authority->provider_effects.empty() &&
+                          !authority->has_report);
 }
 
 // Initial publication is durable before the mandatory admission hook can run.
@@ -2359,6 +4310,22 @@ asio::awaitable<bool> admit_started(std::shared_ptr<detail::RunControl>   contro
     outcome.remaining_budget = std::move(remaining_budget);
     outcome.checkpoint       = std::move(checkpoint);
     outcome.failure          = std::move(blocked);
+    // A run whose cancellation was requested before or while its admission hook ran, by its host or by the end of its
+    // parent, was not blocked by the hook: the hook runtime lets a cancellation win over a hook, and the run ends
+    // Cancelled, as an attempt that sees the same request does. A run that nobody cancelled keeps the blocked end, and so
+    // does a run that a deadline, its event sink or the runtime's stop stopped.
+    switch (control->cancellation_cause()) {
+        case detail::CancellationCause::User:
+        case detail::CancellationCause::ParentTerminal:
+            outcome.status        = ProgramTerminalStatus::Cancelled;
+            outcome.failure->code = "P_RUNTIME_CANCELLED";
+            break;
+        case detail::CancellationCause::None:
+        case detail::CancellationCause::Timeout:
+        case detail::CancellationCause::EventSink:
+        case detail::CancellationCause::RuntimeShutdown:
+            break;
+    }
     co_await control->complete_async(std::move(outcome));
     co_return false;
 }
@@ -2581,7 +4548,7 @@ RunControl::RunControl(std::string                                owner,
                        std::shared_ptr<const RuntimeScheduler>    scheduler_value,
                        std::shared_ptr<graph::CheckpointStore>    checkpoint_store,
                        std::shared_ptr<graph::Store>              store,
-                       std::shared_ptr<ProgramTransitionStore>    transition_store,
+                       detail::CheckedTransitions                 transition_store,
                        std::optional<ProgramExecutionLease>       execution_lease,
                        std::string                                logical_identity,
                        std::uint64_t                              fence_value)
@@ -2608,6 +4575,7 @@ RunControl::RunControl(std::string                                owner,
       cancel_token(std::make_shared<graph::CancelToken>()),
       sink_(std::move(sink)),
       next_sequence_(event_sequence + 1),
+      delivered_through_(event_sequence),
       execution_lease_(std::move(execution_lease)),
       fenced_checkpoints_(checkpoints
                               ? std::make_shared<graph::FencedCheckpointStore>(
@@ -2638,7 +4606,7 @@ RunControl::RunControl(std::string                                owner,
 
 RunControl::RunControl(ProgramRunRecord                        record,
                        std::vector<ProgramEvent>               loaded_events,
-                       std::shared_ptr<ProgramTransitionStore> transition_store,
+                       detail::CheckedTransitions              transition_store,
                        std::shared_ptr<sp::NativeArchive> archive,
                        std::shared_ptr<const RuntimeScheduler> scheduler_value)
     : owner_scope(record.owner_scope()),
@@ -2650,6 +4618,7 @@ RunControl::RunControl(ProgramRunRecord                        record,
       attempt(record.continuation().attempt),
       fence(record.continuation().fence),
       materialized(),
+      read_back_from_record(true),
       persisted_invocation(ProgramPersistedInvocation{
           record.invocation().input, record.invocation().budget, record.invocation().correlation_id,
           record.invocation().parent_run_id, record.child_depth()}),
@@ -2672,7 +4641,11 @@ RunControl::RunControl(ProgramRunRecord                        record,
       terminal_decided_(result_.has_value()),
       completion_claimed_(result_.has_value()),
       children_cancelled_(result_.has_value() &&
-                          result_->status() != ProgramTerminalStatus::Interrupted) {
+                          result_->status() != ProgramTerminalStatus::Interrupted),
+      preserve_paused_children_(result_.has_value() &&
+                                (result_->status() == ProgramTerminalStatus::Failed ||
+                                 result_->status() == ProgramTerminalStatus::CheckpointIncompatible)),
+      durable_terminal_published_(result_.has_value()) {
     native_history_archive = std::move(archive);
     if (result_) result_ = result_->restore_provider_failure(owner_scope, native_history_archive);
 }
@@ -2738,6 +4711,12 @@ asio::awaitable<void> RunControl::retire_to(std::shared_ptr<RunControl> successo
         callback            = std::move(completion_callback_);
         cancellation_cause_ = CancellationCause::ParentTerminal;
         if (follow_successor_) waiters.swap(waiters_);
+        if (!pending_ops_waiters_.empty()) {
+            waiters.insert(waiters.end(),
+                           std::make_move_iterator(pending_ops_waiters_.begin()),
+                           std::make_move_iterator(pending_ops_waiters_.end()));
+            pending_ops_waiters_.clear();
+        }
     }
     for (auto& cleanup : terminal_cleanups) {
         if (cleanup) cleanup();
@@ -2754,6 +4733,14 @@ asio::awaitable<void> RunControl::retire_to(std::shared_ptr<RunControl> successo
             std::lock_guard next_lock(successor->mutex_);
             if (!successor->sink_ && sink_) {
                 successor->sink_ = std::move(sink_);
+                successor->delivered_through_ =
+                    std::max(successor->delivered_through_, delivered_through_);
+                for (auto& [seq, ev] : durable_outbox_) {
+                    if (seq > successor->delivered_through_) {
+                        successor->durable_outbox_.try_emplace(seq, std::move(ev));
+                    }
+                }
+                durable_outbox_.clear();
             }
         }
     }
@@ -2879,15 +4866,78 @@ asio::awaitable<void> RunControl::drain_attempt_ops_async(std::size_t own_op_tok
 }
 
 void RunControl::cancel_attempt_for_refusal() noexcept {
+    bool preserve = false;
     {
         std::lock_guard lock(mutex_);
-        if (cancellation_cause_ == CancellationCause::None)
-            cancellation_cause_ = CancellationCause::ParentTerminal;
+        if (cancellation_cause_ == CancellationCause::None) {
+            cancellation_cause_       = CancellationCause::ParentTerminal;
+            preserve_paused_children_ = true;
+        }
+        preserve = preserve_paused_children_;
     }
     cancel_token->cancel();
     abort_handoff();
     abort_graph_migration();
-    cancel_children_in_background(CancellationCause::ParentTerminal);
+    wake_pending_ops_waiters_now();
+    cancel_children_in_background(CancellationCause::ParentTerminal, preserve);
+}
+
+bool is_store_write_failure(const std::exception_ptr& error) noexcept {
+    if (!error) return false;
+    try {
+        std::rethrow_exception(error);
+    } catch (const StoreWriteFailure&) {
+        return true;
+    } catch (const graph::detail::CheckpointWriteStoreError&) {
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+bool is_transient_store_exception(const std::exception_ptr& error) noexcept {
+    if (!error) return false;
+    try {
+        std::rethrow_exception(error);
+    } catch (const StoreWriteFailure&) {
+        return true;
+    } catch (const graph::detail::CheckpointWriteStoreError&) {
+        return true;
+    } catch (const ProgramDiagnosticError&) {
+        return false;
+    } catch (const EventSinkError&) {
+        return false;
+    } catch (const graph::CancelledException&) {
+        return false;
+    } catch (const graph::CheckpointWriteFenceError&) {
+        return false;
+    } catch (const ::neograph::detail::JsonLimitExceeded&) {
+        return false;
+    } catch (const std::logic_error&) {
+        return false;
+    } catch (const std::bad_alloc&) {
+        return false;
+    } catch (const std::exception&) {
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+[[noreturn]] void rethrow_as_store_write_failure_if_transient(std::exception_ptr error) {
+    if (!error) throw StoreWriteFailure("Program durable store write failed");
+    if (!is_transient_store_exception(error)) std::rethrow_exception(error);
+    try {
+        std::rethrow_exception(error);
+    } catch (const StoreWriteFailure&) {
+        throw;
+    } catch (const graph::detail::CheckpointWriteStoreError&) {
+        throw;
+    } catch (const std::exception& failure) {
+        throw StoreWriteFailure(failure.what(), error);
+    } catch (...) {
+        throw;
+    }
 }
 
 void RunControl::set_self_takeover_callback(SelfTakeoverCallback callback) noexcept {
@@ -2898,6 +4948,7 @@ void RunControl::set_self_takeover_callback(SelfTakeoverCallback callback) noexc
 asio::awaitable<void> RunControl::complete_taken_over(std::uint64_t stored_fence) {
     mark_taken_over(stored_fence);
     std::vector<TerminalCleanup> cleanups;
+    bool                         preserve = false;
     {
         std::lock_guard lock(mutex_);
         if ((result_ && materialized) || successor_) co_return;
@@ -2905,6 +4956,8 @@ asio::awaitable<void> RunControl::complete_taken_over(std::uint64_t stored_fence
         completion_claimed_ = true;
         terminal_decided_   = true;
         children_cancelled_ = true;
+        preserve = cancellation_cause_ == CancellationCause::None || preserve_paused_children_;
+        if (preserve) preserve_paused_children_ = true;
         cleanups.swap(terminal_cleanups_);
         cleanups.insert(cleanups.end(),
                         std::make_move_iterator(logical_cleanups_.begin()),
@@ -2916,7 +4969,7 @@ asio::awaitable<void> RunControl::complete_taken_over(std::uint64_t stored_fence
     for (auto& cleanup : cleanups) {
         if (cleanup) cleanup();
     }
-    co_await cancel_children_async(CancellationCause::ParentTerminal);
+    co_await cancel_children_async(CancellationCause::ParentTerminal, {}, preserve);
     RunOutcome failed;
     failed.status           = ProgramTerminalStatus::Failed;
     failed.remaining_budget = granted_budget;
@@ -2931,7 +4984,14 @@ asio::awaitable<void> RunControl::complete_taken_over(std::uint64_t stored_fence
         if (!result_ && !successor_) {
             result_ = std::move(result);
             sink_.reset();
+            durable_outbox_.clear();
             waiters.swap(waiters_);
+            if (!pending_ops_waiters_.empty()) {
+                waiters.insert(waiters.end(),
+                               std::make_move_iterator(pending_ops_waiters_.begin()),
+                               std::make_move_iterator(pending_ops_waiters_.end()));
+                pending_ops_waiters_.clear();
+            }
             cv_.notify_all();
         }
     }
@@ -2940,6 +5000,7 @@ asio::awaitable<void> RunControl::complete_taken_over(std::uint64_t stored_fence
 
 asio::awaitable<void> RunControl::complete_recovery_failed(std::string message) {
     std::vector<TerminalCleanup> cleanups;
+    bool                         preserve = false;
     {
         std::lock_guard lock(mutex_);
         if ((result_ && materialized) || successor_) co_return;
@@ -2947,6 +5008,8 @@ asio::awaitable<void> RunControl::complete_recovery_failed(std::string message) 
         completion_claimed_ = true;
         terminal_decided_   = true;
         children_cancelled_ = true;
+        preserve = cancellation_cause_ == CancellationCause::None || preserve_paused_children_;
+        if (preserve) preserve_paused_children_ = true;
         cleanups.swap(terminal_cleanups_);
         cleanups.insert(cleanups.end(),
                         std::make_move_iterator(logical_cleanups_.begin()),
@@ -2958,7 +5021,7 @@ asio::awaitable<void> RunControl::complete_recovery_failed(std::string message) 
     for (auto& cleanup : cleanups) {
         if (cleanup) cleanup();
     }
-    co_await cancel_children_async(CancellationCause::ParentTerminal);
+    co_await cancel_children_async(CancellationCause::ParentTerminal, {}, preserve);
     RunOutcome failed;
     failed.status           = ProgramTerminalStatus::Failed;
     failed.remaining_budget = granted_budget;
@@ -2978,7 +5041,167 @@ asio::awaitable<void> RunControl::complete_recovery_failed(std::string message) 
         if (!result_ && !successor_) {
             result_ = std::move(result);
             sink_.reset();
+            durable_outbox_.clear();
             waiters.swap(waiters_);
+            if (!pending_ops_waiters_.empty()) {
+                waiters.insert(waiters.end(),
+                               std::make_move_iterator(pending_ops_waiters_.begin()),
+                               std::make_move_iterator(pending_ops_waiters_.end()));
+                pending_ops_waiters_.clear();
+            }
+            cv_.notify_all();
+        }
+    }
+    wake_async_waiters(std::move(waiters));
+}
+
+void RunControl::abort_attempt_for_store_failure() noexcept {
+    auto control = shared_from_this();
+    while (control) {
+        auto next = control->following_successor();
+        if (!next) break;
+        control = std::move(next);
+    }
+    if (!control || control->read_back_from_record) return;
+    std::vector<std::shared_ptr<RunControl>> children;
+    bool                                     notify_cancel = false;
+    try {
+        {
+            std::lock_guard lock(control->mutex_);
+            if (control->result_ || control->terminal_decided_) return;
+            if (control->cancellation_cause_ != CancellationCause::None &&
+                !control->preserve_paused_children_)
+                return;
+            control->store_failure_aborted_.store(true, std::memory_order_release);
+            control->preserve_paused_children_ = true;
+            if (control->cancellation_cause_ == CancellationCause::None) {
+                control->cancellation_cause_ = CancellationCause::ParentTerminal;
+                notify_cancel                = true;
+            }
+            std::erase_if(control->children_, [](const auto& weak) { return weak.expired(); });
+            children.reserve(control->children_.size());
+            for (const auto& weak : control->children_) {
+                if (auto child = weak.lock()) children.push_back(std::move(child));
+            }
+        }
+        // Mark children store-aborted before cancelling tokens so any concurrent child unwind
+        // observes aborted_for_store_failure() before seeing ParentTerminal cancellation.
+        for (const auto& child : children) child->abort_attempt_for_store_failure();
+        control->cancel_token->cancel();
+        if (notify_cancel) notify_cancellation(control->run_id, CancellationCause::ParentTerminal);
+        control->abort_handoff();
+        control->abort_graph_migration();
+        control->wake_pending_ops_waiters_now();
+    } catch (...) {
+    }
+}
+
+asio::awaitable<void> RunControl::complete_store_failure_async(std::exception_ptr cause,
+                                                               std::string        operation_id) {
+    std::vector<TerminalCleanup>             cleanups;
+    std::vector<std::shared_ptr<RunControl>> children;
+    bool                                     preserve = false;
+    CancellationCause                        cancel_cause = CancellationCause::ParentTerminal;
+    {
+        std::lock_guard lock(mutex_);
+        if (result_ || successor_ || completion_claimed_ || refusal_claimed()) co_return;
+        completion_claimed_ = true;
+        terminal_decided_   = true;
+        children_cancelled_ = true;
+        preserve = cancellation_cause_ == CancellationCause::None || preserve_paused_children_;
+        preserve_paused_children_ = preserve;
+        if (preserve) {
+            store_failure_aborted_.store(true, std::memory_order_release);
+        } else {
+            cancel_cause = cancellation_cause_;
+        }
+        cleanups.swap(terminal_cleanups_);
+        cleanups.insert(cleanups.end(),
+                        std::make_move_iterator(logical_cleanups_.begin()),
+                        std::make_move_iterator(logical_cleanups_.end()));
+        logical_cleanups_.clear();
+        std::erase_if(children_, [](const auto& weak) { return weak.expired(); });
+        children.reserve(children_.size());
+        for (const auto& weak : children_) {
+            if (auto child = weak.lock()) children.push_back(std::move(child));
+        }
+    }
+    abort_handoff();
+    try {
+        co_await abort_graph_migration_async();
+    } catch (...) {
+    }
+    for (auto& cleanup : cleanups) {
+        if (cleanup) cleanup();
+    }
+    if (preserve) {
+        for (const auto& child : children) child->abort_attempt_for_store_failure();
+    } else {
+        try {
+            co_await cancel_children_async(cancel_cause, {}, false);
+        } catch (...) {
+        }
+    }
+    RunOutcome failed;
+    failed.status           = ProgramTerminalStatus::Failed;
+    failed.remaining_budget = granted_budget;
+    failed.checkpoint       = latest_checkpoint();
+    std::string        message = "Program durable store write failed; run remains recoverable";
+    std::exception_ptr leaf_cause = cause;
+    if (leaf_cause) {
+        try {
+            std::rethrow_exception(leaf_cause);
+        } catch (const StoreWriteFailure& swf) {
+            if (swf.cause()) leaf_cause = swf.cause();
+        } catch (...) {
+        }
+    }
+    json cause_witness;
+    if (leaf_cause) {
+        try {
+            std::rethrow_exception(leaf_cause);
+        } catch (const std::exception& error) {
+            message += ": ";
+            message += error.what();
+            cause_witness = json{{"message", error.what()}};
+        } catch (...) {
+            cause_witness = json{{"kind", "non_standard_exception"}};
+        }
+    }
+    for (auto& c : message) {
+        if (static_cast<unsigned char>(c) < 0x20 || static_cast<unsigned char>(c) > 0x7e) c = '?';
+    }
+    json witness = json::object();
+    if (!cause_witness.is_null()) witness["store_write_cause"] = std::move(cause_witness);
+    failed.failure = ProgramFailure{
+        "P_JOURNAL_CONFLICT",
+        std::move(message),
+        operation_id.empty() ? std::string("root") : std::move(operation_id),
+        "",
+        0,
+        std::move(witness)};
+    std::optional<ProgramResult> result;
+    try {
+        result = report_of(*this, std::move(failed),
+                           EndNotStored{EndNotStoredKind::JournalFailure, "P_JOURNAL_CONFLICT"});
+    } catch (...) {
+        fail_closed(cause ? cause : std::current_exception());
+        co_return;
+    }
+    std::vector<AsyncWaiter> waiters;
+    {
+        std::lock_guard lock(mutex_);
+        if (!result_ && !successor_) {
+            result_ = std::move(*result);
+            sink_.reset();
+            durable_outbox_.clear();
+            waiters.swap(waiters_);
+            if (!pending_ops_waiters_.empty()) {
+                waiters.insert(waiters.end(),
+                               std::make_move_iterator(pending_ops_waiters_.begin()),
+                               std::make_move_iterator(pending_ops_waiters_.end()));
+                pending_ops_waiters_.clear();
+            }
             cv_.notify_all();
         }
     }
@@ -2989,12 +5212,20 @@ asio::awaitable<void> RunControl::complete_from_durable(ProgramResult durable) {
     std::vector<TerminalCleanup> cleanups;
     const bool cancel_kids = durable.status() != ProgramTerminalStatus::Interrupted &&
                              durable.status() != ProgramTerminalStatus::AmbiguousEffect;
+    bool preserve = false;
     {
         std::lock_guard lock(mutex_);
         if (result_ || successor_) co_return;
         completion_claimed_ = true;
         terminal_decided_   = true;
-        if (cancel_kids) children_cancelled_ = true;
+        if (cancel_kids) {
+            children_cancelled_ = true;
+            preserve = preserve_paused_children_ ||
+                       (cancellation_cause_ == CancellationCause::None &&
+                        (durable.status() == ProgramTerminalStatus::Failed ||
+                         durable.status() == ProgramTerminalStatus::CheckpointIncompatible));
+            preserve_paused_children_ = preserve;
+        }
         cleanups.swap(terminal_cleanups_);
         cleanups.insert(cleanups.end(),
                         std::make_move_iterator(logical_cleanups_.begin()),
@@ -3006,14 +5237,16 @@ asio::awaitable<void> RunControl::complete_from_durable(ProgramResult durable) {
     for (auto& cleanup : cleanups) {
         if (cleanup) cleanup();
     }
-    if (cancel_kids) co_await cancel_children_async(CancellationCause::ParentTerminal);
+    if (cancel_kids) co_await cancel_children_async(CancellationCause::ParentTerminal, {}, preserve);
     std::vector<AsyncWaiter> waiters;
     {
         std::lock_guard lock(mutex_);
         if (!result_ && !successor_) {
             if (durable.checkpoint()) latest_checkpoint_ = durable.checkpoint();
             result_ = std::move(durable);
+            durable_terminal_published_ = true;
             sink_.reset();
+            durable_outbox_.clear();
             waiters.swap(waiters_);
             cv_.notify_all();
         }
@@ -3069,6 +5302,10 @@ void RunControl::set_child_grant_callback(ChildGrantCallback callback) noexcept 
     std::lock_guard lock(mutex_);
     child_grant_callback_ = std::move(callback);
 }
+void RunControl::set_child_relation_recorded_callback(ChildRelationRecordedCallback callback) noexcept {
+    std::lock_guard lock(mutex_);
+    child_relation_recorded_callback_ = std::move(callback);
+}
 void RunControl::set_live_remaining_budget(LiveRemainingProvider provider) noexcept {
     std::lock_guard lock(mutex_);
     live_remaining_provider_ = std::move(provider);
@@ -3091,16 +5328,236 @@ asio::awaitable<std::optional<RunBudget>> RunControl::child_grant(std::string bi
     if (!callback) co_return std::nullopt;
     co_return co_await callback(std::move(binding));
 }
+asio::awaitable<bool> RunControl::has_recorded_child_relation(std::string binding,
+                                                              std::string operation_id,
+                                                              std::string execution_key) const {
+    ChildRelationRecordedCallback callback;
+    {
+        std::lock_guard lock(mutex_);
+        callback = child_relation_recorded_callback_;
+    }
+    if (!callback) co_return false;
+    co_return co_await callback(std::move(binding), std::move(operation_id),
+                                std::move(execution_key));
+}
+std::uint64_t RunControl::live_operations() const noexcept {
+    std::lock_guard lock(mutex_);
+    return live_operations_;
+}
+void RunControl::wake_pending_ops_waiters(std::vector<AsyncWaiter> waiters) const noexcept {
+    if (waiters.empty()) return;
+    try {
+        wake_async_waiters(std::move(waiters));
+    } catch (...) {}
+}
+void RunControl::wake_pending_ops_waiters_now() const noexcept {
+    std::vector<AsyncWaiter> waiters;
+    try {
+        std::lock_guard lock(mutex_);
+        waiters.swap(pending_ops_waiters_);
+    } catch (...) {
+        return;
+    }
+    wake_pending_ops_waiters(std::move(waiters));
+}
+RunControl::LiveOpChargeResult RunControl::try_charge_live_operations_locked(
+    std::uint64_t count, std::uint64_t& new_total) noexcept {
+    const auto held = children_held_.max_program_operations;
+    const auto committed_limit =
+        granted_budget.max_program_operations > held ? granted_budget.max_program_operations - held : 0;
+    if (count > committed_limit || live_operations_ > committed_limit - count)
+        return LiveOpChargeResult::Exhausted;
+    const auto reserved = pending_child_operations_ > std::numeric_limits<std::uint64_t>::max() - held
+                              ? std::numeric_limits<std::uint64_t>::max()
+                              : held + pending_child_operations_;
+    const auto limit =
+        granted_budget.max_program_operations > reserved ? granted_budget.max_program_operations - reserved : 0;
+    if (count > limit || live_operations_ > limit - count) return LiveOpChargeResult::BlockedByPending;
+    live_operations_ += count;
+    new_total = live_operations_;
+    return LiveOpChargeResult::Charged;
+}
+asio::awaitable<LiveOperationCharge> RunControl::charge_live_operations_async(std::uint64_t count) {
+    auto self = shared_from_this();
+    struct ChargeState {
+        bool                      settled   = false;
+        bool                      parked    = false;
+        LiveOperationChargeStatus status    = LiveOperationChargeStatus::Exhausted;
+        std::uint64_t             new_total = 0;
+    };
+    auto state = std::make_shared<ChargeState>();
+    for (;;) {
+        if ((co_await asio::this_coro::cancellation_state).cancelled() != asio::cancellation_type::none) {
+            co_return LiveOperationCharge{LiveOperationChargeStatus::Cancelled, 0};
+        }
+        co_await park_until_woken(
+            [self, count, state]() {
+                if (state->settled) return false;
+                const bool stopping = self->cancellation_cause_ != CancellationCause::None ||
+                                      self->result_.has_value() || self->refusal_claimed() ||
+                                      self->taken_over();
+                if (state->parked && stopping) {
+                    state->settled = true;
+                    state->status  = LiveOperationChargeStatus::Cancelled;
+                    return false;
+                }
+                std::uint64_t new_total = 0;
+                const auto    charge    = self->try_charge_live_operations_locked(count, new_total);
+                if (charge == LiveOpChargeResult::Charged) {
+                    state->settled   = true;
+                    state->status    = LiveOperationChargeStatus::Charged;
+                    state->new_total = new_total;
+                    return false;
+                }
+                if (charge == LiveOpChargeResult::Exhausted) {
+                    state->settled = true;
+                    state->status  = LiveOperationChargeStatus::Exhausted;
+                    return false;
+                }
+                if (stopping) {
+                    state->settled = true;
+                    state->status  = LiveOperationChargeStatus::Cancelled;
+                    return false;
+                }
+                return true;
+            },
+            [self, state](std::shared_ptr<async::HostTimer> timer) {
+                state->parked = true;
+                std::erase_if(self->pending_ops_waiters_,
+                              [](const AsyncWaiter& w) { return w.timer.expired(); });
+                self->pending_ops_waiters_.push_back(AsyncWaiter{std::move(timer)});
+            });
+        if (state->settled) {
+            co_return LiveOperationCharge{state->status, state->new_total};
+        }
+    }
+}
+std::optional<std::uint64_t> RunControl::try_reserve_pending_child_operations(
+    std::uint64_t child_ops) const noexcept {
+    std::lock_guard lock(mutex_);
+    if (live_operations_ > granted_budget.max_program_operations) return std::nullopt;
+    const auto live_remaining = granted_budget.max_program_operations - live_operations_;
+    const auto held           = children_held_.max_program_operations;
+    if (held > live_remaining) return std::nullopt;
+    const auto after_held = live_remaining - held;
+    if (pending_child_operations_ > after_held || child_ops > after_held - pending_child_operations_)
+        return std::nullopt;
+    pending_child_operations_ += child_ops;
+    return live_remaining;
+}
+void RunControl::release_pending_child_operations(std::uint64_t child_ops) const noexcept {
+    if (child_ops == 0) return;
+    std::vector<AsyncWaiter> waiters;
+    {
+        std::lock_guard lock(mutex_);
+        pending_child_operations_ -= std::min(pending_child_operations_, child_ops);
+        waiters.swap(pending_ops_waiters_);
+    }
+    wake_pending_ops_waiters(std::move(waiters));
+}
+void RunControl::commit_pending_child_spawn(const RunBudget& child_granted_budget,
+                                            std::uint64_t    child_ops) const noexcept {
+    std::vector<AsyncWaiter> waiters;
+    {
+        std::lock_guard lock(mutex_);
+        if (child_ops > 0) {
+            pending_child_operations_ -= std::min(pending_child_operations_, child_ops);
+            waiters.swap(pending_ops_waiters_);
+        }
+        const auto permanent = detail::transition::child_permanent_reservation(child_granted_budget);
+        const auto sum       = permanent
+                                   ? detail::transition::add_permanent_budget(children_held_, *permanent)
+                                   : std::nullopt;
+        if (sum) {
+            children_held_ = *sum;
+        } else {
+            children_held_.max_program_operations = std::numeric_limits<std::uint64_t>::max();
+        }
+        children_held_synced_ =
+            static_cast<bool>(sum) && children_held_loaded_ && children_held_refreshing_ == 0 &&
+            is_fresh_in_process();
+        ++children_held_epoch_;
+    }
+    wake_pending_ops_waiters(std::move(waiters));
+}
 asio::awaitable<void> RunControl::refresh_children_held() const {
     // A run that cannot have children reads nothing; the gate is the run's own grant, which is stable across restarts.
-    if (granted_budget.max_total_children == 0 || recorded_replay) co_return;
-    const auto head = co_await transitions->load_child_relation_head(owner_scope, logical_run_id);
+    if (granted_budget.max_total_children == 0 || recorded_replay) {
+        std::lock_guard lock(mutex_);
+        children_held_loaded_ = true;
+        children_held_synced_ = true;
+        co_return;
+    }
+    struct RefreshGuard {
+        const RunControl* self;
+        explicit RefreshGuard(const RunControl* control) noexcept : self(control) {
+            std::lock_guard lock(self->mutex_);
+            ++self->children_held_refreshing_;
+        }
+        ~RefreshGuard() {
+            std::lock_guard lock(self->mutex_);
+            --self->children_held_refreshing_;
+        }
+    } refresh_guard(this);
+    std::optional<ProgramChildRelationHead> head;
+    for (int attempt = 0; attempt < 64; ++attempt) {
+        std::uint64_t start_epoch = 0;
+        {
+            std::lock_guard lock(mutex_);
+            start_epoch = children_held_epoch_;
+        }
+        head = co_await transitions->load_child_relation_head(owner_scope, logical_run_id);
+        std::lock_guard lock(mutex_);
+        if (children_held_epoch_ == start_epoch) {
+            children_held_        = head ? head->committed_budget() : RunBudget{};
+            children_held_loaded_ = true;
+            children_held_synced_ = is_fresh_in_process();
+            co_return;
+        }
+    }
+    const auto      head_budget = head ? head->committed_budget() : RunBudget{};
     std::lock_guard lock(mutex_);
-    children_held_ = head ? head->committed_budget() : RunBudget{};
+    children_held_.wall_time_ms           = std::max(children_held_.wall_time_ms, head_budget.wall_time_ms);
+    children_held_.model_tokens           = std::max(children_held_.model_tokens, head_budget.model_tokens);
+    children_held_.monetary_microunits    = std::max(children_held_.monetary_microunits, head_budget.monetary_microunits);
+    children_held_.max_concurrency        = std::max(children_held_.max_concurrency, head_budget.max_concurrency);
+    children_held_.max_program_operations =
+        std::max(children_held_.max_program_operations, head_budget.max_program_operations);
+    children_held_.max_core_steps         = std::max(children_held_.max_core_steps, head_budget.max_core_steps);
+    children_held_.max_dynamic_compiles   = std::max(children_held_.max_dynamic_compiles, head_budget.max_dynamic_compiles);
+    children_held_.max_child_depth        = std::max(children_held_.max_child_depth, head_budget.max_child_depth);
+    children_held_.max_total_children     = std::max(children_held_.max_total_children, head_budget.max_total_children);
+    children_held_loaded_                 = true;
+    children_held_synced_                 = false;
 }
 RunBudget RunControl::children_held() const {
     std::lock_guard lock(mutex_);
     return children_held_;
+}
+bool RunControl::children_held_is_synced() const noexcept {
+    std::lock_guard lock(mutex_);
+    return children_held_synced_;
+}
+void RunControl::invalidate_children_held_sync() const noexcept {
+    std::lock_guard lock(mutex_);
+    children_held_synced_ = false;
+    ++children_held_epoch_;
+}
+void RunControl::record_child_held_spawn_if_synced(
+    const RunBudget& child_granted_budget) const noexcept {
+    std::lock_guard lock(mutex_);
+    if (!children_held_synced_) return;
+    const auto permanent = detail::transition::child_permanent_reservation(child_granted_budget);
+    const auto sum = permanent
+                         ? detail::transition::add_permanent_budget(children_held_, *permanent)
+                         : std::nullopt;
+    if (sum) {
+        children_held_ = *sum;
+        ++children_held_epoch_;
+    } else {
+        children_held_synced_ = false;
+        ++children_held_epoch_;
+    }
 }
 std::optional<std::vector<ProgramChildSynthesisRecord>> RunControl::cached_synthesis_heads() const {
     if (taken_over()) return std::nullopt;
@@ -3111,16 +5568,19 @@ void RunControl::cache_synthesis_heads(std::vector<ProgramChildSynthesisRecord> 
 }
 std::uint64_t RunControl::synthesis_epoch() const { return synthesis_heads_.epoch(); }
 void RunControl::forget_synthesis_heads() const { synthesis_heads_.forget(); }
-asio::awaitable<ChildRecoveryMode> RunControl::can_recover_child(std::string binding,
-                                                                 json        input,
-                                                                 std::string operation) const {
+asio::awaitable<ChildRecoveryMode> RunControl::can_recover_child(
+    std::string                binding,
+    json                       input,
+    std::string                operation,
+    std::optional<std::string> execution_key) const {
     ChildRecoveryCallback callback;
     {
         std::lock_guard lock(mutex_);
         callback = child_recovery_callback_;
     }
     if (!callback) co_return ChildRecoveryMode::None;
-    co_return co_await callback(std::move(binding), std::move(input), std::move(operation));
+    co_return co_await callback(std::move(binding), std::move(input), std::move(operation),
+                                std::move(execution_key));
 }
 void RunControl::set_descendant_cancel_callback(DescendantCancelCallback callback) noexcept {
     std::lock_guard lock(mutex_);
@@ -3132,7 +5592,10 @@ void RunControl::set_existing_child_reconnect_callback(
     existing_child_reconnect_callback_ = std::move(callback);
 }
 asio::awaitable<std::shared_ptr<RunControl>> RunControl::reconnect_existing_child(
-    std::string binding, json input, std::string operation) const {
+    std::string                binding,
+    json                       input,
+    std::string                operation,
+    std::optional<std::string> execution_key) const {
     ExistingChildReconnectCallback callback;
     {
         std::lock_guard lock(mutex_);
@@ -3140,7 +5603,8 @@ asio::awaitable<std::shared_ptr<RunControl>> RunControl::reconnect_existing_chil
     }
     if (!callback)
         throw_runtime_diagnostic("P_CHILD_RECOVERY", "Existing child reconnect is not configured");
-    auto child = co_await callback(std::move(binding), std::move(input), std::move(operation));
+    auto child = co_await callback(std::move(binding), std::move(input), std::move(operation),
+                                   std::move(execution_key));
     co_await refresh_children_held();
     co_return child;
 }
@@ -3208,6 +5672,7 @@ std::vector<ProgramNotice> RunControl::notices_snapshot() const {
 }
 
 void RunControl::mark_taken_over(std::uint64_t stored_fence) {
+    clear_fresh_in_process();
     if (taken_over_.exchange(true)) return;
     add_notice(ProgramNotice{
         "P_RUN_TAKEN_OVER",
@@ -3217,11 +5682,22 @@ void RunControl::mark_taken_over(std::uint64_t stored_fence) {
              {"expected_fence", fence},
              {"stored_fence", stored_fence}}});
     cancel_token->cancel();
+    wake_pending_ops_waiters_now();
 }
 
 void RunControl::set_monetary_account(std::shared_ptr<ProgramMonetaryAccount> account) {
     std::lock_guard lock(mutex_);
     monetary_account_ = std::move(account);
+}
+
+void RunControl::set_end_room(std::shared_ptr<EndRoomAccount> room) {
+    std::lock_guard lock(mutex_);
+    end_room_ = std::move(room);
+}
+
+std::shared_ptr<EndRoomAccount> RunControl::end_room() const {
+    std::lock_guard lock(mutex_);
+    return end_room_;
 }
 
 void RunControl::set_journaled_usage(std::shared_ptr<UsageAccumulator> usage) {
@@ -3389,7 +5865,9 @@ asio::awaitable<std::shared_ptr<RunControl>> RunControl::launch_child(
         auto child = co_await callback(binding_name, std::move(input), operation_id, execution_key,
                                        std::move(budget_override), exact_budget);
         // The child's grant is in the relation head now: the run's own spending leaves it out from here on.
-        co_await refresh_children_held();
+        if (!is_fresh_in_process() || !children_held_is_synced()) {
+            co_await refresh_children_held();
+        }
         co_return child;
     } catch (const ProgramDiagnosticError& error) {
         auto diagnostic = error.diagnostic();
@@ -3399,71 +5877,121 @@ asio::awaitable<std::shared_ptr<RunControl>> RunControl::launch_child(
     }
 }
 
-void RunControl::cancel_children(CancellationCause cause) noexcept {
+void RunControl::cancel_children(CancellationCause cause, bool preserve_paused) noexcept {
     std::vector<std::shared_ptr<RunControl>> children;
     {
         std::lock_guard lock(mutex_);
         children_cancelled_ = true;
+        if (!preserve_paused) {
+            preserve_paused_children_ = false;
+        } else if (cancellation_cause_ == CancellationCause::None || preserve_paused_children_) {
+            preserve_paused_children_ = true;
+        }
         std::erase_if(children_, [](const auto& weak) { return weak.expired(); });
         children.reserve(children_.size());
         for (const auto& weak : children_)
             if (auto child = weak.lock()) children.push_back(std::move(child));
     }
-    for (const auto& child : children)
-        (void)child->cancel(cause);
+    for (auto& child : children) {
+        if (preserve_paused) {
+            while (child) {
+                auto next = child->following_successor();
+                if (!next) break;
+                child = std::move(next);
+            }
+            if (child) (void)child->cancel_without_waiting(cause, false, true);
+        } else {
+            (void)child->cancel(cause);
+        }
+    }
 }
 
 // A cancellation that could not reach the store stops the children in memory, here, and leaves their durable
 // cancellation to a task of the executor: it needs no thread to wait.
-void RunControl::cancel_children_in_background(CancellationCause cause) noexcept {
+void RunControl::cancel_children_in_background(CancellationCause cause, bool preserve_paused) noexcept {
     try {
         asio::co_spawn(
             scheduler->attempts(),
-            [keep = shared_from_this(), cause]() -> asio::awaitable<void> {
-                co_await keep->cancel_children_async(cause);
+            [keep = shared_from_this(), cause, preserve_paused]() -> asio::awaitable<void> {
+                co_await keep->cancel_children_async(cause, {}, preserve_paused);
             },
             asio::detached);
     } catch (...) {
-        cancel_children(cause);
+        cancel_children(cause, preserve_paused);
     }
 }
 
 asio::awaitable<void> RunControl::cancel_children_async(CancellationCause cause,
-                                                        std::shared_ptr<ReentrantOperationLock> held) {
+                                                        std::shared_ptr<ReentrantOperationLock> held,
+                                                        bool preserve_paused) {
     std::vector<std::shared_ptr<RunControl>> children;
     {
         std::lock_guard lock(mutex_);
         children_cancelled_ = true;
+        if (!preserve_paused) {
+            preserve_paused_children_ = false;
+        } else if (cancellation_cause_ == CancellationCause::None || preserve_paused_children_) {
+            preserve_paused_children_ = true;
+        }
         std::erase_if(children_, [](const auto& weak) { return weak.expired(); });
         children.reserve(children_.size());
         for (const auto& weak : children_)
             if (auto child = weak.lock()) children.push_back(std::move(child));
     }
     for (const auto& child : children)
-        (void)co_await child->cancel_async(cause, held);
+        (void)co_await child->cancel_async(cause, held, nullptr, preserve_paused);
 }
 
 asio::awaitable<void> RunControl::attach_child(std::shared_ptr<RunControl> child,
                                                std::shared_ptr<ReentrantOperationLock> held) {
     if (!child || child.get() == this) co_return;
-    CancellationCause cause = CancellationCause::ParentTerminal;
-    bool              cancel_now;
+    CancellationCause cause           = CancellationCause::ParentTerminal;
+    bool              cancel_now      = false;
+    bool              preserve_paused = false;
+    bool              abort_for_store = false;
     {
         std::lock_guard lock(mutex_);
         std::erase_if(children_, [](const auto& weak) { return weak.expired(); });
-        // A run whose attempt ended Interrupted is paused, not over: a child of it that is resumed (or that a
-        // continuation of the run rejoins) attaches to the paused control instead of being cancelled by it (#658).
-        const bool paused = result_.has_value() && result_->status() == ProgramTerminalStatus::Interrupted &&
-                            cancellation_cause_ == CancellationCause::None;
-        cancel_now = !paused && (children_cancelled_ || cancellation_cause_ != CancellationCause::None ||
-                                 result_.has_value());
-        if (!cancel_now) {
+        // A run whose attempt ended Interrupted or AmbiguousEffect is paused, not over: a child of it that is
+        // resumed or reconciled (or that a continuation rejoins) attaches to the paused control instead of being
+        // cancelled by it. When a parent fails without publishing a durable terminal end (or for a continuing child),
+        // paused children are similarly retained rather than cancelled on attachment.
+        const bool paused =
+            result_.has_value() &&
+            (result_->status() == ProgramTerminalStatus::AmbiguousEffect ||
+             (result_->status() == ProgramTerminalStatus::Interrupted &&
+              cancellation_cause_ == CancellationCause::None));
+        const bool store_aborted_preserve =
+            store_failure_aborted_.load(std::memory_order_acquire) &&
+            preserve_paused_children_;
+        const bool retained_after_failure =
+            (result_.has_value() || terminal_decided_) && preserve_paused_children_ &&
+            ((result_.has_value() && !durable_terminal_published_) || child->attempt > 1);
+        if (store_aborted_preserve) {
             children_.push_back(child);
-            co_return;
+            if (child->attempt == 1 && !child->try_result().has_value()) {
+                abort_for_store = true;
+            } else {
+                co_return;
+            }
         }
-        if (cancellation_cause_ != CancellationCause::None) cause = cancellation_cause_;
+        if (!abort_for_store) {
+            cancel_now = !paused && !retained_after_failure &&
+                         (children_cancelled_ || cancellation_cause_ != CancellationCause::None ||
+                          result_.has_value());
+            if (!cancel_now) {
+                children_.push_back(child);
+                co_return;
+            }
+            if (cancellation_cause_ != CancellationCause::None) cause = cancellation_cause_;
+            preserve_paused = preserve_paused_children_;
+        }
     }
-    (void)co_await child->cancel_async(cause, std::move(held));
+    if (abort_for_store) {
+        child->abort_attempt_for_store_failure();
+        co_return;
+    }
+    (void)co_await child->cancel_async(cause, std::move(held), nullptr, preserve_paused);
 }
 // The Cancelled state of an interrupted run, as the publication that makes it durable, with the terminal event and
 // the result it carries. A terminal hook that blocks turns it into a Failed state instead: cancelling an interrupted run
@@ -3572,18 +6100,339 @@ InterruptedCancellation build_interrupted_cancellation(const RunControl&        
     }
     auto event = terminal;
     return InterruptedCancellation{
-        ProgramTransitionPublication{ProgramRunRecord::create(std::move(data)), std::move(journal),
-                                     {event}, {}},
+        ProgramTransitionPublication{detail::RunRecordAccess::create_derived(previous, std::move(data)),
+                                     std::move(journal), {event}, {}},
         std::move(terminal), std::move(cancelled_result)};
+}
+
+namespace {
+enum class LineageHopStatus {
+    Unreplaced,
+    Replaced,
+    Corrupt,
+};
+
+struct LineageHopResult {
+    LineageHopStatus status = LineageHopStatus::Unreplaced;
+    std::string      next_run_id;
+};
+
+inline constexpr std::size_t kMaxLineageHops = 64;
+
+asio::awaitable<LineageHopResult> resolve_active_lineage_run_id_async(
+    const CheckedTransitions& transitions,
+    std::string_view          owner_scope,
+    std::string_view          run_id) {
+    const auto lineage = co_await transitions->load_run_lineage(owner_scope, run_id);
+    if (!lineage) co_return LineageHopResult{};
+    if (lineage->owner_scope() != owner_scope || lineage->lineage_id().empty() ||
+        lineage->active_generation_id().empty())
+        co_return LineageHopResult{LineageHopStatus::Corrupt, {}};
+    const auto active = co_await transitions->load_generation(
+        owner_scope, lineage->lineage_id(), lineage->active_generation());
+    if (!active || active->owner_scope() != owner_scope ||
+        active->lineage_id() != lineage->lineage_id() ||
+        active->generation() != lineage->active_generation() ||
+        active->id() != lineage->active_generation_id() || active->run_id().empty())
+        co_return LineageHopResult{LineageHopStatus::Corrupt, {}};
+    if (active->run_id() != run_id)
+        co_return LineageHopResult{LineageHopStatus::Replaced, active->run_id()};
+    co_return LineageHopResult{};
+}
+
+// One dispatched child of a run whose end is decided, through the descendant callback (#658). Nothing when the child
+// is ended, or when it is left to an ender that follows (`left_to_ender` given, and set); else the witness of the run's
+// P_CHILD_CANCEL_FAILED notice, which says why. Without `left_to_ender` a child left to an ender is not ended.
+asio::awaitable<std::optional<json>> cancel_one_descendant(const DescendantCancelCallback& cancel_descendant,
+                                                           const CheckedTransitions&       transitions,
+                                                           const std::string&              owner_scope,
+                                                           const std::string&              child_run_id,
+                                                           CancellationCause               cause,
+                                                           std::shared_ptr<ReentrantOperationLock> held,
+                                                           bool* left_to_ender) {
+    json witness{{"child_run_id", child_run_id}};
+    bool ended = false;
+    try {
+        const auto outcome = co_await cancel_descendant(owner_scope, child_run_id, cause, std::move(held));
+        const bool left    = outcome == DescendantCancellation::LeftToEnder && left_to_ender;
+        if (left) *left_to_ender = true;
+        ended = outcome == DescendantCancellation::Cancelled || left;
+        if (outcome == DescendantCancellation::RunningWithoutCheckpoint) {
+            witness["reason"] = std::string(kChildCancelReasonRunningWithoutCheckpoint);
+        } else if (!ended) {
+            std::string                     resolved_run_id = child_run_id;
+            std::unordered_set<std::string> visited{resolved_run_id};
+            bool                            lineage_corrupt = false;
+            for (std::size_t hop = 0; hop < kMaxLineageHops; ++hop) {
+                const auto hop_result = co_await resolve_active_lineage_run_id_async(
+                    transitions, owner_scope, resolved_run_id);
+                if (hop_result.status == LineageHopStatus::Corrupt) {
+                    lineage_corrupt = true;
+                    break;
+                }
+                if (hop_result.status == LineageHopStatus::Unreplaced) break;
+                if (!visited.insert(hop_result.next_run_id).second) {
+                    lineage_corrupt = true;
+                    break;
+                }
+                resolved_run_id = hop_result.next_run_id;
+            }
+            if (!lineage_corrupt && resolved_run_id != child_run_id) {
+                const auto final_hop = co_await resolve_active_lineage_run_id_async(
+                    transitions, owner_scope, resolved_run_id);
+                if (final_hop.status != LineageHopStatus::Unreplaced) lineage_corrupt = true;
+            }
+            const auto child_record =
+                lineage_corrupt ? std::nullopt
+                                : co_await transitions->load(owner_scope, resolved_run_id);
+            ended = !lineage_corrupt && child_record &&
+                    transition::is_final(child_record->continuation().state);
+            if (lineage_corrupt || outcome == DescendantCancellation::EndNotWritten)
+                witness["reason"] = std::string(kChildCancelReasonEndNotWritten);
+            else if (outcome == DescendantCancellation::LeftToEnder)
+                witness["reason"] = std::string(kChildCancelReasonUnstartedAtSecondDecision);
+        }
+    } catch (const std::exception& error) {
+        witness["cause"] = notice_text(error.what());
+    } catch (...) {
+        witness["reason"] = std::string(kChildCancelReasonNonStandardException);
+    }
+    if (ended) co_return std::nullopt;
+    co_return witness;
+}
+
+bool has_entered_child_in_settled_branches(const ProgramRunRecord& run) {
+    const auto settled = run.settled_branches();
+    if (!settled || !settled->is_object()) return false;
+    for (const auto& [operation_id, entry] : settled->items()) {
+        (void)operation_id;
+        if (entry.is_object() && entry.value("kind", std::string{}) == "entered" &&
+            entry.contains("child_run_id") && entry.at("child_run_id").is_string()) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool record_can_have_children(const ProgramRunRecord& run) noexcept {
+    const auto& budget = run.invocation().budget;
+    return budget.max_child_depth > 0 && budget.max_total_children > 0;
+}
+
+asio::awaitable<void> enqueue_waited_children_of_active(
+    const detail::CheckedTransitions& transitions,
+    const std::string&                owner_scope,
+    const ProgramRunRecord&           active,
+    std::vector<ProgramChildRecord>&  queue) {
+    if (active.continuation().state == ContinuationState::Interrupted) {
+        const auto commands =
+            co_await transitions->load_javascript_commands(owner_scope, active.run_id());
+        const auto latest_journal = co_await transitions->latest(owner_scope, active.run_id());
+        const auto rows =
+            co_await transitions->load_child_relations(owner_scope, active.logical_run_id());
+        const auto next_waited = detail::children_paused_on(
+            active, rows, commands, latest_journal, /*include_call_core_co_awaited=*/true);
+        queue.insert(queue.end(), next_waited.begin(), next_waited.end());
+        co_return;
+    }
+    if (active.continuation().state == ContinuationState::Running &&
+        record_can_have_children(active)) {
+        const auto head = co_await transitions->load_child_relation_head(
+            owner_scope, active.logical_run_id());
+        if (head && head->open_count() > 0) {
+            const auto rows = co_await transitions->load_child_relations(
+                owner_scope, active.logical_run_id(), true);
+            const auto commands =
+                co_await transitions->load_javascript_commands(owner_scope, active.run_id());
+            const auto next_waited =
+                detail::children_awaited_by_running_record(active, rows, commands);
+            queue.insert(queue.end(), next_waited.begin(), next_waited.end());
+        }
+    }
+}
+
+asio::awaitable<bool> has_ambiguous_waited_descendant(
+    const detail::CheckedTransitions&      transitions,
+    const std::string&                     owner_scope,
+    const std::vector<ProgramChildRecord>& initial_waited) {
+    std::vector<ProgramChildRecord> queue = initial_waited;
+    std::unordered_set<std::string> visited;
+    while (!queue.empty()) {
+        auto child = std::move(queue.back());
+        queue.pop_back();
+        if (child.state != ProgramChildState::Dispatched) continue;
+        if (!visited.insert(child.child_run_id).second) continue;
+        if (child.terminal_result &&
+            child.terminal_result->status() == ProgramTerminalStatus::AmbiguousEffect) {
+            co_return true;
+        }
+        const bool can_have_children =
+            child.invocation.granted_budget.max_child_depth > 0 &&
+            child.invocation.granted_budget.max_total_children > 0;
+        const bool row_has_pending_effect =
+            child.terminal_result && child.terminal_result->interrupt() &&
+            child.terminal_result->interrupt()->pending_effect.has_value();
+        // A leaf child whose relation row shows only a pending input cannot spawn grandchildren,
+        // and any subsequent AmbiguousEffect outcome updates this relation row atomically in both
+        // publish_terminal_record and reconcile_core and bumps the parent's relation-head epoch.
+        if (!can_have_children && !row_has_pending_effect && child.terminal_result &&
+            child.terminal_result->status() == ProgramTerminalStatus::Interrupted) {
+            continue;
+        }
+        const auto active =
+            co_await load_active_agent_run(transitions, owner_scope, child.child_run_id);
+        if (!active) continue;
+        if (active->continuation().state == ContinuationState::AmbiguousEffect) co_return true;
+        co_await enqueue_waited_children_of_active(transitions, owner_scope, *active, queue);
+    }
+    co_return false;
+}
+
+bool control_chain_reports_ambiguous(const std::shared_ptr<RunControl>& root) noexcept {
+    std::unordered_set<const RunControl*> visited;
+    for (auto current = root; current && visited.insert(current.get()).second;
+         current      = current->following_successor()) {
+        const auto ov = current->reconciled_ambiguity();
+        if (ov == RunControl::ReconciledAmbiguityOverride::Ambiguous) return true;
+        if (ov == RunControl::ReconciledAmbiguityOverride::None) {
+            if (const auto res = current->try_result();
+                res && res->status() == ProgramTerminalStatus::AmbiguousEffect) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+asio::awaitable<bool> has_ambiguous_awaited_child_async(
+    const detail::CheckedTransitions& transitions,
+    const std::string&                owner_scope,
+    const RunControl&                 control) {
+    std::vector<std::shared_ptr<RunControl>> stack = control.awaited_paused_children();
+    if (stack.empty()) co_return false;
+    std::vector<ProgramChildRecord>       queue;
+    std::unordered_set<const RunControl*> visited_ptrs;
+    std::unordered_set<std::string>       visited_ids;
+    while (!stack.empty()) {
+        auto entry = std::move(stack.back());
+        stack.pop_back();
+        if (!entry) continue;
+        std::shared_ptr<RunControl> latest;
+        for (auto node = entry; node; node = node->following_successor()) {
+            if (!visited_ptrs.insert(node.get()).second) break;
+            for (auto& nested : node->awaited_paused_children()) {
+                stack.push_back(std::move(nested));
+            }
+            latest = node;
+        }
+        if (!latest || !visited_ids.insert(latest->logical_run_id).second) continue;
+        const auto active =
+            co_await load_active_agent_run(transitions, owner_scope, latest->logical_run_id);
+        if (!active) {
+            if (control_chain_reports_ambiguous(entry)) co_return true;
+            continue;
+        }
+        if (active->continuation().state == ContinuationState::AmbiguousEffect) co_return true;
+        co_await enqueue_waited_children_of_active(transitions, owner_scope, *active, queue);
+    }
+    if (queue.empty()) co_return false;
+    co_return co_await has_ambiguous_waited_descendant(transitions, owner_scope, queue);
+}
+
+asio::awaitable<void> throw_if_paused_on_children(
+    const detail::CheckedTransitions&        transitions,
+    const std::string&                       owner_scope,
+    const std::vector<ProgramChildRecord>& paused_on) {
+    json children = json::array();
+    for (const auto& child : paused_on) {
+        const auto stored =
+            (co_await load_active_agent_run(transitions, owner_scope, child.child_run_id));
+        if (!stored || !detail::transition::is_final(stored->continuation().state))
+            children.push_back(child.child_run_id);
+    }
+    if (children.empty()) {
+        for (const auto& child : paused_on) children.push_back(child.child_run_id);
+    }
+    throw_runtime_diagnostic(
+        "P_CHILD_INTERRUPTED",
+        "Program run is paused on an interrupted child; resume the child run instead",
+        json{{"child_run_ids", std::move(children)}});
+}
+}  // namespace
+
+asio::awaitable<std::vector<std::string>> RunControl::cancel_open_descendants(
+    CancellationCause cause, std::shared_ptr<ReentrantOperationLock> held) {
+    std::vector<std::string> left_to_ender;
+    DescendantCancelCallback cancel_descendant;
+    {
+        std::lock_guard lock(mutex_);
+        cancel_descendant = descendant_cancel_callback_;
+    }
+    if (!cancel_descendant) co_return left_to_ender;
+    // This run's end is decided and stands: a store failure while its children are ended is said on the run as a child
+    // that could not be cancelled, and the remaining children are still handled.
+    const auto not_cancelled = [this](json witness) {
+        add_notice(ProgramNotice{"P_CHILD_CANCEL_FAILED",
+                                 "Descendant run could not be cancelled when its parent was cancelled",
+                                 std::move(witness)});
+    };
+    // The rows of the children that are still open: the parent's end closed its relation head and left them as they
+    // were.
+    std::vector<ProgramChildRelation> open_rows;
+    try {
+        open_rows = co_await transitions->load_child_relations(owner_scope, logical_run_id, true);
+    } catch (const std::exception& error) {
+        not_cancelled(json{{"run_id", run_id}, {"cause", notice_text(error.what())}});
+    } catch (...) {
+        not_cancelled(json{{"run_id", run_id}, {"reason", std::string(kChildCancelReasonNonStandardException)}});
+    }
+    for (const auto& row : open_rows) {
+        const auto& relation = row.child();
+        if (relation.state != ProgramChildState::Dispatched) continue;
+        bool left = false;
+        if (auto witness = co_await cancel_one_descendant(cancel_descendant, transitions, owner_scope,
+                                                          relation.child_run_id, cause, held, &left))
+            not_cancelled(std::move(*witness));
+        if (left) left_to_ender.push_back(relation.child_run_id);
+    }
+    co_return left_to_ender;
 }
 
 // The durable half of a cancellation (#557): a run that is interrupted has no attempt to stop, so the cancellation
 // is the publication of its Cancelled terminal state. A live run is stopped in memory, which needs no store.
 asio::awaitable<bool> RunControl::cancel_async(CancellationCause cause,
                                               std::shared_ptr<ReentrantOperationLock> held,
-                                              std::exception_ptr* failure) {
+                                              std::exception_ptr* failure,
+                                              bool preserve_paused) {
+    if (preserve_paused) {
+        try {
+            if (const auto next = following_successor())
+                co_return co_await next->cancel_async(cause, std::move(held), failure, true);
+            if (read_back_from_record) co_return false;
+            {
+                std::lock_guard lock(mutex_);
+                if (result_ || terminal_decided_ || cancellation_cause_ != CancellationCause::None)
+                    co_return false;
+                cancellation_cause_       = cause;
+                preserve_paused_children_ = true;
+            }
+            cancel_token->cancel();
+            notify_cancellation(run_id, cause);
+            abort_handoff();
+            wake_pending_ops_waiters_now();
+            co_await abort_graph_migration_async();
+            co_await cancel_children_async(cause, std::move(held), true);
+            co_return true;
+        } catch (...) {
+            if (failure) *failure = std::current_exception();
+            co_return cancel_without_waiting(cause, false, true);
+        }
+    }
+    // The Cancelled end this call published, once the store has it.
+    std::optional<ProgramResult> published_end;
     try {
-        if (const auto next = following_successor()) co_return co_await next->cancel_async(cause, held);
+        if (const auto next = following_successor())
+            co_return co_await next->cancel_async(cause, held, failure, false);
         std::shared_ptr<ReentrantOperationLock> coordination_mutex;
         {
             std::lock_guard lock(mutex_);
@@ -3606,6 +6455,65 @@ asio::awaitable<bool> RunControl::cancel_async(CancellationCause cause,
                previous->continuation().state == ContinuationState::Running)) &&
              cancel_attempt < detail::kRunPublicationAttempts;
              ++cancel_attempt, previous = co_await transitions->load(owner_scope, run_id)) {
+            std::optional<ProgramChildRelationHead> paused_head;
+            bool has_paused_children = false;
+            if (previous->continuation().state == ContinuationState::Interrupted &&
+                cause != CancellationCause::RuntimeShutdown) {
+                std::vector<ProgramJavaScriptCommandJournalEntry> paused_commands;
+                bool may_wait_on_children = has_entered_child_in_settled_branches(*previous);
+                if (!may_wait_on_children) {
+                    paused_commands =
+                        co_await transitions->load_javascript_commands(owner_scope, run_id);
+                    if (!paused_commands.empty() && paused_commands.back().pending()) {
+                        std::vector<std::string> awaited_spawns;
+                        detail::collect_awaited_spawn_operations(
+                            paused_commands.back().command(),
+                            "root.javascript." +
+                                std::to_string(paused_commands.back().command_ordinal()),
+                            paused_commands.back().settled_members(), false, awaited_spawns);
+                        may_wait_on_children = !awaited_spawns.empty();
+                    }
+                }
+                if (may_wait_on_children) {
+                    paused_head = co_await transitions->load_child_relation_head(
+                        owner_scope, previous->logical_run_id());
+                    const auto paused_rows = co_await transitions->load_child_relations(
+                        owner_scope, previous->logical_run_id());
+                    const auto paused_journal = co_await transitions->latest(owner_scope, run_id);
+                    const auto paused_on      = detail::children_paused_on(
+                        *previous, paused_rows, paused_commands, paused_journal,
+                        /*include_call_core_co_awaited=*/true);
+                    has_paused_children = !paused_on.empty();
+                    if (has_paused_children &&
+                        (co_await has_ambiguous_waited_descendant(transitions, owner_scope, paused_on))) {
+                        co_return false;
+                    }
+                }
+            } else if (previous->continuation().state == ContinuationState::Running &&
+                       cause != CancellationCause::RuntimeShutdown) {
+                if (!read_back_from_record &&
+                    (co_await has_ambiguous_awaited_child_async(transitions, owner_scope, *this))) {
+                    co_return false;
+                }
+                if (record_can_have_children(*previous)) {
+                    paused_head = co_await transitions->load_child_relation_head(
+                        owner_scope, previous->logical_run_id());
+                    if (paused_head && paused_head->open_count() > 0) {
+                        const auto paused_rows = co_await transitions->load_child_relations(
+                            owner_scope, previous->logical_run_id(), true);
+                        const auto paused_commands = co_await transitions->load_javascript_commands(
+                            owner_scope, run_id);
+                        const auto awaited = detail::children_awaited_by_running_record(
+                            *previous, paused_rows, paused_commands);
+                        has_paused_children = !awaited.empty();
+                        if (has_paused_children &&
+                            (co_await has_ambiguous_waited_descendant(
+                                transitions, owner_scope, awaited))) {
+                            co_return false;
+                        }
+                    }
+                }
+            }
             auto                      pending_input  = previous->pending_input();
             auto                      pending_effect = previous->pending_effect();
             ProgramPendingDisposition disposition    = ProgramPendingDisposition::NotAwaiting;
@@ -3638,17 +6546,75 @@ asio::awaitable<bool> RunControl::cancel_async(CancellationCause cause,
             auto& terminal         = built.terminal;
             auto& cancelled_result = built.result;
             auto  attached         = co_await attach_run_lineage_async(*transitions, std::move(built.publication));
+            if (has_paused_children &&
+                attached.run_record.continuation().state == ContinuationState::Cancelled) {
+                attached = guard_with_relation_head(std::move(attached), paused_head);
+            }
+            bool attached_child_completion = false;
+            if (ends_in_parent_row(*this) &&
+                detail::transition::is_final(attached.run_record.continuation().state)) {
+                if (const auto cached_child = known_child_relation_record()) {
+                    if (!attached.child_relations) attached.child_relations.emplace();
+                    attached.child_relations->completion =
+                        child_completion_part(*cached_child, invocation.parent_run_id, expected_fence,
+                                              cancelled_result)
+                            .completion;
+                    attached_child_completion = true;
+                } else {
+                    const auto row = co_await transitions->load_child_relation(
+                        owner_scope, invocation.parent_run_id, logical_run_id);
+                    if (row && row->is_open()) {
+                        if (!attached.child_relations) attached.child_relations.emplace();
+                        attached.child_relations->completion =
+                            child_completion_part(row->child(), invocation.parent_run_id, expected_fence,
+                                                  cancelled_result)
+                                .completion;
+                        attached_child_completion = true;
+                    }
+                }
+            }
             const auto lease       = co_await transitions->load_execution_lease(owner_scope, run_id);
-            const auto published   = lease ? (co_await transitions->compare_publish_execution(
+            const auto published   = lease ? co_await transitions.publish_execution(
                                                  owner_scope, previous->journal_head(),
                                                  expected_fence, std::move(attached), lease,
-                                                 std::nullopt))
-                                           : (co_await transitions->compare_publish(
+                                                 std::nullopt)
+                                           : co_await transitions.publish(
                                                  owner_scope, previous->journal_head(),
-                                                 expected_fence, std::move(attached)));
-            if (published != ProgramTransitionPublishResult::Published) {
-                continue;
+                                                 expected_fence, std::move(attached));
+            bool stop_loop = false;
+            switch (published) {
+                case ProgramTransitionPublishResult::Published:
+                    break;
+                case ProgramTransitionPublishResult::AlreadyPresent:
+                    continue;
+                case ProgramTransitionPublishResult::Conflict: {
+                    if (read_back_from_record) {
+                        const auto lineage_hop = co_await detail::resolve_active_lineage_run_id_async(
+                            transitions, owner_scope, run_id);
+                        if (lineage_hop.status != detail::LineageHopStatus::Unreplaced) {
+                            stop_loop = true;
+                            break;
+                        }
+                    }
+                    continue;
+                }
+                case ProgramTransitionPublishResult::Stale: {
+                    const auto current = co_await transitions->load(owner_scope, run_id);
+                    mark_taken_over(current ? current->continuation().fence : expected_fence);
+                    stop_loop = true;
+                    break;
+                }
+                case ProgramTransitionPublishResult::Collected:
+                    stop_loop = true;
+                    break;
+                case ProgramTransitionPublishResult::RetryableConflict:
+                    continue;
+                case ProgramTransitionPublishResult::Unknown:
+                    throw_publish_result_unknown();
             }
+            if (stop_loop) break;
+            if (attached_child_completion) mark_terminal_completion_attached_published();
+            published_end = cancelled_result;
             try {
                 if (cancelled_result.status() == ProgramTerminalStatus::Failed) {
                     emit_lifecycle_hook(HookPhase::RunFailed, terminal,
@@ -3664,10 +6630,12 @@ asio::awaitable<bool> RunControl::cancel_async(CancellationCause cause,
             std::vector<AsyncWaiter>     waiters;
             {
                 std::lock_guard lock(mutex_);
-                cancellation_cause_ = cause;
-                terminal_decided_   = true;
-                completion_claimed_ = true;
-                children_cancelled_ = true;
+                cancellation_cause_         = cause;
+                terminal_decided_           = true;
+                completion_claimed_         = true;
+                children_cancelled_         = true;
+                preserve_paused_children_   = false;
+                durable_terminal_published_ = true;
                 terminal_cleanups.swap(terminal_cleanups_);
                 terminal_cleanups.insert(terminal_cleanups.end(),
                                          std::make_move_iterator(logical_cleanups_.begin()),
@@ -3678,6 +6646,7 @@ asio::awaitable<bool> RunControl::cancel_async(CancellationCause cause,
             }
             cancel_token->cancel();
             abort_handoff();
+            wake_pending_ops_waiters_now();
             co_await abort_graph_migration_async();
             for (auto& cleanup : terminal_cleanups) {
                 if (cleanup) cleanup();
@@ -3687,33 +6656,7 @@ asio::awaitable<bool> RunControl::cancel_async(CancellationCause cause,
             // holds them: the callback finds the live control, or ends the run from its record (#658). This runs
             // after the cancellation of this run was published, so a continuation that won the head cannot be
             // followed by it.
-            DescendantCancelCallback cancel_descendant;
-            {
-                std::lock_guard lock(mutex_);
-                cancel_descendant = descendant_cancel_callback_;
-            }
-            if (cancel_descendant) {
-                // The rows of the children that are still open: the parent's end closed its relation head and left them
-                // as they were.
-                const auto open_rows = co_await transitions->load_child_relations(owner_scope, logical_run_id, true);
-                for (const auto& row : open_rows) {
-                    const auto& relation = row.child();
-                    if (relation.state != ProgramChildState::Dispatched) continue;
-                    const bool child_cancelled =
-                        co_await cancel_descendant(owner_scope, relation.child_run_id, cause, held_here);
-                    if (!child_cancelled) {
-                        const auto child_record =
-                            co_await transitions->load(owner_scope, relation.child_run_id);
-                        if (!child_record ||
-                            !detail::transition::is_final(child_record->continuation().state)) {
-                            add_notice(ProgramNotice{
-                                "P_CHILD_CANCEL_FAILED",
-                                "Descendant run could not be cancelled when its parent was cancelled",
-                                json{{"child_run_id", relation.child_run_id}}});
-                        }
-                    }
-                }
-            }
+            auto left_to_ender = co_await cancel_open_descendants(cause, held_here);
             // #655: a child that the parent published and never dispatched is attached to no control.
             UnstartedChildrenEnder ender;
             {
@@ -3723,7 +6666,13 @@ asio::awaitable<bool> RunControl::cancel_async(CancellationCause cause,
             if (ender) {
                 std::vector<ProgramNotice> not_ended;
                 try {
-                    not_ended = co_await ender(EndedParent{owner_scope, logical_run_id, run_id});
+                    // The children left to the ender are handed over only when the end published above is Cancelled,
+                    // whatever the cause; a terminal hook that blocked it published Failed.
+                    const bool cancelled_end = cancelled_result.status() == ProgramTerminalStatus::Cancelled;
+                    not_ended = co_await ender(EndedParent{owner_scope, logical_run_id, run_id,
+                                                           cancelled_end ? std::move(left_to_ender)
+                                                                         : std::vector<std::string>{},
+                                                           cause, held_here});
                 } catch (...) {
                     not_ended.push_back(ProgramNotice{
                         "P_CHILD_NOT_ENDED",
@@ -3736,6 +6685,13 @@ asio::awaitable<bool> RunControl::cancel_async(CancellationCause cause,
                 try {
                     co_await callback(callback_result);
                 } catch (...) {}
+            } else if (!attached_child_completion && !invocation.parent_run_id.empty() &&
+                       run_id != logical_run_id) {
+                try {
+                    (void)co_await publish_child_completion(
+                        transitions, owner_scope, invocation.parent_run_id, logical_run_id,
+                        callback_result, nullptr, []() noexcept { return false; }, expected_fence, {});
+                } catch (...) {}
             }
             {
                 std::lock_guard lock(mutex_);
@@ -3746,50 +6702,62 @@ asio::awaitable<bool> RunControl::cancel_async(CancellationCause cause,
             wake_async_waiters(std::move(waiters));
             co_return true;
         }
+        // A control read back from a record executes nothing here: it cancelled the run only when it wrote the run's
+        // Cancelled end (above) or finds the run ended.
+        if (read_back_from_record && !(previous && detail::transition::is_final(previous->continuation().state)))
+            co_return false;
+        if (cause != CancellationCause::RuntimeShutdown &&
+            (co_await has_ambiguous_awaited_child_async(transitions, owner_scope, *this)))
+            co_return false;
+        bool upgraded = false;
         {
             std::lock_guard lock(mutex_);
-            if (result_ || terminal_decided_ || cancellation_cause_ != CancellationCause::None)
-                co_return false;
-            cancellation_cause_ = cause;
+            if (result_ || terminal_decided_) co_return false;
+            if (cancellation_cause_ != CancellationCause::None) {
+                if (!preserve_paused_children_) co_return false;
+                upgraded                  = true;
+                preserve_paused_children_ = false;
+                store_failure_aborted_.store(false, std::memory_order_release);
+                if (cause != CancellationCause::ParentTerminal) cancellation_cause_ = cause;
+            } else {
+                cancellation_cause_       = cause;
+                preserve_paused_children_ = false;
+                store_failure_aborted_.store(false, std::memory_order_release);
+            }
         }
         cancel_token->cancel();
-        notify_cancellation(run_id, cause);
+        if (!upgraded) notify_cancellation(run_id, cause);
         abort_handoff();
+        wake_pending_ops_waiters_now();
         co_await abort_graph_migration_async();
-        co_await cancel_children_async(cause, held_here);
+        co_await cancel_children_async(cause, held_here, false);
         if (previous) {
-            DescendantCancelCallback cancel_descendant;
-            {
-                std::lock_guard lock(mutex_);
-                cancel_descendant = descendant_cancel_callback_;
-            }
-            if (cancel_descendant) {
-                // The rows of the children that are still open: the parent's end closed its relation head and left them
-                // as they were.
-                const auto open_rows = co_await transitions->load_child_relations(owner_scope, logical_run_id, true);
-                for (const auto& row : open_rows) {
-                    const auto& relation = row.child();
-                    if (relation.state != ProgramChildState::Dispatched) continue;
-                    const bool child_cancelled =
-                        co_await cancel_descendant(owner_scope, relation.child_run_id, cause, held_here);
-                    if (!child_cancelled) {
-                        const auto child_record =
-                            co_await transitions->load(owner_scope, relation.child_run_id);
-                        if (!child_record ||
-                            !detail::transition::is_final(child_record->continuation().state)) {
-                            add_notice(ProgramNotice{
-                                "P_CHILD_CANCEL_FAILED",
-                                "Descendant run could not be cancelled when its parent was cancelled",
-                                json{{"child_run_id", relation.child_run_id}}});
-                        }
-                    }
-                }
-            }
+            // The children left to the ender wait for the ender of this run's own end, which complete_async calls; it
+            // hands them over when that end is Cancelled.
+            auto left = co_await cancel_open_descendants(cause, held_here);
+            std::lock_guard lock(mutex_);
+            left_to_ender_.insert(left_to_ender_.end(), left.begin(), left.end());
         }
         co_return true;
     } catch (...) {
         if (failure) *failure = std::current_exception();
     }
+    // The run's Cancelled end was published before the failure: the call reports that stored end, the handle holds it.
+    if (published_end) {
+        // A held graph migration is still released, as the in-memory stop below would release it.
+        abort_graph_migration();
+        std::vector<AsyncWaiter> waiters;
+        {
+            std::lock_guard lock(mutex_);
+            result_ = std::move(*published_end);
+            waiters.swap(waiters_);
+            cv_.notify_all();
+        }
+        wake_async_waiters(std::move(waiters));
+        co_return true;
+    }
+    // A control read back from the store executes nothing here: what it could not write did not happen.
+    if (read_back_from_record) co_return false;
     // A store failed: stop the run in memory, which needs no store.
     co_return cancel_without_waiting(cause, false);
 }
@@ -3799,14 +6767,31 @@ asio::awaitable<bool> RunControl::cancel_async(CancellationCause cause,
 // interrupted run) is a task of the executor. The result says whether the call accepted the cancellation: true when it
 // stopped an executing run, or scheduled the Cancelled state of an interrupted one; false when the run is over or
 // cancelled already, when that state is already scheduled, or when the executor cannot take the task.
-bool RunControl::cancel_without_waiting(CancellationCause cause, bool durable) noexcept {
+bool RunControl::cancel_without_waiting(CancellationCause cause,
+                                        bool              durable,
+                                        bool              preserve_paused) noexcept {
+    if (preserve_paused && read_back_from_record) return false;
+    if (!preserve_paused && cause != CancellationCause::RuntimeShutdown &&
+        has_in_memory_ambiguous_awaited_child()) {
+        return false;
+    }
     bool applied     = false;
+    bool upgraded    = false;
     bool interrupted = false;
     try {
         std::lock_guard lock(mutex_);
-        if (!result_ && !terminal_decided_ && cancellation_cause_ == CancellationCause::None) {
-            cancellation_cause_ = cause;
-            applied             = true;
+        if (!result_ && !terminal_decided_) {
+            if (cancellation_cause_ == CancellationCause::None) {
+                cancellation_cause_       = cause;
+                preserve_paused_children_ = preserve_paused;
+                applied                   = true;
+            } else if (!preserve_paused && preserve_paused_children_) {
+                preserve_paused_children_ = false;
+                store_failure_aborted_.store(false, std::memory_order_release);
+                if (cause != CancellationCause::ParentTerminal) cancellation_cause_ = cause;
+                applied  = true;
+                upgraded = true;
+            }
         } else {
             // A run that paused holds the Interrupted result that its terminal publication left (an AmbiguousEffect run
             // does not: cancel_async leaves that state as it is). The result is the handle's own view, which can be
@@ -3815,18 +6800,20 @@ bool RunControl::cancel_without_waiting(CancellationCause cause, bool durable) n
         }
     } catch (...) {
     }
+    if (preserve_paused && !applied) return false;
     cancel_token->cancel();
     abort_handoff();
     abort_graph_migration();
+    wake_pending_ops_waiters_now();
     if (applied) {
-        notify_cancellation(run_id, cause);
-        cancel_children_in_background(cause);
+        if (!upgraded) notify_cancellation(run_id, cause);
+        cancel_children_in_background(cause, preserve_paused);
         return true;
     }
     // An interrupted run is not executing: its Cancelled state is the store's to record. This handle may be the handle
     // of an attempt that the run has left: while a later attempt executes there is nothing to cancel, and the claim
     // would keep that attempt from being resumed once it pauses.
-    if (!durable || !interrupted || superseded_by_executing_attempt()) return false;
+    if (preserve_paused || !durable || !interrupted || superseded_by_executing_attempt()) return false;
     return schedule_interrupted_cancellation(cause);
 }
 
@@ -3861,6 +6848,90 @@ void RunControl::set_expected_terminal_head(std::string journal_head) {
 std::optional<std::string> RunControl::expected_terminal_head() const {
     std::lock_guard lock(mutex_);
     return expected_terminal_head_;
+}
+
+void RunControl::set_known_child_relation_record(ProgramChildRecord record) {
+    std::lock_guard lock(mutex_);
+    known_child_relation_record_ = std::move(record);
+}
+
+std::optional<ProgramChildRecord> RunControl::known_child_relation_record() const {
+    std::lock_guard lock(mutex_);
+    return known_child_relation_record_;
+}
+
+void RunControl::note_awaited_paused_child(std::shared_ptr<RunControl> child) {
+    if (!child || child.get() == this) return;
+    std::lock_guard lock(mutex_);
+    std::erase_if(awaited_paused_children_, [](const auto& weak) { return weak.expired(); });
+    awaited_paused_children_.push_back(std::move(child));
+}
+
+void RunControl::unnote_awaited_paused_child(const RunControl* child) noexcept {
+    if (!child || child == this) return;
+    std::lock_guard lock(mutex_);
+    std::erase_if(awaited_paused_children_, [](const auto& weak) { return weak.expired(); });
+    for (auto it = awaited_paused_children_.begin(); it != awaited_paused_children_.end(); ++it) {
+        if (it->lock().get() == child) {
+            awaited_paused_children_.erase(it);
+            return;
+        }
+    }
+}
+
+std::vector<std::shared_ptr<RunControl>> RunControl::awaited_paused_children() const {
+    std::vector<std::shared_ptr<RunControl>> out;
+    std::unordered_set<const RunControl*>    seen;
+    std::lock_guard                          lock(mutex_);
+    out.reserve(awaited_paused_children_.size());
+    for (const auto& weak : awaited_paused_children_) {
+        if (auto live = weak.lock(); live && seen.insert(live.get()).second) {
+            out.push_back(std::move(live));
+        }
+    }
+    return out;
+}
+
+bool RunControl::has_in_memory_ambiguous_awaited_child() const noexcept {
+    try {
+        std::unordered_set<const RunControl*>    visited;
+        std::vector<std::shared_ptr<RunControl>> stack = awaited_paused_children();
+        while (!stack.empty()) {
+            auto current = std::move(stack.back());
+            stack.pop_back();
+            for (auto node = current; node && visited.insert(node.get()).second;
+                 node      = node->following_successor()) {
+                const auto ov = node->reconciled_ambiguity();
+                if (ov == ReconciledAmbiguityOverride::Ambiguous) return true;
+                if (ov == ReconciledAmbiguityOverride::None) {
+                    if (const auto res = node->try_result();
+                        res && res->status() == ProgramTerminalStatus::AmbiguousEffect) {
+                        return true;
+                    }
+                }
+                for (auto& nested : node->awaited_paused_children()) {
+                    stack.push_back(std::move(nested));
+                }
+            }
+        }
+        return false;
+    } catch (...) {
+        return false;
+    }
+}
+
+asio::awaitable<bool> RunControl::has_ambiguous_awaited_child() const {
+    co_return co_await has_ambiguous_awaited_child_async(transitions, owner_scope, *this);
+}
+
+void RunControl::end_from_stored_head(std::exception_ptr refusal) {
+    std::lock_guard lock(mutex_);
+    stored_head_end_refusal_ = std::move(refusal);
+}
+
+std::exception_ptr RunControl::stored_head_end_refusal() const {
+    std::lock_guard lock(mutex_);
+    return stored_head_end_refusal_;
 }
 
 // Schedules the Cancelled state of an interrupted run as a task of the executor, and returns whether it did. The claim
@@ -3929,9 +7000,7 @@ void RunControl::report_unrecorded_cancellation(std::exception_ptr failure) noex
             } catch (...) {
                 message = "non-standard exception";
             }
-            for (auto& c : message)  // keep the text valid whatever what() held
-                if (static_cast<unsigned char>(c) < 0x20 || static_cast<unsigned char>(c) > 0x7e) c = '?';
-            witness["error"] = std::move(message);
+            witness["error"] = notice_text(std::move(message));
         }
         add_notice(ProgramNotice{
             "P_CANCELLATION_NOT_RECORDED",
@@ -3964,6 +7033,11 @@ CancellationCause RunControl::cancellation_cause() const noexcept {
     return cancellation_cause_;
 }
 
+bool RunControl::preserves_paused_children() const noexcept {
+    std::lock_guard lock(mutex_);
+    return preserve_paused_children_;
+}
+
 CancellationCause RunControl::seal_terminal_cause() noexcept {
     std::lock_guard lock(mutex_);
     terminal_decided_ = true;
@@ -3990,11 +7064,20 @@ ProgramEvent RunControl::preview_event(std::uint64_t       sequence,
                                        std::string_view    event_operation_id,
                                        ProgramEventKind    kind,
                                        ProgramEventPayload payload) const {
+    return preview_event_at(sequence, attempt, now_ms(), event_operation_id, kind, std::move(payload));
+}
+
+ProgramEvent RunControl::preview_event_at(std::uint64_t       sequence,
+                                          std::uint64_t       event_attempt,
+                                          std::int64_t        timestamp_ms,
+                                          std::string_view    event_operation_id,
+                                          ProgramEventKind    kind,
+                                          ProgramEventPayload payload) const {
     if (!materialized)
         throw std::runtime_error("Cannot create a live Program event without materialization");
     ProgramEvent event;
     event.sequence           = sequence;
-    event.timestamp_ms       = now_ms();
+    event.timestamp_ms       = timestamp_ms;
     event.run_id             = run_id;
     event.program_version_id = program_version_id;
     event.bundle_id          = bundle_id;
@@ -4002,7 +7085,7 @@ ProgramEvent RunControl::preview_event(std::uint64_t       sequence,
     event.core_generation_id = materialized->root->compiled_plan_identity;
     event.core_run_id        = core_thread_id;
     event.trace_id           = trace_id;
-    event.attempt            = attempt;
+    event.attempt            = event_attempt;
     event.kind               = kind;
     event.payload            = std::move(payload);
     return ProgramEvent::create(std::move(event));
@@ -4029,9 +7112,12 @@ void RunControl::adopt_cancelled_terminal(CancellationCause cause, const Program
     {
         std::lock_guard lock(mutex_);
         if (result_ && result_->status() != ProgramTerminalStatus::Interrupted) return;
-        cancellation_cause_ = cause;
-        terminal_decided_   = true;
-        completion_claimed_ = true;
+        cancellation_cause_         = cause;
+        terminal_decided_           = true;
+        completion_claimed_         = true;
+        children_cancelled_         = true;
+        preserve_paused_children_   = false;
+        durable_terminal_published_ = true;
         if (terminal_event && (events_.empty() || events_.back().sequence < terminal_event->sequence)) {
             events_.push_back(*terminal_event);
             next_sequence_ = std::max(next_sequence_, terminal_event->sequence + 1);
@@ -4057,51 +7143,148 @@ ProgramEvent RunControl::stage_event(std::string_view    event_operation_id,
     return event;
 }
 
+bool RunControl::has_sink() const noexcept {
+    std::lock_guard lock(mutex_);
+    return static_cast<bool>(sink_);
+}
+
 void RunControl::deliver_event(const ProgramEvent& event) {
-    std::shared_ptr<ProgramEventSink> sink;
-    {
-        std::lock_guard lock(mutex_);
-        sink = sink_;
+    deliver_durable_events(std::span<const ProgramEvent>(&event, 1));
+}
+
+void RunControl::deliver_durable_events(std::span<const ProgramEvent> events) {
+    std::unique_lock lock(mutex_);
+    if (!sink_) {
+        durable_outbox_.clear();
+        return;
     }
-    if (!sink) return;
-    try {
-        sink->on_event(event);
-    } catch (const std::exception& error) {
-        bool cancel_run = false;
-        {
-            std::lock_guard lock(mutex_);
+    for (const auto& event : events) {
+        if (event.sequence > delivered_through_) {
+            durable_outbox_.try_emplace(event.sequence, event);
+        }
+    }
+    if (durable_outbox_.empty()) return;
+    const auto self = std::this_thread::get_id();
+    if (draining_sink_) {
+        if (sink_drain_thread_ == self) return;
+        sink_drain_cv_.wait(lock, [this] { return !draining_sink_; });
+        if (!sink_ || durable_outbox_.empty()) return;
+    }
+    draining_sink_     = true;
+    sink_drain_thread_ = self;
+    struct DrainGuard {
+        RunControl*                  self;
+        std::unique_lock<PureMutex>& lock;
+        bool                         active = true;
+        void finish() noexcept {
+            if (!active) return;
+            active = false;
+            if (!lock.owns_lock()) lock.lock();
+            self->draining_sink_ = false;
+            self->sink_drain_thread_.reset();
+            lock.unlock();
+            self->sink_drain_cv_.notify_all();
+        }
+        ~DrainGuard() { finish(); }
+    } drain_guard{this, lock};
+
+    while (sink_ && !durable_outbox_.empty()) {
+        auto it    = durable_outbox_.begin();
+        auto event = std::move(it->second);
+        durable_outbox_.erase(it);
+        if (event.sequence <= delivered_through_) continue;
+        delivered_through_ = event.sequence;
+        auto sink          = sink_;
+        lock.unlock();
+        try {
+            sink->on_event(event);
+        } catch (const std::exception& error) {
+            lock.lock();
             if (sink_ == sink) sink_.reset();
+            durable_outbox_.clear();
             // Once the terminal transition has been durably published, an
             // observer failure must not rewrite the committed result through
             // the interrupted-pending cancellation path.
-            cancel_run = !terminal_decided_;
-        }
-        if (cancel_run) cancel(CancellationCause::EventSink);
-        throw EventSinkError(error.what());
-    } catch (...) {
-        bool cancel_run = false;
-        {
-            std::lock_guard lock(mutex_);
+            const bool cancel_run = !terminal_decided_;
+            drain_guard.finish();
+            if (cancel_run) cancel(CancellationCause::EventSink);
+            throw EventSinkError(error.what());
+        } catch (...) {
+            lock.lock();
             if (sink_ == sink) sink_.reset();
-            cancel_run = !terminal_decided_;
+            durable_outbox_.clear();
+            const bool cancel_run = !terminal_decided_;
+            drain_guard.finish();
+            if (cancel_run) cancel(CancellationCause::EventSink);
+            throw EventSinkError("Program event sink threw");
         }
-        if (cancel_run) cancel(CancellationCause::EventSink);
-        throw EventSinkError("Program event sink threw");
+        lock.lock();
+    }
+    drain_guard.finish();
+}
+
+#if defined(NEOGRAPH_PROGRAM_TESTING)
+std::optional<std::size_t> barest_end_room_for_testing(const RunControl&                        control,
+                                                       const ProgramTransitionPublication&      first,
+                                                       const std::optional<ProgramChildRecord>& relation_child) {
+    const auto room = barest_end_room(control, first, relation_child,
+                                      SettledEndParts{{}, UsageAccumulator::AuthoritySnapshot{}});
+    if (const auto* measure = std::get_if<CanonicalTextMeasure>(&room)) return measure->charge;
+    return std::nullopt;
+}
+
+std::optional<std::size_t> barest_end_at_bounds_for_testing(const RunControl&                        control,
+                                                            const ProgramTransitionPublication&      first,
+                                                            const std::optional<ProgramChildRecord>& relation_child,
+                                                            ProgramTerminalStatus                    status,
+                                                            neograph::detail::JsonLimit              limit) {
+    try {
+        return measure_of(barest_end_at_bounds(control, first, relation_child,
+                                               SettledEndParts{{}, UsageAccumulator::AuthoritySnapshot{}}, status,
+                                               transition_too_large_error(limit).diagnostic())
+                              .serialize_canonical())
+            .charge;
+    } catch (...) {
+        if (!document_limit_refusal(std::current_exception())) throw;
+        return std::nullopt;
     }
 }
 
-void RunControl::emit(ProgramEventKind kind, ProgramEventPayload payload) {
-    emit(operation_id, kind, std::move(payload));
+std::size_t end_room_models_kept_for_testing() { return end_room_models_kept.load(); }
+
+std::size_t replacing_end_status_count_for_testing() { return replacing_end_statuses().size(); }
+#endif
+
+EndRoomModels::~EndRoomModels() {
+#if defined(NEOGRAPH_PROGRAM_TESTING)
+    end_room_models_kept.fetch_sub(models_.size());
+#endif
 }
 
-void RunControl::emit(std::string_view    event_operation_id,
-                      ProgramEventKind    kind,
-                      ProgramEventPayload payload) {
-    const auto event = stage_event(event_operation_id, kind, std::move(payload));
-    deliver_event(event);
+std::optional<EndRoomModel> EndRoomModels::find(const EndRoomShape& shape) const {
+    std::lock_guard lock(mutex_);
+    const auto      found = models_.find(shape);
+    if (found == models_.end()) return std::nullopt;
+    return found->second;
 }
 
-ProgramResult RunControl::make_result(RunOutcome outcome) const {
+EndRoomModel EndRoomModels::keep(const EndRoomShape& shape, const EndRoomModel& model) {
+    std::lock_guard lock(mutex_);
+    const auto [kept, added] = models_.try_emplace(shape, model);
+#if defined(NEOGRAPH_PROGRAM_TESTING)
+    if (added) end_room_models_kept.fetch_add(1);
+#endif
+    for (std::size_t index = 0; index < kEndRoomSlotCount; ++index)
+        if (!kept->second.per_value[index] && model.per_value[index])
+            kept->second.per_value[index] = model.per_value[index];
+    return kept->second;
+}
+
+std::unique_lock<std::mutex> EndRoomModels::measure_lock() { return std::unique_lock(measuring_); }
+
+ProgramResult RunControl::make_result(RunOutcome outcome) const { return make_result(std::move(outcome), attempt); }
+
+ProgramResult RunControl::make_result(RunOutcome outcome, std::uint64_t result_attempt) const {
     // Only a resumable result carries an interrupt. Fallback paths (failed
     // publication, retirement, a blocking hook) switch the status after the
     // interrupt was attached; keeping it would make the result invalid (#371).
@@ -4109,7 +7292,7 @@ ProgramResult RunControl::make_result(RunOutcome outcome) const {
         outcome.status != ProgramTerminalStatus::AmbiguousEffect)
         outcome.interrupt.reset();
     return ProgramResult::create_for_runtime(ProgramResult::ConstructionData{
-        outcome.status, run_id, program_version_id, bundle_id, operation_id, attempt,
+        outcome.status, run_id, program_version_id, bundle_id, operation_id, result_attempt,
         std::move(outcome.output), outcome.usage, outcome.remaining_budget,
         std::move(outcome.checkpoint), std::move(outcome.interrupt), std::move(outcome.failure),
         std::move(outcome.execution_trace), std::move(outcome.provider_budget_authority),
@@ -4143,8 +7326,11 @@ asio::awaitable<void> ensure_terminal_checkpoint(const RunControl& control, RunO
 asio::awaitable<void> RunControl::complete_async(RunOutcome outcome) {
     try {
         if (refusal_claimed()) co_return;
+        mark_publishing_interrupted_or_terminal();
+        const bool own_checkpoint = outcome.checkpoint.has_value();
         if (!has_successor()) {
             std::optional<graph::CheckpointWriteFenceRefusal> terminal_refusal;
+            std::optional<std::exception_ptr>                terminal_checkpoint_store_error;
             try {
                 co_await ensure_terminal_checkpoint(*this, outcome);
             } catch (const graph::CheckpointWriteFenceError& err) {
@@ -4152,9 +7338,19 @@ asio::awaitable<void> RunControl::complete_async(RunOutcome outcome) {
                     throw;
                 }
                 terminal_refusal = err.refusal();
+            } catch (const std::exception&) {
+                auto current = std::current_exception();
+                if (!detail::is_transient_store_exception(current)) {
+                    std::rethrow_exception(current);
+                }
+                terminal_checkpoint_store_error = std::move(current);
             }
             if (terminal_refusal) {
                 co_await handle_write_fence_refusal(*terminal_refusal, 0);
+                co_return;
+            }
+            if (terminal_checkpoint_store_error) {
+                co_await complete_store_failure_async(*terminal_checkpoint_store_error);
                 co_return;
             }
             if (refusal_claimed()) co_return;
@@ -4165,10 +7361,21 @@ asio::awaitable<void> RunControl::complete_async(RunOutcome outcome) {
             if (completion_claimed_ || refusal_claimed()) co_return;
             completion_claimed_ = true;
             terminal_decided_   = true;
-            if (cancellation_cause_ != CancellationCause::None ||
+            const bool preserve_status =
+                outcome.status == ProgramTerminalStatus::Failed ||
+                outcome.status == ProgramTerminalStatus::Interrupted ||
+                outcome.status == ProgramTerminalStatus::AmbiguousEffect ||
+                outcome.status == ProgramTerminalStatus::CheckpointIncompatible;
+            const bool explicit_cancel_init =
+                cancellation_cause_ != CancellationCause::None && !preserve_paused_children_;
+            const bool preserve_on_end_init =
+                preserve_paused_children_ ||
+                (cancellation_cause_ == CancellationCause::None && preserve_status);
+            if (explicit_cancel_init ||
                 (outcome.status != ProgramTerminalStatus::Interrupted &&
                  outcome.status != ProgramTerminalStatus::AmbiguousEffect)) {
-                children_cancelled_ = true;
+                children_cancelled_       = true;
+                preserve_paused_children_ = preserve_on_end_init;
             }
             terminal_cleanups.swap(terminal_cleanups_);
             terminal_cleanups.insert(terminal_cleanups.end(),
@@ -4198,6 +7405,7 @@ asio::awaitable<void> RunControl::complete_async(RunOutcome outcome) {
                 std::lock_guard lock(mutex_);
                 result_ = std::move(result);
                 sink_.reset();
+                durable_outbox_.clear();
                 waiters.swap(waiters_);
                 cv_.notify_all();
             }
@@ -4205,12 +7413,24 @@ asio::awaitable<void> RunControl::complete_async(RunOutcome outcome) {
             co_return;
         }
         const auto current_cause = cancellation_cause();
-        const bool retained_children = current_cause == CancellationCause::None &&
+        const bool preserve_on_end =
+            preserves_paused_children() ||
+            (current_cause == CancellationCause::None &&
+             (outcome.status == ProgramTerminalStatus::Failed ||
+              outcome.status == ProgramTerminalStatus::Interrupted ||
+              outcome.status == ProgramTerminalStatus::AmbiguousEffect ||
+              outcome.status == ProgramTerminalStatus::CheckpointIncompatible));
+        const bool explicit_cancel =
+            current_cause != CancellationCause::None && !preserves_paused_children();
+        const bool retained_children =
+            !explicit_cancel &&
             (outcome.status == ProgramTerminalStatus::Interrupted ||
              outcome.status == ProgramTerminalStatus::AmbiguousEffect);
         if (!retained_children)
-            co_await cancel_children_async(current_cause == CancellationCause::None
-                                               ? CancellationCause::ParentTerminal : current_cause);
+            co_await cancel_children_async(
+                current_cause == CancellationCause::None ? CancellationCause::ParentTerminal
+                                                         : current_cause,
+                {}, preserve_on_end);
 
         std::vector<ProgramEvent> terminal_events;
         bool                      checkpoint_already_published = false;
@@ -4278,14 +7498,59 @@ asio::awaitable<void> RunControl::complete_async(RunOutcome outcome) {
         }
         if (retained_children && outcome.status != ProgramTerminalStatus::Interrupted &&
             outcome.status != ProgramTerminalStatus::AmbiguousEffect)
-            co_await cancel_children_async(CancellationCause::ParentTerminal);
-        auto       result       = make_result(outcome);
-        std::exception_ptr publication_cause;
-        const auto publication = co_await publish_terminal_record(*this, result, publication_cause);
-        const bool is_published = publication == TerminalPublicationResult::Published;
+            co_await cancel_children_async(CancellationCause::ParentTerminal, {},
+                                           /*preserve_paused=*/true);
+        // The end the attempt decided. A failure of size while its content is built is the same refusal as one at its
+        // publication: the end without the refused part follows (below).
+        std::exception_ptr              publication_cause;
+        std::optional<ProgramRunRecord> ended_cancelled;
+        // After a command's result publication the store refused for its size, the end is built from what the store
+        // holds (end_from_stored_head): the end this attempt holds, with what the command staged, is not tried, and the
+        // refusal is that end's cause, as for an own end refused for a document limit.
+        std::optional<ProgramResult> built;
+        if (auto refusal = stored_head_end_refusal())
+            publication_cause = std::move(refusal);
+        else
+            built = end_content(*this, outcome, publication_cause NEOGRAPH_END_BUILD_STEP(EndBuildStep::OwnEnd));
+        const bool                own_end_built = built.has_value();
+        TerminalPublicationResult publication;
+        std::vector<ProgramEvent> published_events;
+        if (built)
+            publication = co_await publish_terminal_record(
+                *this, *built, publication_cause, ended_cancelled,
+                &published_events NEOGRAPH_END_BUILD_STEP(EndBuildStep::OwnEndRecord));
+        else
+            publication = co_await after_limit_refusal(*this, ended_cancelled);
+        ProgramResult result = built ? std::move(*built) : ProgramResult{};
+        bool is_published = publication == TerminalPublicationResult::Published;
         if (!is_published) {
-            if (retained_children)
-                co_await cancel_children_async(CancellationCause::ParentTerminal);
+            const bool transient_terminal_store_error =
+                !taken_over() && publication == TerminalPublicationResult::JournalFailure &&
+                detail::is_transient_store_exception(publication_cause);
+            if (transient_terminal_store_error) {
+                std::lock_guard lock(mutex_);
+                if (cancellation_cause_ == CancellationCause::None || preserve_paused_children_) {
+                    store_failure_aborted_.store(true, std::memory_order_release);
+                    preserve_paused_children_ = true;
+                }
+            }
+            if (retained_children) {
+                if (transient_terminal_store_error) {
+                    std::vector<std::shared_ptr<RunControl>> live_children;
+                    {
+                        std::lock_guard lock(mutex_);
+                        std::erase_if(children_, [](const auto& weak) { return weak.expired(); });
+                        live_children.reserve(children_.size());
+                        for (const auto& weak : children_) {
+                            if (auto child = weak.lock()) live_children.push_back(std::move(child));
+                        }
+                    }
+                    for (const auto& child : live_children) child->abort_attempt_for_store_failure();
+                } else {
+                    co_await cancel_children_async(CancellationCause::ParentTerminal, {},
+                                                   /*preserve_paused=*/true);
+                }
+            }
             const auto first_unpublished_sequence = terminal_events.front().sequence;
             {
                 std::lock_guard lock(mutex_);
@@ -4294,63 +7559,323 @@ asio::awaitable<void> RunControl::complete_async(RunOutcome outcome) {
                 }
             }
 
-            RunOutcome failed = std::move(outcome);
-            failed.status = ProgramTerminalStatus::Failed;
-            const bool journal_failed = publication == TerminalPublicationResult::JournalFailure;
-            auto primary_failure = result.failure();
-            if (taken_over()) {
-                failed.failure = ProgramFailure{
-                    "P_RUN_TAKEN_OVER",
-                    "Program run was taken over by another recovery",
-                    "root", "", 0, json::object()};
-            } else if (primary_failure && primary_failure->provider_outcome) {
-                failed.failure = std::move(primary_failure);
-                failed.failure->witness["terminal_publication_failure"] =
-                    journal_failed ? "journal" : "transition";
-            } else {
-                failed.failure = ProgramFailure{
-                    journal_failed ? "P_JOURNAL_CONFLICT" : "P_TRANSITION_CONFLICT",
-                    journal_failed ? "Program journal finalization failed"
-                                   : "Atomic Program terminal transition publication failed",
-                    "root", "", 0, json::object()};
-            }
-            if (publication_cause) {
+            // Another path published this attempt's Cancelled end (the parent's end, or the cancellation of an
+            // ancestor), and the attempt holds nothing more: the run ended as stored, and its result is the stored one.
+            // The control publishes nothing and fires no terminal hook for it; the events it staged for its own end
+            // were dropped above, as for any lost compare.
+            if (ended_cancelled &&
+                adopts_stored_cancellation(*this, outcome, outcome.status, own_checkpoint, *ended_cancelled)) {
+                result = *ended_cancelled->terminal_result();
+                // The handle shows the stored end's Terminal event and checkpoint, as a control that a cancellation
+                // ended from the store does (adopt_cancelled_terminal); the event is the last one the record counts.
+                std::optional<ProgramEvent> stored_terminal;
                 try {
-                    std::rethrow_exception(publication_cause);
+                    auto stored = co_await transitions->load_events(owner_scope, run_id,
+                                                                    ended_cancelled->event_sequence() - 1);
+                    if (!stored.empty() && stored.back().kind == ProgramEventKind::Terminal)
+                        stored_terminal = std::move(stored.back());
                 } catch (const std::exception& error) {
-                    failed.failure->witness["terminal_publication_cause"] =
-                        json{{"message", error.what()}};
-                } catch (...) {
-                    failed.failure->witness["terminal_publication_cause"] =
-                        json{{"kind", "non_standard_exception"}};
+                    add_notice(ProgramNotice{"P_EVENTS_NOT_LOADED",
+                                             "The stored Terminal event of the run could not be read",
+                                             json{{"run_id", run_id}, {"cause", error.what()}}});
                 }
-                if (failed.failure->provider_outcome) {
+                // The checkpoint is set before the stored end is adopted: adopting wakes the waiters, and a waiter that
+                // reads the handle right then must already see the checkpoint of the result it was woken for.
+                if (const auto checkpoint = result.checkpoint()) {
+                    std::lock_guard lock(mutex_);
+                    latest_checkpoint_ = checkpoint;
+                }
+                adopt_cancelled_terminal(cancellation_cause(), result, stored_terminal);
+            } else {
+                // An end that would have kept a pending effect (Interrupted or AmbiguousEffect) is not replaced by a
+                // Failed end below: the effect's identity stays where the run's durable record holds it.
+                const bool held_effect = outcome.status == ProgramTerminalStatus::Interrupted ||
+                                         outcome.status == ProgramTerminalStatus::AmbiguousEffect;
+                const auto own_status = outcome.status;
+                // The end's own failure, as its result holds it when the result was built.
+                auto       primary_failure = own_end_built ? result.failure() : outcome.failure;
+                RunOutcome failed          = std::move(outcome);
+                failed.status = ProgramTerminalStatus::Failed;
+                const bool journal_failed = publication == TerminalPublicationResult::JournalFailure;
+                // A later publication the store refused deterministically (a configuration failure, such as one over a
+                // document limit) carries its own diagnostic: the run ends with that code, so a caller is not told a
+                // generic conflict for a write that can never succeed. A conflict with no such cause stays a conflict.
+                std::optional<Diagnostic> deterministic_cause;
+                if (publication_cause) {
                     try {
                         std::rethrow_exception(publication_cause);
+                    } catch (const ProgramDiagnosticError& diagnostic) {
+                        deterministic_cause = diagnostic.diagnostic();
                     } catch (...) {
+                    }
+                }
+                // The code of the end's own failure, when the end kept it and a refused end may have to leave it out.
+                std::optional<std::string> own_failure_code;
+                if (taken_over()) {
+                    failed.failure = ProgramFailure{
+                        "P_RUN_TAKEN_OVER",
+                        "Program run was taken over by another recovery",
+                        "root", "", 0, json::object()};
+                } else if (deterministic_cause && primary_failure &&
+                           deterministic_cause->code == TRANSITION_TOO_LARGE_CODE) {
+                    // An end refused for a document limit keeps the failure it has of its own (its code, message,
+                    // provider outcome and cause); the refusal is recorded with the terminal publication's cause below.
+                    own_failure_code = primary_failure->code;
+                    failed.failure   = std::move(primary_failure);
+                } else if (deterministic_cause) {
+                    failed.failure = ProgramFailure{deterministic_cause->code, deterministic_cause->message, "root", "",
+                                                    0, deterministic_cause->witness};
+                    // Keep the paid provider outcome the run already carried: only the terminal publication was
+                    // refused, so the diagnostic code names the refusal while the provider evidence is preserved.
+                    if (primary_failure && primary_failure->provider_outcome) {
+                        failed.failure->provider_outcome = primary_failure->provider_outcome;
+                        failed.failure->provider_cause   = primary_failure->provider_cause;
+                    }
+                } else if (primary_failure && primary_failure->provider_outcome) {
+                    failed.failure = std::move(primary_failure);
+                    failed.failure->witness["terminal_publication_failure"] =
+                        journal_failed ? "journal" : "transition";
+                } else {
+                    failed.failure = ProgramFailure{
+                        journal_failed ? "P_JOURNAL_CONFLICT" : "P_TRANSITION_CONFLICT",
+                        journal_failed ? "Program journal finalization failed"
+                                       : "Atomic Program terminal transition publication failed",
+                        "root", "", 0, json::object()};
+                }
+                if (publication_cause) {
+                    witness_as_object(*failed.failure);
+                    try {
+                        std::rethrow_exception(publication_cause);
+                    } catch (const std::exception& error) {
+                        json cause = json{{"message", error.what()}};
+                        // A refusal for a document limit names its code and which limit it was.
+                        if (deterministic_cause && deterministic_cause->code == TRANSITION_TOO_LARGE_CODE) {
+                            cause["code"] = deterministic_cause->code;
+                            for (const auto& [name, value] : deterministic_cause->witness.items()) cause[name] = value;
+                        }
+                        failed.failure->witness["terminal_publication_cause"] = std::move(cause);
+                    } catch (...) {
+                        failed.failure->witness["terminal_publication_cause"] =
+                            json{{"kind", "non_standard_exception"}};
+                    }
+                    if (failed.failure->provider_outcome) {
                         try {
-                            std::throw_with_nested(ProviderOutcomeError(
-                                "Program terminal publication failed",
-                                failed.failure->provider_outcome,
-                                failed.failure->provider_cause));
+                            std::rethrow_exception(publication_cause);
                         } catch (...) {
-                            failed.failure->provider_cause = std::current_exception();
+                            try {
+                                std::throw_with_nested(ProviderOutcomeError(
+                                    "Program terminal publication failed",
+                                    failed.failure->provider_outcome,
+                                    failed.failure->provider_cause));
+                            } catch (...) {
+                                failed.failure->provider_cause = std::current_exception();
+                            }
                         }
                     }
                 }
+                // A run refused for a document limit ends durably, without the part that was too large. Its end keeps its
+                // own status, except that a Completed end, whose output could not be stored, is Failed with the limit
+                // code; any other end keeps its own failure and records the refusal as its terminal publication's cause.
+                // It carries no output, the attempt's terminal checkpoint and its Terminal event,
+                // and is published as any terminal record of the attempt is (its fence, its budget, its lease released in
+                // the same transaction). It is tried once; a takeover found then is reported as the takeover.
+                const bool limit_end = !taken_over() && !held_effect && deterministic_cause &&
+                                       deterministic_cause->code == TRANSITION_TOO_LARGE_CODE;
+                // The answer for an end that was not stored names whether the refusal that kept it out was one for a
+                // document limit, by the refusal's code (end_refused_for_limit).
+                const auto note_refusal = [this](const std::optional<Diagnostic>& refusal) {
+                    if (refusal && refusal->code == TRANSITION_TOO_LARGE_CODE) end_refused_for_limit_.store(true);
+                };
+                if (!limit_end) {
+                    note_refusal(deterministic_cause);
+                    result = report_of(*this, failed, end_not_stored(taken_over(), deterministic_cause, publication));
+                }
+                if (limit_end) {
+                    std::exception_ptr              end_cause;
+                    std::optional<ProgramRunRecord> head;
+                    try {
+                        head = co_await transitions->load(owner_scope, run_id);
+                    } catch (...) {
+                        end_cause = std::current_exception();
+                    }
+                    if (head && head->continuation().fence != fence) mark_taken_over(head->continuation().fence);
+                    std::optional<ProgramRunRecord> stored_cancelled;
+                    // What the ends tried below met, for the answer when none was stored: how many were tried, the
+                    // refusal with a diagnostic of the last one, the result of the last publication.
+                    std::size_t               ends_tried       = 0;
+                    std::optional<Diagnostic> last_refusal;
+                    auto                      last_publication = TerminalPublicationResult::TransitionConflict;
+                    if (head && head->continuation().fence == fence && head->terminal_result() &&
+                        head->continuation().state == ContinuationState::Cancelled &&
+                        head->continuation().attempt == attempt)
+                        stored_cancelled = head;
+                    // The end tried first keeps the end's own failure. When that end is itself refused for a document
+                    // limit (its own failure is what is too large), the barest end is tried once: the same status, a
+                    // failure with only the limit code, its message and a witness that names the limit and the code of
+                    // the own failure that was left out. Nothing else of the own failure is kept.
+                    for (int barest = 0; barest < 2 && head && head->continuation().fence == fence &&
+                                         !head->terminal_result();
+                         ++barest) {
+                        RunOutcome end = failed;
+                        // Never empty here: an end that keeps a pending effect is not replaced (limit_end).
+                        end.status = replacing_end_status(own_status).value_or(own_status);
+                        end.output     = json();
+                        end.execution_trace.clear();
+                        if (barest) end = barest_end(std::move(end), *deterministic_cause, own_failure_code);
+                        // Its checkpoint is the attempt's terminal checkpoint, which the checkpoint store already holds
+                        // (ensure_terminal_checkpoint), published as the ordinary end publishes it. A failure of size
+                        // while its content is built is this end's refusal for the limit: the barest end follows.
+                        auto content = end_content(
+                            *this, std::move(end),
+                            end_cause NEOGRAPH_END_BUILD_STEP(
+                                barest ? std::nullopt : std::optional{EndBuildStep::EndWithoutRefusedPart}));
+                        ++ends_tried;
+                        if (!content) {
+                            last_refusal = document_limit_refusal(end_cause);
+                            std::optional<ProgramRunRecord> end_cancelled;
+                            (void)co_await after_limit_refusal(*this, end_cancelled);
+                            if (end_cancelled) {
+                                stored_cancelled = std::move(end_cancelled);
+                                break;
+                            }
+                            if (taken_over()) break;
+                            if (!barest) end_cause = nullptr;
+                            continue;
+                        }
+                        auto end_result           = std::move(*content);
+                        bool checkpoint_published = false;
+                        {
+                            // Only the end: every event staged after the durable head is left out, and the end's events
+                            // follow the head's last event. Uncommitted staged events were never delivered to the sink,
+                            // so the sink receives the reduced end's durable events under these sequences once published.
+                            std::lock_guard lock(mutex_);
+                            while (!events_.empty() && events_.back().sequence > head->event_sequence())
+                                events_.pop_back();
+                            next_sequence_       = head->event_sequence() + 1;
+                            checkpoint_published = !end_result.checkpoint() ||
+                                                   (latest_checkpoint_ && *latest_checkpoint_ == *end_result.checkpoint());
+                        }
+                        std::vector<ProgramEvent> end_events;
+                        if (!checkpoint_published)
+                            end_events.push_back(stage_event(ProgramEventKind::CheckpointPublished,
+                                                             ProgramCheckpointEvent{*end_result.checkpoint()}));
+                        const auto end_status = end_result.status();
+                        end_events.push_back(stage_event(ProgramEventKind::Terminal, ProgramTerminalEvent{end_status}));
+                        const auto terminal = end_events.back();
+                        try {
+                            emit_lifecycle_hook(HookPhase::BeforeTerminalPublication, terminal, end_status, false);
+                        } catch (...) {}
+                        std::optional<ProgramRunRecord> end_cancelled;
+                        std::vector<ProgramEvent>       published_end_events;
+                        const auto ended = co_await publish_terminal_record(
+                            *this, end_result, end_cause, end_cancelled,
+                            &published_end_events NEOGRAPH_END_BUILD_STEP(
+                                barest ? std::nullopt : std::optional{EndBuildStep::EndWithoutRefusedPartRecord}));
+                        last_publication = ended;
+                        last_refusal     = diagnostic_of(end_cause);
+                        if (ended == TerminalPublicationResult::Published) {
+                            result       = std::move(end_result);
+                            is_published = true;
+                            if (const auto checkpoint = result.checkpoint()) {
+                                std::lock_guard lock(mutex_);
+                                latest_checkpoint_ = checkpoint;
+                            }
+                            try {
+                                deliver_durable_events(published_end_events);
+                            } catch (const EventSinkError&) {
+                            }
+                            try {
+                                if (end_status == ProgramTerminalStatus::Failed)
+                                    emit_lifecycle_hook(HookPhase::RunFailed, terminal, end_status, false);
+                                else if (end_status == ProgramTerminalStatus::Cancelled)
+                                    emit_lifecycle_hook(HookPhase::RunCancelled, terminal, end_status, false);
+                            } catch (...) {}
+                            break;
+                        }
+                        {
+                            std::lock_guard lock(mutex_);
+                            while (!events_.empty() && events_.back().sequence >= end_events.front().sequence)
+                                events_.pop_back();
+                        }
+                        if (end_cancelled) {
+                            stored_cancelled = std::move(end_cancelled);
+                            break;
+                        }
+                        // Only a refusal for a document limit, of an attempt that still owns the run, is followed by
+                        // the barest end.
+                        if (!document_limit_refusal(end_cause) || taken_over()) break;
+                        end_cause = nullptr;
+                    }
+                    // Another path ended the record Cancelled in this attempt's fence and attempt, before the end was
+                    // tried or while it was: the attempt reports that stored end, as the first refusal's path does.
+                    RunOutcome own = failed;
+                    own.status     = own_status;
+                    if (!is_published && stored_cancelled &&
+                        adopts_stored_cancellation(*this, own, own_status, own_checkpoint, *stored_cancelled)) {
+                        result = *stored_cancelled->terminal_result();
+                        std::optional<ProgramEvent> stored_terminal;
+                        try {
+                            auto stored = co_await transitions->load_events(owner_scope, run_id,
+                                                                            stored_cancelled->event_sequence() - 1);
+                            if (!stored.empty() && stored.back().kind == ProgramEventKind::Terminal)
+                                stored_terminal = std::move(stored.back());
+                        } catch (const std::exception& error) {
+                            add_notice(ProgramNotice{"P_EVENTS_NOT_LOADED",
+                                                     "The stored Terminal event of the run could not be read",
+                                                     json{{"run_id", run_id}, {"cause", error.what()}}});
+                        }
+                        if (const auto checkpoint = result.checkpoint()) {
+                            std::lock_guard lock(mutex_);
+                            latest_checkpoint_ = checkpoint;
+                        }
+                        adopt_cancelled_terminal(cancellation_cause(), result, stored_terminal);
+                    } else if (!is_published) {
+                        witness_as_object(*failed.failure);
+                        if (taken_over()) {
+                            failed.failure = ProgramFailure{"P_RUN_TAKEN_OVER",
+                                                            "Program run was taken over by another recovery", "root",
+                                                            "", 0, json::object()};
+                        } else if (end_cause) {
+                            try {
+                                std::rethrow_exception(end_cause);
+                            } catch (const std::exception& error) {
+                                failed.failure->witness["failed_end_cause"] = json{{"message", error.what()}};
+                            } catch (...) {
+                                failed.failure->witness["failed_end_cause"] = json{{"kind", "non_standard_exception"}};
+                            }
+                        } else if (ends_tried == 0) {
+                            // No smaller end was tried: the record read holds an end already (another path ended it),
+                            // or there is no record.
+                            json cause = json{{"kind", "not_tried"}};
+                            if (head) cause["stored_state"] = std::string(to_string(head->continuation().state));
+                            failed.failure->witness["failed_end_cause"] = std::move(cause);
+                        } else if (last_refusal) {
+                            failed.failure->witness["failed_end_cause"] = json{{"kind", "refused"}};
+                        } else {
+                            failed.failure->witness["failed_end_cause"] = json{
+                                {"kind", std::string(end_not_stored_kind_name(
+                                             end_not_stored(false, std::nullopt, last_publication).kind))}};
+                        }
+                        // Why the end was not stored: the failure that ended the chain, else what the last end tried
+                        // met; with no end tried, a record that is not Running in this attempt (a conflict).
+                        const auto cause_refusal = end_cause ? diagnostic_of(end_cause) : last_refusal;
+                        const auto cause_result  = end_cause && !cause_refusal ? TerminalPublicationResult::JournalFailure
+                                                   : ends_tried == 0           ? TerminalPublicationResult::TransitionConflict
+                                                                               : last_publication;
+                        note_refusal(cause_refusal);
+                        result = report_of(*this, std::move(failed),
+                                           end_not_stored(taken_over(), cause_refusal, cause_result));
+                    }
+                }
             }
-            result = make_result(std::move(failed));
         } else {
             if (outcome.checkpoint) {
                 std::lock_guard lock(mutex_);
                 latest_checkpoint_ = outcome.checkpoint;
             }
-            for (const auto& event : terminal_events) {
-                try {
-                    deliver_event(event);
-                } catch (const EventSinkError&) {
-                    break;
-                }
+            try {
+                deliver_durable_events(published_events);
+            } catch (const EventSinkError&) {
             }
             if (result.status() == ProgramTerminalStatus::Failed) {
                 try {
@@ -4365,6 +7890,7 @@ asio::awaitable<void> RunControl::complete_async(RunOutcome outcome) {
         {
             std::lock_guard lock(mutex_);
             sink_.reset();
+            durable_outbox_.clear();
         }
         // A child that this run created and never started has no parent to start it now: end it Cancelled, after the
         // parent's own terminal state is durable. The signal is stored, not remembered: the run's final publication
@@ -4383,8 +7909,17 @@ asio::awaitable<void> RunControl::complete_async(RunOutcome outcome) {
                 std::vector<ProgramNotice> not_ended;
                 try {
                     const auto head = co_await transitions->load_child_relation_head(owner_scope, logical_run_id);
-                    if (head && head->open_count() > 0)
-                        not_ended = co_await ender(EndedParent{owner_scope, logical_run_id, run_id});
+                    if (head && head->open_count() > 0) {
+                        // The children this run's cancellation left to the ender, when the end just published is
+                        // Cancelled (however the attempt's cause mapped it); a TimedOut or Failed end hands over none.
+                        std::vector<std::string> left_to_ender;
+                        if (result.status() == ProgramTerminalStatus::Cancelled) {
+                            std::lock_guard lock(mutex_);
+                            left_to_ender = left_to_ender_;
+                        }
+                        not_ended = co_await ender(EndedParent{owner_scope, logical_run_id, run_id,
+                                                               std::move(left_to_ender), cancellation_cause()});
+                    }
                 } catch (...) {
                     not_ended.push_back(ProgramNotice{
                         "P_CHILD_NOT_ENDED",
@@ -4402,7 +7937,9 @@ asio::awaitable<void> RunControl::complete_async(RunOutcome outcome) {
         {
             std::lock_guard lock(mutex_);
             callback = completion_callback_;
-            if (is_published && callback_result.status() == ProgramTerminalStatus::Interrupted)
+            if (is_published &&
+                (callback_result.status() == ProgramTerminalStatus::Interrupted ||
+                 callback_result.status() == ProgramTerminalStatus::AmbiguousEffect))
                 interrupted_published = interrupted_published_callback_;
         }
         if (is_published && callback) {
@@ -4414,6 +7951,11 @@ asio::awaitable<void> RunControl::complete_async(RunOutcome outcome) {
             std::lock_guard lock(mutex_);
             if (!result_) {
                 result_ = std::move(result);
+                if (is_published) durable_terminal_published_ = true;
+                if (!detail::is_paused_continuation_state(
+                        continuation_state(callback_result.status()))) {
+                    awaited_paused_children_.clear();
+                }
             } else {
                 interrupted_published = {};
             }
@@ -4458,6 +8000,7 @@ void RunControl::fail_closed(std::exception_ptr error) noexcept {
             if (result_) return;
             result_ = std::move(result);
             sink_.reset();
+            durable_outbox_.clear();
             waiters.swap(waiters_);
             cv_.notify_all();
         }
@@ -4544,6 +8087,31 @@ std::vector<ProgramEvent> RunControl::events_after(std::uint64_t sequence) const
     return next->events_after(sequence);
 }
 
+std::vector<ProgramEvent> RunControl::events_in_range(std::uint64_t after_sequence,
+                                                      std::uint64_t through_sequence) const {
+    std::shared_ptr<RunControl> next;
+    {
+        std::lock_guard lock(mutex_);
+        if (follow_successor_ && successor_ && successor_->run_id == run_id) {
+            next = successor_;
+        } else {
+            if (through_sequence <= after_sequence) return {};
+            const auto first = std::upper_bound(
+                events_.begin(), events_.end(), after_sequence,
+                [](std::uint64_t value, const ProgramEvent& event) {
+                    return value < event.sequence;
+                });
+            const auto last = std::upper_bound(
+                first, events_.end(), through_sequence,
+                [](std::uint64_t value, const ProgramEvent& event) {
+                    return value < event.sequence;
+                });
+            return std::vector<ProgramEvent>(first, last);
+        }
+    }
+    return next->events_in_range(after_sequence, through_sequence);
+}
+
 std::optional<CoreCheckpointIdentity> RunControl::latest_checkpoint() const {
     std::shared_ptr<RunControl> next;
     {
@@ -4589,7 +8157,7 @@ asio::awaitable<std::optional<ExactProgramHandoff>> RunControl::latest_handoff_a
     if (commands.empty()) co_return std::nullopt;
     const auto& checkpoint = commands.back();
     const auto  terminal   = checkpoint.terminal_result();
-    const auto  arguments  = checkpoint.command().arguments();
+    const auto& arguments  = detail::JavaScriptCommandAccess::arguments_ref(checkpoint.command());
     if (!checkpoint.completed() ||
         checkpoint.command().kind() != JavaScriptCommandKind::Checkpoint || !terminal ||
         !terminal->is_object() || !terminal->contains("status") ||
@@ -5124,6 +8692,10 @@ asio::awaitable<void> RunControl::hold_graph_migration(
             ProgramCheckpointEvent{checkpoint_identity});
         safe_point_event = checkpoint_event;
         events.push_back(checkpoint_event);
+        const std::uint64_t       prev_seq = previous->event_sequence();
+        const std::uint64_t       end_seq  = checkpoint_event.sequence;
+        std::vector<ProgramEvent> committed_events;
+        if (has_sink()) committed_events = events;
 
         const auto timestamp = std::max(
             {now_ms(), previous->updated_at_ms(), checkpoint.timestamp});
@@ -5160,7 +8732,7 @@ asio::awaitable<void> RunControl::hold_graph_migration(
         data.created_at_ms = previous->created_at_ms();
         data.updated_at_ms = timestamp;
         auto publication = ProgramTransitionPublication{
-            ProgramRunRecord::create(std::move(data)), std::move(journal),
+            detail::RunRecordAccess::create_derived(*previous, std::move(data)), std::move(journal),
             std::move(events), {}};
         const auto safe_point_evidence = ProgramGraphSafePointEvidence(
             materialized->bundle, materialized->version, safe_point);
@@ -5197,7 +8769,7 @@ asio::awaitable<void> RunControl::hold_graph_migration(
         ProgramTransitionPublishResult published = ProgramTransitionPublishResult::Conflict;
         std::exception_ptr             publish_failure;
         try {
-            published = co_await async_transitions().compare_publish_graph_safe_point(
+            published = co_await transitions.publish_graph_safe_point(
                 owner_scope, previous->journal_head(), fence, std::move(publication),
                 safe_point_evidence, candidate_capsule, *expected_execution_lease);
         } catch (...) {
@@ -5212,19 +8784,37 @@ asio::awaitable<void> RunControl::hold_graph_migration(
                 std::rethrow_exception(publish_failure);
             }
         }
-        if (published != ProgramTransitionPublishResult::Published &&
-            published != ProgramTransitionPublishResult::AlreadyPresent) {
-            const auto state = co_await publication_state();
-            if (state == 1) {
-                published = ProgramTransitionPublishResult::AlreadyPresent;
-            } else {
-                uncertain_publication = state != 0;
+        switch (published) {
+            case ProgramTransitionPublishResult::Published:
+            case ProgramTransitionPublishResult::AlreadyPresent:
+                break;
+            case ProgramTransitionPublishResult::Conflict: {
+                const auto state = co_await publication_state();
+                if (state == 1) {
+                    published = ProgramTransitionPublishResult::AlreadyPresent;
+                } else {
+                    uncertain_publication = state != 0;
+                    throw std::runtime_error(
+                        "Program graph migration source checkpoint lost its transition CAS");
+                }
+                break;
             }
-        }
-        if (published != ProgramTransitionPublishResult::Published &&
-            published != ProgramTransitionPublishResult::AlreadyPresent) {
-            throw std::runtime_error(
-                "Program graph migration source checkpoint lost its transition CAS");
+            case ProgramTransitionPublishResult::Stale: {
+                const auto current = co_await transitions->load(owner_scope, run_id);
+                mark_taken_over(current ? current->continuation().fence : fence);
+                throw std::runtime_error(
+                    "Program graph migration source checkpoint lost its transition CAS");
+            }
+            case ProgramTransitionPublishResult::Collected:
+                uncertain_publication = false;
+                throw std::runtime_error(
+                    "Program graph migration source checkpoint referenced a collected storage object");
+            case ProgramTransitionPublishResult::RetryableConflict:
+                uncertain_publication = false;
+                throw std::runtime_error(
+                    "Program graph migration source checkpoint encountered a retryable storage conflict");
+            case ProgramTransitionPublishResult::Unknown:
+                throw_publish_result_unknown();
         }
         source_checkpoint_committed = true;
         clear_execution_lease(expected_execution_lease->id());
@@ -5252,7 +8842,10 @@ asio::awaitable<void> RunControl::hold_graph_migration(
                 "Program graph migration source hold was not durable");
         }
 
-        deliver_event(checkpoint_event);
+        if (committed_events.empty() && has_sink() && end_seq > prev_seq) {
+            committed_events = events_in_range(prev_seq, end_seq);
+        }
+        deliver_durable_events(committed_events);
 
         {
             std::vector<AsyncWaiter> waiters;
@@ -5407,7 +9000,8 @@ asio::awaitable<void> RunControl::release_graph_migration_async(std::uint64_t re
                     auto publication = (co_await attach_run_lineage_async(
                         *transitions,
                         ProgramTransitionPublication{
-                            ProgramRunRecord::create(std::move(data)), std::move(journal), {}, {}}));
+                            detail::RunRecordAccess::create_derived(*previous, std::move(data)),
+                            std::move(journal), {}, {}}));
                     const auto next_execution_lease =
                         make_execution_lease(*materialized, publication);
                     const auto candidate_run = publication.run_record;
@@ -5416,10 +9010,10 @@ asio::awaitable<void> RunControl::release_graph_migration_async(std::uint64_t re
                     std::exception_ptr             publish_failure;
                     try {
                         published = next_execution_lease
-                            ? (co_await transitions->compare_publish_execution(
+                            ? co_await transitions.publish_execution(
                                   owner_scope, previous->journal_head(),
                                   fence, std::move(publication), std::nullopt,
-                                  next_execution_lease))
+                                  next_execution_lease)
                             : ProgramTransitionPublishResult::Conflict;
                     } catch (...) {
                         publish_failure = std::current_exception();
@@ -5437,9 +9031,27 @@ asio::awaitable<void> RunControl::release_graph_migration_async(std::uint64_t re
                             std::rethrow_exception(publish_failure);
                         }
                     }
-                    durable_release =
-                        published == ProgramTransitionPublishResult::Published ||
-                        published == ProgramTransitionPublishResult::AlreadyPresent;
+                    switch (published) {
+                        case ProgramTransitionPublishResult::Published:
+                        case ProgramTransitionPublishResult::AlreadyPresent:
+                            durable_release = true;
+                            break;
+                        case ProgramTransitionPublishResult::Conflict:
+                            durable_release = false;
+                            break;
+                        case ProgramTransitionPublishResult::Stale: {
+                            const auto stored = co_await transitions->load(owner_scope, run_id);
+                            mark_taken_over(stored ? stored->continuation().fence : fence);
+                            durable_release = false;
+                            break;
+                        }
+                        case ProgramTransitionPublishResult::Collected:
+                        case ProgramTransitionPublishResult::RetryableConflict:
+                            durable_release = false;
+                            break;
+                        case ProgramTransitionPublishResult::Unknown:
+                            throw_publish_result_unknown();
+                    }
                     if (durable_release && next_execution_lease) {
                         set_execution_lease(*next_execution_lease);
                     }
@@ -5546,23 +9158,73 @@ ProgramRunRecord RunControl::snapshot() const {
                                    scheduler->stores_inline);
 }
 
-asio::awaitable<bool> RunControl::consume_dynamic_compile() {
-    AttemptOpGuard op_guard(shared_from_this());
-    if (refusal_claimed()) co_return false;
+inline constexpr std::string_view kExpandCompileReservedEventKind = "expand_compile_reserved";
+inline constexpr std::string_view kExpandCompileAbortedEventKind  = "expand_compile_aborted";
+
+asio::awaitable<RunControl::DynamicCompileConsumption> RunControl::consume_dynamic_compile(
+    std::string lineage_operation_id,
+    std::string proposal_hash,
+    bool        allow_new_charge) {
+    const auto     self_keepalive = shared_from_this();
+    AttemptOpGuard op_guard(self_keepalive);
+    try {
+    if (refusal_claimed()) co_return DynamicCompileConsumption::Denied;
+
+    struct UncommittedReservationCleanup {
+        RunControl*                   control;
+        std::optional<std::uint64_t>& staged_sequence;
+
+        void release_uncommitted(std::uint64_t durable_event_sequence = 0) noexcept {
+            if (!staged_sequence) return;
+            const std::uint64_t target_sequence = *staged_sequence;
+            staged_sequence.reset();
+            std::lock_guard lock(control->mutex_);
+            if (!control->events_.empty() &&
+                control->events_.back().sequence == target_sequence &&
+                target_sequence > durable_event_sequence) {
+                control->events_.pop_back();
+                if (control->next_sequence_ > target_sequence) {
+                    --control->next_sequence_;
+                }
+            }
+        }
+
+        void disarm() noexcept { staged_sequence.reset(); }
+        ~UncommittedReservationCleanup() { release_uncommitted(); }
+    };
+
     for (int retry = 0; retry < 3; ++retry) {
-        if (refusal_claimed()) co_return false;
+        if (refusal_claimed()) co_return DynamicCompileConsumption::Denied;
         const auto previous         = co_await async_transitions().load(owner_scope, run_id);
         const auto previous_journal = co_await async_transitions().latest(owner_scope, run_id);
-        if (refusal_claimed()) co_return false;
+        if (refusal_claimed()) co_return DynamicCompileConsumption::Denied;
         if (previous && previous->continuation().fence != fence) {
             mark_taken_over(previous->continuation().fence);
-            co_return false;
+            co_return DynamicCompileConsumption::Denied;
         }
         if (!previous || !previous_journal || previous->journal_head() != previous_journal->id ||
             previous->continuation().state != ContinuationState::Running ||
-            previous->continuation().attempt != attempt ||
-            previous->remaining_budget().max_dynamic_compiles == 0) {
-            co_return false;
+            previous->continuation().attempt != attempt) {
+            co_return DynamicCompileConsumption::Denied;
+        }
+
+        const auto stored_events = co_await async_transitions().load_events(owner_scope, run_id, 0);
+        if (refusal_claimed()) co_return DynamicCompileConsumption::Denied;
+        for (const auto& event : stored_events) {
+            if (event.kind != ProgramEventKind::OperationStarted ||
+                event.operation_id != lineage_operation_id) {
+                continue;
+            }
+            const auto& op_event = std::get<ProgramOperationEvent>(event.payload);
+            if (op_event.operation_kind == kExpandCompileReservedEventKind &&
+                op_event.input_digest == proposal_hash) {
+                limit_dynamic_compiles(previous->remaining_budget().max_dynamic_compiles);
+                co_return DynamicCompileConsumption::AlreadyReserved;
+            }
+        }
+
+        if (!allow_new_charge || previous->remaining_budget().max_dynamic_compiles == 0) {
+            co_return DynamicCompileConsumption::Denied;
         }
 
         const auto lineage = co_await async_transitions().load_run_lineage(owner_scope, run_id);
@@ -5570,9 +9232,43 @@ asio::awaitable<bool> RunControl::consume_dynamic_compile() {
             co_await async_transitions().load_child_relation_head(owner_scope, logical_run_id);
         if (lineage && previous->remaining_budget().max_dynamic_compiles <=
                            (compile_ledger ? compile_ledger->committed_budget().max_dynamic_compiles : 0))
-            co_return false;
+            co_return DynamicCompileConsumption::Denied;
+
         auto remaining = previous->remaining_budget();
         --remaining.max_dynamic_compiles;
+
+        std::optional<std::uint64_t> staged_reservation_sequence;
+        UncommittedReservationCleanup cleanup{this, staged_reservation_sequence};
+        try {
+        std::vector<ProgramEvent>     publication_events;
+        std::optional<ProgramEvent>   reserved_event;
+        {
+            std::lock_guard lock(mutex_);
+            if (next_sequence_ <= previous->event_sequence()) {
+                next_sequence_ = previous->event_sequence() + 1;
+            }
+            const std::uint64_t reservation_sequence = next_sequence_;
+            const std::int64_t  event_ts             = now_ms();
+            auto placeholder_event = preview_event_at(
+                reservation_sequence, attempt, event_ts, lineage_operation_id,
+                ProgramEventKind::OperationStarted,
+                ProgramOperationEvent{std::string(kExpandCompileAbortedEventKind), proposal_hash});
+            reserved_event = preview_event_at(
+                reservation_sequence, attempt, event_ts, lineage_operation_id,
+                ProgramEventKind::OperationStarted,
+                ProgramOperationEvent{std::string(kExpandCompileReservedEventKind), proposal_hash});
+            staged_reservation_sequence = reservation_sequence;
+            events_.push_back(std::move(placeholder_event));
+            ++next_sequence_;
+            for (const auto& ev : events_) {
+                if (ev.sequence > previous->event_sequence() &&
+                    ev.sequence < reservation_sequence) {
+                    publication_events.push_back(ev);
+                }
+            }
+            publication_events.push_back(*reserved_event);
+        }
+
         auto journal = ProgramJournalRecord::create(ProgramJournalRecordData{
             previous->journal_head(), run_id, program_version_id, bundle_id,
             previous_journal->sequence + 1, previous->continuation(), remaining,
@@ -5603,32 +9299,89 @@ asio::awaitable<bool> RunControl::consume_dynamic_compile() {
         data.fork_source_program_version_id   = previous->fork_source_program_version_id();
         data.fork_source_checkpoint_id        = previous->fork_source_checkpoint_id();
         data.recorded_binding_set_fingerprint = previous->recorded_binding_set_fingerprint();
-        data.event_sequence                   = previous->event_sequence();
+        data.event_sequence =
+            publication_events.empty() ? previous->event_sequence() : publication_events.back().sequence;
         data.effect_sequence                  = previous->effect_sequence();
         data.created_at_ms                    = previous->created_at_ms();
         data.updated_at_ms                    = journal.timestamp_ms;
+        const std::uint64_t       prev_seq = previous->event_sequence();
+        const std::uint64_t       end_seq =
+            publication_events.empty() ? prev_seq : publication_events.back().sequence;
+        std::vector<ProgramEvent> committed_events;
+        if (has_sink()) committed_events = publication_events;
         auto publication = ProgramTransitionPublication{
-            ProgramRunRecord::create(std::move(data)), std::move(journal), {}, {}};
-        const auto published = co_await compare_publish_with_lineage_async(
-            async_transitions(), owner_scope, previous->journal_head(), fence,
-            std::move(publication));
-        if (published == ProgramTransitionPublishResult::Published ||
-            published == ProgramTransitionPublishResult::AlreadyPresent) {
-            limit_dynamic_compiles(remaining.max_dynamic_compiles);
-            co_return true;
+            detail::RunRecordAccess::create_derived(*previous, std::move(data)), std::move(journal),
+            std::move(publication_events), {}};
+        ProgramTransitionPublishResult published;
+        try {
+            published = co_await publish_with_lineage_async(
+                transitions, owner_scope, previous->journal_head(), fence, std::move(publication));
+        } catch (...) {
+            rethrow_as_store_write_failure_if_transient(std::current_exception());
         }
-        const auto current = co_await async_transitions().load(owner_scope, run_id);
-        if (current && current->continuation().fence != fence) {
-            mark_taken_over(current->continuation().fence);
-            co_return false;
+        switch (published) {
+            case ProgramTransitionPublishResult::Published:
+            case ProgramTransitionPublishResult::AlreadyPresent: {
+                const std::uint64_t committed_sequence = *staged_reservation_sequence;
+                cleanup.disarm();
+                {
+                    std::lock_guard lock(mutex_);
+                    const auto      it = std::find_if(
+                        events_.begin(), events_.end(),
+                        [committed_sequence](const ProgramEvent& ev) {
+                            return ev.sequence == committed_sequence;
+                        });
+                    if (it != events_.end() && reserved_event) {
+                        *it = std::move(*reserved_event);
+                    }
+                }
+                limit_dynamic_compiles(remaining.max_dynamic_compiles);
+                if (committed_events.empty() && has_sink() && end_seq > prev_seq) {
+                    committed_events = events_in_range(prev_seq, end_seq);
+                }
+                deliver_durable_events(committed_events);
+                co_return DynamicCompileConsumption::Consumed;
+            }
+            case ProgramTransitionPublishResult::Conflict: {
+                const auto current = co_await async_transitions().load(owner_scope, run_id);
+                cleanup.release_uncommitted(current ? current->event_sequence() : 0);
+                if (current && current->continuation().fence != fence) {
+                    mark_taken_over(current->continuation().fence);
+                    co_return DynamicCompileConsumption::Denied;
+                }
+                break;
+            }
+            case ProgramTransitionPublishResult::Stale: {
+                const auto current = co_await async_transitions().load(owner_scope, run_id);
+                cleanup.release_uncommitted(current ? current->event_sequence() : 0);
+                mark_taken_over(current ? current->continuation().fence : fence);
+                co_return DynamicCompileConsumption::Denied;
+            }
+            case ProgramTransitionPublishResult::Collected:
+                cleanup.release_uncommitted(0);
+                co_return DynamicCompileConsumption::Denied;
+            case ProgramTransitionPublishResult::RetryableConflict:
+                cleanup.release_uncommitted(0);
+                break;
+            case ProgramTransitionPublishResult::Unknown:
+                throw_publish_result_unknown();
+        }
+        } catch (...) {
+            cleanup.release_uncommitted(0);
+            throw;
         }
     }
-    co_return false;
+    co_return DynamicCompileConsumption::Denied;
+    } catch (...) {
+        op_guard.release();
+        throw;
+    }
 }
 
 asio::awaitable<ProgramTransitionPublishResult> RunControl::publish_command_reservation(
     RunBudget remaining_budget, RunBudget inflight_reservation) {
     AttemptOpGuard op_guard(shared_from_this());
+    try {
     if (refusal_claimed()) co_return ProgramTransitionPublishResult::Conflict;
     remaining_budget.max_dynamic_compiles = std::min<std::uint64_t>(
         remaining_budget.max_dynamic_compiles, dynamic_compile_ceiling.load());
@@ -5677,24 +9430,47 @@ asio::awaitable<ProgramTransitionPublishResult> RunControl::publish_command_rese
     data.effect_sequence                  = previous.effect_sequence();
     data.created_at_ms                    = previous.created_at_ms();
     data.updated_at_ms                    = journal.timestamp_ms;
-    auto publication = co_await attach_run_lineage_async(async_transitions(), ProgramTransitionPublication{ProgramRunRecord::create(std::move(data)),
+    auto publication = co_await attach_run_lineage_async(async_transitions(), ProgramTransitionPublication{detail::RunRecordAccess::create_derived(previous, std::move(data)),
                                                    std::move(journal), {}, {}, std::nullopt, {}});
     const auto owned_lease = execution_lease();
     ProgramTransitionPublishResult published;
-    if (owned_lease)
-        published = co_await async_transitions().compare_publish_execution(
-            owner_scope, previous.journal_head(), fence, std::move(publication), owned_lease,
-            owned_lease);
-    else
-        published = co_await async_transitions().compare_publish(
-            owner_scope, previous.journal_head(), fence, std::move(publication));
-    if (published == ProgramTransitionPublishResult::Conflict) {
-        const auto current = co_await async_transitions().load(owner_scope, run_id);
-        if (current && current->continuation().fence != fence) {
-            mark_taken_over(current->continuation().fence);
+    try {
+        if (owned_lease)
+            published = co_await transitions.publish_execution(
+                owner_scope, previous.journal_head(), fence, std::move(publication), owned_lease,
+                owned_lease);
+        else
+            published = co_await transitions.publish(
+                owner_scope, previous.journal_head(), fence, std::move(publication));
+    } catch (...) {
+        rethrow_as_store_write_failure_if_transient(std::current_exception());
+    }
+    switch (published) {
+        case ProgramTransitionPublishResult::Published:
+        case ProgramTransitionPublishResult::AlreadyPresent:
+            break;
+        case ProgramTransitionPublishResult::Conflict: {
+            const auto current = co_await async_transitions().load(owner_scope, run_id);
+            if (current && current->continuation().fence != fence)
+                mark_taken_over(current->continuation().fence);
+            break;
         }
+        case ProgramTransitionPublishResult::Stale: {
+            const auto current = co_await async_transitions().load(owner_scope, run_id);
+            mark_taken_over(current ? current->continuation().fence : fence);
+            break;
+        }
+        case ProgramTransitionPublishResult::Collected:
+        case ProgramTransitionPublishResult::RetryableConflict:
+            break;
+        case ProgramTransitionPublishResult::Unknown:
+            throw_publish_result_unknown();
     }
     co_return published;
+    } catch (...) {
+        op_guard.release();
+        throw;
+    }
 }
 
 asio::awaitable<ProgramTransitionPublishResult> RunControl::publish_javascript_command(
@@ -5708,6 +9484,7 @@ asio::awaitable<ProgramTransitionPublishResult> RunControl::publish_javascript_c
     std::optional<json>        await_started_at,
     std::vector<ProgramJavaScriptCommandJournalEntry>* attempt_commands) {
     AttemptOpGuard op_guard(shared_from_this());
+    try {
     if (refusal_claimed()) co_return ProgramTransitionPublishResult::Conflict;
     if (remaining_budget)
         remaining_budget->max_dynamic_compiles = std::min<std::uint64_t>(
@@ -5746,6 +9523,7 @@ asio::awaitable<ProgramTransitionPublishResult> RunControl::publish_javascript_c
     int  attempts_after_hint = 0;  // the read that replaces a dropped hint is not one of the attempts
     for (int retry = 0; retry < kRunPublicationAttempts + attempts_after_hint; ++retry) {
         detail::KeyedOperationLock::Guard publication_lock;
+        try {
         if (serialize_with_child_relations) {
             publication_lock =
                 co_await lock_child_relation_publication(async_transitions(), owner_scope,
@@ -5823,8 +9601,8 @@ asio::awaitable<ProgramTransitionPublishResult> RunControl::publish_javascript_c
         auto next_await_started_at = await_started_at;
         if (found) {
             if (found->bundle_id() != bundle_id ||
-                detail::canonical_json_bytes(found->command().to_json()) !=
-                    detail::canonical_json_bytes(command.to_json()) ||
+                detail::JavaScriptCommandAccess::canonical_bytes(found->command()) !=
+                    detail::JavaScriptCommandAccess::canonical_bytes(command) ||
                 found->effect_identity() != effect_identity) {
                 if (stale_hint()) continue;
                 publication_lock.unlock();
@@ -5846,15 +9624,20 @@ asio::awaitable<ProgramTransitionPublishResult> RunControl::publish_javascript_c
                 auto starts  = found->await_started_at();
                 if (next_await_started_at) {
                     json merged = starts ? *starts : json::object();
+                    bool retry_stale_hint = false;
                     for (const auto& [operation_id, started_at] : next_await_started_at->items()) {
                         // A recorded start never moves.
                         if (merged.contains(operation_id) && merged[operation_id] != started_at) {
-                            if (stale_hint()) continue;
+                            if (stale_hint()) {
+                                retry_stale_hint = true;
+                                break;
+                            }
                             publication_lock.unlock();
                             co_return co_await conflict_after_reload();
                         }
                         merged[operation_id] = started_at;
                     }
+                    if (retry_stale_hint) continue;
                     starts = std::move(merged);
                 }
                 if (members == found->settled_members() && starts == found->await_started_at()) {
@@ -5891,11 +9674,10 @@ asio::awaitable<ProgramTransitionPublishResult> RunControl::publish_javascript_c
             latest_command_checkpoint = std::get<ProgramCheckpointEvent>(event->payload).checkpoint;
             break;
         }
-        std::vector<ProgramEvent> deferred_checkpoint_events;
-        for (const auto& event : events) {
-            if (event.kind == ProgramEventKind::CheckpointPublished)
-                deferred_checkpoint_events.push_back(event);
-        }
+        const std::uint64_t       prev_seq = previous->event_sequence();
+        const std::uint64_t       end_seq  = events.empty() ? prev_seq : events.back().sequence;
+        std::vector<ProgramEvent> committed_events;
+        if (has_sink()) committed_events = events;
         auto journal = ProgramJournalRecord::create(ProgramJournalRecordData{
             previous->journal_head(), run_id, program_version_id, bundle_id,
             previous_journal->sequence + 1, previous->continuation(),
@@ -5936,51 +9718,82 @@ asio::awaitable<ProgramTransitionPublishResult> RunControl::publish_javascript_c
             attempt_commands
                 ? std::vector<ProgramJavaScriptCommandJournalEntry>{entry}
                 : std::vector<ProgramJavaScriptCommandJournalEntry>{std::move(entry)};
-        auto publication = ProgramTransitionPublication{ProgramRunRecord::create(std::move(data)),
-                                                        std::move(journal),
-                                                        std::move(events),
-                                                        {},
-                                                        std::nullopt,
-                                                        std::move(published_commands)};
+        auto publication = ProgramTransitionPublication{
+            detail::RunRecordAccess::create_derived(*previous, std::move(data)),
+            std::move(journal),
+            std::move(events),
+            {},
+            std::nullopt,
+            std::move(published_commands)};
         publication = co_await attach_run_lineage_async(async_transitions(), std::move(publication));
         const auto owned_lease = execution_lease();
         ProgramTransitionPublishResult published;
-        if (owned_lease)
-            published = co_await async_transitions().compare_publish_execution(
-                owner_scope, previous->journal_head(), fence, std::move(publication), owned_lease,
-                owned_lease);
-        else
-            published = co_await async_transitions().compare_publish(
-                owner_scope, previous->journal_head(), fence, std::move(publication));
-        if (published == ProgramTransitionPublishResult::Published ||
-            published == ProgramTransitionPublishResult::AlreadyPresent) {
-            if (attempt_commands) {
-                bool needs_reload = false;
-                {
-                    std::lock_guard lock(mutex_);
-                    if (published == ProgramTransitionPublishResult::Published &&
-                        entry.sequence() == attempt_commands->size() + 1) {
-                        attempt_commands->push_back(std::move(entry));
-                    } else if (attempt_commands->empty() ||
-                               attempt_commands->back().id() != entry.id()) {
-                        needs_reload = true;
+        try {
+            if (owned_lease)
+                published = co_await transitions.publish_execution(
+                    owner_scope, previous->journal_head(), fence, std::move(publication),
+                    owned_lease, owned_lease);
+            else
+                published = co_await transitions.publish(
+                    owner_scope, previous->journal_head(), fence, std::move(publication));
+        } catch (...) {
+            rethrow_as_store_write_failure_if_transient(std::current_exception());
+        }
+        bool published_now = false;
+        switch (published) {
+            case ProgramTransitionPublishResult::Published:
+                published_now = true;
+                [[fallthrough]];
+            case ProgramTransitionPublishResult::AlreadyPresent: {
+                if (attempt_commands) {
+                    bool needs_reload = false;
+                    {
+                        std::lock_guard lock(mutex_);
+                        if (published_now &&
+                            entry.sequence() == attempt_commands->size() + 1) {
+                            attempt_commands->push_back(std::move(entry));
+                        } else if (attempt_commands->empty() ||
+                                   attempt_commands->back().id() != entry.id()) {
+                            needs_reload = true;
+                        }
+                    }
+                    if (needs_reload) {
+                        co_await reload_attempt_commands();
                     }
                 }
-                if (needs_reload) {
-                    co_await reload_attempt_commands();
+                publication_lock.unlock();
+                if (terminal_result && command.kind() == JavaScriptCommandKind::Checkpoint) {
+                    co_await reach_latest_handoff_if_requested();
                 }
+                if (terminal_result && latest_command_checkpoint) {
+                    std::lock_guard lock(mutex_);
+                    latest_checkpoint_ = latest_command_checkpoint;
+                }
+                if (committed_events.empty() && has_sink() && end_seq > prev_seq) {
+                    committed_events = events_in_range(prev_seq, end_seq);
+                }
+                deliver_durable_events(committed_events);
+                co_return published;
             }
-            publication_lock.unlock();
-            if (terminal_result && command.kind() == JavaScriptCommandKind::Checkpoint) {
-                co_await reach_latest_handoff_if_requested();
+            case ProgramTransitionPublishResult::Conflict:
+                break;
+            case ProgramTransitionPublishResult::Stale: {
+                const auto current_after_stale =
+                    co_await async_transitions().load(owner_scope, run_id);
+                mark_taken_over(current_after_stale
+                                    ? current_after_stale->continuation().fence
+                                    : fence);
+                publication_lock.unlock();
+                co_return co_await conflict_after_reload();
             }
-            if (terminal_result && latest_command_checkpoint) {
-                std::lock_guard lock(mutex_);
-                latest_checkpoint_ = latest_command_checkpoint;
-            }
-            for (const auto& event : deferred_checkpoint_events)
-                deliver_event(event);
-            co_return published;
+            case ProgramTransitionPublishResult::Collected:
+                publication_lock.unlock();
+                co_return ProgramTransitionPublishResult::Collected;
+            case ProgramTransitionPublishResult::RetryableConflict:
+                (void)stale_hint();
+                continue;
+            case ProgramTransitionPublishResult::Unknown:
+                throw_publish_result_unknown();
         }
         const auto current_after_conflict = co_await async_transitions().load(owner_scope, run_id);
         if (current_after_conflict &&
@@ -6004,8 +9817,16 @@ asio::awaitable<ProgramTransitionPublishResult> RunControl::publish_javascript_c
                 co_return co_await conflict_after_reload();
             }
         }
+        } catch (...) {
+            publication_lock.unlock();
+            throw;
+        }
     }
     co_return co_await conflict_after_reload();
+    } catch (...) {
+        op_guard.release();
+        throw;
+    }
 }
 
 }  // namespace detail
@@ -6221,20 +10042,21 @@ struct ProgramRuntime::Impl : std::enable_shared_from_this<ProgramRuntime::Impl>
         } else {
             if (!NEOGRAPH_BUILD_THREADS) throw ProgramExecutorRequired();
             // Today's pools are one implementation of an executor: attempts on `scheduler_threads` threads,
-            // deadline timers on one, waiters on the system executor.
+            // deadline timers on one, waiters on the process waiter pool.
             pool.emplace(config.scheduler_threads);
             deadline_pool.emplace(1);
             const asio::any_io_executor attempts = pool->get_executor(), deadlines = deadline_pool->get_executor();
-            executors->install(attempts, deadlines, asio::system_executor{}, {}, {});
+            executors->install(attempts, deadlines, process_waiter_pool().get_executor(), {}, {});
             // The pools go with the runtime, which joins them first, and the handles may outlive it: each pool closes
-            // the scheduler as it is destroyed. The system executor's context lasts as long as the process.
+            // the scheduler as it is destroyed. The process waiter pool lasts as long as the process.
             detail::close_with_execution_contexts(executors, {&attempts, &deadlines});
         }
         // Every operation of the runtime is a coroutine that awaits the stores (#557); the synchronous API runs the
         // same coroutine to completion on the calling thread. That wait is refused (RuntimeScheduler::run_blocking)
         // where it would hang the thread that has to complete the store call, unless every store completes at once.
-        transitions = config.transitions;
-        const auto* sync_transitions = dynamic_cast<const SyncProgramTransitionStore*>(config.transitions.get());
+        // The handle takes the host's store: nothing of the runtime reaches it through the configuration any more.
+        transitions = detail::CheckedTransitions(std::move(config.transitions));
+        const auto* sync_transitions = dynamic_cast<const SyncProgramTransitionStore*>(transitions.get());
         const auto* sync_fragments   = dynamic_cast<const SyncTaskGraphFragmentStore*>(config.task_graph_fragments.get());
         executors->stores_inline =
             (!config.catalog || config.catalog->completes_inline()) &&
@@ -6284,8 +10106,9 @@ struct ProgramRuntime::Impl : std::enable_shared_from_this<ProgramRuntime::Impl>
         control->set_descendant_cancel_callback(descendant_canceller());
         {
             std::lock_guard process_lock(process_state->controls_mutex);
-            std::erase_if(process_state->held_controls, [](const auto& entry) { return entry.control.expired(); });
-            process_state->held_controls.push_back({control->owner_scope, control->run_id, control});
+            process_state->held_controls.sweep_step(control_weak_expired, 2);
+            process_state->held_controls.prune_key(control->owner_scope, control->run_id, control_weak_expired);
+            process_state->held_controls.insert(control->owner_scope, control->run_id, control);
             const auto found = process_state->pending_notices.find({control->owner_scope, control->run_id});
             if (found != process_state->pending_notices.end()) {
                 for (auto& notice : found->second) control->add_notice(std::move(notice));
@@ -6297,62 +10120,113 @@ struct ProgramRuntime::Impl : std::enable_shared_from_this<ProgramRuntime::Impl>
 
     // Ends the run `run_id`, a descendant of a run that is being cancelled: through its live control when this process
     // executes it, else from its record when it is Interrupted or Running (a run that another process resumed is ended
-    // by its Cancelled record; that process finds its terminal publication refused). False when it is over already.
-    asio::awaitable<bool> cancel_descendant(std::string owner, std::string run_id, detail::CancellationCause cause,
-                                            std::shared_ptr<detail::ReentrantOperationLock> held) {
-        std::vector<std::shared_ptr<detail::RunControl>> held_matches;
-        {
-            std::lock_guard process_lock(process_state->controls_mutex);
-            std::erase_if(process_state->held_controls, [](const auto& entry) { return entry.control.expired(); });
-            for (const auto& entry : process_state->held_controls) {
-                if (entry.owner_scope != owner || entry.run_id != run_id) continue;
-                if (auto control = entry.control.lock()) held_matches.push_back(std::move(control));
-            }
-        }
-        std::shared_ptr<detail::RunControl> primary;
-        if (const auto live = find_process_control(owner, run_id)) {
-            if (!live->try_result()) primary = live;
-        }
-        if (!primary) {
-            for (const auto& candidate : held_matches) {
-                const auto existing_result = candidate->try_result();
-                if (!existing_result || existing_result->status() == ProgramTerminalStatus::Interrupted) {
-                    if (!primary || candidate->attempt >= primary->attempt) primary = candidate;
+    // by its Cancelled record; that process finds its terminal publication refused). NotCancelled when it is over
+    // already.
+    asio::awaitable<detail::DescendantCancellation> cancel_descendant(
+        std::string owner, std::string run_id, detail::CancellationCause cause,
+        std::shared_ptr<detail::ReentrantOperationLock> held) {
+        using detail::DescendantCancellation;
+        std::string                     current_run_id = std::move(run_id);
+        std::unordered_set<std::string> visited{current_run_id};
+        for (std::size_t hop = 0; hop <= detail::kMaxLineageHops; ++hop) {
+            std::vector<std::shared_ptr<detail::RunControl>> held_matches;
+            {
+                std::lock_guard process_lock(process_state->controls_mutex);
+                if (auto* bucket = process_state->held_controls.prune_key(
+                        owner, current_run_id, control_weak_expired)) {
+                    for (const auto& weak : *bucket) {
+                        if (auto control = weak.lock()) held_matches.push_back(std::move(control));
+                    }
                 }
             }
-        }
-        if (!primary) {
-            const auto record = co_await transitions->load(owner, run_id);
-            if (!record) co_return false;
-            const auto state = record->continuation().state;
-            if (state != ContinuationState::Interrupted && state != ContinuationState::Running) co_return false;
-            primary = co_await make_record_control(*record);
-        }
-        primary->cancel_running_record_durably = true;
-        const bool cancelled = co_await primary->cancel_async(cause, held);
-        if (cancelled) {
-            const auto cancelled_result = primary->try_result();
-            std::optional<ProgramEvent> terminal_event;
-            const auto events = primary->events_after(0);
-            if (!events.empty() && events.back().kind == ProgramEventKind::Terminal)
-                terminal_event = events.back();
-            if (cancelled_result) {
-                for (const auto& other : held_matches) {
-                    if (other == primary || other->attempt != primary->attempt) continue;
-                    other->adopt_cancelled_terminal(cause, *cancelled_result, terminal_event);
-                    co_await other->cancel_children_async(cause, held);
+            std::shared_ptr<detail::RunControl> primary;
+            if (const auto live = find_process_control(owner, current_run_id)) {
+                if (!live->try_result()) primary = live;
+            }
+            if (!primary) {
+                for (const auto& candidate : held_matches) {
+                    const auto existing_result = candidate->try_result();
+                    if (!existing_result ||
+                        existing_result->status() == ProgramTerminalStatus::Interrupted) {
+                        if (!primary || candidate->attempt >= primary->attempt) primary = candidate;
+                    }
                 }
             }
+            // A held control read back from the stores was built from a record that has a checkpoint (an Interrupted,
+            // AmbiguousEffect, terminal or checkpointed Running one), and a run's later records keep a checkpoint once
+            // one has it: such a control is never of a run in the state handled below.
+            if (!primary) {
+                const auto record = co_await transitions->load(owner, current_run_id);
+                if (!record)
+                    co_return hop > 0 ? DescendantCancellation::EndNotWritten
+                                      : DescendantCancellation::NotCancelled;
+                const auto state = record->continuation().state;
+                const bool can_cancel_from_record =
+                    state == ContinuationState::Interrupted ||
+                    (state == ContinuationState::Running && record->exact_checkpoint().has_value());
+                if (!can_cancel_from_record) {
+                    const auto lineage_hop = co_await detail::resolve_active_lineage_run_id_async(
+                        transitions, owner, current_run_id);
+                    if (lineage_hop.status == detail::LineageHopStatus::Corrupt)
+                        co_return DescendantCancellation::EndNotWritten;
+                    if (lineage_hop.status == detail::LineageHopStatus::Replaced) {
+                        if (hop == detail::kMaxLineageHops ||
+                            !visited.insert(lineage_hop.next_run_id).second)
+                            co_return DescendantCancellation::EndNotWritten;
+                        current_run_id = lineage_hop.next_run_id;
+                        continue;
+                    }
+                    if (state != ContinuationState::Running)
+                        co_return DescendantCancellation::NotCancelled;
+                    // No attempt of this Running run executes here, and it has no checkpoint for its Cancelled state:
+                    // only an attempt of its Program can make one, so nothing is written from here. A run that shows
+                    // nothing beyond its first publication is ended by its parent's end (end_unstarted_children); one
+                    // that has moved on from it is not cancelled, and the caller says so.
+                    co_return (co_await is_unstarted_child_dispatch(transitions, owner, *record))
+                        ? DescendantCancellation::LeftToEnder
+                        : DescendantCancellation::RunningWithoutCheckpoint;
+                }
+                primary = co_await make_record_control(*record);
+            }
+            primary->cancel_running_record_durably = true;
+            const bool cancelled                   = co_await primary->cancel_async(cause, held);
+            if (cancelled) {
+                const auto cancelled_result = primary->try_result();
+                std::optional<ProgramEvent> terminal_event;
+                const auto                  events = primary->events_after(0);
+                if (!events.empty() && events.back().kind == ProgramEventKind::Terminal)
+                    terminal_event = events.back();
+                if (cancelled_result) {
+                    for (const auto& other : held_matches) {
+                        if (other == primary || other->attempt != primary->attempt) continue;
+                        other->adopt_cancelled_terminal(cause, *cancelled_result, terminal_event);
+                        co_await other->cancel_children_async(cause, held);
+                    }
+                }
+                co_return DescendantCancellation::Cancelled;
+            }
+            const auto lineage_hop = co_await detail::resolve_active_lineage_run_id_async(
+                transitions, owner, current_run_id);
+            if (lineage_hop.status == detail::LineageHopStatus::Corrupt)
+                co_return DescendantCancellation::EndNotWritten;
+            if (lineage_hop.status == detail::LineageHopStatus::Replaced) {
+                if (hop == detail::kMaxLineageHops || !visited.insert(lineage_hop.next_run_id).second)
+                    co_return DescendantCancellation::EndNotWritten;
+                current_run_id = lineage_hop.next_run_id;
+                continue;
+            }
+            co_return primary->read_back_from_record ? DescendantCancellation::EndNotWritten
+                                                     : DescendantCancellation::NotCancelled;
         }
-        co_return cancelled;
+        co_return DescendantCancellation::EndNotWritten;
     }
 
     detail::DescendantCancelCallback descendant_canceller() {
         return [weak_impl = weak_from_this()](std::string owner, std::string run_id, detail::CancellationCause cause,
                                               std::shared_ptr<detail::ReentrantOperationLock> held)
-                   -> asio::awaitable<bool> {
+                   -> asio::awaitable<detail::DescendantCancellation> {
             const auto keep = weak_impl.lock();
-            if (!keep) co_return false;
+            if (!keep) co_return detail::DescendantCancellation::NotCancelled;
             co_return co_await keep->cancel_descendant(std::move(owner), std::move(run_id), cause, std::move(held));
         };
     }
@@ -6366,14 +10240,21 @@ struct ProgramRuntime::Impl : std::enable_shared_from_this<ProgramRuntime::Impl>
     // control and cancelled with it. The same ending applies to a child that a running parent created and never
     // started (its creation stopped after the first publication), once the parent has ended. The result has a notice
     // for every child that was not ended, and none for a child that this call or another path ended.
-    asio::awaitable<std::vector<ProgramNotice>> end_unstarted_children(std::string owner_scope,
-                                                                       std::string logical_run_id,
-                                                                       std::string parent_run_id) {
+    // `left_to_ender` names the children that the parent's cancellation (`cause`, under the coordination lock `held`)
+    // left here; for each of them that this call does not end, the cancellation's decision is taken again, once.
+    asio::awaitable<std::vector<ProgramNotice>> end_unstarted_children(
+        std::string owner_scope, std::string logical_run_id, std::string parent_run_id,
+        std::vector<std::string> left_to_ender = {}, detail::CancellationCause cause = detail::CancellationCause::None,
+        std::shared_ptr<detail::ReentrantOperationLock> held = {}) {
         std::vector<ProgramNotice> not_ended;
-        const auto notice = [&](const std::string& child_run_id, std::string reason, std::string code = {}) {
+        const auto                 canceller = descendant_canceller();
+        // `cause` is the text of the exception that stopped the child's end, when one did.
+        const auto notice = [&](const std::string& child_run_id, std::string reason, std::string code = {},
+                                std::string cause = {}) {
             json witness{{"child_run_id", child_run_id}, {"parent_run_id", parent_run_id},
                          {"reason", std::move(reason)}};
             if (!code.empty()) witness["diagnostic_code"] = std::move(code);
+            if (!cause.empty()) witness["cause"] = notice_text(std::move(cause));
             not_ended.push_back(ProgramNotice{"P_CHILD_NOT_ENDED",
                                               "A child run that its cancelled parent published and never dispatched "
                                               "was not ended",
@@ -6393,14 +10274,25 @@ struct ProgramRuntime::Impl : std::enable_shared_from_this<ProgramRuntime::Impl>
             if (const auto live = find_process_control(owner_scope, relation.child_run_id); live && !live->try_result())
                 continue;
             try {
-                if ((co_await end_unstarted_child(owner_scope, relation.child_run_id)) ==
-                        UnstartedChildEnding::NotUnstarted &&
-                    published_only)
+                const auto ending = co_await end_unstarted_child(owner_scope, relation.child_run_id);
+                if (ending == UnstartedChildEnding::NotUnstarted && published_only) {
                     notice(relation.child_run_id, "child_started");
+                } else if (ending != UnstartedChildEnding::Ended &&
+                           std::find(left_to_ender.begin(), left_to_ender.end(), relation.child_run_id) !=
+                               left_to_ender.end()) {
+                    // The parent's cancellation left this child here, and it is no longer unstarted (it moved on,
+                    // paused or ended): the cancellation's decision is taken again from its record, and said as there.
+                    if (auto witness = co_await detail::cancel_one_descendant(
+                            canceller, transitions, owner_scope, relation.child_run_id, cause, held, nullptr))
+                        not_ended.push_back(ProgramNotice{
+                            "P_CHILD_CANCEL_FAILED",
+                            "Descendant run could not be cancelled when its parent was cancelled",
+                            std::move(*witness)});
+                }
             } catch (const ProgramDiagnosticError& error) {
-                notice(relation.child_run_id, "diagnostic", error.diagnostic().code);
-            } catch (const std::exception&) {
-                notice(relation.child_run_id, "store_error");
+                notice(relation.child_run_id, "diagnostic", error.diagnostic().code, error.what());
+            } catch (const std::exception& error) {
+                notice(relation.child_run_id, "store_error", {}, error.what());
             } catch (...) {
                 notice(relation.child_run_id, "non_standard_exception");
             }
@@ -6428,12 +10320,12 @@ struct ProgramRuntime::Impl : std::enable_shared_from_this<ProgramRuntime::Impl>
         if (record->terminal_result()) co_return UnstartedChildEnding::EndedElsewhere;
         if (!(co_await is_unstarted_child_dispatch(transitions, owner_scope, *record)))
             co_return UnstartedChildEnding::NotUnstarted;
-        const auto version = co_await config.catalog->resolve_version_async(owner_scope, record->program_version_id());
-        if (!version)
+        auto pinned = co_await detail::CatalogRuntimeAccess::resolve_and_pin_async(
+            *config.catalog, owner_scope, record->program_version_id());
+        if (!pinned)
             throw_runtime_diagnostic("P_VERSION_NOT_FOUND",
                                      "Program version required to end an undispatched child was not found",
                                      json{{"child_run_id", child_run_id}});
-        auto pinned = co_await detail::CatalogRuntimeAccess::pin_async(*config.catalog, *version);
         if (pinned->bundle.id() != record->bundle_id())
             throw_runtime_diagnostic("P_RUN_RECOVERY_IDENTITY", "Undispatched child identity is incompatible",
                                      json{{"child_run_id", child_run_id}});
@@ -6452,8 +10344,9 @@ struct ProgramRuntime::Impl : std::enable_shared_from_this<ProgramRuntime::Impl>
         detail::RunOutcome cancelled;
         cancelled.status           = ProgramTerminalStatus::Cancelled;
         cancelled.remaining_budget = record->remaining_budget();
+        // The record shows nothing beyond the child's first publication, whichever end its parent had.
         cancelled.failure          = ProgramFailure{
-            "P_RUNTIME_CANCELLED", "Parent Program was cancelled before the child was dispatched",
+            "P_RUNTIME_CANCELLED", "Parent Program ended before the child published any progress",
             control->operation_id, "", 0, json::object()};
         co_await control->complete_async(std::move(cancelled));
         // complete_async reports a terminal publication that did not happen on the control, not by throwing: its
@@ -6500,7 +10393,8 @@ struct ProgramRuntime::Impl : std::enable_shared_from_this<ProgramRuntime::Impl>
             }
             co_return co_await impl->end_unstarted_children(std::move(parent.owner_scope),
                                                             std::move(parent.logical_run_id),
-                                                            std::move(parent.run_id));
+                                                            std::move(parent.run_id), std::move(parent.left_to_ender),
+                                                            parent.cause, std::move(parent.held));
         };
     }
 
@@ -6516,10 +10410,11 @@ struct ProgramRuntime::Impl : std::enable_shared_from_this<ProgramRuntime::Impl>
             std::vector<std::shared_ptr<detail::RunControl>> later;
             {
                 std::lock_guard process_lock(state->controls_mutex);
-                for (const auto& entry : state->controls) {
-                    if (entry.owner_scope != requester->owner_scope || entry.run_id != requester->run_id) continue;
-                    if (const auto live = entry.control.lock(); live && live->attempt > requester->attempt)
-                        later.push_back(live);
+                if (const auto* bucket = state->controls.find_bucket(requester->owner_scope, requester->run_id)) {
+                    for (const auto& weak : *bucket) {
+                        if (const auto live = weak.lock(); live && live->attempt > requester->attempt)
+                            later.push_back(live);
+                    }
                 }
             }
             return std::any_of(later.begin(), later.end(),
@@ -6566,8 +10461,9 @@ struct ProgramRuntime::Impl : std::enable_shared_from_this<ProgramRuntime::Impl>
         co_return std::move(*produced);
     }
 
-    // config.transitions, awaited by every coroutine of the runtime.
-    std::shared_ptr<ProgramTransitionStore>                transitions;
+    // config.transitions, awaited by every coroutine of the runtime. The runtime reads it through the handle and
+    // publishes through the handle's checked operations.
+    detail::CheckedTransitions                             transitions;
 
     // The runtime's pools; empty when the host gave an executor.
     std::optional<asio::thread_pool>                       pool;
@@ -6678,28 +10574,53 @@ struct ProgramRuntime::Impl : std::enable_shared_from_this<ProgramRuntime::Impl>
                 d.proposal.data().owner_scope, d.parent.run.run_id()));
             ProgramTransitionPublishResult result;
             if (lease)
-                result = (co_await transitions->compare_publish_execution(
+                result = co_await transitions.publish_execution(
                                       d.proposal.data().owner_scope, previous->journal_head(),
-                                      expected_fence, std::move(publication), lease, lease));
+                                      expected_fence, std::move(publication), lease, lease);
             else
-                result = (co_await transitions->compare_publish(
+                result = co_await transitions.publish(
                                       d.proposal.data().owner_scope, previous->journal_head(),
-                                      expected_fence, std::move(publication)));
-            if (result == ProgramTransitionPublishResult::Published) co_return;
-            if (result == ProgramTransitionPublishResult::AlreadyPresent) {
-                if (d.state == ProgramChildSynthesisState::Compiling ||
-                    d.state == ProgramChildSynthesisState::Validating)
-                    throw_runtime_diagnostic("P_CHILD_SYNTHESIS_CONFLICT",
-                                             "A durable synthesis claim already has an owner");
-                co_return;
-            }
-            const auto current =
-                (co_await transitions->load(d.proposal.data().owner_scope, d.parent.run.run_id()));
-            if (current && current->continuation().fence != expected_fence) {
-                if (control) control->mark_taken_over(current->continuation().fence);
-                throw_runtime_diagnostic(
-                    "P_CHILD_SYNTHESIS_CONFLICT",
-                    "Child synthesis stage lost its parent or record compare-and-swap");
+                                      expected_fence, std::move(publication));
+            switch (result) {
+                case ProgramTransitionPublishResult::Published:
+                    co_return;
+                case ProgramTransitionPublishResult::AlreadyPresent:
+                    if (d.state == ProgramChildSynthesisState::Compiling ||
+                        d.state == ProgramChildSynthesisState::Validating)
+                        throw_runtime_diagnostic("P_CHILD_SYNTHESIS_CONFLICT",
+                                                 "A durable synthesis claim already has an owner");
+                    co_return;
+                case ProgramTransitionPublishResult::Conflict: {
+                    const auto current =
+                        (co_await transitions->load(d.proposal.data().owner_scope,
+                                                    d.parent.run.run_id()));
+                    if (current && current->continuation().fence != expected_fence) {
+                        if (control) control->mark_taken_over(current->continuation().fence);
+                        throw_runtime_diagnostic(
+                            "P_CHILD_SYNTHESIS_CONFLICT",
+                            "Child synthesis stage lost its parent or record compare-and-swap");
+                    }
+                    break;
+                }
+                case ProgramTransitionPublishResult::Stale: {
+                    const auto current =
+                        (co_await transitions->load(d.proposal.data().owner_scope,
+                                                    d.parent.run.run_id()));
+                    if (control)
+                        control->mark_taken_over(current ? current->continuation().fence
+                                                         : expected_fence);
+                    throw_runtime_diagnostic(
+                        "P_CHILD_SYNTHESIS_CONFLICT",
+                        "Child synthesis stage lost its parent or record compare-and-swap");
+                }
+                case ProgramTransitionPublishResult::Collected:
+                    throw_runtime_diagnostic(
+                        "P_STORAGE_COLLECTED",
+                        "Child synthesis stage referenced a collected storage object");
+                case ProgramTransitionPublishResult::RetryableConflict:
+                    break;
+                case ProgramTransitionPublishResult::Unknown:
+                    throw_publish_result_unknown();
             }
         }
         throw_runtime_diagnostic(
@@ -6792,12 +10713,20 @@ struct ProgramRuntime::Impl : std::enable_shared_from_this<ProgramRuntime::Impl>
                    : std::nullopt;
     }
 
+    struct RecoveredChildHandoffMeta {
+        std::string link_id;
+        std::string link_receipt;
+        std::string child_program_version_id;
+        std::string child_bundle_id;
+    };
+
     // `host_opt_in`: RuntimeConfig::recover_existing_child_commands. Without it only a child whose result the parent's
     // relation already holds is rejoined: it ran, and rejoining it dispatches nothing (#658).
     asio::awaitable<std::optional<ProgramChildRecord>> recoverable_existing_child(
         std::shared_ptr<detail::RunControl> parent, std::string binding, json input,
         std::string operation, bool host_opt_in, bool* relation_recorded = nullptr,
-        bool* binding_valid = nullptr) const {
+        bool* binding_valid = nullptr, RecoveredChildHandoffMeta* resolved_meta = nullptr,
+        std::optional<std::string> execution_key = std::nullopt) const {
         if (relation_recorded) *relation_recorded = false;
         if (binding_valid) *binding_valid = false;
         const auto run = (co_await parent->snapshot_async());
@@ -6806,6 +10735,25 @@ struct ProgramRuntime::Impl : std::enable_shared_from_this<ProgramRuntime::Impl>
             run.continuation().state != ContinuationState::Running ||
             parent->cancellation_cause() != detail::CancellationCause::None)
             co_return std::nullopt;
+        const std::string effective_key = execution_key.value_or(operation);
+        const auto matches_row = [&](const ProgramChildRecord& row_child) -> bool {
+            if (!execution_key) {
+                return detail::child_matches_spawn_operation(run, row_child, operation);
+            }
+            const auto row_expected_id = detail::sha256_identity(
+                "program-dsl-child/v1",
+                detail::canonical_json_bytes(
+                    json{{"owner_scope", parent->owner_scope},
+                         {"parent_run_id", parent->run_id},
+                         {"parent_program_version_id", parent->program_version_id},
+                         {"link_id", row_child.link_id},
+                         {"operation_id", operation},
+                         {"execution_key", *execution_key}}));
+            if (row_child.child_run_id == row_expected_id) return true;
+            const auto expected_trace =
+                run.invocation().correlation_id + ":" + operation + ":" + *execution_key;
+            return row_child.invocation.trace_id == expected_trace;
+        };
         // A control that never lived before this attempt (the first attempt of a run that nobody took over) has no
         // earlier children to find by their operation, and a spawn does not read the rows of its parent. A later
         // attempt, or a taken-over run, reads them once for the operations its journal repeats.
@@ -6813,7 +10761,7 @@ struct ProgramRuntime::Impl : std::enable_shared_from_this<ProgramRuntime::Impl>
         if (parent->attempt > 1 || parent->fence > 1)
             earlier_rows = co_await transitions->load_child_relations(parent->owner_scope, parent->logical_run_id);
         for (const auto& row : earlier_rows) {
-            if (detail::child_matches_spawn_operation(run, row.child(), operation)) {
+            if (matches_row(row.child())) {
                 if (relation_recorded) *relation_recorded = true;
                 break;
             }
@@ -6842,11 +10790,11 @@ struct ProgramRuntime::Impl : std::enable_shared_from_this<ProgramRuntime::Impl>
                          {"parent_program_version_id", parent->program_version_id},
                          {"link_id", link.id()},
                          {"operation_id", std::string(operation)},
-                         {"execution_key", std::string(operation)}}));
+                         {"execution_key", effective_key}}));
             child = co_await load_child_record(transitions, parent->owner_scope, parent->logical_run_id, expected_id);
             if (!child) {
                 for (const auto& row : earlier_rows) {
-                    if (detail::child_matches_spawn_operation(run, row.child(), operation)) {
+                    if (matches_row(row.child())) {
                         child = row.child();
                         break;
                     }
@@ -6855,7 +10803,7 @@ struct ProgramRuntime::Impl : std::enable_shared_from_this<ProgramRuntime::Impl>
             if (child && relation_recorded) *relation_recorded = true;
         }
         if (!child || child->link_id != link.id() ||
-            child->link_receipt != link.serialize_canonical() ||
+            child->link_receipt != detail::ModuleLinkReceiptAccess::canonical_bytes(link) ||
             child->invocation.parent_run_id != parent->logical_run_id ||
             child->invocation.child_depth != parent->persisted_invocation.child_depth + 1 ||
             detail::canonical_json_bytes(child->invocation.input) !=
@@ -6885,6 +10833,12 @@ struct ProgramRuntime::Impl : std::enable_shared_from_this<ProgramRuntime::Impl>
             persisted->terminal_result().has_value();
         if (!host_opt_in && !relation_has_result && !paused_child_finished)
             co_return std::nullopt;
+        if (resolved_meta) {
+            resolved_meta->link_id                  = link.id();
+            resolved_meta->link_receipt             = detail::ModuleLinkReceiptAccess::canonical_bytes(link);
+            resolved_meta->child_program_version_id = resolved->version.id();
+            resolved_meta->child_bundle_id          = resolved->version.bundle_id();
+        }
         co_return child;
     }
 
@@ -6892,6 +10846,7 @@ struct ProgramRuntime::Impl : std::enable_shared_from_this<ProgramRuntime::Impl>
         // The callbacks below run on an attempt, which can outlive the ProgramRuntime object on an injected
         // executor: each one keeps this state alive while it runs, and finds it gone only after shutdown.
         const std::weak_ptr<Impl> weak_impl = weak_from_this();
+        control->recover_existing_child_commands = config.recover_existing_child_commands;
         if (!config.child_binding_resolver && !config.child_synthesis_gateway &&
             !config.recover_existing_child_commands && !control->rejoin_paused_children) {
             if (config.task_graph_fragments && config.task_graph_policy_resolver)
@@ -6899,19 +10854,86 @@ struct ProgramRuntime::Impl : std::enable_shared_from_this<ProgramRuntime::Impl>
                                                           config.task_graph_policy_resolver);
             return;
         }
+        struct RecoveredChildHandoff {
+            std::string                binding;
+            std::string                canonical_input;
+            std::string                operation;
+            std::optional<std::string> execution_key;
+            std::uint64_t              attempt = 0;
+            std::uint64_t              fence   = 0;
+            std::string                link_id;
+            std::string                link_receipt;
+            std::string                child_program_version_id;
+            std::string                child_bundle_id;
+            ProgramChildRecord         child;
+        };
+        struct RecoveredChildHandoffState {
+            std::mutex                                             mutex;
+            std::unordered_map<std::string, RecoveredChildHandoff> by_operation;
+        };
+        const auto handoff_key_for = [](const std::string&                operation,
+                                        const std::optional<std::string>& execution_key) -> std::string {
+            if (!execution_key) return operation;
+            std::string key = operation;
+            key.push_back('\0');
+            key.append(*execution_key);
+            return key;
+        };
+        auto handoff      = std::make_shared<RecoveredChildHandoffState>();
         const auto weak_control = std::weak_ptr<detail::RunControl>(control);
         {
             control->set_existing_child_reconnect_callback(
-                [this, weak_impl, weak_control](std::string binding, json input, std::string operation)
+                [this, weak_impl, weak_control, handoff, handoff_key_for](
+                    std::string binding, json input, std::string operation,
+                    std::optional<std::string> execution_key)
                     -> asio::awaitable<std::shared_ptr<detail::RunControl>> {
                     const auto keep = weak_impl.lock();
                     if (!keep) throw std::runtime_error("ProgramRuntime has been destroyed");
                     const auto parent = weak_control.lock();
-                    const auto child = parent
-                                           ? (co_await recoverable_existing_child(
-                                                 parent, binding, input, operation,
-                                                 config.recover_existing_child_commands))
-                                           : std::nullopt;
+                    std::optional<RecoveredChildHandoff> staged;
+                    const auto handoff_key = handoff_key_for(operation, execution_key);
+                    {
+                        std::lock_guard lock(handoff->mutex);
+                        if (const auto found = handoff->by_operation.find(handoff_key);
+                            found != handoff->by_operation.end()) {
+                            staged = std::move(found->second);
+                            handoff->by_operation.erase(found);
+                        }
+                    }
+                    std::optional<ProgramChildRecord> child;
+                    if (staged && parent) {
+                        const auto run = (co_await parent->snapshot_async());
+                        if (run.owner_scope() == parent->owner_scope &&
+                            run.logical_run_id() == parent->logical_run_id &&
+                            run.continuation().state == ContinuationState::Running &&
+                            parent->cancellation_cause() == detail::CancellationCause::None &&
+                            staged->attempt == parent->attempt &&
+                            staged->fence == parent->fence &&
+                            staged->binding == binding &&
+                            staged->operation == operation &&
+                            staged->execution_key == execution_key &&
+                            staged->canonical_input == detail::canonical_json_bytes(input)) {
+                            if (const auto resolved = (co_await resolve_child_binding(parent, binding))) {
+                                const auto& link = resolved->receipt;
+                                if (link.owner_scope() == parent->owner_scope &&
+                                    link.child_name() == binding &&
+                                    link.child_program_version_id() == resolved->version.id() &&
+                                    link.id() == staged->link_id &&
+                                    detail::ModuleLinkReceiptAccess::canonical_bytes(link) ==
+                                        staged->link_receipt &&
+                                    resolved->version.id() == staged->child_program_version_id &&
+                                    resolved->version.bundle_id() == staged->child_bundle_id) {
+                                    child = std::move(staged->child);
+                                }
+                            }
+                        }
+                    }
+                    if (!child && parent) {
+                        child = co_await recoverable_existing_child(
+                            parent, binding, input, operation,
+                            config.recover_existing_child_commands, nullptr, nullptr, nullptr,
+                            execution_key);
+                    }
                     if (!child)
                         throw_runtime_diagnostic("P_CHILD_RECOVERY",
                                                  "Existing child recovery binding changed");
@@ -6992,6 +11014,9 @@ struct ProgramRuntime::Impl : std::enable_shared_from_this<ProgramRuntime::Impl>
                                 throw_runtime_diagnostic("P_CHILD_RECOVERY",
                                                          "Existing child run disappeared");
                             throw;
+                        } catch (...) {
+                            detail::rethrow_as_store_write_failure_if_transient(
+                                std::current_exception());
                         }
                     }
                     bind_budgeted_child_completion(reconnected->control_, parent->owner_scope,
@@ -7011,20 +11036,43 @@ struct ProgramRuntime::Impl : std::enable_shared_from_this<ProgramRuntime::Impl>
                 });
         }
         {
-            control->set_child_recovery_callback([this, weak_impl, weak_control](std::string binding,
-                                                                                 json        input,
-                                                                                 std::string operation)
-                                                     -> asio::awaitable<detail::ChildRecoveryMode> {
+            control->set_child_recovery_callback(
+                [this, weak_impl, weak_control, handoff, handoff_key_for](
+                    std::string binding, json input, std::string operation,
+                    std::optional<std::string> execution_key)
+                    -> asio::awaitable<detail::ChildRecoveryMode> {
                 const auto keep   = weak_impl.lock();
                 const auto parent = weak_control.lock();
                 using Mode = detail::ChildRecoveryMode;
                 if (!keep || !parent) co_return Mode::None;
-                bool relation_recorded = false;
-                bool binding_valid     = false;
-                if (co_await recoverable_existing_child(
-                        parent, binding, input, operation,
-                        config.recover_existing_child_commands, &relation_recorded, &binding_valid))
+                if (parent->is_fresh_in_process() && !config.recover_existing_child_commands &&
+                    !config.child_synthesis_gateway && !parent->rejoin_paused_children) {
+                    co_return Mode::None;
+                }
+                bool                      relation_recorded = false;
+                bool                      binding_valid     = false;
+                RecoveredChildHandoffMeta resolved_meta;
+                const auto existing_child = co_await recoverable_existing_child(
+                    parent, binding, input, operation, config.recover_existing_child_commands,
+                    &relation_recorded, &binding_valid, &resolved_meta, execution_key);
+                const auto handoff_key = handoff_key_for(operation, execution_key);
+                if (existing_child) {
+                    std::string     canonical_input = detail::canonical_json_bytes(input);
+                    std::lock_guard lock(handoff->mutex);
+                    handoff->by_operation.insert_or_assign(
+                        handoff_key,
+                        RecoveredChildHandoff{
+                            binding, std::move(canonical_input), operation, execution_key,
+                            parent->attempt, parent->fence,
+                            std::move(resolved_meta.link_id), std::move(resolved_meta.link_receipt),
+                            std::move(resolved_meta.child_program_version_id),
+                            std::move(resolved_meta.child_bundle_id), *existing_child});
                     co_return Mode::Existing;
+                }
+                {
+                    std::lock_guard lock(handoff->mutex);
+                    handoff->by_operation.erase(handoff_key);
+                }
                 if (config.child_synthesis_gateway) {
                     if (const auto child = (co_await inherited_child(parent, binding)))
                         co_return !config.recover_existing_child_commands &&
@@ -7037,6 +11085,7 @@ struct ProgramRuntime::Impl : std::enable_shared_from_this<ProgramRuntime::Impl>
                         const auto& artifacts = synthesis->data().artifacts;
                         const auto  link =
                             ModuleLinkReceipt::parse(detail::canonical_json_bytes(artifacts.at("link")));
+                        const std::string effective_key = execution_key.value_or(operation);
                         const auto expected_id = detail::sha256_identity(
                             "program-dsl-child/v1",
                             detail::canonical_json_bytes(
@@ -7045,7 +11094,7 @@ struct ProgramRuntime::Impl : std::enable_shared_from_this<ProgramRuntime::Impl>
                                      {"parent_program_version_id", parent->program_version_id},
                                      {"link_id", link.id()},
                                      {"operation_id", std::string(operation)},
-                                     {"execution_key", std::string(operation)}}));
+                                     {"execution_key", effective_key}}));
                         co_return artifacts.at("child_run_id") == expected_id &&
                                        detail::canonical_json_bytes(artifacts.at("child_input")) ==
                                            detail::canonical_json_bytes(input)
@@ -7119,9 +11168,9 @@ struct ProgramRuntime::Impl : std::enable_shared_from_this<ProgramRuntime::Impl>
                     child->invocation.trace_id,   {},
                     child->child_run_id,          child->invocation.parent_run_id,
                     child->invocation.child_depth};
-                co_return (co_await ProgramRuntime(keep, ProgramRuntime::Borrowed{})
-                               .start_child_core(parent->owner_scope, ProgramHandle(parent), resolved->receipt,
-                                                 resolved->version, std::move(invocation), true))
+                co_return (co_await keep->start_child_core_impl(
+                               parent->owner_scope, ProgramHandle(parent), resolved->receipt,
+                               resolved->version, std::move(invocation), true, false, false))
                     .control_;
             }
             const auto budget =
@@ -7163,10 +11212,12 @@ struct ProgramRuntime::Impl : std::enable_shared_from_this<ProgramRuntime::Impl>
                                          child_run_id,
                                          parent->logical_run_id,
                                          parent->persisted_invocation.child_depth + 1};
-            ProgramHandle child =
-                co_await ProgramRuntime(keep, ProgramRuntime::Borrowed{})
-                    .start_child_core(parent->owner_scope, ProgramHandle(parent), resolved->receipt,
-                                      resolved->version, std::move(invocation), true);
+            const bool fresh_dsl_spawn =
+                !synthesis && parent->is_fresh_in_process() &&
+                !config.recover_existing_child_commands && !parent->rejoin_paused_children;
+            ProgramHandle child = co_await keep->start_child_core_impl(
+                parent->owner_scope, ProgramHandle(parent), resolved->receipt, resolved->version,
+                std::move(invocation), true, fresh_dsl_spawn, false);
             if (synthesis && synthesis->data().state == ProgramChildSynthesisState::Dispatching) {
                 auto data        = synthesis->data();
                 data.previous_id = synthesis->id();
@@ -7194,6 +11245,30 @@ struct ProgramRuntime::Impl : std::enable_shared_from_this<ProgramRuntime::Impl>
                 if (co_await inherited_child(parent, binding_name)) co_return std::nullopt;
                 co_return granted_child_budget(resolved->receipt, parent->granted_budget, std::nullopt, false);
             });
+        control->set_child_relation_recorded_callback(
+            [this, weak_impl, weak_control](std::string binding_name, std::string operation_id,
+                                            std::string execution_key)
+                -> asio::awaitable<bool> {
+                const auto keep = weak_impl.lock();
+                if (!keep) co_return false;
+                const auto parent = weak_control.lock();
+                if (!parent) co_return false;
+                if (co_await inherited_child(parent, binding_name)) co_return true;
+                const auto resolved = (co_await resolve_child_binding(parent, binding_name));
+                if (!resolved || resolved->receipt.child_name() != binding_name) co_return false;
+                const auto expected_id = detail::sha256_identity(
+                    "program-dsl-child/v1",
+                    detail::canonical_json_bytes(
+                        json{{"owner_scope", parent->owner_scope},
+                             {"parent_run_id", parent->run_id},
+                             {"parent_program_version_id", parent->program_version_id},
+                             {"link_id", resolved->receipt.id()},
+                             {"operation_id", std::move(operation_id)},
+                             {"execution_key", std::move(execution_key)}}));
+                co_return (co_await load_child_record(transitions, parent->owner_scope,
+                                                      parent->logical_run_id, expected_id))
+                    .has_value();
+            });
         if (config.task_graph_fragments && config.task_graph_policy_resolver)
             control->set_task_graph_expansion_context(config.task_graph_fragments,
                                                       config.task_graph_policy_resolver);
@@ -7207,6 +11282,7 @@ struct ProgramRuntime::Impl : std::enable_shared_from_this<ProgramRuntime::Impl>
     asio::awaitable<ControlRegistration> register_control(std::shared_ptr<detail::RunControl> control,
                                                           bool process_unique = false) {
         control->native_history_archive = config.native_history_archive;
+        control->portable_provider_history_without_archive = config.portable_provider_history_without_archive;
         control->set_descendant_cancel_callback(descendant_canceller());
         if (!control->recorded_replay) {
             control->set_hook_runtime(config.hook_runtime);
@@ -7259,19 +11335,15 @@ struct ProgramRuntime::Impl : std::enable_shared_from_this<ProgramRuntime::Impl>
                 const auto state = weak_process_state.lock();
                 if (!state) return false;
                 std::lock_guard process_lock(state->controls_mutex);
-                std::erase_if(state->controls, [](const auto& entry) {
-                    const auto live = entry.control.lock();
-                    return !live || live->has_successor() || live->try_result().has_value();
-                });
-                for (const auto& entry : state->controls) {
-                    if (entry.owner_scope != requester->owner_scope ||
-                        entry.run_id != requester->run_id) {
-                        continue;
-                    }
-                    if (const auto live = entry.control.lock();
-                        live && !live->has_successor() && !live->refusal_claimed() &&
-                        live.get() != requester) {
-                        return false;
+                state->controls.sweep_step(control_weak_finished, 2);
+                if (const auto* bucket = state->controls.prune_key(
+                        requester->owner_scope, requester->run_id, control_weak_finished)) {
+                    for (const auto& weak : *bucket) {
+                        if (const auto live = weak.lock();
+                            live && !live->has_successor() && !live->refusal_claimed() &&
+                            !live->aborted_for_store_failure() && live.get() != requester) {
+                            return false;
+                        }
                     }
                 }
                 return true;
@@ -7312,19 +11384,17 @@ struct ProgramRuntime::Impl : std::enable_shared_from_this<ProgramRuntime::Impl>
         if (stopping) throw std::runtime_error("ProgramRuntime is stopping");
         {
             std::lock_guard process_lock(process_state->controls_mutex);
-            std::erase_if(process_state->controls, [](const auto& entry) {
-                const auto live = entry.control.lock();
-                return !live || live->has_successor() || live->refusal_claimed() ||
-                       live->try_result().has_value();
-            });
-            if (process_unique) {
-                for (auto& entry : process_state->controls) {
-                    if (entry.owner_scope == control->owner_scope &&
-                        entry.run_id == control->run_id) {
-                        if (auto existing = entry.control.lock();
-                            existing && !existing->has_successor() && !existing->refusal_claimed()) {
-                            co_return ControlRegistration{std::move(existing), false};
-                        }
+            process_state->controls.sweep_step(control_weak_inactive, 2);
+            if (auto* bucket = process_state->controls.prune_key(
+                    control->owner_scope, control->run_id, control_weak_inactive);
+                bucket && process_unique) {
+                for (auto& weak : *bucket) {
+                    if (auto existing = weak.lock();
+                        existing && !existing->has_successor() && !existing->refusal_claimed() &&
+                        !existing->aborted_for_store_failure() && !existing->try_result() &&
+                        existing->fence == control->fence &&
+                        existing->attempt == control->attempt) {
+                        co_return ControlRegistration{std::move(existing), false};
                     }
                 }
             }
@@ -7334,17 +11404,15 @@ struct ProgramRuntime::Impl : std::enable_shared_from_this<ProgramRuntime::Impl>
                 for (auto& notice : pending->second) control->add_notice(std::move(notice));
                 process_state->pending_notices.erase(pending);
             }
-            process_state->controls.push_back(
-                {control->owner_scope, control->run_id, control});
-            std::erase_if(process_state->held_controls, [](const auto& entry) { return entry.control.expired(); });
-            process_state->held_controls.push_back({control->owner_scope, control->run_id, control});
+            process_state->controls.insert(control->owner_scope, control->run_id, control);
+            process_state->held_controls.sweep_step(control_weak_expired, 2);
+            process_state->held_controls.prune_key(
+                control->owner_scope, control->run_id, control_weak_expired);
+            process_state->held_controls.insert(control->owner_scope, control->run_id, control);
         }
-        std::erase_if(controls, [](const std::weak_ptr<detail::RunControl>& weak) {
-            const auto live = weak.lock();
-            return !live || live->has_successor() || live->refusal_claimed() ||
-                   live->try_result().has_value();
-        });
-        controls.push_back(control);
+        controls.sweep_step(control_weak_inactive, 2);
+        controls.prune_key(control->owner_scope, control->run_id, control_weak_inactive);
+        controls.insert(control->owner_scope, control->run_id, control);
         co_return ControlRegistration{control, true};
     }
 
@@ -7398,14 +11466,51 @@ struct ProgramRuntime::Impl : std::enable_shared_from_this<ProgramRuntime::Impl>
         reservation.reset();
     }
 
+    void note_reconciled_ambiguity(std::string_view owner_scope,
+                                   std::string_view run_id,
+                                   bool             is_ambiguous) noexcept {
+        const auto value = is_ambiguous
+                               ? detail::RunControl::ReconciledAmbiguityOverride::Ambiguous
+                               : detail::RunControl::ReconciledAmbiguityOverride::Cleared;
+        try {
+            {
+                std::lock_guard lock(process_state->controls_mutex);
+                if (auto* bucket = process_state->controls.prune_key(
+                        owner_scope, run_id, control_weak_expired)) {
+                    for (const auto& weak : *bucket) {
+                        if (const auto c = weak.lock()) c->mark_reconciled_ambiguity(value);
+                    }
+                }
+                if (auto* bucket = process_state->held_controls.prune_key(
+                        owner_scope, run_id, control_weak_expired)) {
+                    for (const auto& weak : *bucket) {
+                        if (const auto c = weak.lock()) c->mark_reconciled_ambiguity(value);
+                    }
+                }
+            }
+            {
+                std::lock_guard lock(mutex);
+                if (auto* bucket = controls.prune_key(
+                        owner_scope, run_id, control_weak_expired)) {
+                    for (const auto& weak : *bucket) {
+                        if (const auto c = weak.lock()) c->mark_reconciled_ambiguity(value);
+                    }
+                }
+            }
+        } catch (...) {
+        }
+    }
+
     std::shared_ptr<detail::RunControl> find_control(std::string_view owner_scope,
                                                       std::string_view run_id) {
         std::lock_guard lock(mutex);
-        for (auto& weak : controls) {
-            auto control = weak.lock();
-            if (control && !control->has_successor() && !control->refusal_claimed() &&
-                control->owner_scope == owner_scope && control->run_id == run_id) {
-                return control;
+        if (auto* bucket = controls.prune_key(owner_scope, run_id, control_weak_expired)) {
+            for (auto& weak : *bucket) {
+                auto control = weak.lock();
+                if (control && !control->has_successor() && !control->refusal_claimed() &&
+                    !control->aborted_for_store_failure()) {
+                    return control;
+                }
             }
         }
         return {};
@@ -7414,16 +11519,43 @@ struct ProgramRuntime::Impl : std::enable_shared_from_this<ProgramRuntime::Impl>
     std::shared_ptr<detail::RunControl> find_process_control(std::string_view owner_scope,
                                                               std::string_view run_id) {
         std::lock_guard lock(process_state->controls_mutex);
-        std::erase_if(process_state->controls, [](const auto& entry) {
-            const auto live = entry.control.lock();
-            return !live || live->has_successor() || live->try_result().has_value();
-        });
-        for (auto& entry : process_state->controls) {
-            if (entry.owner_scope == owner_scope && entry.run_id == run_id) {
-                if (auto control = entry.control.lock();
-                    control && !control->has_successor() && !control->refusal_claimed()) {
+        if (auto* bucket = process_state->controls.prune_key(owner_scope, run_id, control_weak_finished)) {
+            for (auto& weak : *bucket) {
+                if (auto control = weak.lock();
+                    control && !control->has_successor() && !control->refusal_claimed() &&
+                    !control->aborted_for_store_failure()) {
                     return control;
                 }
+            }
+        }
+        return {};
+    }
+
+    std::shared_ptr<detail::RunControl> find_current_control(std::string_view           owner_scope,
+                                                             std::string_view           run_id,
+                                                             const ProgramContinuation& continuation,
+                                                             bool                       process) {
+        const auto current = [&](const std::shared_ptr<detail::RunControl>& control) {
+            return control && !control->has_successor() && !control->refusal_claimed() &&
+                   !control->aborted_for_store_failure() &&
+                   !control->try_result() && control->owner_scope == owner_scope &&
+                   control->run_id == run_id && control->fence == continuation.fence &&
+                   control->attempt == continuation.attempt;
+        };
+        if (!process) {
+            std::lock_guard lock(mutex);
+            if (auto* bucket = controls.prune_key(owner_scope, run_id, control_weak_expired)) {
+                for (auto& weak : *bucket) {
+                    if (auto control = weak.lock(); current(control)) return control;
+                }
+            }
+            return {};
+        }
+        std::lock_guard lock(process_state->controls_mutex);
+        if (auto* bucket =
+                process_state->controls.prune_key(owner_scope, run_id, control_weak_finished)) {
+            for (auto& weak : *bucket) {
+                if (auto control = weak.lock(); current(control)) return control;
             }
         }
         return {};
@@ -7449,10 +11581,11 @@ struct ProgramRuntime::Impl : std::enable_shared_from_this<ProgramRuntime::Impl>
                 "transition_mutex held when entering self_takeover");
             co_return;
         }
-        std::optional<std::uint64_t> taken_over_fence;
-        std::optional<std::string>   recovery_failed_message;
+        std::optional<std::uint64_t>            taken_over_fence;
+        std::optional<std::string>              recovery_failed_message;
+        detail::ReentrantOperationLock::Guard   transition_lock;
         try {
-            auto transition_lock = co_await process_state->transition_mutex->lock_async();
+            transition_lock = co_await process_state->transition_mutex->lock_async();
             auto head = co_await transitions->load_run_publication_head(
                 control->owner_scope, control->run_id);
             if (!head) {
@@ -7476,6 +11609,7 @@ struct ProgramRuntime::Impl : std::enable_shared_from_this<ProgramRuntime::Impl>
                 }
                 co_return;
             }
+            bool self_published_takeover = false;
             if (r_state == ContinuationState::Interrupted) {
                 const std::uint64_t expected_fence = control->fence;
                 const std::uint64_t target_fence   = expected_fence + 1;
@@ -7485,9 +11619,40 @@ struct ProgramRuntime::Impl : std::enable_shared_from_this<ProgramRuntime::Impl>
                 }
                 auto current_head = record.journal_head();
                 for (int attempt = 0; attempt < detail::kRunPublicationAttempts; ++attempt) {
-                    const auto published = co_await transitions->compare_publish_takeover(
+                    const auto published = co_await transitions.publish_takeover(
                         control->owner_scope, control->run_id, current_head, expected_fence);
-                    if (published == ProgramTransitionPublishResult::Published) break;
+                    bool published_now = false;
+                    switch (published) {
+                        case ProgramTransitionPublishResult::Published:
+                            published_now           = true;
+                            self_published_takeover = true;
+                            break;
+                        case ProgramTransitionPublishResult::Conflict:
+                        case ProgramTransitionPublishResult::AlreadyPresent:
+                            break;
+                        case ProgramTransitionPublishResult::Stale: {
+                            const auto stale_head = co_await transitions->load_run_publication_head(
+                                control->owner_scope, control->run_id);
+                            co_await control->complete_taken_over(
+                                stale_head ? stale_head->run_record.continuation().fence
+                                           : expected_fence);
+                            co_return;
+                        }
+                        case ProgramTransitionPublishResult::Collected:
+                            throw_runtime_diagnostic(
+                                "P_STORAGE_COLLECTED",
+                                "Interrupted Program recovery referenced a collected storage object");
+                        case ProgramTransitionPublishResult::RetryableConflict:
+                            if (attempt + 1 == detail::kRunPublicationAttempts) {
+                                throw_runtime_diagnostic(
+                                    "P_RUN_RECOVERY_CONFLICT",
+                                    "Interrupted Program recovery encountered repeated retryable storage conflicts");
+                            }
+                            continue;
+                        case ProgramTransitionPublishResult::Unknown:
+                            throw_publish_result_unknown();
+                    }
+                    if (published_now) break;
                     const auto reloaded = co_await transitions->load_run_publication_head(
                         control->owner_scope, control->run_id);
                     if (!reloaded) {
@@ -7520,34 +11685,67 @@ struct ProgramRuntime::Impl : std::enable_shared_from_this<ProgramRuntime::Impl>
             bool wait_for_control = false;
             auto recovered = co_await ProgramRuntime(shared_from_this(), ProgramRuntime::Borrowed{})
                                  .reconnect_core(control->owner_scope, control->run_id, true, &wait_for_control);
+            // reconnect_core sets wait_for_control only when it returns an in-process control of a run that is not
+            // Running. Its lookup returns such a control only for a Running record, so the flag stays unset here.
             if (wait_for_control && !recovered.control_->try_result()) {
                 transition_lock.unlock();
                 (void)co_await recovered.control_->wait_async();
             }
-            if (recovered.control_->taken_over()) {
+            // A recovered control on a different run id (lineage rolled to a successor generation) or above this
+            // control's successor fence (fence + 1) means that the run moved past this attempt after the head read
+            // above; retiring a root into another generation's control would also leave follow_successor_ false and
+            // stall waiters permanently. A record read back above this control's fence when self_takeover did not
+            // publish the Interrupted takeover itself also came from another owner's takeover (for example a peer
+            // that took over to fence + 1 and settled before reconnect_core loaded the record). A live successor that
+            // reconnect_core started at fence + 1, our own published Interrupted takeover at fence + 1, or a record at
+            // this control's fence (such as a run that a descendant cancel ended by its record) is the run's answer,
+            // and this control retires into it.
+            const bool rolled_generation = recovered.control_->run_id != control->run_id;
+            if (recovered.control_->taken_over() || rolled_generation ||
+                recovered.control_->fence > control->fence + 1 ||
+                (!self_published_takeover && recovered.control_->read_back_from_record &&
+                 recovered.control_->fence > control->fence)) {
+                std::uint64_t stored_fence = refusal.stored_fence;
+                if (rolled_generation) {
+                    try {
+                        const auto source_head = (co_await transitions->load_run_publication_head(
+                            control->owner_scope, control->run_id));
+                        if (source_head) {
+                            stored_fence = std::max(stored_fence, source_head->run_record.continuation().fence);
+                        }
+                    } catch (const std::exception&) {
+                        // Preserve the known takeover verdict using refusal.stored_fence if the auxiliary read fails.
+                    }
+                } else {
+                    stored_fence = std::max(stored_fence, recovered.control_->fence);
+                }
                 if (transition_lock.owns()) transition_lock.unlock();
-                co_await control->complete_taken_over(
-                    std::max(recovered.control_->fence, refusal.stored_fence));
+                co_await control->complete_taken_over(stored_fence);
                 co_return;
             }
             co_await control->retire_to(
                 recovered.control_,
                 transition_lock.owns() ? process_state->transition_mutex : nullptr);
+            if (transition_lock.owns()) transition_lock.unlock();
         } catch (const graph::CheckpointWriteFenceError& err) {
+            if (transition_lock.owns()) transition_lock.unlock();
             taken_over_fence = std::max(err.refusal().stored_fence, refusal.stored_fence);
         } catch (const ProgramDiagnosticError& err) {
+            if (transition_lock.owns()) transition_lock.unlock();
             if (err.diagnostic().code == "P_RUN_TAKEN_OVER" || control->taken_over()) {
                 taken_over_fence = refusal.stored_fence;
             } else {
                 recovery_failed_message = err.what();
             }
         } catch (const std::exception& err) {
+            if (transition_lock.owns()) transition_lock.unlock();
             if (control->taken_over()) {
                 taken_over_fence = refusal.stored_fence;
             } else {
                 recovery_failed_message = err.what();
             }
         } catch (...) {
+            if (transition_lock.owns()) transition_lock.unlock();
             if (control->taken_over()) {
                 taken_over_fence = refusal.stored_fence;
             } else {
@@ -7577,14 +11775,10 @@ struct ProgramRuntime::Impl : std::enable_shared_from_this<ProgramRuntime::Impl>
         std::vector<std::shared_ptr<detail::RunControl>> matches;
         {
             std::lock_guard lock(process_state->controls_mutex);
-            std::erase_if(process_state->controls, [](const auto& entry) {
-                const auto live = entry.control.lock();
-                return !live || live->has_successor() || live->try_result().has_value();
-            });
-            for (auto& entry : process_state->controls) {
-                if (entry.owner_scope == owner_scope && entry.run_id == run_id) {
-                    if (auto control = entry.control.lock();
-                        control && !control->has_successor()) {
+            if (auto* bucket = process_state->controls.prune_key(
+                    owner_scope, run_id, control_weak_finished)) {
+                for (auto& weak : *bucket) {
+                    if (auto control = weak.lock(); control && !control->has_successor()) {
                         matches.push_back(std::move(control));
                     }
                 }
@@ -7681,11 +11875,13 @@ struct ProgramRuntime::Impl : std::enable_shared_from_this<ProgramRuntime::Impl>
         std::shared_ptr<detail::RunControl> latest;
         {
             std::lock_guard lock(process_state->controls_mutex);
-            for (const auto& held : process_state->held_controls) {
-                const auto control = held.control.lock();
-                if (control && held.owner_scope == owner && held.run_id == parent &&
-                    (!latest || control->attempt > latest->attempt))
-                    latest = control;
+            if (auto* bucket = process_state->held_controls.prune_key(
+                    owner, parent, control_weak_expired)) {
+                for (const auto& weak : *bucket) {
+                    const auto control = weak.lock();
+                    if (control && (!latest || control->attempt > latest->attempt))
+                        latest = control;
+                }
             }
             if (!latest)
                 process_state->pending_notices[{std::string(owner), std::string(parent)}].push_back(
@@ -7735,17 +11931,24 @@ struct ProgramRuntime::Impl : std::enable_shared_from_this<ProgramRuntime::Impl>
              weak_parent = std::weak_ptr<detail::RunControl>(parent_control),
              transitions = child->transitions, owner = std::string(owner_scope), parent,
              child_id, child_fence = child->fence](ProgramResult result) -> asio::awaitable<void> {
-                const auto status             = result.status();
+                const auto status    = result.status();
                 bool       owes_wake = false;
-                auto       cancelled    = [weak_impl]() noexcept {
-                    const auto live_impl = weak_impl.lock();
-                    return !live_impl || live_impl->is_stopping();
-                };
-                const bool published = co_await publish_child_completion(
-                    transitions, owner, parent, child_id, std::move(result), &owes_wake,
-                    std::move(cancelled), child_fence, weak_parent.lock());
-                (void)published;
-                if (!owes_wake || status == ProgramTerminalStatus::Interrupted) co_return;
+                if (const auto live_child = weak_child.lock();
+                    live_child && live_child->terminal_completion_attached_published()) {
+                    owes_wake = true;
+                } else {
+                    auto cancelled = [weak_impl]() noexcept {
+                        const auto live_impl = weak_impl.lock();
+                        return !live_impl || live_impl->is_stopping();
+                    };
+                    const bool published = co_await publish_child_completion(
+                        transitions, owner, parent, child_id, std::move(result), &owes_wake,
+                        std::move(cancelled), child_fence, weak_parent.lock());
+                    (void)published;
+                }
+                if (!owes_wake || status == ProgramTerminalStatus::Interrupted ||
+                    status == ProgramTerminalStatus::AmbiguousEffect)
+                    co_return;
                 const auto keep = weak_impl.lock();
                 if (!keep || keep->is_stopping()) co_return;
                 asio::co_spawn(
@@ -7855,7 +12058,9 @@ struct ProgramRuntime::Impl : std::enable_shared_from_this<ProgramRuntime::Impl>
             // A pending structured command owns the parent's spendable allocation.
             // This reconstructs the same ceiling used at admission; it does not
             // credit either the durable remainder or the compile ledger.
-            available = restore_reserved_resources(available, journal.inflight_reservation);
+            RunBudget restorable_inflight              = journal.inflight_reservation;
+            restorable_inflight.max_program_operations = 0;
+            available = restore_reserved_resources(available, restorable_inflight);
         }
         {
             // The process-local ledger already knows every row of the parent: nothing to rebuild. The durable
@@ -8038,9 +12243,11 @@ struct ProgramRuntime::Impl : std::enable_shared_from_this<ProgramRuntime::Impl>
                 std::lock_guard lock(mutex);
                 if (stopping) return;
                 stopping = true;
-                for (auto& weak : controls) {
-                    if (auto control = weak.lock(); control && !control->try_result())
-                        live.push_back(std::move(control));
+                for (auto& [_, bucket] : controls.buckets) {
+                    for (auto& weak : bucket) {
+                        if (auto control = weak.lock(); control && !control->try_result())
+                            live.push_back(std::move(control));
+                    }
                 }
             }
             for (auto& control : live)
@@ -8053,6 +12260,240 @@ struct ProgramRuntime::Impl : std::enable_shared_from_this<ProgramRuntime::Impl>
         }
     }
 
+    asio::awaitable<ProgramHandle> start_pinned_core(
+        std::string                                        owner_scope,
+        std::shared_ptr<const detail::MaterializedProgram> pinned,
+        ProgramInvocation                                  invocation,
+        bool                                               active_selection);
+
+    asio::awaitable<ProgramHandle> start_child_core_impl(
+        std::string       owner_scope,
+        ProgramHandle     parent,
+        ModuleLinkReceipt link,
+        ProgramVersion    version,
+        ProgramInvocation invocation,
+        bool              hold_against_live_remaining,
+        bool              fresh_dsl_spawn,
+        bool              acquire_writer_scope = true);
+
+    struct GraphMigrationSourceGuard {
+        std::shared_ptr<detail::RunControl> control;
+        std::uint64_t                       request_id = 0;
+        bool                                consumed   = false;
+
+        GraphMigrationSourceGuard() noexcept = default;
+        GraphMigrationSourceGuard(std::shared_ptr<detail::RunControl> control_in,
+                                  std::uint64_t                       request_id_in) noexcept
+            : control(std::move(control_in)), request_id(request_id_in) {}
+        GraphMigrationSourceGuard(GraphMigrationSourceGuard&& other) noexcept
+            : control(std::move(other.control)),
+              request_id(other.request_id),
+              consumed(std::exchange(other.consumed, true)) {}
+        GraphMigrationSourceGuard& operator=(GraphMigrationSourceGuard&& other) noexcept {
+            if (this != &other) {
+                if (!consumed && control) control->release_graph_migration(request_id);
+                control    = std::move(other.control);
+                request_id = other.request_id;
+                consumed   = std::exchange(other.consumed, true);
+            }
+            return *this;
+        }
+        GraphMigrationSourceGuard(const GraphMigrationSourceGuard&)            = delete;
+        GraphMigrationSourceGuard& operator=(const GraphMigrationSourceGuard&) = delete;
+        ~GraphMigrationSourceGuard() {
+            if (!consumed && control) control->release_graph_migration(request_id);
+        }
+    };
+
+    struct GraphMigrationPublicationState {
+        std::shared_ptr<Impl>                             impl;
+        detail::OperationLock::Guard                      fork_lock;
+        GraphMigrationSourceGuard                         source_guard;
+        detail::ReentrantOperationLock::Guard             reconnect_lock;
+        std::string                                       owner_scope;
+        std::shared_ptr<detail::RunControl>               source_control;
+        std::uint64_t                                     request_id = 0;
+        GraphMigrationCapsule                             capsule;
+        ProgramRunGeneration                              successor;
+        std::string                                       target_run_id;
+        std::shared_ptr<detail::RunControl>               control;
+        ProgramEvent                                      started;
+        RunBudget                                         remaining;
+        CoreCheckpointIdentity                            target_checkpoint;
+        std::optional<ProgramContextPublication>          transferred_context;
+        std::vector<HookOutboxEntry>                      unresolved_source_hooks;
+        std::optional<ProgramRuntimeStateTransferReceipt> transfer_receipt;
+        ProgramExecutionLease                             target_execution_lease;
+        ProgramTransitionPublishResult                    published     = ProgramTransitionPublishResult::Conflict;
+        std::exception_ptr                                publish_failure;
+        bool                                              source_fenced = false;
+    };
+
+    static asio::awaitable<void> fence_graph_migration_source(GraphMigrationPublicationState& s) {
+        if (s.source_fenced) co_return;
+        s.source_fenced         = true;
+        s.source_guard.consumed = true;
+        auto live               = s.impl->find_process_control(s.owner_scope, s.capsule.source_run_id());
+        if (live && s.control)
+            co_await live->retire_to(s.control, s.impl->process_state->transition_mutex);
+        else
+            co_await s.impl->cancel_process_controls(s.owner_scope, s.capsule.source_run_id(),
+                                                     s.impl->process_state->transition_mutex);
+    }
+
+    static asio::awaitable<bool> release_graph_migration_source(GraphMigrationPublicationState& s) {
+        s.reconnect_lock.unlock();
+        co_await s.source_control->release_graph_migration_async(s.request_id);
+        if (!s.source_control->graph_migration_matches(s.request_id, s.capsule.id())) {
+            s.source_guard.consumed = true;
+            co_return false;
+        }
+        bool                         late_committed  = false;
+        bool                         still_at_source = false;
+        std::optional<std::uint64_t> source_stored_fence;
+        try {
+            const auto durable = co_await s.impl->transitions->load_generation(
+                s.owner_scope, s.successor.lineage_id(), s.successor.generation());
+            late_committed     = durable && durable->id() == s.successor.id();
+            const auto lineage = co_await s.impl->transitions->load_lineage(
+                s.owner_scope, s.successor.lineage_id());
+            still_at_source          = lineage && lineage->id() == s.capsule.source_lineage_head_id();
+            const auto stored_source = co_await s.impl->transitions->load(
+                s.owner_scope, s.capsule.source_run_id());
+            if (stored_source && stored_source->continuation().fence > s.source_control->fence) {
+                source_stored_fence = stored_source->continuation().fence;
+            }
+        } catch (...) {}
+        if (late_committed) {
+            s.reconnect_lock = co_await s.impl->process_state->transition_mutex->lock_async();
+            co_await fence_graph_migration_source(s);
+            co_return true;
+        }
+        if (source_stored_fence) {
+            s.source_guard.consumed = true;
+            co_await s.source_control->complete_taken_over(*source_stored_fence);
+            co_return false;
+        }
+        if (!still_at_source) {
+            s.reconnect_lock = co_await s.impl->process_state->transition_mutex->lock_async();
+            co_await fence_graph_migration_source(s);
+            co_return false;
+        }
+        co_return false;
+    }
+
+    static asio::awaitable<std::shared_ptr<detail::RunControl>> settle_graph_migration_publication(
+        GraphMigrationPublicationState s) {
+        if (s.publish_failure) {
+            bool committed              = false;
+            bool definitely_uncommitted = false;
+            try {
+                const auto durable = (co_await s.impl->transitions->load_generation(
+                    s.owner_scope, s.successor.lineage_id(), s.successor.generation()));
+                committed          = durable && durable->id() == s.successor.id();
+                const auto lineage = (co_await s.impl->transitions->load_lineage(
+                    s.owner_scope, s.successor.lineage_id()));
+                definitely_uncommitted = lineage &&
+                    lineage->id() == s.capsule.source_lineage_head_id();
+            } catch (...) {}
+            if (committed) {
+                s.published = ProgramTransitionPublishResult::AlreadyPresent;
+            } else if (!definitely_uncommitted) {
+                co_await fence_graph_migration_source(s);
+                std::rethrow_exception(s.publish_failure);
+            } else if (co_await release_graph_migration_source(s)) {
+                s.published = ProgramTransitionPublishResult::AlreadyPresent;
+            } else {
+                std::rethrow_exception(s.publish_failure);
+            }
+        }
+        switch (s.published) {
+            case ProgramTransitionPublishResult::Published:
+            case ProgramTransitionPublishResult::AlreadyPresent:
+                break;
+            case ProgramTransitionPublishResult::Conflict: {
+                bool definitely_uncommitted = false;
+                try {
+                    const auto lineage = (co_await s.impl->transitions->load_lineage(
+                        s.owner_scope, s.successor.lineage_id()));
+                    definitely_uncommitted = lineage &&
+                        lineage->id() == s.capsule.source_lineage_head_id();
+                } catch (...) {}
+                if (!definitely_uncommitted)
+                    co_await fence_graph_migration_source(s);
+                else
+                    (void)co_await release_graph_migration_source(s);
+                throw_runtime_diagnostic(
+                    "P_GRAPH_MIGRATION_CONFLICT",
+                    "Program lineage already selected another graph migration successor");
+            }
+            case ProgramTransitionPublishResult::Stale: {
+                // The store refused the migration and wrote nothing of it: the source is not fenced, its hold is
+                // released before returning, and the target attempt ends taken over at the target fence in the store.
+                const auto stored = co_await s.impl->transitions->load(s.owner_scope, s.target_run_id);
+                co_await s.control->complete_taken_over(
+                    stored ? stored->continuation().fence : s.control->fence);
+                (void)co_await release_graph_migration_source(s);
+                co_return std::move(s.control);
+            }
+            case ProgramTransitionPublishResult::Collected:
+                (void)co_await release_graph_migration_source(s);
+                throw_runtime_diagnostic(
+                    "P_STORAGE_COLLECTED",
+                    "Program graph migration referenced a collected storage object");
+            case ProgramTransitionPublishResult::RetryableConflict:
+                (void)co_await release_graph_migration_source(s);
+                throw_runtime_diagnostic(
+                    "P_GRAPH_MIGRATION_CONFLICT",
+                    "Program graph migration encountered a retryable storage conflict");
+            case ProgramTransitionPublishResult::Unknown:
+                (void)co_await release_graph_migration_source(s);
+                throw_publish_result_unknown();
+        }
+
+        co_await fence_graph_migration_source(s);
+        s.reconnect_lock.unlock();
+        s.fork_lock.unlock();
+        if (s.transfer_receipt) {
+            ProgramRuntimeRecoveryState recovery{
+                s.owner_scope, s.target_run_id,
+                s.transferred_context
+                    ? std::vector<ProgramContextPublication>{*s.transferred_context}
+                    : std::vector<ProgramContextPublication>{},
+                {}, s.unresolved_source_hooks, s.transfer_receipt};
+            s.impl->config.runtime_recovery_handler(recovery);
+        }
+        s.control->set_execution_lease(s.target_execution_lease);
+        auto registration = (co_await s.impl->register_control(s.control, true));
+        if (!registration.inserted) {
+            co_return std::move(registration.control);
+        }
+        const auto admitted = (co_await admit_started(
+            s.control, s.started, s.remaining, s.target_checkpoint));
+        if (!admitted) co_return std::move(s.control);
+        std::optional<std::string> sink_error;
+        try {
+            s.control->deliver_event(s.started);
+        } catch (const std::exception& error) {
+            sink_error = error.what();
+        }
+        if (sink_error) {
+            detail::RunOutcome failed;
+            failed.status           = ProgramTerminalStatus::Failed;
+            failed.remaining_budget = s.remaining;
+            failed.checkpoint       = s.target_checkpoint;
+            failed.failure          = ProgramFailure{
+                "P_EVENT_SINK", *sink_error, "root", "", 0, json::object()};
+            (co_await s.control->complete_async(std::move(failed)));
+            co_return std::move(s.control);
+        }
+        spawn_run_attempt(s.impl->scheduler, s.impl, s.control, json(),
+                          s.target_checkpoint.checkpoint_id,
+                          s.impl->config.host_admission,
+                          s.impl->config.host_admission_resolver);
+        co_return std::move(s.control);
+    }
+
     RuntimeConfig                                          config;
     std::shared_ptr<GlobalChildQuotaState>                 global_child_quota;
     std::shared_ptr<ProcessRuntimeState>                   process_state;
@@ -8061,7 +12502,7 @@ struct ProgramRuntime::Impl : std::enable_shared_from_this<ProgramRuntime::Impl>
     detail::OperationLock                                  fork_operation;
     bool                                                   stopping = false;
     std::unordered_map<std::string, ChildReservationState> child_reservations;
-    std::vector<std::weak_ptr<detail::RunControl>>         controls;
+    RunControlMap                                          controls;
 };
 
 ProgramRuntime::ProgramRuntime(RuntimeConfig config) {
@@ -8070,6 +12511,10 @@ ProgramRuntime::ProgramRuntime(RuntimeConfig config) {
         throw std::invalid_argument(
             "ProgramRuntime requires catalog, checkpoints, transitions, and at least one "
             "scheduler thread");
+    }
+    if (config.checkpoints->durability() != graph::CheckpointDurability::PerStep) {
+        throw std::invalid_argument(
+            "ProgramRuntime requires a CheckpointStore with CheckpointDurability::PerStep");
     }
     if (static_cast<bool>(config.host_admission) !=
         static_cast<bool>(config.host_admission_resolver)) {
@@ -8099,90 +12544,40 @@ ProgramRuntime::~ProgramRuntime() {
     if (impl_ && !borrowed_) impl_->shutdown();
 }
 
-asio::awaitable<ProgramActiveRun> ProgramRuntime::start_active_core(
-    RunInvocation invocation, std::shared_ptr<ProgramEventSink> events) {
-    if (!invocation.program_version_id.empty() || !invocation.parent_run_id.empty()) {
-        throw std::invalid_argument(
-            "Active-version start accepts only a top-level request without a version id");
+namespace {
+// A run whose own records or first publication pass a stored document's limits does not start: the caller is told the
+// transition limit code, as a publication the store refused for those limits tells it, not the limit's raw error.
+asio::awaitable<ProgramHandle> with_transition_limit_code(asio::awaitable<ProgramHandle> start) {
+    try {
+        co_return co_await std::move(start);
+    } catch (const neograph::detail::JsonLimitExceeded& limit) {
+        throw_transition_too_large(limit.limit());
     }
-    const auto binding = (co_await impl_->config.catalog->active_binding_async(invocation.owner_scope));
-    if (!binding) {
-        throw_runtime_diagnostic("P_ACTIVATION_NOT_FOUND",
-                                 "No admitted Program activation exists for this owner");
-    }
-    const auto& activation = binding->activation;
-    // Materialize the version from the observed activation, not a newer active
-    // pointer that may have won a concurrent activation CAS.
-    const auto resolved = (co_await impl_->config.catalog->resolve_version_async(
-        invocation.owner_scope, binding->version.id()));
-    if (!resolved) {
-        throw_runtime_diagnostic("P_VERSION_NOT_FOUND", "Program version was not found");
-    }
-    invocation.program_version_id = resolved->id();
-    invocation.selected_activation = activation;
-    invocation.validate();
-    const auto owner_scope = invocation.owner_scope;
-    auto handle = (co_await start_resolved_core(
-        owner_scope, *resolved,
-        runtime_projection(std::move(invocation), std::move(events)), true));
-    co_return ProgramActiveRun{activation, std::move(handle)};
 }
+}  // namespace
 
-asio::awaitable<ProgramHandle> ProgramRuntime::start_core(RunInvocation                     invocation,
-                                                          std::shared_ptr<ProgramEventSink> events) {
-    invocation.validate();
-    if (!invocation.parent_run_id.empty()) {
-        throw std::invalid_argument(
-            "Top-level RunInvocation must not carry parent_run_id; use start_child");
-    }
-
-    const auto owner_scope = invocation.owner_scope;
-    const auto resolved =
-        (co_await impl_->config.catalog->resolve_version_async(owner_scope, invocation.program_version_id));
-    if (!resolved) {
-        throw_runtime_diagnostic("P_VERSION_NOT_FOUND", "Program version was not found");
-    }
-
-    co_return (co_await start_resolved_core(owner_scope, *resolved,
-                          runtime_projection(std::move(invocation), std::move(events))));
-}
-
-asio::awaitable<ProgramHandle> ProgramRuntime::start_core(std::string       owner_scope,
-                                                          ProgramVersion    version,
-                                                          ProgramInvocation invocation) {
-    if (owner_scope.empty()) throw std::invalid_argument("Program owner scope must not be empty");
-    if (version.ownership_scope() != owner_scope) {
-        throw_runtime_diagnostic("P_VERSION_NOT_FOUND", "Program version was not found");
-    }
-    const auto resolved = (co_await impl_->config.catalog->resolve_version_async(owner_scope, version.id()));
-    if (!resolved) {
-        throw_runtime_diagnostic("P_VERSION_NOT_FOUND", "Program version was not found");
-    }
-    co_return (co_await start_resolved_core(owner_scope, *resolved, std::move(invocation)));
-}
-
-asio::awaitable<ProgramHandle> ProgramRuntime::start_resolved_core(std::string       owner_scope,
-                                                                   ProgramVersion    version,
-                                                                   ProgramInvocation invocation,
-                                                                   bool              active_selection) {
+asio::awaitable<ProgramHandle> ProgramRuntime::Impl::start_pinned_core(
+    std::string                                        owner_scope,
+    std::shared_ptr<const detail::MaterializedProgram> pinned,
+    ProgramInvocation                                  invocation,
+    bool                                               active_selection) {
     const auto selected = invocation.canonical_request
         ? invocation.canonical_request->selected_activation
         : std::nullopt;
     if (selected.has_value() != active_selection ||
         (selected &&
          (selected->owner_scope() != owner_scope ||
-          selected->active_version_id() != version.id() ||
-          selected->policy_snapshot_hash() != version.policy_snapshot().fingerprint()))) {
+          selected->active_version_id() != pinned->version.id() ||
+          selected->policy_snapshot_hash() != pinned->version.policy_snapshot().fingerprint()))) {
         throw_runtime_diagnostic(
             "P_ACTIVATION_MISMATCH",
             "Only an exact host-selected activation can bind a new run");
     }
-    auto pinned = (co_await detail::CatalogRuntimeAccess::pin_async(*impl_->config.catalog, version));
-    const auto max_supported_child_depth = impl_->effective_child_depth_ceiling(pinned->version);
+    const auto max_supported_child_depth = effective_child_depth_ceiling(pinned->version);
     validate_invocation(*pinned, invocation, false, max_supported_child_depth);
     const auto run_id =
         invocation.requested_run_id.empty() ? generate_run_id() : invocation.requested_run_id;
-    const auto canonical = bind_runtime_invocation(invocation, owner_scope, version.id(), run_id);
+    const auto canonical = bind_runtime_invocation(invocation, owner_scope, pinned->version.id(), run_id);
     const auto core_thread_id = core_thread_identity(run_id, pinned->root->compiled_plan_identity);
     const auto binding_fingerprint = capability_binding_receipt_root(
         pinned->version.core_materialization_receipt().capability_bindings);
@@ -8200,41 +12595,74 @@ asio::awaitable<ProgramHandle> ProgramRuntime::start_resolved_core(std::string  
                 "P_RUN_LEASE", "Program execution lease lifetime exceeds the supported range");
         }
         execution_lease.emplace(ProgramExecutionLeaseData{
-            std::string(owner_scope), run_id, 1, version.id(), pinned->bundle.id(),
+            std::string(owner_scope), run_id, 1, pinned->version.id(), pinned->bundle.id(),
             pinned->root->core_name, pinned->root->compiled_plan_identity, core_thread_id,
             graph::Checkpoint::generate_id(), transition_time,
             transition_time + static_cast<std::int64_t>(canonical.budget.wall_time_ms)});
     }
-    auto                       control = std::make_shared<detail::RunControl>(
-        std::string(owner_scope), run_id, 1, pinned, binding_fingerprint,
+    auto control = std::make_shared<detail::RunControl>(
+        std::string(owner_scope), run_id, 1, std::move(pinned), binding_fingerprint,
         std::move(persisted), canonical, core_thread_id, 0, std::move(invocation.events),
-        impl_->scheduler, impl_->config.checkpoints, impl_->config.state_store,
-         impl_->transitions, execution_lease);
-    control->set_hook_runtime(impl_->config.hook_runtime);
-    control->set_core_tool_grant_resolver(impl_->config.core_tool_grant_resolver);
-    control->set_core_tool_grant_awaitable_resolver(impl_->config.core_tool_grant_awaitable_resolver);
+        scheduler, config.checkpoints, config.state_store,
+        transitions, execution_lease);
+    control->set_hook_runtime(config.hook_runtime);
+    control->set_core_tool_grant_resolver(config.core_tool_grant_resolver);
+    control->set_core_tool_grant_awaitable_resolver(config.core_tool_grant_awaitable_resolver);
     control->set_core_provider_call_resolver(
-        impl_->config.core_provider_call_resolver,
-        impl_->config.require_core_provider_call_broker);
+        config.core_provider_call_resolver,
+        config.require_core_provider_call_broker);
 
     const auto started =
         control->stage_event(ProgramEventKind::Started, ProgramStartedEvent{invocation.budget});
-    auto publication = (co_await attach_run_lineage_async(
-        *control->transitions,
-        initial_publication(*control, started, std::nullopt, std::nullopt,
-                            std::nullopt, std::nullopt, std::nullopt,
-                            transition_time)));
+    auto publication = initial_publication(*control, started, std::nullopt, std::nullopt,
+                                       std::nullopt, std::nullopt, std::nullopt,
+                                       transition_time);
+    if (invocation.requested_run_id.empty()) {
+        publication = attach_speculative_initial_lineage(std::move(publication));
+    } else {
+        publication = co_await attach_run_lineage_async(*control->transitions, std::move(publication));
+    }
+    // The run is admitted only with room for its barest end (barest_end_room); nothing is stored otherwise.
+    if (auto refusal = establish_end_room(*control, publication, std::nullopt, SettledEndParts{},
+                                          EndRoomEstablishment::FromVersion))
+        throw ProgramDiagnosticError(std::move(*refusal));
+    auto writer_scope = control->transitions.acquire_writer_slot();
     ProgramTransitionPublishResult published;
     if (execution_lease)
-        published = (co_await control->transitions->compare_publish_execution(
-              owner_scope, "", control->fence, std::move(publication), std::nullopt, execution_lease));
+        published = co_await control->transitions.publish_execution(
+              owner_scope, "", control->fence, std::move(publication), std::nullopt, execution_lease);
     else
-        published = (co_await control->transitions->compare_publish(
-              owner_scope, "", control->fence, std::move(publication)));
-    if (published != ProgramTransitionPublishResult::Published) {
-        throw_runtime_diagnostic("P_RUN_CONFLICT", "Requested Program run id is unavailable");
+        published = co_await control->transitions.publish(
+              owner_scope, "", control->fence, std::move(publication));
+    switch (published) {
+        case ProgramTransitionPublishResult::Published:
+            control->mark_fresh_initial_no_commands();
+            control->mark_fresh_in_process();
+            if (invocation.requested_run_id.empty()) {
+                control->mark_generated_run_id();
+            }
+            control->cache_synthesis_heads({}, control->synthesis_epoch());
+            break;
+        case ProgramTransitionPublishResult::Conflict:
+        case ProgramTransitionPublishResult::AlreadyPresent:
+            throw_runtime_diagnostic("P_RUN_CONFLICT",
+                                     "Requested Program run id is unavailable");
+        case ProgramTransitionPublishResult::Stale: {
+            const auto stored = co_await control->transitions->load(owner_scope, run_id);
+            co_await control->complete_taken_over(
+                stored ? stored->continuation().fence : control->fence);
+            co_return ProgramHandle(std::move(control));
+        }
+        case ProgramTransitionPublishResult::Collected:
+            throw_runtime_diagnostic("P_STORAGE_COLLECTED",
+                                     "Program start referenced a collected storage object");
+        case ProgramTransitionPublishResult::RetryableConflict:
+            throw_runtime_diagnostic("P_RUN_CONFLICT",
+                                     "Requested Program run id encountered a retryable storage conflict");
+        case ProgramTransitionPublishResult::Unknown:
+            throw_publish_result_unknown();
     }
-    (co_await impl_->register_control(control));
+    (co_await register_control(control));
     if (!(co_await admit_started(control, started, invocation.budget))) {
         co_return ProgramHandle(std::move(control));
     }
@@ -8257,10 +12685,133 @@ asio::awaitable<ProgramHandle> ProgramRuntime::start_resolved_core(std::string  
         co_return ProgramHandle(std::move(control));
     }
 
-    spawn_run_attempt(impl_->scheduler, impl_, control, std::move(invocation.input), std::nullopt,
-                      impl_->config.host_admission, impl_->config.host_admission_resolver);
+    spawn_run_attempt(scheduler, shared_from_this(), control, std::move(invocation.input), std::nullopt,
+                      config.host_admission, config.host_admission_resolver, std::nullopt,
+                      std::optional<detail::CoalescerWriterGuard>(std::move(writer_scope)));
     co_return ProgramHandle(std::move(control));
 }
+
+asio::awaitable<ProgramActiveRun> ProgramRuntime::start_active_core(
+    RunInvocation invocation, std::shared_ptr<ProgramEventSink> events) {
+    if (!invocation.program_version_id.empty() || !invocation.parent_run_id.empty()) {
+        throw std::invalid_argument(
+            "Active-version start accepts only a top-level request without a version id");
+    }
+    const auto binding = (co_await impl_->config.catalog->active_binding_async(invocation.owner_scope));
+    if (!binding) {
+        throw_runtime_diagnostic("P_ACTIVATION_NOT_FOUND",
+                                 "No admitted Program activation exists for this owner");
+    }
+    const auto& activation = binding->activation;
+    // Materialize the version from the observed activation, not a newer active
+    // pointer that may have won a concurrent activation CAS.
+    auto pinned = (co_await detail::CatalogRuntimeAccess::resolve_and_pin_async(
+        *impl_->config.catalog, invocation.owner_scope, binding->version.id()));
+    if (!pinned) {
+        throw_runtime_diagnostic("P_VERSION_NOT_FOUND", "Program version was not found");
+    }
+    invocation.program_version_id  = pinned->version.id();
+    invocation.selected_activation = activation;
+    invocation.validate();
+    const auto owner_scope = invocation.owner_scope;
+    auto       handle      = (co_await with_transition_limit_code(impl_->start_pinned_core(
+        owner_scope, std::move(pinned), runtime_projection(std::move(invocation), std::move(events)), true)));
+    co_return ProgramActiveRun{activation, std::move(handle)};
+}
+
+asio::awaitable<ProgramHandle> ProgramRuntime::start_core(RunInvocation                     invocation,
+                                                          std::shared_ptr<ProgramEventSink> events) {
+    invocation.validate();
+    if (!invocation.parent_run_id.empty()) {
+        throw std::invalid_argument(
+            "Top-level RunInvocation must not carry parent_run_id; use start_child");
+    }
+
+    const auto owner_scope = invocation.owner_scope;
+    auto       pinned      = (co_await detail::CatalogRuntimeAccess::resolve_and_pin_async(
+        *impl_->config.catalog, owner_scope, invocation.program_version_id));
+    if (!pinned) {
+        throw_runtime_diagnostic("P_VERSION_NOT_FOUND", "Program version was not found");
+    }
+
+    co_return (co_await with_transition_limit_code(impl_->start_pinned_core(
+        owner_scope, std::move(pinned), runtime_projection(std::move(invocation), std::move(events)), false)));
+}
+
+asio::awaitable<ProgramHandle> ProgramRuntime::start_core(std::string       owner_scope,
+                                                          ProgramVersion    version,
+                                                          ProgramInvocation invocation) {
+    if (owner_scope.empty()) throw std::invalid_argument("Program owner scope must not be empty");
+    if (version.ownership_scope() != owner_scope) {
+        throw_runtime_diagnostic("P_VERSION_NOT_FOUND", "Program version was not found");
+    }
+    auto pinned = (co_await detail::CatalogRuntimeAccess::resolve_and_pin_async(
+        *impl_->config.catalog, owner_scope, version.id()));
+    if (!pinned) {
+        throw_runtime_diagnostic("P_VERSION_NOT_FOUND", "Program version was not found");
+    }
+    co_return (co_await with_transition_limit_code(
+        impl_->start_pinned_core(owner_scope, std::move(pinned), std::move(invocation), false)));
+}
+
+asio::awaitable<ProgramHandle> ProgramRuntime::start_resolved_core(std::string       owner_scope,
+                                                                   ProgramVersion    version,
+                                                                   ProgramInvocation invocation,
+                                                                   bool              active_selection) {
+    auto pinned = (co_await detail::CatalogRuntimeAccess::pin_async(*impl_->config.catalog, version));
+    co_return (co_await impl_->start_pinned_core(
+        std::move(owner_scope), std::move(pinned), std::move(invocation), active_selection));
+}
+
+namespace {
+
+void validate_occupied_child_record(const ProgramRunRecord& occupied,
+                                    const ProgramVersion&   version,
+                                    const auto&             canonical,
+                                    std::uint32_t           child_depth,
+                                    const std::string&      run_id) {
+    if (occupied.program_version_id() != version.id() ||
+        occupied.bundle_id() != version.bundle_id() || occupied.invocation() != canonical ||
+        occupied.child_depth() != child_depth) {
+        throw_runtime_diagnostic(
+            "P_CHILD_CONFLICT",
+            "Requested child run id is already bound to another Program invocation",
+            json{{"child_run_id", run_id}});
+    }
+}
+
+void validate_existing_child_relation(const ProgramChildRecord& existing,
+                                      const ModuleLinkReceipt&  link,
+                                      const ProgramInvocation&  invocation,
+                                      std::string_view          owner_scope,
+                                      std::string_view          parent_run_id,
+                                      std::uint32_t             parent_depth,
+                                      const std::string&        run_id) {
+    const auto expected = child_record_for(run_id, link, invocation, existing.state);
+    if (!same_child_metadata(existing, expected)) {
+        throw_runtime_diagnostic(
+            "P_CHILD_CONFLICT", "Durable child identity is already bound to different metadata",
+            json{{"child_run_id", run_id}});
+    }
+    try {
+        const auto persisted_link = ModuleLinkReceipt::parse(existing.link_receipt);
+        if (persisted_link.id() != link.id() || persisted_link.owner_scope() != owner_scope ||
+            existing.invocation.parent_run_id != parent_run_id ||
+            existing.invocation.child_depth != parent_depth + 1) {
+            throw_runtime_diagnostic(
+                "P_CHILD_CONFLICT",
+                "Durable child receipt does not preserve its parent lineage",
+                json{{"child_run_id", run_id}});
+        }
+    } catch (const ProgramDiagnosticError&) {
+        throw;
+    } catch (const std::exception& error) {
+        throw_runtime_diagnostic("P_CHILD_RECEIPT", "Durable child receipt is malformed",
+                                 json{{"child_run_id", run_id}, {"detail", error.what()}});
+    }
+}
+
+}  // namespace
 
 asio::awaitable<ProgramHandle> ProgramRuntime::start_child_core(std::string       owner_scope,
                                                                ProgramHandle     parent,
@@ -8268,9 +12819,28 @@ asio::awaitable<ProgramHandle> ProgramRuntime::start_child_core(std::string     
                                                                ProgramVersion    version,
                                                                ProgramInvocation invocation,
                                                                bool              hold_against_live_remaining) {
+    try {
+        co_return co_await impl_->start_child_core_impl(
+            std::move(owner_scope), std::move(parent), std::move(link), std::move(version),
+            std::move(invocation), hold_against_live_remaining, false);
+    } catch (const detail::StoreWriteFailure& error) {
+        if (error.cause()) std::rethrow_exception(error.cause());
+        throw;
+    }
+}
+
+asio::awaitable<ProgramHandle> ProgramRuntime::Impl::start_child_core_impl(
+    std::string       owner_scope,
+    ProgramHandle     parent,
+    ModuleLinkReceipt link,
+    ProgramVersion    version,
+    ProgramInvocation invocation,
+    bool              hold_against_live_remaining,
+    bool              fresh_dsl_spawn,
+    bool              acquire_writer_scope) {
     if (owner_scope.empty()) throw std::invalid_argument("Program owner scope must not be empty");
     if (!parent.control_) throw std::invalid_argument("Parent Program handle is empty");
-    if (parent.control_->transitions.get() != impl_->transitions.get())
+    if (parent.control_->transitions.get() != transitions.get())
         throw_runtime_diagnostic("P_CHILD_PARENT", "Parent handle belongs to another runtime");
     if (parent.control_->owner_scope != owner_scope || link.owner_scope() != owner_scope)
         throw_runtime_diagnostic("P_CHILD_OWNER", "Child owner scope is not admitted");
@@ -8278,10 +12848,15 @@ asio::awaitable<ProgramHandle> ProgramRuntime::start_child_core(std::string     
     // Admission and reservation recovery must share one record/journal snapshot;
     // a concurrent child completion may advance both immediately after this read.
     std::optional<ProgramRunPublicationHead> parent_head;
-    {
-        auto lock = co_await lock_child_relation_publication(*impl_->transitions, owner_scope,
+    if (auto hint = transitions->own_head_hint(owner_scope, parent.run_id());
+        hint && hint->run_record.continuation().state == ContinuationState::Running &&
+        hint->run_record.continuation().fence == parent.control_->fence) {
+        parent_head.emplace(
+            ProgramRunPublicationHead{std::move(hint->run_record), std::move(hint->journal_record)});
+    } else {
+        auto lock = co_await lock_child_relation_publication(*transitions, owner_scope,
                                                              parent.control_->logical_run_id);
-        parent_head = co_await impl_->transitions->load_run_publication_head(owner_scope, parent.run_id());
+        parent_head = co_await transitions->load_run_publication_head(owner_scope, parent.run_id());
     }
     if (!parent_head)
         throw_runtime_diagnostic("P_CHILD_CONFLICT",
@@ -8295,11 +12870,11 @@ asio::awaitable<ProgramHandle> ProgramRuntime::start_child_core(std::string     
                                  json{{"parent_run_id", std::string(parent.run_id())}});
     if (version.ownership_scope() != owner_scope)
         throw_runtime_diagnostic("P_VERSION_NOT_FOUND", "Program version was not found");
-    const auto resolved = (co_await impl_->config.catalog->resolve_version_async(owner_scope, version.id()));
-    if (!resolved) throw_runtime_diagnostic("P_VERSION_NOT_FOUND", "Program version was not found");
-    auto pinned = (co_await detail::CatalogRuntimeAccess::pin_async(*impl_->config.catalog, *resolved));
+    auto pinned = (co_await detail::CatalogRuntimeAccess::resolve_and_pin_async(
+        *config.catalog, owner_scope, version.id()));
+    if (!pinned) throw_runtime_diagnostic("P_VERSION_NOT_FOUND", "Program version was not found");
 
-    const auto max_supported_child_depth = impl_->effective_child_depth_ceiling(*resolved);
+    const auto max_supported_child_depth = effective_child_depth_ceiling(pinned->version);
     const auto parent_depth              = parent.control_->persisted_invocation.child_depth;
     if (parent_depth == std::numeric_limits<std::uint32_t>::max())
         throw_runtime_diagnostic("P_CHILD_DEPTH", "Child depth exceeds uint32 range",
@@ -8314,65 +12889,56 @@ asio::awaitable<ProgramHandle> ProgramRuntime::start_child_core(std::string     
     const std::string parent_run_id(parent.control_->logical_run_id);
     invocation.parent_run_id    = parent_run_id;
     invocation.child_depth      = parent_depth + 1;
-    const auto run_id           = child_run_id_for(parent_run_id, link, invocation);
-    invocation.requested_run_id = run_id;
-    const auto canonical = bind_runtime_invocation(invocation, owner_scope, version.id(), run_id);
-    const auto occupied  = (co_await impl_->transitions->load(owner_scope, run_id));
-    if (occupied) {
-        if (occupied->program_version_id() != version.id() ||
-            occupied->bundle_id() != version.bundle_id() || occupied->invocation() != canonical ||
-            occupied->child_depth() != invocation.child_depth) {
-            throw_runtime_diagnostic(
-                "P_CHILD_CONFLICT",
-                "Requested child run id is already bound to another Program invocation",
-                json{{"child_run_id", run_id}});
-        }
-    }
-    auto existing = co_await load_child_record(impl_->transitions, owner_scope, parent_run_id, run_id);
-    if (occupied && !existing) {
-        const auto active =
-            (co_await load_active_agent_run(impl_->transitions, owner_scope, parent_run_id));
-        auto head = active ? (co_await impl_->transitions->load_run_publication_head(
-                                 owner_scope, active->run_id()))
-                           : std::nullopt;
-        const auto* durable_parent = head ? &head->run_record : nullptr;
-        if (!durable_parent || durable_parent->continuation().state != ContinuationState::Running)
-            throw_runtime_diagnostic(
-                "P_CHILD_PARENT", "Durable parent is no longer running for child recovery",
-                json{{"parent_run_id", parent_run_id}, {"child_run_id", run_id}});
-        existing = co_await load_child_record(impl_->transitions, owner_scope, parent_run_id, run_id);
-        if (!existing)
-            throw_runtime_diagnostic(
-                "P_CHILD_CONFLICT", "Existing child run has no durable parent admission",
-                json{{"parent_run_id", parent_run_id}, {"child_run_id", run_id}});
-        parent_record = std::move(head->run_record);
-        parent_journal = std::move(head->journal_record);
-    }
-    const auto hydrated_parent_budget =
-        (co_await impl_->hydrate_child_reservations(parent_record, parent_journal));
-    if (existing) {
-        const auto expected = child_record_for(run_id, link, invocation, existing->state);
-        if (!same_child_metadata(*existing, expected)) {
-            throw_runtime_diagnostic(
-                "P_CHILD_CONFLICT", "Durable child identity is already bound to different metadata",
-                json{{"child_run_id", run_id}});
-        }
+    // The child's identity and its canonical invocation are built from its input: an input whose records pass a
+    // document limit is refused with the transition limit code here, before anything is reserved for the child.
+    const auto with_limit_code = [](auto&& build) {
         try {
-            const auto persisted_link = ModuleLinkReceipt::parse(existing->link_receipt);
-            if (persisted_link.id() != link.id() || persisted_link.owner_scope() != owner_scope ||
-                existing->invocation.parent_run_id != parent_run_id ||
-                existing->invocation.child_depth != parent_depth + 1) {
-                throw_runtime_diagnostic(
-                    "P_CHILD_CONFLICT",
-                    "Durable child receipt does not preserve its parent lineage",
-                    json{{"child_run_id", run_id}});
-            }
-        } catch (const ProgramDiagnosticError&) {
-            throw;
-        } catch (const std::exception& error) {
-            throw_runtime_diagnostic("P_CHILD_RECEIPT", "Durable child receipt is malformed",
-                                     json{{"child_run_id", run_id}, {"detail", error.what()}});
+            return build();
+        } catch (const neograph::detail::JsonLimitExceeded& limit) {
+            throw_transition_too_large(limit.limit());
         }
+    };
+    const auto run_id = with_limit_code([&] { return child_run_id_for(parent_run_id, link, invocation); });
+    invocation.requested_run_id = run_id;
+    const auto canonical =
+        with_limit_code([&] { return bind_runtime_invocation(invocation, owner_scope, version.id(), run_id); });
+    const bool speculative_fresh = fresh_dsl_spawn && parent.control_->is_fresh_in_process();
+    std::optional<ProgramRunRecord> occupied;
+    std::optional<ProgramChildRecord> existing;
+    RunBudget hydrated_parent_budget{};
+    if (!speculative_fresh) {
+        occupied = (co_await transitions->load(owner_scope, run_id));
+        if (occupied) {
+            validate_occupied_child_record(*occupied, version, canonical, invocation.child_depth, run_id);
+        }
+        existing = co_await load_child_record(transitions, owner_scope, parent_run_id, run_id);
+        if (occupied && !existing) {
+            const auto active =
+                (co_await load_active_agent_run(transitions, owner_scope, parent_run_id));
+            auto head = active ? (co_await transitions->load_run_publication_head(
+                                     owner_scope, active->run_id()))
+                               : std::nullopt;
+            const auto* durable_parent = head ? &head->run_record : nullptr;
+            if (!durable_parent || durable_parent->continuation().state != ContinuationState::Running)
+                throw_runtime_diagnostic(
+                    "P_CHILD_PARENT", "Durable parent is no longer running for child recovery",
+                    json{{"parent_run_id", parent_run_id}, {"child_run_id", run_id}});
+            existing = co_await load_child_record(transitions, owner_scope, parent_run_id, run_id);
+            if (!existing)
+                throw_runtime_diagnostic(
+                    "P_CHILD_CONFLICT", "Existing child run has no durable parent admission",
+                    json{{"parent_run_id", parent_run_id}, {"child_run_id", run_id}});
+            parent_record = std::move(head->run_record);
+            parent_journal = std::move(head->journal_record);
+        }
+        hydrated_parent_budget =
+            (co_await hydrate_child_reservations(parent_record, parent_journal));
+        if (existing) {
+            validate_existing_child_relation(
+                *existing, link, invocation, owner_scope, parent_run_id, parent_depth, run_id);
+        }
+    } else {
+        hydrated_parent_budget = parent_record.remaining_budget();
     }
     RunBudget parent_budget = hydrated_parent_budget;
     if (!existing) {
@@ -8380,8 +12946,9 @@ asio::awaitable<ProgramHandle> ProgramRuntime::start_child_core(std::string     
             throw_runtime_diagnostic("P_CHILD_CONFLICT",
                                      "Parent-child admission lost the transition CAS");
         }
-        parent_budget = restore_reserved_resources(parent_record.remaining_budget(),
-                                                    parent_journal.inflight_reservation);
+        RunBudget restorable_inflight              = parent_journal.inflight_reservation;
+        restorable_inflight.max_program_operations = 0;
+        parent_budget = restore_reserved_resources(parent_record.remaining_budget(), restorable_inflight);
         // A plan parent publishes no spend while its attempt runs: the stored remainder is what the attempt was
         // granted, however much a Core call has spent since. A child is held against the lesser of the two, so
         // that the parent keeps what it has not spent for its children and a child is never granted what the
@@ -8392,60 +12959,120 @@ asio::awaitable<ProgramHandle> ProgramRuntime::start_child_core(std::string     
             parent_budget.model_tokens = std::min(parent_budget.model_tokens, live->model_tokens);
             parent_budget.monetary_microunits =
                 std::min(parent_budget.monetary_microunits, live->monetary_microunits);
+            parent_budget.max_program_operations =
+                std::min(parent_budget.max_program_operations, live->max_program_operations);
             parent_budget.max_core_steps = std::min(parent_budget.max_core_steps, live->max_core_steps);
         }
-        const auto reserved = impl_->reserved_children(parent_run_id);
+        const auto reserved = reserved_children(parent_run_id);
         validate_child_link(*pinned, link, version, invocation, parent_budget, reserved,
                             max_supported_child_depth);
         validate_invocation(*pinned, invocation, true, max_supported_child_depth);
     }
 
     std::shared_ptr<ChildQuotaReservation> global_quota;
-    if (!existing) global_quota = impl_->reserve_active_child(owner_scope);
+    if (!existing) global_quota = reserve_active_child(owner_scope);
 
-    const auto runtime_cancelled = [weak_impl = std::weak_ptr<Impl>(impl_)]() noexcept {
+    const auto runtime_cancelled = [weak_impl = weak_from_this()]() noexcept {
         const auto live = weak_impl.lock();
         return !live || live->is_stopping();
     };
 
     // The child's relation row is written in the same transaction as its first publication (below), so nothing is
     // durable until that publication commits; the process-local ledger holds the reservation meanwhile.
-    bool reservation_active = false;
+    struct PendingOpsGuard {
+        const detail::RunControl* control = nullptr;
+        std::uint64_t             ops     = 0;
+        bool                      active  = false;
+        void                      release() noexcept {
+            if (active && control) {
+                control->release_pending_child_operations(ops);
+                active = false;
+            }
+        }
+        ~PendingOpsGuard() { release(); }
+    } pending_ops_guard{parent.control_.get()};
+    bool                                 reservation_active         = false;
+    bool                                 published_concurrency_held = false;
+    bool                                 control_handed_off         = false;
+    std::weak_ptr<ChildQuotaReservation> weak_global_quota;
     if (!existing) {
-        if (!impl_->reserve_child(parent_run_id, run_id, parent_budget, invocation.budget)) {
+        const bool track_live_ops =
+            hold_against_live_remaining && parent.control_->materialized &&
+            !parent.control_->materialized->bundle.control_source() &&
+            !parent.control_->recorded_replay;
+        if (track_live_ops) {
+            const auto pending_ops = permanent_child_reservation(invocation.budget).max_program_operations;
+            const auto live_remaining_ops =
+                parent.control_->try_reserve_pending_child_operations(pending_ops);
+            if (!live_remaining_ops) {
+                if (global_quota) {
+                    global_quota->release();
+                    global_quota.reset();
+                }
+                throw_runtime_diagnostic("P_CHILD_BUDGET",
+                                         "Child budget exceeds the parent's unspent allocation");
+            }
+            pending_ops_guard.ops    = pending_ops;
+            pending_ops_guard.active = true;
+            parent_budget.max_program_operations =
+                std::min(parent_budget.max_program_operations, *live_remaining_ops);
+        }
+        if (!reserve_child(parent_run_id, run_id, parent_budget, invocation.budget)) {
+            pending_ops_guard.release();
+            if (global_quota) {
+                global_quota->release();
+                global_quota.reset();
+            }
             throw_runtime_diagnostic("P_CHILD_BUDGET",
                                      "Child budget exceeds the parent's unspent allocation");
         }
         reservation_active = true;
     }
-    const auto release_unwritten_reservation = [&]() noexcept {
-        if (!reservation_active) return;
-        impl_->release_child(parent_run_id, run_id, invocation.budget);
-        reservation_active = false;
+    const auto release_global_quota = [&]() noexcept {
         if (global_quota) {
             global_quota->release();
             global_quota.reset();
         }
+        if (const auto held_quota = weak_global_quota.lock()) {
+            held_quota->release();
+        }
+        weak_global_quota.reset();
+    };
+    const auto release_unwritten_reservation = [&]() noexcept {
+        pending_ops_guard.release();
+        if (!reservation_active) return;
+        release_child(parent_run_id, run_id, invocation.budget);
+        reservation_active = false;
+        release_global_quota();
+    };
+    const auto release_failed_child_dispatch = [&]() noexcept {
+        release_unwritten_reservation();
+        if (published_concurrency_held) {
+            release_child_concurrency(parent_run_id, run_id, invocation.budget.max_concurrency);
+            published_concurrency_held = false;
+        }
+        if (!control_handed_off) {
+            release_global_quota();
+        }
     };
 
     try {
-    if (const auto child_record = (co_await impl_->transitions->load(owner_scope, run_id))) {
+    if (const auto& child_record = occupied) {
+        parent.control_->invalidate_children_held_sync();
         // A row that is still Publishing belongs to a run stored by an earlier version, which dispatched in a
         // second step: the child run exists, so finish that step before the run continues. A child published by
         // this version is Dispatched from its first publication, and a typed child that was created and never
         // started goes through reconnect like any other Running child.
-        if (const auto durable_child =
-                (co_await load_child_record(impl_->transitions, owner_scope, parent_run_id, run_id));
-            durable_child && durable_child->state == ProgramChildState::Publishing)
+        if (existing && existing->state == ProgramChildState::Publishing)
             (void)co_await publish_child_record(
                 parent.control_, child_record_for(run_id, link, invocation, ProgramChildState::Dispatched),
                 runtime_cancelled);
-        if (auto live = impl_->find_control(owner_scope, run_id)) {
+        if (auto live = find_control(owner_scope, run_id)) {
             if (global_quota) {
                 global_quota->release();
                 global_quota.reset();
             }
-            impl_->bind_budgeted_child_completion(live, owner_scope, parent_run_id, run_id,parent.control_);
+            bind_budgeted_child_completion(live, owner_scope, parent_run_id, run_id, parent.control_);
             co_await parent.control_->attach_child(live);
             co_return ProgramHandle(std::move(live));
         }
@@ -8454,34 +13081,57 @@ asio::awaitable<ProgramHandle> ProgramRuntime::start_child_core(std::string     
                 global_quota->release();
                 global_quota.reset();
             }
-            auto reconnected = (co_await reconnect_core(owner_scope, run_id));
-            impl_->bind_budgeted_child_completion(reconnected.control_, owner_scope, parent_run_id,
-                                                  run_id,parent.control_);
-            co_await parent.control_->attach_child(reconnected.control_);
-            if (const auto result = reconnected.try_result())
+            std::optional<ProgramHandle> reconnected;
+            std::exception_ptr           reconnect_failure;
+            try {
+                reconnected.emplace(
+                    co_await ProgramRuntime(shared_from_this(), ProgramRuntime::Borrowed{})
+                        .reconnect_core(owner_scope, run_id));
+            } catch (...) {
+                reconnect_failure = std::current_exception();
+            }
+            if (reconnect_failure) {
+                detail::rethrow_as_store_write_failure_if_transient(reconnect_failure);
+            }
+            bind_budgeted_child_completion(reconnected->control_, owner_scope, parent_run_id,
+                                           run_id, parent.control_);
+            co_await parent.control_->attach_child(reconnected->control_);
+            if (const auto result = reconnected->try_result())
                 (co_await publish_child_completion(
-                    impl_->transitions, owner_scope, parent_run_id, run_id, *result, nullptr,
-                    runtime_cancelled, reconnected.control_->fence, parent.control_));
-            co_return reconnected;
+                    transitions, owner_scope, parent_run_id, run_id, *result, nullptr,
+                    runtime_cancelled, reconnected->control_->fence, parent.control_));
+            co_return std::move(*reconnected);
         }
         if (child_record->continuation().state != ContinuationState::Running) {
             if (global_quota) {
                 global_quota->release();
                 global_quota.reset();
             }
-            auto reconnected = (co_await reconnect_core(owner_scope, run_id));
-            impl_->bind_budgeted_child_completion(reconnected.control_, owner_scope, parent_run_id,
-                                                  run_id,parent.control_);
-            co_await parent.control_->attach_child(reconnected.control_);
-            if (const auto result = reconnected.try_result())
+            std::optional<ProgramHandle> reconnected;
+            std::exception_ptr           reconnect_failure;
+            try {
+                reconnected.emplace(
+                    co_await ProgramRuntime(shared_from_this(), ProgramRuntime::Borrowed{})
+                        .reconnect_core(owner_scope, run_id));
+            } catch (...) {
+                reconnect_failure = std::current_exception();
+            }
+            if (reconnect_failure) {
+                detail::rethrow_as_store_write_failure_if_transient(reconnect_failure);
+            }
+            bind_budgeted_child_completion(reconnected->control_, owner_scope, parent_run_id,
+                                           run_id, parent.control_);
+            co_await parent.control_->attach_child(reconnected->control_);
+            if (const auto result = reconnected->try_result())
                 (co_await publish_child_completion(
-                    impl_->transitions, owner_scope, parent_run_id, run_id, *result, nullptr,
-                    runtime_cancelled, reconnected.control_->fence, parent.control_));
-            co_return reconnected;
+                    transitions, owner_scope, parent_run_id, run_id, *result, nullptr,
+                    runtime_cancelled, reconnected->control_->fence, parent.control_));
+            co_return std::move(*reconnected);
         }
     }
 
     std::shared_ptr<detail::RunControl> control;
+    detail::CoalescerWriterGuard        writer_scope;
     try {
         const std::uint64_t child_fence = graph::kInitialCheckpointWriteFence;
         const auto core_thread_id =
@@ -8494,63 +13144,184 @@ asio::awaitable<ProgramHandle> ProgramRuntime::start_child_core(std::string     
         control = std::make_shared<detail::RunControl>(
             std::string(owner_scope), run_id, 1, std::move(pinned), binding_fingerprint,
             std::move(persisted), canonical, core_thread_id, 0, std::move(invocation.events),
-            impl_->scheduler, impl_->config.checkpoints,
-            impl_->config.state_store, impl_->transitions, std::nullopt, "", child_fence);
-        control->set_hook_runtime(impl_->config.hook_runtime);
-        control->set_core_tool_grant_resolver(impl_->config.core_tool_grant_resolver);
-        control->set_core_tool_grant_awaitable_resolver(impl_->config.core_tool_grant_awaitable_resolver);
+            scheduler, config.checkpoints,
+            config.state_store, transitions, std::nullopt, "", child_fence);
+        control->set_hook_runtime(config.hook_runtime);
+        control->set_core_tool_grant_resolver(config.core_tool_grant_resolver);
+        control->set_core_tool_grant_awaitable_resolver(config.core_tool_grant_awaitable_resolver);
         control->set_core_provider_call_resolver(
-            impl_->config.core_provider_call_resolver,
-            impl_->config.require_core_provider_call_broker);
-        impl_->commit_active_child(control, global_quota);
-        impl_->bind_budgeted_child_completion(control, owner_scope, parent_run_id, run_id,parent.control_);
+            config.core_provider_call_resolver,
+            config.require_core_provider_call_broker);
+        weak_global_quota = global_quota;
+        commit_active_child(control, global_quota);
+        bind_budgeted_child_completion(control, owner_scope, parent_run_id, run_id, parent.control_);
         // The child's first publication carries its relation row, Dispatched, and the parent's fence: one transaction
         // creates the run and attaches it, or neither happens. A row an earlier version left Publishing is advanced
         // by the same publication.
         ProgramEvent started = control->stage_event(ProgramEventKind::Started,
                                                     ProgramStartedEvent{invocation.budget});
         auto         first   = initial_publication(*control, started);
+        const ProgramChildRecord spawned_child =
+            child_record_for(run_id, link, invocation, ProgramChildState::Dispatched);
         ProgramChildRelationPart attach;
         attach.spawn = ProgramChildRelationSpawn{
-            parent_run_id, parent.control_->fence,
-            child_record_for(run_id, link, invocation, ProgramChildState::Dispatched)};
+            parent_run_id, parent.control_->fence, spawned_child};
         first.child_relations = std::move(attach);
-        const auto published  = (co_await compare_publish_with_lineage_async(
-            *control->transitions, owner_scope, "", control->fence, std::move(first)));
-        if (published == ProgramTransitionPublishResult::Published ||
-            published == ProgramTransitionPublishResult::AlreadyPresent) {
-            // The reservation is durable now: the relation head holds it.
-            reservation_active = false;
+        // The child is admitted only with room for its barest end, its parent's relation row included
+        // (barest_end_room); nothing is stored otherwise, and what was reserved for it goes back to the parent.
+        if (speculative_fresh) {
+            first = attach_speculative_initial_lineage(std::move(first));
         } else {
-            auto winner = (co_await impl_->transitions->load(owner_scope, run_id));
-            if (!winner) {
-                // Nothing was written: the parent is not running any more, its relation head is closed, it was
-                // taken over, or the durable aggregate does not admit the child.
+            first = co_await attach_run_lineage_async(*control->transitions, std::move(first));
+        }
+        if (auto refusal = establish_end_room(*control, first, first.child_relations->spawn->child, SettledEndParts{},
+                                              EndRoomEstablishment::FromVersion))
+            throw ProgramDiagnosticError(std::move(*refusal));
+        if (acquire_writer_scope) writer_scope = transitions.acquire_writer_slot();
+        ProgramTransitionPublishResult published;
+        {
+            // An in-memory store has no publication coalescer to feed; serialize each parent's
+            // child-spawn publication on its child-relation lock (matching publish_child_record and
+            // publish_child_completion) so concurrent spawns do not outrun child completion on the
+            // scheduler queue and accumulate O(fanout) simultaneous live JS runtimes.
+            detail::KeyedOperationLock::Guard spawn_publish_lock;
+            if (dynamic_cast<const InMemoryProgramTransitionStore*>(transitions.get()) != nullptr) {
+                spawn_publish_lock = co_await lock_child_relation_publication(
+                    *transitions, owner_scope, parent.control_->logical_run_id);
+            }
+            try {
+                published = (co_await publish_with_lineage_async(
+                    control->transitions, owner_scope, "", control->fence, std::move(first)));
+            } catch (...) {
+                parent.control_->invalidate_children_held_sync();
+                detail::rethrow_as_store_write_failure_if_transient(std::current_exception());
+            }
+        }
+        switch (published) {
+            case ProgramTransitionPublishResult::Published:
+                // The reservation is durable now: the relation head holds it.
+                if (reservation_active) {
+                    reservation_active         = false;
+                    published_concurrency_held = true;
+                }
+                parent.control_->commit_pending_child_spawn(
+                    spawned_child.invocation.granted_budget,
+                    pending_ops_guard.active ? pending_ops_guard.ops : 0);
+                pending_ops_guard.active = false;
+                control->set_known_child_relation_record(spawned_child);
+                control->mark_fresh_initial_no_commands();
+                control->mark_fresh_in_process();
+                if (speculative_fresh && parent.control_->has_generated_run_id()) {
+                    control->mark_generated_run_id();
+                }
+                control->cache_synthesis_heads({}, control->synthesis_epoch());
+                break;
+            case ProgramTransitionPublishResult::AlreadyPresent:
+                // The reservation is durable now: the relation head holds it.
+                if (reservation_active) {
+                    reservation_active         = false;
+                    published_concurrency_held = true;
+                }
+                parent.control_->invalidate_children_held_sync();
+                if (pending_ops_guard.active) {
+                    co_await parent.control_->refresh_children_held();
+                }
+                pending_ops_guard.release();
+                control->set_known_child_relation_record(spawned_child);
+                break;
+            case ProgramTransitionPublishResult::Conflict: {
+                auto winner = (co_await transitions->load(owner_scope, run_id));
+                if (!winner) {
+                    // Nothing was written: the parent is not running any more, its relation head is closed, it was
+                    // taken over, or the durable aggregate does not admit the child.
+                    const auto current_parent =
+                        (co_await load_active_agent_run(transitions, owner_scope, parent_run_id));
+                    if (current_parent &&
+                        current_parent->continuation().fence != parent.control_->fence)
+                        parent.control_->mark_taken_over(current_parent->continuation().fence);
+                    release_unwritten_reservation();
+                    throw_runtime_diagnostic("P_CHILD_CONFLICT",
+                                             "Parent-child dispatch lost its transition CAS",
+                                             json{{"child_run_id", run_id}});
+                }
+                parent.control_->invalidate_children_held_sync();
+                if (pending_ops_guard.active) {
+                    co_await parent.control_->refresh_children_held();
+                }
+                if (speculative_fresh) {
+                    validate_occupied_child_record(
+                        *winner, version, canonical, invocation.child_depth, run_id);
+                    auto recovered_child =
+                        co_await load_child_record(transitions, owner_scope, parent_run_id, run_id);
+                    if (!recovered_child) {
+                        release_unwritten_reservation();
+                        throw_runtime_diagnostic(
+                            "P_CHILD_CONFLICT", "Existing child run has no durable parent admission",
+                            json{{"parent_run_id", parent_run_id}, {"child_run_id", run_id}});
+                    }
+                    validate_existing_child_relation(
+                        *recovered_child, link, invocation, owner_scope, parent_run_id, parent_depth, run_id);
+                    if (recovered_child->state == ProgramChildState::Publishing) {
+                        (void)co_await publish_child_record(
+                            parent.control_,
+                            child_record_for(run_id, link, invocation, ProgramChildState::Dispatched),
+                            runtime_cancelled);
+                    }
+                }
+                // Another caller created the run and its row: the durable aggregate holds the reservation.
+                release_unwritten_reservation();
+                std::optional<ProgramHandle> reconnected;
+                std::exception_ptr           reconnect_failure;
+                try {
+                    reconnected.emplace(
+                        co_await ProgramRuntime(shared_from_this(), ProgramRuntime::Borrowed{})
+                            .reconnect_core(owner_scope, run_id));
+                } catch (...) {
+                    reconnect_failure = std::current_exception();
+                }
+                if (reconnect_failure) {
+                    detail::rethrow_as_store_write_failure_if_transient(reconnect_failure);
+                }
+                bind_budgeted_child_completion(reconnected->control_, owner_scope,
+                                               parent_run_id, run_id, parent.control_);
+                co_await parent.control_->attach_child(reconnected->control_);
+                if (const auto result = reconnected->try_result())
+                    (co_await publish_child_completion(
+                        transitions, owner_scope, parent_run_id, run_id, *result,
+                        nullptr, runtime_cancelled, reconnected->control_->fence,
+                        parent.control_));
+                co_return std::move(*reconnected);
+            }
+            case ProgramTransitionPublishResult::Stale: {
                 const auto current_parent =
-                    (co_await load_active_agent_run(impl_->transitions, owner_scope, parent_run_id));
-                if (current_parent && current_parent->continuation().fence != parent.control_->fence)
-                    parent.control_->mark_taken_over(current_parent->continuation().fence);
+                    (co_await load_active_agent_run(transitions, owner_scope, parent_run_id));
+                parent.control_->mark_taken_over(
+                    current_parent ? current_parent->continuation().fence
+                                   : parent.control_->fence);
                 release_unwritten_reservation();
                 throw_runtime_diagnostic("P_CHILD_CONFLICT",
                                          "Parent-child dispatch lost its transition CAS",
                                          json{{"child_run_id", run_id}});
             }
-            // Another caller created the run and its row: the durable aggregate holds the reservation.
-            release_unwritten_reservation();
-            auto reconnected = (co_await reconnect_core(owner_scope, run_id));
-            impl_->bind_budgeted_child_completion(reconnected.control_, owner_scope, parent_run_id,
-                                                  run_id,parent.control_);
-            co_await parent.control_->attach_child(reconnected.control_);
-            if (const auto result = reconnected.try_result())
-                (co_await publish_child_completion(
-                    impl_->transitions, owner_scope, parent_run_id, run_id, *result, nullptr,
-                    runtime_cancelled, reconnected.control_->fence, parent.control_));
-            co_return reconnected;
+            case ProgramTransitionPublishResult::Collected:
+                release_unwritten_reservation();
+                throw_runtime_diagnostic("P_STORAGE_COLLECTED",
+                                         "Parent-child dispatch referenced a collected storage object",
+                                         json{{"child_run_id", run_id}});
+            case ProgramTransitionPublishResult::RetryableConflict:
+                release_unwritten_reservation();
+                throw_runtime_diagnostic("P_CHILD_CONFLICT",
+                                         "Parent-child dispatch encountered a retryable storage conflict",
+                                         json{{"child_run_id", run_id}});
+            case ProgramTransitionPublishResult::Unknown:
+                throw_publish_result_unknown();
         }
 
         co_await parent.control_->attach_child(control);
-        (co_await impl_->register_control(control));
+        (co_await register_control(control));
         if (!(co_await admit_started(control, started, invocation.budget))) {
+            published_concurrency_held = false;
+            control_handed_off         = true;
             co_return ProgramHandle(std::move(control));
         }
         std::optional<std::string> sink_error;
@@ -8568,17 +13339,28 @@ asio::awaitable<ProgramHandle> ProgramRuntime::start_child_core(std::string     
             failed.failure =
                 ProgramFailure{"P_EVENT_SINK", *sink_error, "root", "", 0, json::object()};
             (co_await control->complete_async(std::move(failed)));
+            published_concurrency_held = false;
+            control_handed_off         = true;
             co_return ProgramHandle(std::move(control));
         }
     } catch (...) {
         throw;
     }
-    spawn_run_attempt(impl_->scheduler, impl_, control, std::move(invocation.input), std::nullopt,
-                      impl_->config.host_admission, impl_->config.host_admission_resolver);
+    spawn_run_attempt(scheduler, shared_from_this(), control, std::move(invocation.input), std::nullopt,
+                      config.host_admission, config.host_admission_resolver, std::nullopt,
+                      std::optional<detail::CoalescerWriterGuard>(std::move(writer_scope)));
+    published_concurrency_held = false;
+    control_handed_off         = true;
     co_return ProgramHandle(std::move(control));
+    } catch (const neograph::detail::JsonLimitExceeded& limit) {
+        // A record of the child (its run record or its relation row, carrying the input) passed a document limit while
+        // it was built: nothing was written, and the caller is told the transition limit code, as for a publication
+        // the store refused for it. What was reserved for the child goes back to the parent.
+        release_failed_child_dispatch();
+        throw_transition_too_large(limit.limit());
     } catch (...) {
         // Whatever was reserved for a child whose row was never written goes back to the parent.
-        release_unwritten_reservation();
+        release_failed_child_dispatch();
         throw;
     }
 }
@@ -8685,8 +13467,13 @@ asio::awaitable<ProgramHandle> ProgramRuntime::replay_recorded_core(
     replay->source_run_id = std::string(source_run_id);
     replay->provider_authority = *authority;
     for (const auto& event : source_events) {
-        if (event.kind == ProgramEventKind::OperationStarted)
-            replay->operations[event.operation_id].push_back(std::get<ProgramOperationEvent>(event.payload));
+        if (event.kind != ProgramEventKind::OperationStarted) continue;
+        const auto& op_event = std::get<ProgramOperationEvent>(event.payload);
+        if (op_event.operation_kind == detail::kExpandCompileReservedEventKind ||
+            op_event.operation_kind == detail::kExpandCompileAbortedEventKind) {
+            continue;
+        }
+        replay->operations[event.operation_id].push_back(op_event);
     }
     if (!pinned->bundle.control_source() && replay->operations.empty())
         throw_runtime_diagnostic("P_REPLAY_COORDINATES", "Source lacks exact captured operation coordinates");
@@ -8727,6 +13514,11 @@ asio::awaitable<ProgramHandle> ProgramRuntime::replay_recorded_core(
         active_source->lineage.created_at_ms(),
         std::max(active_source->lineage.updated_at_ms(), publication.run_record.updated_at_ms()),
         active_source->lineage.committed_descendant_budget()});
+    // The replay is admitted only with room for its barest end, which carries the source's provider authority; nothing
+    // is stored otherwise. Its first record repeats more than a start's, so its barest ends are built.
+    if (auto refusal = establish_end_room(*control, publication, std::nullopt, SettledEndParts{{}, control->recorded_replay->provider_authority},
+                                          EndRoomEstablishment::ByMeasure))
+        throw ProgramDiagnosticError(std::move(*refusal));
     const auto acquired = publication.run_record.updated_at_ms();
     if (available.wall_time_ms > static_cast<std::uint64_t>(
             std::numeric_limits<std::int64_t>::max() - acquired))
@@ -8736,10 +13528,30 @@ asio::awaitable<ProgramHandle> ProgramRuntime::replay_recorded_core(
         control->materialized->root->core_name, control->materialized->root->compiled_plan_identity,
         control->core_thread_id, graph::Checkpoint::generate_id(), acquired,
         acquired + static_cast<std::int64_t>(available.wall_time_ms)});
-    const auto published = (co_await impl_->transitions->compare_publish_execution(
-        owner, "", control->fence, std::move(publication), std::nullopt, lease));
-    if (published != ProgramTransitionPublishResult::Published)
-        throw_runtime_diagnostic("P_REPLAY_ALLOCATION_CONFLICT", "Source replay allocation lost its exact CAS");
+    const auto published = co_await impl_->transitions.publish_execution(
+        owner, "", control->fence, std::move(publication), std::nullopt, lease);
+    switch (published) {
+        case ProgramTransitionPublishResult::Published:
+            break;
+        case ProgramTransitionPublishResult::Conflict:
+        case ProgramTransitionPublishResult::AlreadyPresent:
+            throw_runtime_diagnostic("P_REPLAY_ALLOCATION_CONFLICT",
+                                     "Source replay allocation lost its exact CAS");
+        case ProgramTransitionPublishResult::Stale: {
+            const auto stored = co_await impl_->transitions->load(owner, run_id);
+            co_await control->complete_taken_over(
+                stored ? stored->continuation().fence : control->fence);
+            co_return ProgramHandle(std::move(control));
+        }
+        case ProgramTransitionPublishResult::Collected:
+            throw_runtime_diagnostic("P_STORAGE_COLLECTED",
+                                     "Source replay allocation referenced a collected storage object");
+        case ProgramTransitionPublishResult::RetryableConflict:
+            throw_runtime_diagnostic("P_REPLAY_ALLOCATION_CONFLICT",
+                                     "Source replay allocation encountered a retryable storage conflict");
+        case ProgramTransitionPublishResult::Unknown:
+            throw_publish_result_unknown();
+    }
     control->set_execution_lease(lease);
     (co_await impl_->register_control(control));
     std::optional<std::string> sink_error;
@@ -8808,12 +13620,11 @@ asio::awaitable<ProgramHandle> ProgramRuntime::fork_core(std::string            
     if (target.ownership_scope() != owner_scope) {
         throw_runtime_diagnostic("P_VERSION_NOT_FOUND", "Program version was not found");
     }
-    const auto resolved_target = (co_await impl_->config.catalog->resolve_version_async(owner_scope, target.id()));
-    if (!resolved_target) {
+    auto target_pinned = (co_await detail::CatalogRuntimeAccess::resolve_and_pin_async(
+        *impl_->config.catalog, owner_scope, target.id()));
+    if (!target_pinned) {
         throw_runtime_diagnostic("P_VERSION_NOT_FOUND", "Program version was not found");
     }
-    auto target_pinned =
-        (co_await detail::CatalogRuntimeAccess::pin_async(*impl_->config.catalog, *resolved_target));
     // #395: a fork of a JavaScript main() runs main() again with the source
     // run's input, as a resume of the source does, so that it yields the
     // commands the source's journal recorded.
@@ -8883,12 +13694,11 @@ asio::awaitable<ProgramHandle> ProgramRuntime::fork_core(std::string            
             "P_RUNTIME_RECOVERY_UNAVAILABLE",
             "Program fork cannot clone runtime context without a recovery boundary");
     }
-    const auto source_version =
-        (co_await impl_->config.catalog->resolve_version_async(owner_scope, source_record->program_version_id()));
-    if (!source_version) {
+    auto source_pinned = (co_await detail::CatalogRuntimeAccess::resolve_and_pin_async(
+        *impl_->config.catalog, owner_scope, source_record->program_version_id()));
+    if (!source_pinned) {
         throw_runtime_diagnostic("P_VERSION_NOT_FOUND", "Program version was not found");
     }
-    auto source_pinned = (co_await detail::CatalogRuntimeAccess::pin_async(*impl_->config.catalog, *source_version));
     const auto checkpoint_identity = *source_record->exact_checkpoint();
     const auto loaded_checkpoint =
         co_await impl_->config.checkpoints->load_by_id_async(checkpoint_identity.checkpoint_id);
@@ -8903,16 +13713,16 @@ asio::awaitable<ProgramHandle> ProgramRuntime::fork_core(std::string            
     ExactForkCompatibilityFacts facts;
     facts.owner_scope                        = std::string(owner_scope);
     facts.source_owner_scope                 = source_record->owner_scope();
-    facts.target_owner_scope                 = resolved_target->ownership_scope();
+    facts.target_owner_scope                 = target_pinned->version.ownership_scope();
     facts.requested_source                   = source;
     facts.stored_source_run_id               = source_record->run_id();
-    facts.source_program_version_id          = source_version->id();
+    facts.source_program_version_id          = source_pinned->version.id();
     facts.target_program_version_id          = target.id();
-    facts.resolved_target_program_version_id = resolved_target->id();
+    facts.resolved_target_program_version_id = target_pinned->version.id();
     facts.published_checkpoint               = checkpoint_identity;
     facts.loaded_checkpoint                  = *loaded_checkpoint;
-    facts.source_core_plan       = source_version->core_materialization_receipt().plans.front();
-    facts.target_core_plan       = resolved_target->core_materialization_receipt().plans.front();
+    facts.source_core_plan       = source_pinned->version.core_materialization_receipt().plans.front();
+    facts.target_core_plan       = target_pinned->version.core_materialization_receipt().plans.front();
     facts.source_core_definition = source_definitions.front();
     facts.target_core_definition = target_definitions.front();
     facts.source_continuation    = source_record->continuation();
@@ -8924,8 +13734,8 @@ asio::awaitable<ProgramHandle> ProgramRuntime::fork_core(std::string            
     // Core shape compatibility is only one part of the P5 contract.  Prove
     // the immutable version transition before cloning any checkpoint or
     // mutating either transition store.
-    const auto migration_plan = MigrationPlan::between(*source_version, source_pinned->bundle,
-                                                       *resolved_target, target_pinned->bundle);
+    const auto migration_plan = MigrationPlan::between(source_pinned->version, source_pinned->bundle,
+                                                       target_pinned->version, target_pinned->bundle);
     if (!migration_plan.is_compatible()) {
         throw_runtime_diagnostic(
             "P_FORK_MIGRATION_INCOMPATIBLE", "Program fork migration plan is not compatible",
@@ -8953,7 +13763,8 @@ asio::awaitable<ProgramHandle> ProgramRuntime::fork_core(std::string            
             "Fork continuation budget must be positive and within the source remainder");
     }
     try {
-        validate_contract_value(invocation.input, target_pinned->bundle.input_contract());
+        detail::ProgramBundleAccess::validate_admitted_contract_value(
+            invocation.input, detail::ProgramBundleAccess::input_contract_ref(target_pinned->bundle));
     } catch (const std::exception& error) {
         throw_runtime_diagnostic("P_START_INPUT_CONTRACT",
                                  "Program invocation input violates its admitted contract",
@@ -9104,7 +13915,7 @@ asio::awaitable<ProgramHandle> ProgramRuntime::fork_core(std::string            
         target_pinned->root->core_name, target_pinned->root->compiled_plan_identity,
         cloned_thread_id, cloned_checkpoint_id, cloned_checkpoint.schema_version};
     const auto binding_fingerprint = capability_binding_receipt_root(
-        resolved_target->core_materialization_receipt().capability_bindings);
+        target_pinned->version.core_materialization_receipt().capability_bindings);
     ProgramPersistedInvocation persisted{canonical.input, canonical.budget,
                                          canonical.correlation_id, canonical.parent_run_id,
                                          invocation.child_depth};
@@ -9163,20 +13974,45 @@ asio::awaitable<ProgramHandle> ProgramRuntime::fork_core(std::string            
         source_lineage->lineage.created_at_ms(),
         std::max(source_lineage->lineage.updated_at_ms(), publication.run_record.updated_at_ms()),
         source_lineage->lineage.committed_descendant_budget()});
+    // The fork is admitted only with room for its barest end; nothing is stored otherwise. Its first record repeats
+    // more than a start's (the pending values and the settled branches it continues from), so its barest ends are built.
+    if (auto refusal = establish_end_room(*control, publication, std::nullopt, SettledEndParts{},
+                                          EndRoomEstablishment::ByMeasure))
+        throw ProgramDiagnosticError(std::move(*refusal));
     const auto cloned_context = publication.context_publication;
     const auto execution_lease =
         make_execution_lease(*control->materialized, publication);
     ProgramTransitionPublishResult published;
     if (execution_lease)
-        published = (co_await control->transitions->compare_publish_execution(
+        published = co_await control->transitions.publish_execution(
               owner_scope, "", control->fence, std::move(publication), std::nullopt,
-              execution_lease));
+              execution_lease);
     else
-        published = (co_await control->transitions->compare_publish(
-              owner_scope, "", control->fence, std::move(publication)));
-    if (published != ProgramTransitionPublishResult::Published) {
-        if (auto existing = co_await reconnect_existing()) co_return std::move(*existing);
-        throw_runtime_diagnostic("P_RUN_CONFLICT", "Requested Program run id is unavailable");
+        published = co_await control->transitions.publish(
+              owner_scope, "", control->fence, std::move(publication));
+    switch (published) {
+        case ProgramTransitionPublishResult::Published:
+            break;
+        case ProgramTransitionPublishResult::Conflict:
+        case ProgramTransitionPublishResult::AlreadyPresent: {
+            if (auto existing = co_await reconnect_existing()) co_return std::move(*existing);
+            throw_runtime_diagnostic("P_RUN_CONFLICT",
+                                     "Requested Program run id is unavailable");
+        }
+        case ProgramTransitionPublishResult::Stale: {
+            const auto stored = co_await control->transitions->load(owner_scope, run_id);
+            co_await control->complete_taken_over(
+                stored ? stored->continuation().fence : control->fence);
+            co_return ProgramHandle(std::move(control));
+        }
+        case ProgramTransitionPublishResult::Collected:
+            throw_runtime_diagnostic("P_STORAGE_COLLECTED",
+                                     "Program fork referenced a collected storage object");
+        case ProgramTransitionPublishResult::RetryableConflict:
+            throw_runtime_diagnostic("P_RUN_CONFLICT",
+                                     "Program fork encountered a retryable storage conflict");
+        case ProgramTransitionPublishResult::Unknown:
+            throw_publish_result_unknown();
     }
     std::optional<MigrationPlan> durable_plan;
     try {
@@ -9305,12 +14141,11 @@ asio::awaitable<ProgramHandle> ProgramRuntime::replace_core(std::string         
     if (target.ownership_scope() != owner_scope) {
         throw_runtime_diagnostic("P_VERSION_NOT_FOUND", "Program version was not found");
     }
-    const auto resolved_target = (co_await impl_->config.catalog->resolve_version_async(owner_scope, target.id()));
-    if (!resolved_target) {
+    auto target_pinned = (co_await detail::CatalogRuntimeAccess::resolve_and_pin_async(
+        *impl_->config.catalog, owner_scope, target.id()));
+    if (!target_pinned) {
         throw_runtime_diagnostic("P_VERSION_NOT_FOUND", "Program version was not found");
     }
-    auto target_pinned =
-        (co_await detail::CatalogRuntimeAccess::pin_async(*impl_->config.catalog, *resolved_target));
     if (!target_pinned->bundle.control_source()) {
         throw_runtime_diagnostic(
             "P_REPLACEMENT_TARGET",
@@ -9437,7 +14272,7 @@ asio::awaitable<ProgramHandle> ProgramRuntime::replace_core(std::string         
             throw_runtime_diagnostic("P_REPLACEMENT_CHILD_BINDING",
                                      "Retained children require unique binding names");
 
-        const auto policy = resolved_target->policy_snapshot();
+        const auto policy = target_pinned->version.policy_snapshot();
         const auto allows = [](const auto& allowed, const auto& required) {
             return std::all_of(required.begin(), required.end(), [&](const auto& item) {
                 return std::find(allowed.begin(), allowed.end(), item) != allowed.end();
@@ -9446,7 +14281,7 @@ asio::awaitable<ProgramHandle> ProgramRuntime::replace_core(std::string         
         if (!allows(policy.allowed_capabilities(), link.granted_capabilities()) ||
             !allows(policy.allowed_effects(), link.granted_effects()) ||
             execution_guarantee_rank(link.minimum_execution_guarantee()) <
-                execution_guarantee_rank(resolved_target->execution_guarantee()))
+                execution_guarantee_rank(target_pinned->version.execution_guarantee()))
             throw_runtime_diagnostic("P_REPLACEMENT_CHILD_AUTHORITY",
                                      "Target cannot retain the admitted child authority");
     }
@@ -9495,7 +14330,7 @@ asio::awaitable<ProgramHandle> ProgramRuntime::replace_core(std::string         
     }
     const auto& checkpoint = commands.back();
     const auto  terminal   = checkpoint.terminal_result();
-    const auto  arguments  = checkpoint.command().arguments();
+    const auto& arguments  = detail::JavaScriptCommandAccess::arguments_ref(checkpoint.command());
     if (!checkpoint.completed() ||
         checkpoint.command().kind() != JavaScriptCommandKind::Checkpoint ||
         checkpoint.coordinate_id() != source.command_coordinate_id ||
@@ -9511,13 +14346,11 @@ asio::awaitable<ProgramHandle> ProgramRuntime::replace_core(std::string         
             "Program replacement requires the exact latest completed ng.checkpoint");
     }
 
-    const auto source_version = (co_await impl_->config.catalog->resolve_version_async(
-        owner_scope, source_record->program_version_id()));
-    if (!source_version) {
+    auto source_pinned = (co_await detail::CatalogRuntimeAccess::resolve_and_pin_async(
+        *impl_->config.catalog, owner_scope, source_record->program_version_id()));
+    if (!source_pinned) {
         throw_runtime_diagnostic("P_VERSION_NOT_FOUND", "Program version was not found");
     }
-    auto source_pinned =
-        (co_await detail::CatalogRuntimeAccess::pin_async(*impl_->config.catalog, *source_version));
     if (!source_pinned->bundle.control_source() ||
         !replacement_authority_is_attenuated(*source_pinned, *target_pinned)) {
         throw_runtime_diagnostic(
@@ -9526,8 +14359,7 @@ asio::awaitable<ProgramHandle> ProgramRuntime::replace_core(std::string         
     }
 
     if (!source_record->invocation().parent_run_id.empty() &&
-        contract_fingerprint(source_pinned->bundle.output_contract()) !=
-            contract_fingerprint(target_pinned->bundle.output_contract()))
+        source_pinned->output_contract_fingerprint != target_pinned->output_contract_fingerprint)
         throw_runtime_diagnostic("P_REPLACEMENT_CHILD_OUTPUT",
                                  "Child replacement must preserve the parent's result contract");
     const auto requested_budget = source_lineage->lineage.remaining_budget();
@@ -9542,13 +14374,13 @@ asio::awaitable<ProgramHandle> ProgramRuntime::replace_core(std::string         
     invocation.budget = remaining;
     if (invocation.canonical_request) invocation.canonical_request->budget = remaining;
     validate_invocation(*target_pinned, invocation, true,
-                        impl_->effective_child_depth_ceiling(*resolved_target));
+                        impl_->effective_child_depth_ceiling(target_pinned->version));
     const auto canonical = bind_runtime_invocation(invocation, owner_scope, target.id(), run_id);
 
     const auto target_thread_id =
         core_thread_identity(run_id, target_pinned->root->compiled_plan_identity);
     const auto binding_fingerprint = capability_binding_receipt_root(
-        resolved_target->core_materialization_receipt().capability_bindings);
+        target_pinned->version.core_materialization_receipt().capability_bindings);
     ProgramPersistedInvocation persisted{canonical.input, canonical.budget,
                                          canonical.correlation_id, canonical.parent_run_id,
                                          invocation.child_depth};
@@ -9646,12 +14478,12 @@ asio::awaitable<ProgramHandle> ProgramRuntime::replace_core(std::string         
     std::exception_ptr             publish_failure;
     try {
         if (execution_lease)
-            published = (co_await control->transitions->compare_publish_execution(
+            published = co_await control->transitions.publish_execution(
                   owner_scope, "", control->fence, std::move(publication), std::nullopt,
-                  execution_lease));
+                  execution_lease);
         else
-            published = (co_await control->transitions->compare_publish(
-                  owner_scope, "", control->fence, std::move(publication)));
+            published = co_await control->transitions.publish(
+                  owner_scope, "", control->fence, std::move(publication));
     } catch (...) {
         publish_failure = std::current_exception();
     }
@@ -9668,11 +14500,29 @@ asio::awaitable<ProgramHandle> ProgramRuntime::replace_core(std::string         
             std::rethrow_exception(publish_failure);
         published = ProgramTransitionPublishResult::AlreadyPresent;
     }
-    if (published != ProgramTransitionPublishResult::Published &&
-        published != ProgramTransitionPublishResult::AlreadyPresent) {
-        if (auto existing = co_await reconnect_existing()) co_return std::move(*existing);
-        throw_runtime_diagnostic("P_REPLACEMENT_CONFLICT",
-                                 "Program lineage already selected another successor");
+    switch (published) {
+        case ProgramTransitionPublishResult::Published:
+        case ProgramTransitionPublishResult::AlreadyPresent:
+            break;
+        case ProgramTransitionPublishResult::Conflict: {
+            if (auto existing = co_await reconnect_existing()) co_return std::move(*existing);
+            throw_runtime_diagnostic("P_REPLACEMENT_CONFLICT",
+                                     "Program lineage already selected another successor");
+        }
+        case ProgramTransitionPublishResult::Stale: {
+            const auto stored = co_await control->transitions->load(owner_scope, run_id);
+            co_await control->complete_taken_over(
+                stored ? stored->continuation().fence : control->fence);
+            co_return ProgramHandle(std::move(control));
+        }
+        case ProgramTransitionPublishResult::Collected:
+            throw_runtime_diagnostic("P_STORAGE_COLLECTED",
+                                     "Program replacement referenced a collected storage object");
+        case ProgramTransitionPublishResult::RetryableConflict:
+            throw_runtime_diagnostic("P_REPLACEMENT_CONFLICT",
+                                     "Program replacement encountered a retryable storage conflict");
+        case ProgramTransitionPublishResult::Unknown:
+            throw_publish_result_unknown();
     }
     if (!source_record->invocation().parent_run_id.empty() &&
         !impl_->find_process_control(owner_scope, source.source_run_id)) {
@@ -9836,24 +14686,20 @@ asio::awaitable<ProgramHandle> ProgramRuntime::migrate_graph_core(
             "P_GRAPH_MIGRATION_SOURCE",
             "Program graph migration source is absent or replay-bound");
     }
-    const auto source_version = (co_await impl_->config.catalog->resolve_version_async(
-        owner_scope, source_record_before->program_version_id()));
-    const auto target_version = (co_await impl_->config.catalog->resolve_version_async(
-        owner_scope, target.target_program_version_id));
-    if (!source_version || !target_version) {
+    auto source_pinned = (co_await detail::CatalogRuntimeAccess::resolve_and_pin_async(
+        *impl_->config.catalog, owner_scope, source_record_before->program_version_id()));
+    auto target_pinned = (co_await detail::CatalogRuntimeAccess::resolve_and_pin_async(
+        *impl_->config.catalog, owner_scope, target.target_program_version_id));
+    if (!source_pinned || !target_pinned) {
         throw_runtime_diagnostic(
             "P_VERSION_NOT_FOUND",
             "Program graph migration requires exact owner-scoped admitted versions");
     }
-    auto source_pinned = (co_await detail::CatalogRuntimeAccess::pin_async(
-        *impl_->config.catalog, *source_version));
-    auto target_pinned = (co_await detail::CatalogRuntimeAccess::pin_async(
-        *impl_->config.catalog, *target_version));
     const auto migration_plan = target.semantic_adapter
-        ? target.semantic_adapter->migration_plan(*source_version, source_pinned->bundle,
-                                                  *target_version, target_pinned->bundle)
+        ? target.semantic_adapter->migration_plan(source_pinned->version, source_pinned->bundle,
+                                                  target_pinned->version, target_pinned->bundle)
         : (co_await impl_->config.catalog->plan_migration_async(
-              owner_scope, source_version->id(), target_version->id()));
+              owner_scope, source_pinned->version.id(), target_pinned->version.id()));
     if (!supports_live_graph_migration(*source_pinned) ||
         !supports_live_graph_migration(*target_pinned) ||
         (!target.semantic_adapter &&
@@ -9882,13 +14728,13 @@ asio::awaitable<ProgramHandle> ProgramRuntime::migrate_graph_core(
             : std::nullopt;
         const auto expected_target_run_id = receipt
             ? (target.requested_run_id.empty()
-                   ? graph_migration_run_id(receipt->capsule(), target_version->id())
+                   ? graph_migration_run_id(receipt->capsule(), target_pinned->version.id())
                    : target.requested_run_id)
             : std::string{};
         if (generation && receipt && generation->id() == lineage->active_generation_id() &&
             receipt->capsule().source_run_id() == source.control_->run_id &&
-            receipt->source_version().id() == source_version->id() &&
-            receipt->target_version().id() == target_version->id() &&
+            receipt->source_version().id() == source_pinned->version.id() &&
+            receipt->target_version().id() == target_pinned->version.id() &&
             generation->run_id() == receipt->target_run_id() &&
             receipt->target_run_id() == expected_target_run_id) {
             // Only the fork lock is held here; the reconnect takes the transition lock itself.
@@ -9900,14 +14746,7 @@ asio::awaitable<ProgramHandle> ProgramRuntime::migrate_graph_core(
     }
 
     const auto request_id = co_await source.control_->request_graph_migration_async();
-    struct SourceReleaseGuard {
-        std::shared_ptr<detail::RunControl> control;
-        std::uint64_t request_id = 0;
-        bool consumed = false;
-        ~SourceReleaseGuard() {
-            if (!consumed && control) control->release_graph_migration(request_id);
-        }
-    } source_guard{source.control_, request_id};
+    Impl::GraphMigrationSourceGuard source_guard{source.control_, request_id};
     const auto capsule = co_await source.control_->wait_graph_migration_async(request_id);
 
     auto reconnect_lock = co_await impl_->process_state->transition_mutex->lock_async();
@@ -9953,7 +14792,7 @@ asio::awaitable<ProgramHandle> ProgramRuntime::migrate_graph_core(
     }
 
     const auto target_run_id = target.requested_run_id.empty()
-        ? graph_migration_run_id(capsule, target_version->id())
+        ? graph_migration_run_id(capsule, target_pinned->version.id())
         : target.requested_run_id;
     if (target_run_id == source_record->run_id()) {
         throw_runtime_diagnostic(
@@ -10018,7 +14857,7 @@ asio::awaitable<ProgramHandle> ProgramRuntime::migrate_graph_core(
             "Program graph migration exhausted its wall-time budget during target preparation");
     }
     auto target_invocation = source_record->invocation();
-    target_invocation.program_version_id = target_version->id();
+    target_invocation.program_version_id = target_pinned->version.id();
     target_invocation.selected_activation.reset();
     target_invocation.run_id = target_run_id;
     target_invocation.budget = remaining;
@@ -10034,7 +14873,7 @@ asio::awaitable<ProgramHandle> ProgramRuntime::migrate_graph_core(
         target_invocation.input, remaining, target_invocation.correlation_id,
         target_invocation.parent_run_id, 0};
     const auto binding_fingerprint = capability_binding_receipt_root(
-        target_version->core_materialization_receipt().capability_bindings);
+        target_pinned->version.core_materialization_receipt().capability_bindings);
     auto control = std::make_shared<detail::RunControl>(
         owner_scope, target_run_id, source_record->continuation().attempt, std::move(target_pinned),
         binding_fingerprint, std::move(persisted), target_invocation, target_snapshot.thread_id, 0,
@@ -10071,7 +14910,7 @@ asio::awaitable<ProgramHandle> ProgramRuntime::migrate_graph_core(
             capsule, source_pinned->bundle, source_pinned->version,
             control->materialized->bundle, control->materialized->version,
             migration_plan.id(), active->generation.generation() + 1,
-            target_run_id, target_version->id(), target_version->bundle_id(),
+            target_run_id, control->materialized->version.id(), control->materialized->version.bundle_id(),
             publication.run_record.invocation().canonical_identity(),
              publication.run_record.binding_fingerprint(),
              publication.run_record.id(), publication.run_record.journal_head(),
@@ -10101,7 +14940,7 @@ asio::awaitable<ProgramHandle> ProgramRuntime::migrate_graph_core(
     auto successor = ProgramRunGeneration::create(ProgramRunGenerationData{
         owner_scope, active->lineage.lineage_id(),
         active->generation.generation() + 1, target_run_id,
-        target_version->id(), target_version->bundle_id(),
+        control->materialized->version.id(), control->materialized->version.bundle_id(),
         publication.run_record.id(), publication.run_record.journal_head(),
         active->generation.id(), publication.run_record.created_at_ms(), 0,
         std::nullopt, receipt, transfer_receipt});
@@ -10121,95 +14960,56 @@ asio::awaitable<ProgramHandle> ProgramRuntime::migrate_graph_core(
             "P_RUN_LEASE", "Program graph migration target cannot acquire execution ownership");
     }
 
-    const auto fence_source = [&]() -> asio::awaitable<void> {
-        source_guard.consumed = true;
-        auto live = impl_->find_process_control(owner_scope, capsule.source_run_id());
-        if (live && control)
-            co_await live->retire_to(control, impl_->process_state->transition_mutex);
-        else
-            co_await impl_->cancel_process_controls(owner_scope, capsule.source_run_id(),
-                                                    impl_->process_state->transition_mutex);
-    };
     ProgramTransitionPublishResult published = ProgramTransitionPublishResult::Conflict;
     std::exception_ptr             publish_failure;
     try {
-        published = (co_await impl_->transitions->compare_publish_execution(
+        published = co_await impl_->transitions.publish_execution(
             owner_scope, "", control->fence, std::move(publication), std::nullopt,
-            target_execution_lease));
+            target_execution_lease);
     } catch (...) {
         publish_failure = std::current_exception();
     }
-    if (publish_failure) {
-        bool committed = false;
-        bool definitely_uncommitted = false;
-        try {
-            const auto durable = (co_await impl_->transitions->load_generation(
-                owner_scope, successor.lineage_id(), successor.generation()));
-            committed = durable && durable->id() == successor.id();
-            const auto lineage = (co_await impl_->transitions->load_lineage(
-                owner_scope, successor.lineage_id()));
-            definitely_uncommitted = lineage &&
-                lineage->id() == capsule.source_lineage_head_id();
-        } catch (...) {}
-        if (committed || !definitely_uncommitted) co_await fence_source();
-        if (!committed) std::rethrow_exception(publish_failure);
-        published = ProgramTransitionPublishResult::AlreadyPresent;
-    }
-    if (published != ProgramTransitionPublishResult::Published &&
-        published != ProgramTransitionPublishResult::AlreadyPresent) {
-        bool definitely_uncommitted = false;
-        try {
-            const auto lineage = (co_await impl_->transitions->load_lineage(
-                owner_scope, successor.lineage_id()));
-            definitely_uncommitted = lineage &&
-                lineage->id() == capsule.source_lineage_head_id();
-        } catch (...) {}
-        if (!definitely_uncommitted) co_await fence_source();
-        throw_runtime_diagnostic(
-            "P_GRAPH_MIGRATION_CONFLICT",
-            "Program lineage already selected another graph migration successor");
-    }
-
-    co_await fence_source();
-    reconnect_lock.unlock();
-    fork_lock.unlock();
-    if (transfer_receipt) {
-        ProgramRuntimeRecoveryState recovery{
-            owner_scope, target_run_id,
-            transferred_context
-                ? std::vector<ProgramContextPublication>{*transferred_context}
-                : std::vector<ProgramContextPublication>{},
-            {}, unresolved_source_hooks, transfer_receipt};
-        impl_->config.runtime_recovery_handler(recovery);
-    }
-    control->set_execution_lease(*target_execution_lease);
-    auto registration = (co_await impl_->register_control(control, true));
-    if (!registration.inserted) {
-        co_return ProgramHandle(std::move(registration.control));
-    }
-    const auto admitted = (co_await admit_started(control, started, remaining, target_checkpoint));
-    if (!admitted) co_return ProgramHandle(std::move(control));
-    std::optional<std::string> sink_error;
+    // Post-publication settlement cannot be cancelled on the caller's slot: never call
+    // reset_cancellation_state on a potentially multi-threaded executor. Disable throw_if_cancelled
+    // (coroutine-frame-private) and run settlement under an unbound cancellation slot instead.
+    Impl::GraphMigrationPublicationState state{
+        impl_,
+        std::move(fork_lock),
+        std::move(source_guard),
+        std::move(reconnect_lock),
+        owner_scope,
+        std::move(source.control_),
+        request_id,
+        capsule,
+        std::move(successor),
+        target_run_id,
+        std::move(control),
+        std::move(started),
+        remaining,
+        target_checkpoint,
+        transferred_context,
+        std::move(unresolved_source_hooks),
+        std::move(transfer_receipt),
+        *target_execution_lease,
+        published,
+        std::move(publish_failure),
+        false};
+    const auto ex                      = co_await asio::this_coro::executor;
+    const bool prev_throw_if_cancelled = co_await asio::this_coro::throw_if_cancelled();
+    co_await asio::this_coro::throw_if_cancelled(false);
+    std::shared_ptr<detail::RunControl> settled;
+    std::exception_ptr                  settle_error;
     try {
-        control->deliver_event(started);
-    } catch (const std::exception& error) {
-        sink_error = error.what();
+        settled = co_await asio::co_spawn(
+            ex,
+            Impl::settle_graph_migration_publication(std::move(state)),
+            asio::bind_cancellation_slot(asio::cancellation_slot{}, asio::use_awaitable));
+    } catch (...) {
+        settle_error = std::current_exception();
     }
-    if (sink_error) {
-        detail::RunOutcome failed;
-        failed.status = ProgramTerminalStatus::Failed;
-        failed.remaining_budget = remaining;
-        failed.checkpoint = target_checkpoint;
-        failed.failure = ProgramFailure{
-            "P_EVENT_SINK", *sink_error, "root", "", 0, json::object()};
-        (co_await control->complete_async(std::move(failed)));
-        co_return ProgramHandle(std::move(control));
-    }
-    spawn_run_attempt(impl_->scheduler, impl_, control, json(),
-                      target_checkpoint.checkpoint_id,
-                      impl_->config.host_admission,
-                      impl_->config.host_admission_resolver);
-    co_return ProgramHandle(std::move(control));
+    co_await asio::this_coro::throw_if_cancelled(prev_throw_if_cancelled);
+    if (settle_error) std::rethrow_exception(settle_error);
+    co_return ProgramHandle(std::move(settled));
 }
 
 asio::awaitable<std::vector<ProgramHandle>> ProgramRuntime::recover_children_core(
@@ -10264,11 +15064,34 @@ asio::awaitable<std::vector<ProgramHandle>> ProgramRuntime::recover_children_cor
 
         // A parent that has ended dispatches nothing: its open child is read back, which ends a child that was
         // created and never started, and the row of a child that ends is updated by that child's own end.
-        const bool parent_ended = detail::transition::is_final(parent_record->continuation().state);
+        const auto parent_state = parent_record->continuation().state;
+        const bool parent_ended = detail::transition::is_final(parent_state);
         if (parent_ended && persisted.state != ProgramChildState::Completed &&
             persisted.state != ProgramChildState::Cancelled && persisted.state != ProgramChildState::Failed) {
             recovered.push_back(co_await reconnect_core(owner_scope, persisted.child_run_id));
             continue;
+        }
+
+        // A child that ended AmbiguousEffect keeps its relation row Dispatched and is not listed in waited_on
+        // when its parent pauses on another child or ends AmbiguousEffect itself. Read it back directly instead
+        // of calling start_child_core, which rejects any non-Running parent.
+        if ((parent_state == ContinuationState::Interrupted ||
+             parent_state == ContinuationState::AmbiguousEffect) &&
+            persisted.state == ProgramChildState::Dispatched) {
+            bool child_ambiguous =
+                persisted.terminal_result &&
+                persisted.terminal_result->status() == ProgramTerminalStatus::AmbiguousEffect;
+            if (!child_ambiguous) {
+                const auto child_record = (co_await load_active_agent_run(
+                    impl_->transitions, owner_scope, persisted.child_run_id));
+                child_ambiguous =
+                    child_record &&
+                    child_record->continuation().state == ContinuationState::AmbiguousEffect;
+            }
+            if (child_ambiguous) {
+                recovered.push_back(co_await reconnect_core(owner_scope, persisted.child_run_id));
+                continue;
+            }
         }
 
         if (persisted.state == ProgramChildState::Completed ||
@@ -10364,22 +15187,45 @@ asio::awaitable<ProgramSynthesisReservation> ProgramRuntime::reserve_synthesis_c
     ProgramTransitionPublishResult published;
     try {
         if (lease)
-            published = (co_await impl_->transitions->compare_publish_execution(
+            published = co_await impl_->transitions.publish_execution(
                               owner_scope, run.journal_head(), source.control_->fence,
-                              std::move(publication), lease, lease));
+                              std::move(publication), lease, lease);
         else
-            published = (co_await impl_->transitions->compare_publish(
+            published = co_await impl_->transitions.publish(
                               owner_scope, run.journal_head(), source.control_->fence,
-                              std::move(publication)));
+                              std::move(publication));
     } catch (...) {
         // A lost acknowledgement cannot restore compile authority in this live attempt.
         source.control_->limit_dynamic_compiles(remaining.max_dynamic_compiles);
         throw;
     }
-    if (published == ProgramTransitionPublishResult::Conflict) {
-        if (const auto latest = (co_await impl_->transitions->load(owner_scope, source.run_id())))
-            source.control_->mark_taken_over(latest->continuation().fence);
-        throw_runtime_diagnostic("P_SYNTHESIS_GENERATION", "Synthesis reservation lost its CAS");
+    switch (published) {
+        case ProgramTransitionPublishResult::Published:
+        case ProgramTransitionPublishResult::AlreadyPresent:
+            break;
+        case ProgramTransitionPublishResult::Conflict: {
+            if (const auto latest = (co_await impl_->transitions->load(owner_scope,
+                                                                       source.run_id())))
+                source.control_->mark_taken_over(latest->continuation().fence);
+            throw_runtime_diagnostic("P_SYNTHESIS_GENERATION",
+                                     "Synthesis reservation lost its CAS");
+        }
+        case ProgramTransitionPublishResult::Stale: {
+            const auto latest =
+                (co_await impl_->transitions->load(owner_scope, source.run_id()));
+            source.control_->mark_taken_over(
+                latest ? latest->continuation().fence : source.control_->fence);
+            throw_runtime_diagnostic("P_SYNTHESIS_GENERATION",
+                                     "Synthesis reservation lost its CAS");
+        }
+        case ProgramTransitionPublishResult::Collected:
+            throw_runtime_diagnostic("P_STORAGE_COLLECTED",
+                                     "Synthesis reservation referenced a collected storage object");
+        case ProgramTransitionPublishResult::RetryableConflict:
+            throw_runtime_diagnostic("P_SYNTHESIS_GENERATION",
+                                     "Synthesis reservation encountered a retryable storage conflict");
+        case ProgramTransitionPublishResult::Unknown:
+            throw_publish_result_unknown();
     }
     source.control_->limit_dynamic_compiles(remaining.max_dynamic_compiles);
     {
@@ -10484,13 +15330,13 @@ asio::awaitable<ProgramChildSynthesisRecord> ProgramRuntime::prepare_child_synth
     std::exception_ptr             publish_failure;
     try {
         if (lease)
-            result = (co_await impl_->transitions->compare_publish_execution(
+            result = co_await impl_->transitions.publish_execution(
                              owner_scope, run.journal_head(), parent.control_->fence,
-                             std::move(publication), lease, lease));
+                             std::move(publication), lease, lease);
         else
-            result = (co_await impl_->transitions->compare_publish(
+            result = co_await impl_->transitions.publish(
                              owner_scope, run.journal_head(), parent.control_->fence,
-                             std::move(publication)));
+                             std::move(publication));
     } catch (...) {
         publish_failure = std::current_exception();
     }
@@ -10511,11 +15357,37 @@ asio::awaitable<ProgramChildSynthesisRecord> ProgramRuntime::prepare_child_synth
         }
         std::rethrow_exception(failure);
     }
-    if (result == ProgramTransitionPublishResult::Conflict) {
-        if (const auto latest = (co_await impl_->transitions->load(owner_scope, parent.run_id())))
-            parent.control_->mark_taken_over(latest->continuation().fence);
-        throw_runtime_diagnostic("P_CHILD_SYNTHESIS_CONFLICT",
-                                 "Synthesis reservation lost its parent compare-and-swap");
+    switch (result) {
+        case ProgramTransitionPublishResult::Published:
+        case ProgramTransitionPublishResult::AlreadyPresent:
+            break;
+        case ProgramTransitionPublishResult::Conflict: {
+            if (const auto latest = (co_await impl_->transitions->load(owner_scope,
+                                                                       parent.run_id())))
+                parent.control_->mark_taken_over(latest->continuation().fence);
+            throw_runtime_diagnostic(
+                "P_CHILD_SYNTHESIS_CONFLICT",
+                "Synthesis reservation lost its parent compare-and-swap");
+        }
+        case ProgramTransitionPublishResult::Stale: {
+            const auto latest =
+                (co_await impl_->transitions->load(owner_scope, parent.run_id()));
+            parent.control_->mark_taken_over(
+                latest ? latest->continuation().fence : parent.control_->fence);
+            throw_runtime_diagnostic(
+                "P_CHILD_SYNTHESIS_CONFLICT",
+                "Synthesis reservation lost its parent compare-and-swap");
+        }
+        case ProgramTransitionPublishResult::Collected:
+            throw_runtime_diagnostic(
+                "P_STORAGE_COLLECTED",
+                "Child synthesis reservation referenced a collected storage object");
+        case ProgramTransitionPublishResult::RetryableConflict:
+            throw_runtime_diagnostic(
+                "P_CHILD_SYNTHESIS_CONFLICT",
+                "Child synthesis reservation encountered a retryable storage conflict");
+        case ProgramTransitionPublishResult::Unknown:
+            throw_publish_result_unknown();
     }
     parent.control_->limit_dynamic_compiles(remaining.max_dynamic_compiles);
     co_return co_await impl_->config.child_synthesis_gateway->continue_child_async(
@@ -10569,22 +15441,29 @@ asio::awaitable<ProgramHandle> ProgramRuntime::reconnect_core(std::string owner_
         bool wait_after_unlock = false;
         auto handle = co_await reconnect_core(std::move(owner_scope), std::move(run_id), true, &wait_after_unlock);
         reconnect_lock.unlock();
+        // Set only when an in-process control of a run that is not Running is returned; the lookup below returns an
+        // in-process control only for a Running record.
         if (wait_after_unlock && !handle.control_->try_result()) {
             (void)co_await handle.control_->wait_async();
         }
         co_return handle;
     }
-    std::string resolved_run_id(run_id);
-    bool        successor_generation = false;
-    std::optional<ProgramGraphMigrationReceipt> graph_migration_receipt;
-    const auto  requested_record = (co_await impl_->transitions->load(owner_scope, run_id));
-    if (!requested_record) {
-        throw_runtime_diagnostic("P_RUN_NOT_FOUND", "Program run was not found");
-    }
-    if (const auto lineage =
-            (co_await impl_->transitions->load_run_lineage(owner_scope, requested_record->run_id()))) {
-        const auto active = (co_await impl_->transitions->load_generation(
-            owner_scope, lineage->lineage_id(), lineage->active_generation()));
+    const std::string initial_run_id = run_id;
+    for (int snapshot_attempt = 0;; ++snapshot_attempt) {
+        run_id = initial_run_id;
+        std::string                                 resolved_run_id(run_id);
+        bool                                        successor_generation = false;
+        std::optional<ProgramGraphMigrationReceipt> graph_migration_receipt;
+        std::optional<std::string>                  observed_lineage_id;
+        const auto requested_record = (co_await impl_->transitions->load(owner_scope, run_id));
+        if (!requested_record) {
+            throw_runtime_diagnostic("P_RUN_NOT_FOUND", "Program run was not found");
+        }
+        if (const auto lineage =
+                (co_await impl_->transitions->load_run_lineage(owner_scope, requested_record->run_id()))) {
+            observed_lineage_id = lineage->id();
+            const auto active = (co_await impl_->transitions->load_generation(
+                owner_scope, lineage->lineage_id(), lineage->active_generation()));
         if (!active || active->id() != lineage->active_generation_id()) {
             throw_runtime_diagnostic("P_RUN_LINEAGE",
                                      "Program run lineage has no valid active generation");
@@ -10606,8 +15485,9 @@ asio::awaitable<ProgramHandle> ProgramRuntime::reconnect_core(std::string owner_
              (co_await impl_->transitions->load_child_syntheses(owner_scope, run_id))) {
             (co_await impl_->verify_synthesis_grant(synthesis));
             bool uncertain = false;
-            if (!impl_->find_control(owner_scope, run_id) &&
-                !impl_->find_process_control(owner_scope, run_id))
+            if (record->continuation().state != ContinuationState::Running ||
+                (!impl_->find_current_control(owner_scope, run_id, record->continuation(), false) &&
+                 !impl_->find_current_control(owner_scope, run_id, record->continuation(), true)))
                 uncertain = co_await impl_->synthesis_child_is_uncertain(synthesis);
             if (uncertain)
                 throw_runtime_diagnostic("P_CHILD_SYNTHESIS_RECOVERY_REQUIRED",
@@ -10677,9 +15557,20 @@ asio::awaitable<ProgramHandle> ProgramRuntime::reconnect_core(std::string owner_
                                  "Program recovery cannot verify context or hook history",
                                  json{{"run_id", std::string(run_id)}, {"detail", error.what()}});
     }
-    auto existing_control = impl_->find_control(owner_scope, run_id);
-    if (!existing_control) {
-        auto process_control = impl_->find_process_control(owner_scope, run_id);
+    // Return an in-process control only when the durable record just read is Running and the control is that
+    // unfinished attempt (same fence and attempt). A reconnect of a finished run in the same process therefore
+    // returns the stored result, without in-memory-only state such as provider_cause (a held ProgramHandle keeps
+    // it); a reconnect in a process that holds a fenced-out live control takes the run over again, as a reconnect
+    // from any other process already does. The residual check-then-act gap between the record read above and this
+    // lookup (another process taking the run over, or the local attempt publishing its terminal record after the
+    // record was read) is inherent when attaching to an in-memory attempt across a non-transactional store read.
+    const bool record_running = record->continuation().state == ContinuationState::Running;
+    auto existing_control =
+        record_running ? impl_->find_current_control(owner_scope, run_id, record->continuation(), false)
+                       : std::shared_ptr<detail::RunControl>{};
+    if (!existing_control && record_running) {
+        auto process_control =
+            impl_->find_current_control(owner_scope, run_id, record->continuation(), true);
         if (process_control &&
             (successor_generation || process_control->recorded_replay ||
              process_control->has_active_handoff_request() ||
@@ -10689,10 +15580,19 @@ asio::awaitable<ProgramHandle> ProgramRuntime::reconnect_core(std::string owner_
     }
     if (existing_control) {
         auto control = std::move(existing_control);
+        // existing_control is looked up only for a Running record, so this branch does not run; a caller that passes
+        // wait_for_control waits when it is set.
         if (record->continuation().state != ContinuationState::Running && !control->try_result()) {
             if (wait_for_control) *wait_for_control = true;
         }
         co_return ProgramHandle(std::move(control));
+    }
+    if (record->continuation().state == ContinuationState::Running &&
+        snapshot_attempt < kMaxStaleSnapshotRetries) {
+        if (const auto latest = (co_await impl_->transitions->load(owner_scope, run_id));
+            latest && (latest->id() != record->id() || latest->journal_head() != record->journal_head())) {
+            continue;
+        }
     }
     if (const auto relation_head =
             (co_await impl_->transitions->load_child_relation_head(owner_scope, record->logical_run_id()));
@@ -10723,32 +15623,23 @@ asio::awaitable<ProgramHandle> ProgramRuntime::reconnect_core(std::string owner_
                 "Graph migration recovery proof is unreadable",
                 json{{"run_id", std::string(run_id)}, {"detail", error.what()}});
         }
-        const auto source_version = (co_await impl_->config.catalog->resolve_version_async(
-            owner_scope, graph_migration_receipt->source_version().id()));
-        const auto target_version = (co_await impl_->config.catalog->resolve_version_async(
-            owner_scope, graph_migration_receipt->target_version().id()));
-        std::shared_ptr<const detail::MaterializedProgram> source_materialized;
-        std::shared_ptr<const detail::MaterializedProgram> target_materialized;
-        if (source_version)
-            source_materialized =
-                co_await detail::CatalogRuntimeAccess::pin_async(*impl_->config.catalog, *source_version);
-        if (target_version)
-            target_materialized =
-                co_await detail::CatalogRuntimeAccess::pin_async(*impl_->config.catalog, *target_version);
+        auto source_materialized = (co_await detail::CatalogRuntimeAccess::resolve_and_pin_async(
+            *impl_->config.catalog, owner_scope, graph_migration_receipt->source_version().id()));
+        auto target_materialized = (co_await detail::CatalogRuntimeAccess::resolve_and_pin_async(
+            *impl_->config.catalog, owner_scope, graph_migration_receipt->target_version().id()));
         const auto* initial = initial_publication
             ? &initial_publication->run_record
             : nullptr;
-        if (!stored_plan || !initial || !source_version || !target_version || !source_materialized ||
-            !target_materialized ||
+        if (!stored_plan || !initial || !source_materialized || !target_materialized ||
             stored_plan->id() != graph_migration_receipt->migration_plan_id() ||
-            source_version->serialize_canonical() !=
-                graph_migration_receipt->source_version().serialize_canonical() ||
-            target_version->serialize_canonical() !=
-                graph_migration_receipt->target_version().serialize_canonical() ||
-            source_materialized->bundle.serialize_canonical() !=
-                graph_migration_receipt->source_bundle().serialize_canonical() ||
-            target_materialized->bundle.serialize_canonical() !=
-                graph_migration_receipt->target_bundle().serialize_canonical() ||
+            detail::ProgramVersionAccess::canonical_bytes(source_materialized->version) !=
+                detail::ProgramVersionAccess::canonical_bytes(graph_migration_receipt->source_version()) ||
+            detail::ProgramVersionAccess::canonical_bytes(target_materialized->version) !=
+                detail::ProgramVersionAccess::canonical_bytes(graph_migration_receipt->target_version()) ||
+            detail::ProgramBundleAccess::canonical_bytes(source_materialized->bundle) !=
+                detail::ProgramBundleAccess::canonical_bytes(graph_migration_receipt->source_bundle()) ||
+            detail::ProgramBundleAccess::canonical_bytes(target_materialized->bundle) !=
+                detail::ProgramBundleAccess::canonical_bytes(graph_migration_receipt->target_bundle()) ||
             graph_migration_receipt->target_run_id() != initial->run_id() ||
             graph_migration_receipt->target_program_version_id() !=
                 initial->program_version_id() ||
@@ -10779,10 +15670,11 @@ asio::awaitable<ProgramHandle> ProgramRuntime::reconnect_core(std::string owner_
         std::optional<MigrationPlan> expected_plan_value;
         if (graph_migration_receipt->semantic_adapter())
             expected_plan_value = graph_migration_receipt->semantic_adapter()->migration_plan(
-                *source_version, source_materialized->bundle, *target_version, target_materialized->bundle);
+                source_materialized->version, source_materialized->bundle,
+                target_materialized->version, target_materialized->bundle);
         else
             expected_plan_value = co_await impl_->config.catalog->plan_migration_async(
-                owner_scope, source_version->id(), target_version->id());
+                owner_scope, source_materialized->version.id(), target_materialized->version.id());
         const auto& expected_plan = *expected_plan_value;
         if (!expected_plan.is_compatible() ||
             stored_plan->id() != expected_plan.id()) {
@@ -10853,8 +15745,28 @@ asio::awaitable<ProgramHandle> ProgramRuntime::reconnect_core(std::string owner_
                 }
             }
         }
-        const auto active_lineage =
-            (co_await load_active_run_lineage_async(*impl_->transitions, *record));
+        std::optional<ActiveRunLineage> active_lineage;
+        std::exception_ptr              stale_lineage_error;
+        try {
+            active_lineage = (co_await load_active_run_lineage_async(*impl_->transitions, *record));
+        } catch (const ProgramDiagnosticError& error) {
+            if (error.diagnostic().code == "P_RUN_GENERATION_STALE" &&
+                snapshot_attempt < kMaxStaleSnapshotRetries) {
+                stale_lineage_error = std::current_exception();
+            } else {
+                throw;
+            }
+        }
+        if (stale_lineage_error) {
+            const auto latest = (co_await impl_->transitions->load(owner_scope, run_id));
+            const auto latest_lineage =
+                (co_await impl_->transitions->load_run_lineage(owner_scope, run_id));
+            if ((latest && (latest->id() != record->id() || latest->journal_head() != record->journal_head())) ||
+                (latest_lineage && observed_lineage_id && latest_lineage->id() != *observed_lineage_id)) {
+                continue;
+            }
+            std::rethrow_exception(stale_lineage_error);
+        }
         if (!active_lineage) {
             throw_runtime_diagnostic(
                 "P_RUN_LINEAGE", "Running Program recovery has no active generation");
@@ -10963,32 +15875,67 @@ asio::awaitable<ProgramHandle> ProgramRuntime::reconnect_core(std::string owner_
             data.created_at_ms = record->created_at_ms();
             data.updated_at_ms = timestamp;
             auto publication = ProgramTransitionPublication{
-                ProgramRunRecord::create(std::move(data)), std::move(journal),
+                detail::RunRecordAccess::create_derived(*record, std::move(data)), std::move(journal),
                 {terminal_event}, {}};
-            const auto published = (co_await compare_publish_with_lineage_async(
-                *impl_->transitions, owner_scope, record->journal_head(),
+            const auto published = (co_await publish_with_lineage_async(
+                impl_->transitions, owner_scope, record->journal_head(),
                 record->continuation().fence, std::move(publication)));
-            if (published == ProgramTransitionPublishResult::Conflict) {
-                const auto winner = (co_await impl_->transitions->load_run_lineage(
-                    owner_scope, record->run_id()));
-                if (!winner || winner->id() == active_lineage->lineage.id()) {
+            switch (published) {
+                case ProgramTransitionPublishResult::Published:
+                case ProgramTransitionPublishResult::AlreadyPresent:
+                    break;
+                case ProgramTransitionPublishResult::Conflict: {
+                    const auto winner = (co_await impl_->transitions->load_run_lineage(
+                        owner_scope, record->run_id()));
+                    if (!winner || winner->id() == active_lineage->lineage.id()) {
+                        throw_runtime_diagnostic(
+                            "P_GRAPH_MIGRATION_HOLD",
+                            "Expired graph migration hold could not be fenced");
+                    }
+                    break;
+                }
+                case ProgramTransitionPublishResult::Stale: {
+                    auto current = co_await impl_->transitions->load(owner_scope, run_id);
+                    const auto stored_fence =
+                        current ? current->continuation().fence
+                                : record->continuation().fence;
+                    // The attempt that took the run over may be live in this runtime or process: it is the run.
+                    if (current && current->continuation().state == ContinuationState::Running &&
+                        stored_fence > record->continuation().fence) {
+                        auto live = impl_->find_current_control(
+                            owner_scope, run_id, current->continuation(), false);
+                        if (!live) {
+                            live = impl_->find_current_control(
+                                owner_scope, run_id, current->continuation(), true);
+                        }
+                        if (live) co_return ProgramHandle(std::move(live));
+                    }
+                    auto taken_over_record = current ? std::move(*current) : *record;
+                    co_return ProgramHandle(co_await impl_->make_taken_over_control(
+                        std::move(taken_over_record), stored_fence));
+                }
+                case ProgramTransitionPublishResult::Collected:
+                    throw_runtime_diagnostic(
+                        "P_STORAGE_COLLECTED",
+                        "Expired graph migration hold referenced a collected storage object");
+                case ProgramTransitionPublishResult::RetryableConflict:
                     throw_runtime_diagnostic(
                         "P_GRAPH_MIGRATION_HOLD",
-                        "Expired graph migration hold could not be fenced");
-                }
+                        "Expired graph migration hold encountered a retryable storage conflict");
+                case ProgramTransitionPublishResult::Unknown:
+                    throw_publish_result_unknown();
             }
             // The lock stays held (by this call, or by the caller that passed it in): the lock is not reentrant for a
             // coroutine, so the retry does not take it again.
             co_return (co_await reconnect_core(owner_scope, run_id, true, wait_for_control));
         }
-        const auto version =
-            (co_await impl_->config.catalog->resolve_version_async(owner_scope, record->program_version_id()));
-        if (!version) {
+        auto pinned = (co_await detail::CatalogRuntimeAccess::resolve_and_pin_async(
+            *impl_->config.catalog, owner_scope, record->program_version_id()));
+        if (!pinned) {
             throw_runtime_diagnostic("P_VERSION_NOT_FOUND",
                                      "Program version required for recovery was not found");
         }
-        auto        pinned                    = (co_await detail::CatalogRuntimeAccess::pin_async(*impl_->config.catalog, *version));
-        const auto  max_supported_child_depth = impl_->effective_child_depth_ceiling(*version);
+        const auto  max_supported_child_depth = impl_->effective_child_depth_ceiling(pinned->version);
         const auto& recovery_budget           = record->remaining_budget();
         const bool  recovery_depth_exceeded   =
             record->child_depth() > max_supported_child_depth ||
@@ -11003,7 +15950,7 @@ asio::awaitable<ProgramHandle> ProgramRuntime::reconnect_core(std::string owner_
                                         : json::object());
         }
         const auto binding_fingerprint = capability_binding_receipt_root(
-            version->core_materialization_receipt().capability_bindings);
+            pinned->version.core_materialization_receipt().capability_bindings);
         if (pinned->bundle.id() != record->bundle_id() ||
             binding_fingerprint != record->binding_fingerprint()) {
             throw_runtime_diagnostic("P_RUN_RECOVERY_IDENTITY",
@@ -11022,32 +15969,48 @@ asio::awaitable<ProgramHandle> ProgramRuntime::reconnect_core(std::string owner_
             record->invocation().parent_run_id.empty()) {
             const auto execution_lease =
                 (co_await impl_->transitions->load_execution_lease(owner_scope, run_id));
-            if (!execution_lease && record->continuation().fence == 1) {
-                throw_runtime_diagnostic(
-                    "P_RUN_LEASE_MISSING",
-                    "Migration-capable Program recovery has no durable execution lease");
-            }
+            const bool missing_lease = !execution_lease && record->continuation().fence == 1;
             const auto expected_thread_id = record->exact_checkpoint()
                 ? record->exact_checkpoint()->core_thread_id
                 : core_thread_identity(run_id, pinned->root->compiled_plan_identity);
             const auto valid_lease =
-                !execution_lease ||
-                (execution_lease->owner_scope() == owner_scope &&
-                 execution_lease->run_id() == run_id &&
-                 execution_lease->attempt() == record->continuation().attempt &&
-                 execution_lease->program_version_id() == record->program_version_id() &&
-                 execution_lease->bundle_id() == record->bundle_id() &&
-                 execution_lease->core_name() == pinned->root->core_name &&
-                 execution_lease->core_generation_id() ==
-                     pinned->root->compiled_plan_identity &&
-                 execution_lease->core_thread_id() == expected_thread_id &&
-                 execution_lease->acquired_at_ms() == record->updated_at_ms() &&
-                 execution_lease->expires_at_ms() >=
-                     execution_lease->acquired_at_ms() &&
-                 static_cast<std::uint64_t>(execution_lease->expires_at_ms() -
-                                            execution_lease->acquired_at_ms()) ==
-                     record->remaining_budget().wall_time_ms);
+                !missing_lease &&
+                (!execution_lease ||
+                 (execution_lease->owner_scope() == owner_scope &&
+                  execution_lease->run_id() == run_id &&
+                  execution_lease->attempt() == record->continuation().attempt &&
+                  execution_lease->program_version_id() == record->program_version_id() &&
+                  execution_lease->bundle_id() == record->bundle_id() &&
+                  execution_lease->core_name() == pinned->root->core_name &&
+                  execution_lease->core_generation_id() ==
+                      pinned->root->compiled_plan_identity &&
+                  execution_lease->core_thread_id() == expected_thread_id &&
+                  execution_lease->acquired_at_ms() == record->updated_at_ms() &&
+                  execution_lease->expires_at_ms() >=
+                      execution_lease->acquired_at_ms() &&
+                  static_cast<std::uint64_t>(execution_lease->expires_at_ms() -
+                                             execution_lease->acquired_at_ms()) ==
+                      record->remaining_budget().wall_time_ms));
             if (!valid_lease) {
+                // The record and the lease row are separate reads: a publication between them can replace the row with
+                // one that binds a later head or delete it (safe point, takeover, or terminal/interrupt publication).
+                // When the head cannot be read, recovery reports a conflict; when the head moved, the run is read again;
+                // only a missing or mismatched row on an unchanged head is reported as lease corruption.
+                const auto current_head =
+                    (co_await impl_->transitions->load_run_publication_head(owner_scope, run_id));
+                if (!current_head) {
+                    throw_runtime_diagnostic(
+                        "P_RUN_RECOVERY_CONFLICT",
+                        "Run publication head could not be read while checking the execution lease");
+                }
+                if (current_head->run_record.journal_head() != record->journal_head()) {
+                    co_return (co_await reconnect_core(owner_scope, run_id, true, wait_for_control));
+                }
+                if (missing_lease) {
+                    throw_runtime_diagnostic(
+                        "P_RUN_LEASE_MISSING",
+                        "Migration-capable Program recovery has no durable execution lease");
+                }
                 throw_runtime_diagnostic(
                     "P_RUN_LEASE_CORRUPT",
                     "Migration-capable Program recovery has an invalid execution lease");
@@ -11127,6 +16090,13 @@ asio::awaitable<ProgramHandle> ProgramRuntime::reconnect_core(std::string owner_
                 if (result && result->status() == ProgramTerminalStatus::TimedOut) {
                     co_return ProgramHandle(std::move(expired_control));
                 }
+                // Every end built for the expiry was refused for a document limit while this attempt still owned the
+                // run: the run stays as stored, and the answer is the one the runtime gives for that refusal (the
+                // Failed result that keeps the lease-expiry failure, the refusal named as the cause). An attempt that
+                // another owner took over is not answered here: its fencing conflict is raised below.
+                if (result && expired_control->end_refused_for_limit() && !expired_control->taken_over()) {
+                    co_return ProgramHandle(std::move(expired_control));
+                }
                 throw_runtime_diagnostic(
                     "P_RUN_RECOVERY_CONFLICT",
                     "Expired Program execution lease lost its terminal fencing CAS");
@@ -11146,17 +16116,63 @@ asio::awaitable<ProgramHandle> ProgramRuntime::reconnect_core(std::string owner_
         }
         (co_await impl_->config.checkpoints->raise_fence_async(owner_scope, fenced_key, target_fence));
 
+        int retryable_conflicts = 0;
         for (;;) {
             const auto attempted_head = record->journal_head();
             ProgramTransitionPublishResult taken_over;
             if (record->continuation().state == ContinuationState::Running && recovered_lease) {
-                taken_over = (co_await impl_->transitions->compare_publish_takeover_execution(
-                    owner_scope, run_id, attempted_head, expected_fence, *recovered_lease));
+                taken_over = co_await impl_->transitions.publish_takeover_execution(
+                    owner_scope, run_id, attempted_head, expected_fence, *recovered_lease);
             } else {
-                taken_over = (co_await impl_->transitions->compare_publish_takeover(
-                    owner_scope, run_id, attempted_head, expected_fence));
+                taken_over = co_await impl_->transitions.publish_takeover(
+                    owner_scope, run_id, attempted_head, expected_fence);
             }
-            if (taken_over == ProgramTransitionPublishResult::Published) {
+            bool published_now = false;
+            switch (taken_over) {
+                case ProgramTransitionPublishResult::Published:
+                    published_now = true;
+                    break;
+                case ProgramTransitionPublishResult::Conflict:
+                case ProgramTransitionPublishResult::AlreadyPresent:
+                    break;
+                case ProgramTransitionPublishResult::Stale: {
+                    const auto stale_head =
+                        (co_await impl_->transitions->load_run_publication_head(owner_scope,
+                                                                                run_id));
+                    const auto stale_fence =
+                        stale_head ? stale_head->run_record.continuation().fence
+                                   : expected_fence;
+                    if (stale_head && stale_fence > expected_fence &&
+                        stale_head->run_record.continuation().state == ContinuationState::Running) {
+                        auto live = impl_->find_current_control(
+                            owner_scope, run_id, stale_head->run_record.continuation(), false);
+                        if (!live) {
+                            live = impl_->find_current_control(
+                                owner_scope, run_id, stale_head->run_record.continuation(), true);
+                        }
+                        if (live) co_return ProgramHandle(std::move(live));
+                    }
+                    auto fallback = *record;
+                    co_return ProgramHandle(co_await impl_->make_taken_over_control(
+                        stale_head ? std::move(stale_head->run_record)
+                                   : std::move(fallback),
+                        stale_fence));
+                }
+                case ProgramTransitionPublishResult::Collected:
+                    throw_runtime_diagnostic(
+                        "P_STORAGE_COLLECTED",
+                        "Running Program recovery referenced a collected storage object");
+                case ProgramTransitionPublishResult::RetryableConflict:
+                    if (++retryable_conflicts >= detail::kRunPublicationAttempts) {
+                        throw_runtime_diagnostic(
+                            "P_RUN_RECOVERY_CONFLICT",
+                            "Running Program recovery encountered repeated retryable storage conflicts");
+                    }
+                    continue;
+                case ProgramTransitionPublishResult::Unknown:
+                    throw_publish_result_unknown();
+            }
+            if (published_now) {
                 const auto taken_over_head =
                     (co_await impl_->transitions->load_run_publication_head(owner_scope, run_id));
                 if (taken_over_head &&
@@ -11167,50 +16183,121 @@ asio::awaitable<ProgramHandle> ProgramRuntime::reconnect_core(std::string owner_
                     break;
                 }
             }
-            const auto reloaded =
+            auto reloaded =
                 (co_await impl_->transitions->load_run_publication_head(owner_scope, run_id));
-            if (!reloaded) {
-                throw_runtime_diagnostic("P_RUN_RECOVERY_CONFLICT",
-                                         "Running Program recovery lost the transition CAS");
-            }
-            const auto& r_run   = reloaded->run_record;
-            const auto  r_state = r_run.continuation().state;
-            const auto  r_fence = r_run.continuation().fence;
-
-            if (r_fence > expected_fence) {
-                auto live = impl_->find_control(owner_scope, run_id);
-                if (!live) live = impl_->find_process_control(owner_scope, run_id);
-                if (live && live->fence == r_fence &&
-                    live->attempt == r_run.continuation().attempt) {
-                    co_return ProgramHandle(std::move(live));
+            bool settled_after_reload = false;
+            for (int lineage_attempt = 0;; ++lineage_attempt) {
+                if (!reloaded) {
+                    throw_runtime_diagnostic("P_RUN_RECOVERY_CONFLICT",
+                                             "Running Program recovery lost the transition CAS");
                 }
-                co_return ProgramHandle(co_await impl_->make_taken_over_control(r_run, r_fence));
-            }
+                const auto& r_run   = reloaded->run_record;
+                const auto  r_state = r_run.continuation().state;
+                const auto  r_fence = r_run.continuation().fence;
 
-            if (detail::transition::is_final(r_state) ||
-                r_state == ContinuationState::AmbiguousEffect) {
+                if (r_fence > expected_fence) {
+                    // The current control at the reloaded fence and attempt, among all the listed ones: a stale control
+                    // of the run that is listed ahead of it does not hide it.
+                    if (r_state == ContinuationState::Running) {
+                        auto live =
+                            impl_->find_current_control(owner_scope, run_id, r_run.continuation(), false);
+                        if (!live) {
+                            live =
+                                impl_->find_current_control(owner_scope, run_id, r_run.continuation(), true);
+                        }
+                        if (live) co_return ProgramHandle(std::move(live));
+                    }
+                    co_return ProgramHandle(co_await impl_->make_taken_over_control(r_run, r_fence));
+                }
+
+                if (detail::transition::is_final(r_state) ||
+                    r_state == ContinuationState::AmbiguousEffect) {
+                    record               = r_run;
+                    state                = r_state;
+                    recovery_head        = reloaded;
+                    settled_after_reload = true;
+                    break;
+                }
+
+                if (r_fence != expected_fence ||
+                    r_run.journal_head() == attempted_head ||
+                    (r_state != ContinuationState::Running &&
+                     r_state != ContinuationState::Interrupted)) {
+                    throw_runtime_diagnostic("P_RUN_RECOVERY_CONFLICT",
+                                             "Running Program recovery lost the transition CAS");
+                }
+                // A safe point that won the CAS left the source held for its migration, and its lease is consumed, so
+                // the next takeover would succeed: a held source is answered by the first-read rules instead.
+                if (r_state == ContinuationState::Running) {
+                    std::optional<ActiveRunLineage> reloaded_lineage;
+                    std::exception_ptr              stale_lineage_error;
+                    try {
+                        reloaded_lineage =
+                            (co_await load_active_run_lineage_async(*impl_->transitions, r_run));
+                    } catch (const ProgramDiagnosticError& error) {
+                        if (error.diagnostic().code == "P_RUN_GENERATION_STALE") {
+                            stale_lineage_error = std::current_exception();
+                        } else {
+                            throw;
+                        }
+                    }
+                    if (stale_lineage_error) {
+                        const auto latest_lineage =
+                            (co_await impl_->transitions->load_run_lineage(
+                                r_run.owner_scope(), r_run.run_id()));
+                        if (latest_lineage) {
+                            const auto active_gen = (co_await impl_->transitions->load_generation(
+                                r_run.owner_scope(), latest_lineage->lineage_id(),
+                                latest_lineage->active_generation()));
+                            if (active_gen &&
+                                active_gen->id() == latest_lineage->active_generation_id() &&
+                                active_gen->run_id() != r_run.run_id()) {
+                                co_return (co_await reconnect_core(
+                                    owner_scope, run_id, true, wait_for_control));
+                            }
+                        }
+                        if (lineage_attempt + 1 < detail::kRunPublicationAttempts) {
+                            auto next_head =
+                                (co_await impl_->transitions->load_run_publication_head(owner_scope,
+                                                                                        run_id));
+                            if (!next_head) {
+                                throw_runtime_diagnostic(
+                                    "P_RUN_RECOVERY_CONFLICT",
+                                    "Running Program recovery lost the transition CAS");
+                            }
+                            if (next_head->run_record.id() != r_run.id() ||
+                                next_head->run_record.journal_head() != r_run.journal_head()) {
+                                reloaded = std::move(next_head);
+                                continue;
+                            }
+                            std::rethrow_exception(stale_lineage_error);
+                        }
+                        throw_runtime_diagnostic(
+                            "P_RUN_RECOVERY_CONFLICT",
+                            "Running Program recovery observed repeated lineage changes during CAS retry");
+                    }
+                    if (!reloaded_lineage) {
+                        throw_runtime_diagnostic(
+                            "P_RUN_LINEAGE", "Running Program recovery has no active generation");
+                    }
+                    if ((co_await impl_->transitions->load_graph_migration_capsule(
+                            owner_scope, r_run.run_id(), reloaded_lineage->lineage.id()))) {
+                        co_return (co_await reconnect_core(
+                            owner_scope, run_id, true, wait_for_control));
+                    }
+                }
                 record        = r_run;
                 state         = r_state;
                 recovery_head = reloaded;
+                if (r_state == ContinuationState::Running && keeps_root_deadline) {
+                    recovered_lease =
+                        (co_await impl_->transitions->load_execution_lease(owner_scope, run_id));
+                } else {
+                    recovered_lease.reset();
+                }
                 break;
             }
-
-            if (r_fence != expected_fence ||
-                r_run.journal_head() == attempted_head ||
-                (r_state != ContinuationState::Running &&
-                 r_state != ContinuationState::Interrupted)) {
-                throw_runtime_diagnostic("P_RUN_RECOVERY_CONFLICT",
-                                         "Running Program recovery lost the transition CAS");
-            }
-            record        = r_run;
-            state         = r_state;
-            recovery_head = reloaded;
-            if (r_state == ContinuationState::Running && keeps_root_deadline) {
-                recovered_lease =
-                    (co_await impl_->transitions->load_execution_lease(owner_scope, run_id));
-            } else {
-                recovered_lease.reset();
-            }
+            if (settled_after_reload) break;
         }
 
         if (state == ContinuationState::Running) {
@@ -11389,6 +16476,7 @@ asio::awaitable<ProgramHandle> ProgramRuntime::reconnect_core(std::string owner_
             control, owner_scope, record->invocation().parent_run_id, record->logical_run_id(),parent);
     }
     co_return ProgramHandle(std::move(control));
+    }
 }
 
 asio::awaitable<ProgramHandle> ProgramRuntime::resume_core(std::string   owner_scope,
@@ -11402,14 +16490,18 @@ asio::awaitable<ProgramHandle> ProgramRuntime::resume_core(std::string   owner_s
     if (impl_->process_state->pending_cancellations->pending(owner_scope, run_id))
         throw_runtime_diagnostic("P_RESUME_CONFLICT", "Program run has a cancellation that is not recorded yet");
 
-    auto previous = (co_await impl_->transitions->load(owner_scope, run_id));
-    if (!previous) {
-        throw_runtime_diagnostic("P_RUN_NOT_FOUND", "Program run was not found");
-    }
-    const auto active_lineage =
-        (co_await load_active_run_lineage_async(*impl_->transitions, *previous));
-    const auto available_budget = active_lineage ? active_lineage->lineage.remaining_budget()
+    std::optional<ProgramRunRecord> previous;
+    RunBudget                       available_budget;
+    {
+        auto loaded = (co_await load_consistent_active_run_async(
+            *impl_->transitions, owner_scope, run_id,
+            "P_RESUME_CONFLICT",
+            "Program resume observed concurrent transitions while checking active lineage",
+            child_answered));
+        previous         = std::move(loaded.record);
+        available_budget = loaded.active_lineage ? loaded.active_lineage->lineage.remaining_budget()
                                                  : previous->remaining_budget();
+    }
     if (previous->recorded_binding_set_fingerprint()) {
         throw_runtime_diagnostic(
             "P_REPLAY_EVIDENCE_REQUIRED",
@@ -11417,8 +16509,23 @@ asio::awaitable<ProgramHandle> ProgramRuntime::resume_core(std::string   owner_s
     }
     auto pending_input  = previous->pending_input();
     auto pending_effect = previous->pending_effect();
-    if (previous->continuation().state != ContinuationState::Interrupted ||
-        !previous->exact_checkpoint()) {
+    if (!child_answered && previous->continuation().state == ContinuationState::AmbiguousEffect &&
+        previous->exact_checkpoint()) {
+        const auto paused_commands =
+            (co_await impl_->transitions->load_javascript_commands(owner_scope, run_id));
+        const auto paused_journal = (co_await impl_->transitions->latest(owner_scope, run_id));
+        const auto paused_rows = co_await impl_->transitions->load_child_relations(
+            owner_scope, previous->logical_run_id());
+        const auto paused_on =
+            detail::children_paused_on(*previous, paused_rows, paused_commands, paused_journal);
+        if (!paused_on.empty()) {
+            co_await detail::throw_if_paused_on_children(impl_->transitions, owner_scope, paused_on);
+        }
+    }
+    const bool state_paused =
+        previous->continuation().state == ContinuationState::Interrupted ||
+        (child_answered && previous->continuation().state == ContinuationState::AmbiguousEffect);
+    if (!state_paused || !previous->exact_checkpoint()) {
         if (child_answered) {
             throw_runtime_diagnostic("P_RESUME_CONFLICT", "Program continuation lost the transition CAS",
                                      json{{"taken", true}});
@@ -11439,19 +16546,59 @@ asio::awaitable<ProgramHandle> ProgramRuntime::resume_core(std::string   owner_s
     if (impl_->config.checkpoints->supports_write_fence()) {
         const auto stored_ckpt_fence =
             co_await impl_->config.checkpoints->load_fence_async(owner_scope, run_id);
+        int retryable_conflicts = 0;
         while (previous->continuation().fence < stored_ckpt_fence) {
             const auto current_head  = previous->journal_head();
             const auto current_fence = previous->continuation().fence;
-            const auto published     = co_await impl_->transitions->compare_publish_takeover(
+            const auto published     = co_await impl_->transitions.publish_takeover(
                 owner_scope, run_id, current_head, current_fence);
+            bool published_now = false;
+            // The verdict decides before the record is read again: a Stale takeover ends the resume taken over
+            // whatever state the attempt that took the run over has left it in.
+            switch (published) {
+                case ProgramTransitionPublishResult::Published:
+                    published_now = true;
+                    break;
+                case ProgramTransitionPublishResult::Conflict:
+                case ProgramTransitionPublishResult::AlreadyPresent:
+                    break;
+                case ProgramTransitionPublishResult::Stale: {
+                    auto       current      = co_await impl_->transitions->load(owner_scope, run_id);
+                    const auto stored_fence = current ? current->continuation().fence : current_fence;
+                    auto       taken_over_record = current ? std::move(*current) : *previous;
+                    co_return ProgramHandle(co_await impl_->make_taken_over_control(
+                        std::move(taken_over_record), stored_fence));
+                }
+                case ProgramTransitionPublishResult::Collected:
+                    throw_runtime_diagnostic(
+                        "P_STORAGE_COLLECTED",
+                        "Program resume takeover referenced a collected storage object");
+                case ProgramTransitionPublishResult::RetryableConflict:
+                    if (++retryable_conflicts >= detail::kRunPublicationAttempts) {
+                        throw_runtime_diagnostic(
+                            "P_RESUME_CONFLICT",
+                            "Program resume takeover encountered repeated retryable storage conflicts");
+                    }
+                    continue;
+                case ProgramTransitionPublishResult::Unknown:
+                    throw_publish_result_unknown();
+            }
             previous = co_await impl_->transitions->load(owner_scope, run_id);
-            if (!previous || previous->continuation().state != ContinuationState::Interrupted ||
-                !previous->exact_checkpoint()) {
+            const bool reloaded_paused =
+                previous &&
+                (previous->continuation().state == ContinuationState::Interrupted ||
+                 (child_answered &&
+                  previous->continuation().state == ContinuationState::AmbiguousEffect));
+            if (!reloaded_paused || !previous->exact_checkpoint()) {
+                if (child_answered) {
+                    throw_runtime_diagnostic("P_RESUME_CONFLICT",
+                                             "Program continuation lost the transition CAS",
+                                             json{{"taken", true}});
+                }
                 throw_runtime_diagnostic("P_RESUME_CONFLICT",
                                          "Program resume lost the transition CAS");
             }
-            if (published != ProgramTransitionPublishResult::Published &&
-                previous->journal_head() == current_head &&
+            if (!published_now && previous->journal_head() == current_head &&
                 previous->continuation().fence == current_fence) {
                 throw_runtime_diagnostic("P_RESUME_CONFLICT",
                                          "Program resume lost the transition CAS");
@@ -11470,27 +16617,14 @@ asio::awaitable<ProgramHandle> ProgramRuntime::resume_core(std::string   owner_s
     // The head is read first: a row that changes after it moves the epoch, so a publication that names this epoch
     // never rests on rows older than the epoch it compares.
     std::optional<ProgramChildRelationHead> paused_head;
-    if (previous->continuation().state == ContinuationState::Interrupted) {
+    if (detail::is_paused_continuation_state(previous->continuation().state)) {
         paused_head = co_await impl_->transitions->load_child_relation_head(owner_scope, previous->logical_run_id());
         paused_rows = co_await impl_->transitions->load_child_relations(owner_scope, previous->logical_run_id());
     }
     const auto paused_on =
         detail::children_paused_on(*previous, paused_rows, paused_commands, paused_journal);
     if (!paused_on.empty() && !child_answered) {
-        json children = json::array();
-        for (const auto& child : paused_on) {
-            const auto stored =
-                (co_await load_active_agent_run(impl_->transitions, owner_scope, child.child_run_id));
-            if (!stored || !detail::transition::is_final(stored->continuation().state))
-                children.push_back(child.child_run_id);
-        }
-        if (children.empty()) {
-            for (const auto& child : paused_on) children.push_back(child.child_run_id);
-        }
-        throw_runtime_diagnostic(
-            "P_CHILD_INTERRUPTED",
-            "Program run is paused on an interrupted child; resume the child run instead",
-            json{{"child_run_ids", std::move(children)}});
+        co_await detail::throw_if_paused_on_children(impl_->transitions, owner_scope, paused_on);
     }
     // The question was the child's, and the child answered it: the run keeps no pending value of its own.
     if (child_answered) {
@@ -11608,14 +16742,35 @@ asio::awaitable<ProgramHandle> ProgramRuntime::resume_core(std::string   owner_s
         std::vector<ProgramEvent> expired_events;
         expired_events.push_back(terminal_event);
         auto expired_publication = ProgramTransitionPublication{
-            ProgramRunRecord::create(std::move(expired_data)), std::move(journal),
+            detail::RunRecordAccess::create_derived(*previous, std::move(expired_data)), std::move(journal),
             std::move(expired_events), {}};
-        const auto published         = (co_await compare_publish_with_lineage_async(
-            *impl_->transitions, owner_scope, previous->journal_head(),
+        const auto published         = (co_await publish_with_lineage_async(
+            impl_->transitions, owner_scope, previous->journal_head(),
             previous->continuation().fence, std::move(expired_publication)));
-        if (published != ProgramTransitionPublishResult::Published &&
-            published != ProgramTransitionPublishResult::AlreadyPresent) {
-            throw_runtime_diagnostic("P_RESUME_CONFLICT", "Program resume lost the transition CAS");
+        switch (published) {
+            case ProgramTransitionPublishResult::Published:
+            case ProgramTransitionPublishResult::AlreadyPresent:
+                break;
+            case ProgramTransitionPublishResult::Conflict:
+                throw_runtime_diagnostic("P_RESUME_CONFLICT",
+                                         "Program resume lost the transition CAS");
+            case ProgramTransitionPublishResult::Stale: {
+                const auto current = co_await impl_->transitions->load(owner_scope, run_id);
+                const auto stored_fence =
+                    current ? current->continuation().fence
+                            : previous->continuation().fence;
+                auto taken_over_record = current ? std::move(*current) : *previous;
+                co_return ProgramHandle(co_await impl_->make_taken_over_control(
+                    std::move(taken_over_record), stored_fence));
+            }
+            case ProgramTransitionPublishResult::Collected:
+                throw_runtime_diagnostic("P_STORAGE_COLLECTED",
+                                         "Program resume expiration referenced a collected storage object");
+            case ProgramTransitionPublishResult::RetryableConflict:
+                throw_runtime_diagnostic("P_RESUME_CONFLICT",
+                                         "Program resume expiration encountered a retryable storage conflict");
+            case ProgramTransitionPublishResult::Unknown:
+                throw_publish_result_unknown();
         }
         if (!previous->invocation().parent_run_id.empty()) {
             const auto parent_ctrl =
@@ -11672,7 +16827,8 @@ asio::awaitable<ProgramHandle> ProgramRuntime::resume_core(std::string   owner_s
             const auto target = javascript_command_at_operation(pending_command.command(),
                                                                 operation_id, *resume_operation);
             if (!target || target->kind() != JavaScriptCommandKind::CallCore ||
-                target->arguments().at("name").get<std::string>() != checkpoint.core_name) {
+                detail::JavaScriptCommandAccess::arguments_ref(*target).at("name").get<std::string>() !=
+                    checkpoint.core_name) {
                 throw_runtime_diagnostic(
                     "P_CHECKPOINT_INCOMPATIBLE",
                     "Interrupted JavaScript CallCore target does not match its checkpoint");
@@ -11688,13 +16844,12 @@ asio::awaitable<ProgramHandle> ProgramRuntime::resume_core(std::string   owner_s
         }
     }
 
-    const auto version =
-        (co_await impl_->config.catalog->resolve_version_async(owner_scope, previous->program_version_id()));
-    if (!version) {
+    auto pinned = (co_await detail::CatalogRuntimeAccess::resolve_and_pin_async(
+        *impl_->config.catalog, owner_scope, previous->program_version_id()));
+    if (!pinned) {
         throw_runtime_diagnostic("P_VERSION_NOT_FOUND", "Program version was not found");
     }
-    auto pinned = (co_await detail::CatalogRuntimeAccess::pin_async(*impl_->config.catalog, *version));
-    const auto max_supported_child_depth = impl_->effective_child_depth_ceiling(*version);
+    const auto max_supported_child_depth = impl_->effective_child_depth_ceiling(pinned->version);
     if (previous->child_depth() > max_supported_child_depth ||
         available_budget.max_child_depth > max_supported_child_depth) {
         throw_runtime_diagnostic("P_RESUME_BUDGET",
@@ -11703,7 +16858,7 @@ asio::awaitable<ProgramHandle> ProgramRuntime::resume_core(std::string   owner_s
     }
 
     const auto binding_fingerprint = capability_binding_receipt_root(
-        version->core_materialization_receipt().capability_bindings);
+        pinned->version.core_materialization_receipt().capability_bindings);
     if (pinned->bundle.id() != previous->bundle_id() ||
         binding_fingerprint != previous->binding_fingerprint() ||
         pinned->root->compiled_plan_identity != checkpoint.core_generation_id ||
@@ -11776,7 +16931,8 @@ asio::awaitable<ProgramHandle> ProgramRuntime::resume_core(std::string   owner_s
     auto       resumed_reservation = previous_journal->inflight_reservation;
     if (reconcile_javascript_command) {
         resumed_reservation = RunBudget{};
-    } else if (javascript_pending && javascript_pending->core_resume_operation_id &&
+    } else if (((javascript_pending && javascript_pending->core_resume_operation_id) ||
+                (child_answered && !javascript_commands.empty() && javascript_commands.back().pending())) &&
                resumed_reservation == RunBudget{}) {
         const auto held = co_await children_held_by(impl_->transitions, std::string(owner_scope),
                                                     previous->logical_run_id(), attempt_budget);
@@ -11863,12 +17019,13 @@ asio::awaitable<ProgramHandle> ProgramRuntime::resume_core(std::string   owner_s
     }
     std::vector<ProgramEvent> started_events;
     started_events.push_back(started);
-    auto unattached_publication = ProgramTransitionPublication{ProgramRunRecord::create(std::move(data)),
-                                                               std::move(journal),
-                                                               std::move(started_events),
-                                                               {},
-                                                               std::nullopt,
-                                                               std::move(command_entries)};
+    auto unattached_publication = ProgramTransitionPublication{
+        detail::RunRecordAccess::create_derived(*previous, std::move(data)),
+        std::move(journal),
+        std::move(started_events),
+        {},
+        std::nullopt,
+        std::move(command_entries)};
     auto publication = (co_await attach_run_lineage_async(*impl_->transitions, std::move(unattached_publication)));
     // The continuation of a run that waited on its children decides from their rows: it names the epoch it read.
     if (child_answered) publication = guard_with_relation_head(std::move(publication), paused_head);
@@ -11876,40 +17033,66 @@ asio::awaitable<ProgramHandle> ProgramRuntime::resume_core(std::string   owner_s
         make_execution_lease(*control->materialized, publication);
     ProgramTransitionPublishResult published;
     if (execution_lease)
-        published = (co_await impl_->transitions->compare_publish_execution(
+        published = co_await impl_->transitions.publish_execution(
               owner_scope, previous->journal_head(), control->fence, std::move(publication),
-              std::nullopt, execution_lease));
+              std::nullopt, execution_lease);
     else
-        published = (co_await impl_->transitions->compare_publish(
-              owner_scope, previous->journal_head(), control->fence, std::move(publication)));
-    if (published != ProgramTransitionPublishResult::Published) {
-        if (child_answered) {
-            // Nothing of this continuation is registered anywhere. Another caller that moved the head took the
-            // continuation: it is theirs and this one does nothing. A head that did not move means that the store
-            // refused the publication, which a retry would meet again: the caller sees the conflict.
+        published = co_await impl_->transitions.publish(
+              owner_scope, previous->journal_head(), control->fence, std::move(publication));
+    switch (published) {
+        case ProgramTransitionPublishResult::Published:
+            break;
+        case ProgramTransitionPublishResult::Conflict:
+        case ProgramTransitionPublishResult::AlreadyPresent: {
+            if (child_answered) {
+                // Nothing of this continuation is registered anywhere. Another caller that moved the head took the
+                // continuation: it is theirs and this one does nothing. A head that did not move means that the store
+                // refused the publication, which a retry would meet again: the caller sees the conflict.
+                if (global_quota) global_quota->release();
+                const auto head = (co_await impl_->transitions->load(owner_scope, run_id));
+                const bool taken = head && head->journal_head() != previous->journal_head();
+                throw_runtime_diagnostic("P_RESUME_CONFLICT",
+                                         "Program continuation lost the transition CAS",
+                                         json{{"taken", taken}});
+            }
+            const auto                winner = (co_await impl_->transitions->load(owner_scope, run_id));
+            ProgramPendingDisposition disposition = ProgramPendingDisposition::Conflict;
+            if (winner && winner->pending_input()) {
+                disposition = winner->pending_input()
+                                  ->submit(resume_value.pending_id, resume_value.value,
+                                           transition_time)
+                                  .disposition;
+            } else if (winner && winner->pending_effect()) {
+                disposition =
+                    winner->pending_effect()
+                        ->submit(resume_value.pending_id,
+                                 winner->pending_effect()->effect_id(), resume_value.value,
+                                 transition_time)
+                        .disposition;
+            }
+            if (disposition == ProgramPendingDisposition::Duplicate) {
+                co_return (co_await reconnect_core(owner_scope, run_id));
+            }
+            throw_runtime_diagnostic("P_RESUME_CONFLICT",
+                                     "Program resume lost the transition CAS");
+        }
+        case ProgramTransitionPublishResult::Stale: {
             if (global_quota) global_quota->release();
-            const auto head = (co_await impl_->transitions->load(owner_scope, run_id));
-            const bool taken = head && head->journal_head() != previous->journal_head();
-            throw_runtime_diagnostic("P_RESUME_CONFLICT", "Program continuation lost the transition CAS",
-                                     json{{"taken", taken}});
+            const auto current = co_await impl_->transitions->load(owner_scope, run_id);
+            co_await control->complete_taken_over(
+                current ? current->continuation().fence : control->fence);
+            co_return ProgramHandle(std::move(control));
         }
-        const auto                winner = (co_await impl_->transitions->load(owner_scope, run_id));
-        ProgramPendingDisposition disposition = ProgramPendingDisposition::Conflict;
-        if (winner && winner->pending_input()) {
-            disposition = winner->pending_input()
-                              ->submit(resume_value.pending_id, resume_value.value, transition_time)
-                              .disposition;
-        } else if (winner && winner->pending_effect()) {
-            disposition =
-                winner->pending_effect()
-                    ->submit(resume_value.pending_id, winner->pending_effect()->effect_id(),
-                             resume_value.value, transition_time)
-                    .disposition;
-        }
-        if (disposition == ProgramPendingDisposition::Duplicate) {
-            co_return (co_await reconnect_core(owner_scope, run_id));
-        }
-        throw_runtime_diagnostic("P_RESUME_CONFLICT", "Program resume lost the transition CAS");
+        case ProgramTransitionPublishResult::Collected:
+            if (global_quota) global_quota->release();
+            throw_runtime_diagnostic("P_STORAGE_COLLECTED",
+                                     "Program resume referenced a collected storage object");
+        case ProgramTransitionPublishResult::RetryableConflict:
+            if (global_quota) global_quota->release();
+            throw_runtime_diagnostic("P_RESUME_CONFLICT",
+                                     "Program resume encountered a retryable storage conflict");
+        case ProgramTransitionPublishResult::Unknown:
+            throw_publish_result_unknown();
     }
     child_concurrency.commit();
     if (execution_lease) control->set_execution_lease(*execution_lease);
@@ -11971,13 +17154,20 @@ asio::awaitable<ProgramHandle> ProgramRuntime::resume_core(std::string   owner_s
 
 asio::awaitable<std::optional<ProgramHandle>> ProgramRuntime::wake_paused_parent(std::string owner_scope,
                                                                                  std::string parent_run_id) {
+    if (const auto live = impl_->find_control(owner_scope, parent_run_id);
+        live && live->is_fresh_in_process() && !live->try_result() &&
+        !live->is_publishing_interrupted_or_terminal() &&
+        !live->superseded_by_executing_attempt()) {
+        detail::notify_wake_paused_parent(parent_run_id, detail::WakePausedParentReason::NotInterrupted);
+        co_return std::nullopt;
+    }
     // The decision rests on the relation set, so it names the epoch it read: a child that ended since makes the
     // decision stale whichever way it went ("nothing to do" and the continuation alike), and it is made again.
     for (int attempt = 0; attempt < detail::kRunPublicationAttempts; ++attempt) {
     const auto epoch_head = (co_await impl_->transitions->load_child_relation_head(owner_scope, parent_run_id));
     const auto read_epoch = epoch_head ? epoch_head->epoch() : std::uint64_t{0};
     const auto record = (co_await load_active_agent_run(impl_->transitions, owner_scope, parent_run_id));
-    if (!record || record->continuation().state != ContinuationState::Interrupted) {
+    if (!record || !detail::is_paused_continuation_state(record->continuation().state)) {
         detail::notify_wake_paused_parent(parent_run_id, detail::WakePausedParentReason::NotInterrupted);
         co_return std::nullopt;
     }
@@ -12104,14 +17294,14 @@ asio::awaitable<ProgramHandle> ProgramRuntime::reconcile_core(std::string       
     // cancellation leaves alone), so it too is refused while a cancellation that was accepted is not recorded yet.
     if (impl_->process_state->pending_cancellations->pending(owner_scope, run_id))
         throw_runtime_diagnostic("P_RECONCILE_CONFLICT", "Program run has a cancellation that is not recorded yet");
-    const auto previous = (co_await impl_->transitions->load(owner_scope, run_id));
-    if (!previous) {
-        throw_runtime_diagnostic("P_RUN_NOT_FOUND", "Program run was not found");
-    }
-    const auto active_lineage =
-        (co_await load_active_run_lineage_async(*impl_->transitions, *previous));
-    const auto available_budget = active_lineage ? active_lineage->lineage.remaining_budget()
-                                                 : previous->remaining_budget();
+    auto loaded = (co_await load_consistent_active_run_async(
+        *impl_->transitions, owner_scope, run_id,
+        "P_RECONCILE_CONFLICT",
+        "Program reconciliation observed concurrent transitions while checking active lineage"));
+    const std::optional<ProgramRunRecord> previous = std::move(loaded.record);
+    const auto available_budget = loaded.active_lineage
+                                      ? loaded.active_lineage->lineage.remaining_budget()
+                                      : previous->remaining_budget();
     auto pending = previous->pending_effect();
     {
         const auto reconcile_commands =
@@ -12119,26 +17309,13 @@ asio::awaitable<ProgramHandle> ProgramRuntime::reconcile_core(std::string       
         const auto reconcile_journal =
             (co_await impl_->transitions->latest(owner_scope, run_id));
         std::vector<ProgramChildRelation> reconcile_rows;
-        if (previous->continuation().state == ContinuationState::Interrupted)
+        if (detail::is_paused_continuation_state(previous->continuation().state))
             reconcile_rows =
                 co_await impl_->transitions->load_child_relations(owner_scope, previous->logical_run_id());
         const auto paused_on = detail::children_paused_on(*previous, reconcile_rows, reconcile_commands,
                                                           reconcile_journal);
         if (!paused_on.empty()) {
-            json children = json::array();
-            for (const auto& child : paused_on) {
-                const auto stored = (co_await load_active_agent_run(
-                    impl_->transitions, owner_scope, child.child_run_id));
-                if (!stored || !detail::transition::is_final(stored->continuation().state))
-                    children.push_back(child.child_run_id);
-            }
-            if (children.empty()) {
-                for (const auto& child : paused_on) children.push_back(child.child_run_id);
-            }
-            throw_runtime_diagnostic(
-                "P_CHILD_INTERRUPTED",
-                "Program run is paused on an interrupted child; resume the child run instead",
-                json{{"child_run_ids", std::move(children)}});
+            co_await detail::throw_if_paused_on_children(impl_->transitions, owner_scope, paused_on);
         }
     }
     if (!pending || !previous->exact_checkpoint()) {
@@ -12202,7 +17379,8 @@ asio::awaitable<ProgramHandle> ProgramRuntime::reconcile_core(std::string       
         const auto target = javascript_command_at_operation(pending_command.command(), operation_id,
                                                             *resume_operation);
         if (!target || target->kind() != JavaScriptCommandKind::CallCore ||
-            target->arguments().at("name").get<std::string>() != checkpoint.core_name) {
+            detail::JavaScriptCommandAccess::arguments_ref(*target).at("name").get<std::string>() !=
+                checkpoint.core_name) {
             throw_runtime_diagnostic(
                 "P_CHECKPOINT_INCOMPATIBLE",
                 "Interrupted JavaScript CallCore target does not match its checkpoint");
@@ -12230,15 +17408,14 @@ asio::awaitable<ProgramHandle> ProgramRuntime::reconcile_core(std::string       
                 "P_REPLAY_EVIDENCE_REQUIRED",
                 "Recorded replay continuation requires the exact owned evidence binding");
         }
-        const auto version =
-            (co_await impl_->config.catalog->resolve_version_async(owner_scope, previous->program_version_id()));
-        if (!version) {
+        pinned = (co_await detail::CatalogRuntimeAccess::resolve_and_pin_async(
+            *impl_->config.catalog, owner_scope, previous->program_version_id()));
+        if (!pinned) {
             throw_runtime_diagnostic("P_VERSION_NOT_FOUND", "Program version was not found");
         }
-        pinned = (co_await detail::CatalogRuntimeAccess::pin_async(*impl_->config.catalog, *version));
         if (pinned->bundle.id() != previous->bundle_id() ||
             capability_binding_receipt_root(
-                version->core_materialization_receipt().capability_bindings) !=
+                pinned->version.core_materialization_receipt().capability_bindings) !=
                 previous->binding_fingerprint() ||
             pinned->root->compiled_plan_identity != checkpoint.core_generation_id ||
             pinned->root->core_name != checkpoint.core_name) {
@@ -12441,45 +17618,84 @@ asio::awaitable<ProgramHandle> ProgramRuntime::reconcile_core(std::string       
             entries, *javascript_pending,
             javascript_resume_terminal_result(*resolution.result, spent_reservation)));
     }
+    auto unattached_reconcile = ProgramTransitionPublication{
+        detail::RunRecordAccess::create_derived(*previous, std::move(data)),
+        std::move(journal),
+        outbox,
+        {},
+        std::nullopt,
+        std::move(command_entries)};
     auto publication = (co_await attach_run_lineage_async(
-        *impl_->transitions,
-        ProgramTransitionPublication{ProgramRunRecord::create(std::move(data)),
-                                     std::move(journal),
-                                     outbox,
-                                     {},
-                                     std::nullopt,
-                                     std::move(command_entries)}));
+        *impl_->transitions, std::move(unattached_reconcile)));
+    if (!completed && terminal && !previous->invocation().parent_run_id.empty()) {
+        const auto terminal_generation = co_await resolve_child_terminal_generation(
+            impl_->transitions, owner_scope, previous->run_id(), previous->logical_run_id(),
+            publication.run_lineage);
+        if (terminal_generation) {
+            if (const auto row = co_await impl_->transitions->load_child_relation(
+                    owner_scope, previous->invocation().parent_run_id,
+                    previous->logical_run_id());
+                row && row->is_open()) {
+                publication.child_relations = child_completion_part(
+                    row->child(), previous->invocation().parent_run_id,
+                    previous->continuation().fence, *terminal, *terminal_generation);
+            }
+        }
+    }
     const auto execution_lease = live_control
         ? make_execution_lease(*live_control->materialized, publication)
         : std::nullopt;
     ProgramTransitionPublishResult published;
     if (execution_lease)
-        published = (co_await impl_->transitions->compare_publish_execution(
+        published = co_await impl_->transitions.publish_execution(
               owner_scope, previous->journal_head(), previous->continuation().fence,
-              std::move(publication), std::nullopt, execution_lease));
+              std::move(publication), std::nullopt, execution_lease);
     else
-        published = (co_await impl_->transitions->compare_publish(
+        published = co_await impl_->transitions.publish(
               owner_scope, previous->journal_head(), previous->continuation().fence,
-              std::move(publication)));
-    if (published != ProgramTransitionPublishResult::Published) {
-        const auto winner = (co_await impl_->transitions->load(owner_scope, run_id));
-        if (winner && winner->pending_effect()) {
-            if (resolution.resolution == ProgramEffectReconciliation::Unknown &&
-                !resolution.result &&
-                winner->pending_effect()->call_id() == resolution.pending_id &&
-                winner->pending_effect()->state() == ProgramPendingState::Ambiguous) {
-                co_return (co_await reconnect_core(owner_scope, run_id));
+              std::move(publication));
+    switch (published) {
+        case ProgramTransitionPublishResult::Published:
+            break;
+        case ProgramTransitionPublishResult::Conflict:
+        case ProgramTransitionPublishResult::AlreadyPresent: {
+            const auto winner = (co_await impl_->transitions->load(owner_scope, run_id));
+            if (winner && winner->pending_effect()) {
+                if (resolution.resolution == ProgramEffectReconciliation::Unknown &&
+                    !resolution.result &&
+                    winner->pending_effect()->call_id() == resolution.pending_id &&
+                    winner->pending_effect()->state() == ProgramPendingState::Ambiguous) {
+                    impl_->note_reconciled_ambiguity(owner_scope, run_id, true);
+                    co_return (co_await reconnect_core(owner_scope, run_id));
+                }
+                const auto duplicate = winner->pending_effect()->reconcile(
+                    resolution.pending_id, pending->effect_id(), resolution.resolution,
+                    resolution.result, transition_time);
+                if (duplicate.disposition == ProgramPendingDisposition::Duplicate) {
+                    co_return (co_await reconnect_core(owner_scope, run_id));
+                }
             }
-            const auto duplicate = winner->pending_effect()->reconcile(
-                resolution.pending_id, pending->effect_id(), resolution.resolution,
-                resolution.result, transition_time);
-            if (duplicate.disposition == ProgramPendingDisposition::Duplicate) {
-                co_return (co_await reconnect_core(owner_scope, run_id));
-            }
+            throw_runtime_diagnostic("P_RECONCILE_CONFLICT",
+                                     "Program reconciliation lost the transition CAS");
         }
-        throw_runtime_diagnostic("P_RECONCILE_CONFLICT",
-                                 "Program reconciliation lost the transition CAS");
+        case ProgramTransitionPublishResult::Stale: {
+            const auto current = co_await impl_->transitions->load(owner_scope, run_id);
+            const auto stored_fence = current ? current->continuation().fence
+                                              : previous->continuation().fence;
+            auto taken_over_record = current ? std::move(*current) : *previous;
+            co_return ProgramHandle(co_await impl_->make_taken_over_control(
+                std::move(taken_over_record), stored_fence));
+        }
+        case ProgramTransitionPublishResult::Collected:
+            throw_runtime_diagnostic("P_STORAGE_COLLECTED",
+                                     "Program reconciliation referenced a collected storage object");
+        case ProgramTransitionPublishResult::RetryableConflict:
+            throw_runtime_diagnostic("P_RECONCILE_CONFLICT",
+                                     "Program reconciliation encountered a retryable storage conflict");
+        case ProgramTransitionPublishResult::Unknown:
+            throw_publish_result_unknown();
     }
+    impl_->note_reconciled_ambiguity(owner_scope, run_id, !completed && ambiguous);
     child_concurrency.commit();
     if (execution_lease) live_control->set_execution_lease(*execution_lease);
     if (!completed) {
@@ -12494,7 +17710,8 @@ asio::awaitable<ProgramHandle> ProgramRuntime::reconcile_core(std::string       
             auto parent_ctrl =
                 impl_->find_control(owner_scope, reconciled->invocation().parent_run_id);
             impl_->bind_budgeted_child_completion(
-                control, owner_scope, reconciled->invocation().parent_run_id, run_id,parent_ctrl);
+                control, owner_scope, reconciled->invocation().parent_run_id,
+                reconciled->logical_run_id(), parent_ctrl);
         }
         auto reconnected = ProgramHandle(std::move(control));
         if (const auto result = reconnected.try_result()) {
@@ -12502,15 +17719,17 @@ asio::awaitable<ProgramHandle> ProgramRuntime::reconcile_core(std::string       
                 auto parent_ctrl =
                     impl_->find_control(owner_scope, previous->invocation().parent_run_id);
                 (co_await publish_child_completion(
-                    impl_->transitions, owner_scope, previous->invocation().parent_run_id, run_id,
-                    *result, nullptr,
+                    impl_->transitions, owner_scope, previous->invocation().parent_run_id,
+                    previous->logical_run_id(), *result, nullptr,
                     [weak_impl = std::weak_ptr<Impl>(impl_)]() noexcept {
                         const auto live = weak_impl.lock();
                         return !live || live->is_stopping();
                     },
                     previous->continuation().fence, parent_ctrl));
-                co_await impl_->wake_paused_parent_handling_failure(
-                    owner_scope, previous->invocation().parent_run_id);
+                if (!ambiguous) {
+                    co_await impl_->wake_paused_parent_handling_failure(
+                        owner_scope, previous->invocation().parent_run_id);
+                }
             }
         }
         co_return reconnected;
@@ -12612,7 +17831,7 @@ asio::awaitable<ProgramHandle> ProgramRuntime::start_child_async(std::string    
         [self = borrowed(), owner_scope = std::move(owner_scope), parent = std::move(parent),
          link = std::move(link), version = std::move(version), invocation = std::move(invocation)]() mutable {
             return self.start_child_core(std::move(owner_scope), std::move(parent), std::move(link),
-                                         std::move(version), std::move(invocation));
+                                         std::move(version), std::move(invocation), true);
         });
 }
 
@@ -12808,7 +18027,7 @@ ProgramHandle ProgramRuntime::start_child(std::string_view         owner_scope,
                                           const ProgramVersion&    version,
                                           ProgramInvocation        invocation) {
     return impl_->run_blocking(
-        start_child_core(std::string(owner_scope), parent, link, version, std::move(invocation)),
+        start_child_core(std::string(owner_scope), parent, link, version, std::move(invocation), true),
         "ProgramRuntime::start_child", "ProgramRuntime::start_child_async");
 }
 

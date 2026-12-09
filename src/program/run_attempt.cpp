@@ -6,16 +6,20 @@
 #include <neograph/program/sqlite_provider_call_broker.h>
 
 #include "budget_overrun.h"
+#include "bundle_access.h"
 #include "canonical_json.h"
 #include "node_retry_budget.h"
 #include "core_progress.h"
 #include "javascript.h"
 #include "monetary.h"
 #include "run_control.h"
+#include "transition_publish_result.h"
 #include "transition_validator.h"
 #include "provider_failure.h"
+#include "record_v3_typed.h"
 #include "strand_join_signal.h"
 #include "task_graph_scheduler.h"
+#include "../core/checkpoint_delta_internal.h"
 #include "../core/provider_mediation.h"
 #include "../core/runtime_clock.h"
 #include "../core/tool_failure.h"
@@ -34,6 +38,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <charconv>
 #include <chrono>
 #include <functional>
 #include <limits>
@@ -43,6 +48,7 @@
 #include <mutex>
 #include <optional>
 #include <stdexcept>
+#include <unordered_map>
 #include <stop_token>
 #include <string>
 #include <string_view>
@@ -103,6 +109,11 @@ RunBudget settle_budget(const RunBudget& granted, const ProgramUsage& usage) {
         detail::remaining_node_retries(granted.max_node_retries, usage.node_retries);
     return remaining;
 }
+
+class ExactCheckpointContentMismatchError final : public std::logic_error {
+public:
+    using std::logic_error::logic_error;
+};
 
 class ExactCheckpointContentStore final : public graph::CheckpointStore {
 public:
@@ -390,6 +401,80 @@ public:
             std::move(source), std::move(forked), std::move(fence));
     }
 
+    void commit_step(const graph::Checkpoint& checkpoint,
+                     const std::shared_ptr<graph::OwnedManagedBudgetLease>& lease,
+                     const std::string& clear_writes_parent_id) override {
+        validate(checkpoint);
+        inner_->commit_step(checkpoint, lease, clear_writes_parent_id);
+    }
+    void commit_step(const graph::Checkpoint& checkpoint,
+                     const std::shared_ptr<graph::OwnedManagedBudgetLease>& lease,
+                     const std::string& clear_writes_parent_id,
+                     const graph::CheckpointWriteFence& fence) override {
+        validate(checkpoint);
+        inner_->commit_step(checkpoint, lease, clear_writes_parent_id, fence);
+    }
+    asio::awaitable<void> commit_step_async(
+        graph::Checkpoint checkpoint,
+        std::shared_ptr<graph::OwnedManagedBudgetLease> lease,
+        std::string clear_writes_parent_id) override {
+        validate(checkpoint);
+        co_await inner_->commit_step_async(std::move(checkpoint), std::move(lease),
+                                           std::move(clear_writes_parent_id));
+    }
+    asio::awaitable<void> commit_step_async(
+        graph::Checkpoint checkpoint,
+        std::shared_ptr<graph::OwnedManagedBudgetLease> lease,
+        std::string clear_writes_parent_id,
+        graph::CheckpointWriteFence fence) override {
+        validate(checkpoint);
+        co_await inner_->commit_step_async(std::move(checkpoint), std::move(lease),
+                                           std::move(clear_writes_parent_id), std::move(fence));
+    }
+    bool commits_step_atomically() const noexcept override {
+        return inner_->commits_step_atomically();
+    }
+    graph::CheckpointDurability durability() const noexcept override {
+        return inner_->durability();
+    }
+    void commit_step_interior(
+        const graph::Checkpoint& checkpoint,
+        const std::shared_ptr<graph::OwnedManagedBudgetLease>& lease = {},
+        const std::string& clear_writes_parent_id = {}) override {
+        validate(checkpoint);
+        inner_->commit_step_interior(checkpoint, lease, clear_writes_parent_id);
+    }
+    void commit_step_interior(
+        const graph::Checkpoint& checkpoint,
+        const std::shared_ptr<graph::OwnedManagedBudgetLease>& lease,
+        const std::string& clear_writes_parent_id,
+        const graph::CheckpointWriteFence& fence) override {
+        validate(checkpoint);
+        inner_->commit_step_interior(checkpoint, lease, clear_writes_parent_id, fence);
+    }
+    asio::awaitable<void> commit_step_interior_async(
+        graph::Checkpoint checkpoint,
+        std::shared_ptr<graph::OwnedManagedBudgetLease> lease = {},
+        std::string clear_writes_parent_id = {}) override {
+        validate(checkpoint);
+        co_await inner_->commit_step_interior_async(std::move(checkpoint), std::move(lease),
+                                                    std::move(clear_writes_parent_id));
+    }
+    asio::awaitable<void> commit_step_interior_async(
+        graph::Checkpoint checkpoint,
+        std::shared_ptr<graph::OwnedManagedBudgetLease> lease,
+        std::string clear_writes_parent_id,
+        graph::CheckpointWriteFence fence) override {
+        validate(checkpoint);
+        co_await inner_->commit_step_interior_async(std::move(checkpoint), std::move(lease),
+                                                    std::move(clear_writes_parent_id),
+                                                    std::move(fence));
+    }
+    void sync_barrier() override { inner_->sync_barrier(); }
+    asio::awaitable<void> sync_barrier_async() override {
+        co_await inner_->sync_barrier_async();
+    }
+
     void put_writes(const std::string& thread_id,
                     const std::string& parent_checkpoint_id,
                     const graph::PendingWrite& write) override {
@@ -449,7 +534,7 @@ private:
     void validate(const graph::Checkpoint& checkpoint) const {
         if (checkpoint.id == checkpoint_id_ &&
             graph_migration_checkpoint_content_id(checkpoint) != content_id_) {
-            throw std::runtime_error(
+            throw ExactCheckpointContentMismatchError(
                 "Exact checkpoint content changed before consuming load");
         }
     }
@@ -461,7 +546,8 @@ private:
                          const std::string& expected_checkpoint_commitment) const {
         if (!checkpoint || checkpoint->id != expected_checkpoint_id ||
             graph::managed_budget_checkpoint_commitment(*checkpoint) != expected_checkpoint_commitment) {
-            throw std::runtime_error("Exact managed budget source changed before acquisition");
+            throw ExactCheckpointContentMismatchError(
+                "Exact managed budget source changed before acquisition");
         }
         validate(*checkpoint);
     }
@@ -497,7 +583,8 @@ RunBudget settle_resource_reservation(const RunBudget&    available,
 asio::awaitable<std::optional<CoreCheckpointIdentity>> inspect_checkpoint(
     std::shared_ptr<RunControl> control, std::string checkpoint_id) {
     if (checkpoint_id.empty()) co_return std::nullopt;
-    const auto checkpoint = co_await control->checkpoints->load_by_id_async(checkpoint_id);
+    const auto checkpoint = co_await graph::detail::CheckpointDeltaAccess::load_metadata_by_id_async(
+        control->checkpoints, checkpoint_id);
     if (!checkpoint || checkpoint->id != checkpoint_id) co_return std::nullopt;
     co_return CoreCheckpointIdentity{
         control->materialized->root->core_name, control->materialized->root->compiled_plan_identity,
@@ -507,7 +594,8 @@ asio::awaitable<std::optional<CoreCheckpointIdentity>> inspect_checkpoint(
 asio::awaitable<std::optional<CoreCheckpointIdentity>> inspect_checkpoint_for(
     std::shared_ptr<RunControl> control, std::string checkpoint_id, std::string thread_id) {
     if (checkpoint_id.empty()) co_return std::nullopt;
-    const auto checkpoint = co_await control->checkpoints->load_by_id_async(checkpoint_id);
+    const auto checkpoint = co_await graph::detail::CheckpointDeltaAccess::load_metadata_by_id_async(
+        control->checkpoints, checkpoint_id);
     if (!checkpoint || checkpoint->id != checkpoint_id || checkpoint->thread_id != thread_id)
         co_return std::nullopt;
     co_return CoreCheckpointIdentity{
@@ -744,6 +832,11 @@ bool condition_matches(const json& state, const json& condition) {
     return false;
 }
 
+inline bool is_paused_status(ProgramTerminalStatus status) noexcept {
+    return status == ProgramTerminalStatus::Interrupted ||
+           status == ProgramTerminalStatus::AmbiguousEffect;
+}
+
 struct PlanExecution {
     ProgramTerminalStatus           status = ProgramTerminalStatus::Completed;
     json                            output = json::object();
@@ -760,22 +853,124 @@ struct PlanExecution {
     // paused plan: the records its operations left for the attempt that
     // resumes it, by operation id (#384, #386).
     json settled_members = json::object();
+    // Awaited unresolved child (operation_id, child_run_id) pairs carried out of
+    // a JavaScript command that ended AmbiguousEffect so the parent run record
+    // keeps only the awaited children in settled_branches while the command
+    // journal keeps settled_members strictly for finished join members.
+    std::vector<std::pair<std::string, std::string>> js_waited_children;
     // A paused plan operation: how far it got, for its "entered" record
     // (#386). Set by the operation, consumed by the plan executor.
     std::optional<json> reentry;
 };
 
+std::shared_ptr<RunControl> latest_child_control(std::shared_ptr<RunControl> child) {
+    while (child) {
+        auto next = child->following_successor();
+        if (!next) break;
+        child = std::move(next);
+    }
+    return child;
+}
+
+enum class ChildPauseRefresh { None, Ambiguous, UncancellableInterrupted };
+
+struct ChildPauseStatus {
+    ChildPauseRefresh               kind = ChildPauseRefresh::None;
+    std::optional<ProgramInterrupt> interrupt;
+};
+
+asio::awaitable<std::optional<ProgramRunRecord>> load_run_for_pause_refresh(
+    const RunControl& control, const std::string& run_id) {
+    try {
+        co_return co_await control.async_transitions().load(control.owner_scope, run_id);
+    } catch (...) {
+        rethrow_as_store_write_failure_if_transient(std::current_exception());
+    }
+}
+
+asio::awaitable<ChildPauseStatus> inspect_latest_child_pause(
+    const RunControl& control, const std::shared_ptr<RunControl>& child) {
+    const auto latest = latest_child_control(child);
+    if (!latest) co_return ChildPauseStatus{};
+    const auto stored = co_await load_run_for_pause_refresh(control, latest->run_id);
+    if (!stored) co_return ChildPauseStatus{};
+    if (stored->continuation().state == ContinuationState::AmbiguousEffect) {
+        std::optional<ProgramInterrupt> interrupt;
+        if (stored->terminal_result() && stored->terminal_result()->interrupt())
+            interrupt = stored->terminal_result()->interrupt();
+        co_return ChildPauseStatus{ChildPauseRefresh::Ambiguous, std::move(interrupt)};
+    }
+    if (stored->continuation().state == ContinuationState::Interrupted) {
+        co_return ChildPauseStatus{ChildPauseRefresh::UncancellableInterrupted, std::nullopt};
+    }
+    co_return ChildPauseStatus{};
+}
+
+asio::awaitable<void> refresh_typed_paused_branch(const RunControl& control, PlanExecution& branch) {
+    if (branch.status != ProgramTerminalStatus::Interrupted) co_return;
+    std::vector<std::string> candidate_child_ids;
+    if (branch.reentry && branch.reentry->is_object() && branch.reentry->contains("child_run_id") &&
+        branch.reentry->at("child_run_id").is_string()) {
+        candidate_child_ids.push_back(branch.reentry->at("child_run_id").get<std::string>());
+    }
+    if (branch.settled_members.is_object()) {
+        for (const auto& [key, entry] : branch.settled_members.items()) {
+            (void)key;
+            if (entry.is_object() && entry.value("kind", std::string{}) == "entered" &&
+                entry.contains("child_run_id") && entry.at("child_run_id").is_string()) {
+                candidate_child_ids.push_back(entry.at("child_run_id").get<std::string>());
+            }
+        }
+    }
+    for (const auto& child_id : candidate_child_ids) {
+        const auto stored = co_await load_run_for_pause_refresh(control, child_id);
+        if (stored && stored->continuation().state == ContinuationState::AmbiguousEffect) {
+            branch.status = ProgramTerminalStatus::AmbiguousEffect;
+            if (stored->terminal_result() && stored->terminal_result()->interrupt())
+                branch.interrupt = stored->terminal_result()->interrupt();
+            co_return;
+        }
+    }
+}
+
+asio::awaitable<bool> refresh_js_paused_member(const RunControl& control, PlanExecution& member) {
+    if (member.status != ProgramTerminalStatus::Interrupted || member.js_waited_children.empty())
+        co_return false;
+    std::vector<std::pair<std::string, std::string>> ambiguous_children;
+    std::optional<ProgramInterrupt>                  ambiguous_interrupt;
+    for (const auto& [op_id, child_id] : member.js_waited_children) {
+        const auto stored = co_await load_run_for_pause_refresh(control, child_id);
+        if (stored && stored->continuation().state == ContinuationState::AmbiguousEffect) {
+            ambiguous_children.emplace_back(op_id, child_id);
+            if (!ambiguous_interrupt && stored->terminal_result() &&
+                stored->terminal_result()->interrupt()) {
+                ambiguous_interrupt = stored->terminal_result()->interrupt();
+            }
+        }
+    }
+    if (ambiguous_children.empty()) co_return false;
+    member.status = ProgramTerminalStatus::AmbiguousEffect;
+    if (ambiguous_interrupt) member.interrupt = std::move(ambiguous_interrupt);
+    member.js_waited_children = std::move(ambiguous_children);
+    co_return true;
+}
+
 // #397: a join member or plan branch that paused on an effect whose outcome is
 // unknown: its Core call raised the reconciliation interrupt (#392). Like a
 // Core step, a join ranks that pause above a sibling's failure: it pauses for
 // reconciliation instead of failing, which would abandon the effect.
-bool reconciliation_pause(const PlanExecution& paused) {
-    if (paused.status != ProgramTerminalStatus::Interrupted || !paused.interrupt) return false;
-    const auto& value = paused.interrupt->value;
+bool reconciliation_interrupt(const std::optional<ProgramInterrupt>& interrupt) {
+    if (!interrupt) return false;
+    const auto& value = interrupt->value;
     if (!value.is_object() || !value.contains("value")) return false;
     const auto payload = value.at("value");
     return payload.is_object() &&
            payload.value("kind", std::string()) == "tool_effect_reconciliation";
+}
+
+bool reconciliation_pause(const PlanExecution& paused) {
+    return paused.status == ProgramTerminalStatus::Interrupted &&
+           reconciliation_interrupt(paused.interrupt);
 }
 
 std::atomic<JoinMemberLaunchObserver>   join_member_launch_observer{nullptr};
@@ -784,15 +979,50 @@ std::atomic<CancellationObserver>       cancellation_observer{nullptr};
 std::atomic<ParentContinuationObserver> parent_continuation_observer{nullptr};
 std::atomic<WakePausedParentObserver>   wake_paused_parent_observer{nullptr};
 
-// A join member that settled before its join paused, replayed from its
-// recorded result by the attempt that resumes the join (#380).
-asio::awaitable<PlanExecution> replay_settled_member(PlanExecution settled) {
-    co_return settled;
+// Launches one live join member on `executor`, posting to guarantee parallel
+// workers start outside the join coordinator's strand.
+template <class CommandFn, class Command, class Scope>
+asio::awaitable<PlanExecution> run_posted_join_member(
+    asio::any_io_executor               executor,
+    const CommandFn&                    execute_command,
+    const Command&                      member,
+    std::string                         member_operation,
+    std::shared_ptr<graph::CancelToken> token,
+    std::shared_ptr<Scope>              scope,
+    std::size_t                         scope_depth,
+    bool                                reconnect_child_only) {
+    co_await asio::post(executor, asio::use_awaitable);
+    co_return co_await execute_command(member, std::move(member_operation),
+                                       std::move(token), std::move(scope),
+                                       scope_depth, false, reconnect_child_only);
 }
 
 [[noreturn]] void throw_runtime_diagnostic(std::string code,
                                            std::string message,
                                            json        witness = json::object());
+
+/// Registers an awaited child on its parent control before waiting so live
+/// cancellation checks see running children that already hold ambiguous
+/// descendants; keeps the registration only when the child settles paused.
+struct AwaitedChildScope final {
+    std::shared_ptr<RunControl> parent;
+    std::shared_ptr<RunControl> child;
+    bool                        kept = false;
+
+    AwaitedChildScope(std::shared_ptr<RunControl> p, std::shared_ptr<RunControl> c)
+        : parent(std::move(p)), child(std::move(c)) {
+        if (parent && child) parent->note_awaited_paused_child(child);
+    }
+
+    AwaitedChildScope(const AwaitedChildScope&)            = delete;
+    AwaitedChildScope& operator=(const AwaitedChildScope&) = delete;
+
+    void keep() noexcept { kept = true; }
+
+    ~AwaitedChildScope() {
+        if (!kept && parent && child) parent->unnote_awaited_paused_child(child.get());
+    }
+};
 
 /**
  * Owns children launched by one structured JavaScript scope.  RunControl
@@ -804,61 +1034,113 @@ struct JavaScriptScopeState final {
     PureMutex                             mutex;
     std::vector<std::weak_ptr<RunControl>> children;
     bool                                   cancelled          = false;
+    bool                                   store_abort        = false;
+    bool                                   preserve_paused    = false;
     CancellationCause                      cancellation_cause = CancellationCause::ParentTerminal;
+
+    static void cancel_child_with_mode(std::shared_ptr<RunControl> child,
+                                       CancellationCause           cause,
+                                       bool                        preserve) noexcept {
+        if (!child) return;
+        if (!preserve) {
+            (void)child->cancel(cause);
+            return;
+        }
+        while (child) {
+            auto next = child->following_successor();
+            if (!next) break;
+            child = std::move(next);
+        }
+        if (child) (void)child->cancel_without_waiting(cause, false, true);
+    }
 
     void attach(const std::shared_ptr<RunControl>& child) noexcept {
         if (!child) return;
-        bool              cancel_now = false;
-        CancellationCause cause      = CancellationCause::ParentTerminal;
+        bool              cancel_now      = false;
+        bool              store_abort_now = false;
+        bool              preserve_now    = false;
+        CancellationCause cause           = CancellationCause::ParentTerminal;
         {
             std::lock_guard lock(mutex);
             std::erase_if(children, [](const auto& weak) { return weak.expired(); });
-            cancel_now = cancelled;
-            if (cancel_now) cause = cancellation_cause;
-            if (!cancel_now) children.push_back(child);
+            if (cancelled) {
+                cancel_now   = true;
+                cause        = cancellation_cause;
+                preserve_now = preserve_paused;
+            } else if (store_abort) {
+                store_abort_now = true;
+                children.push_back(child);
+            } else {
+                children.push_back(child);
+            }
         }
-        if (cancel_now) (void)child->cancel(cause);
+        if (cancel_now)
+            cancel_child_with_mode(child, cause, preserve_now);
+        else if (store_abort_now)
+            child->abort_attempt_for_store_failure();
     }
 
-    void cancel_children(CancellationCause cause) noexcept {
+    void cancel_children(CancellationCause cause, bool preserve = false) noexcept {
         std::vector<std::shared_ptr<RunControl>> live;
+        bool                                     preserve_now    = preserve;
+        CancellationCause                        effective_cause = cause;
         {
             std::lock_guard lock(mutex);
-            cancelled          = true;
-            cancellation_cause = cause;
+            if (!cancelled) {
+                cancelled          = true;
+                preserve_paused    = preserve;
+                cancellation_cause = cause;
+                if (!preserve) store_abort = false;
+            } else if (!preserve && preserve_paused) {
+                preserve_paused = false;
+                store_abort     = false;
+                if (cause != CancellationCause::ParentTerminal) cancellation_cause = cause;
+            } else if (!preserve) {
+                store_abort = false;
+            }
+            preserve_now    = preserve_paused;
+            effective_cause = cancellation_cause;
             std::erase_if(children, [](const auto& weak) { return weak.expired(); });
             live.reserve(children.size());
             for (const auto& weak : children)
                 if (auto child = weak.lock()) live.push_back(std::move(child));
         }
         for (const auto& child : live)
-            (void)child->cancel(cause);
+            cancel_child_with_mode(child, effective_cause, preserve_now);
+    }
+
+    void abort_children_for_store_failure() noexcept {
+        std::vector<std::shared_ptr<RunControl>> live;
+        {
+            std::lock_guard lock(mutex);
+            store_abort = true;
+            std::erase_if(children, [](const auto& weak) { return weak.expired(); });
+            live.reserve(children.size());
+            for (const auto& weak : children)
+                if (auto child = weak.lock()) live.push_back(std::move(child));
+        }
+        for (const auto& child : live)
+            if (child) child->abort_attempt_for_store_failure();
     }
 };
+
+inline void throw_if_child_store_failure(const std::shared_ptr<RunControl>& child) {
+    if (child_aborted_on_store_failure(child)) {
+        throw StoreWriteFailure("Child aborted on transient durable store failure");
+    }
+}
 
 constexpr std::size_t kMaxJavaScriptStructuredScopeDepth = 32;
 
 std::size_t javascript_command_tree_size(const JavaScriptCommand& command, std::size_t depth = 0) {
-    if (depth > kMaxJavaScriptStructuredScopeDepth)
+    const std::size_t structured_depth = detail::JavaScriptCommandAccess::structured_depth(command);
+    const std::size_t max_rel_depth    = structured_depth > 0 ? structured_depth - 1 : 0;
+    if (depth > kMaxJavaScriptStructuredScopeDepth ||
+        max_rel_depth > kMaxJavaScriptStructuredScopeDepth - depth) {
         throw_runtime_diagnostic("P_JS_SCOPE_LIMIT",
                                  "JavaScript structured-concurrency nesting exceeds its bound");
-    std::size_t total     = 1;
-    const auto  arguments = command.arguments();
-    const auto  add       = [&](const JavaScriptCommand& child) {
-        const auto child_size = javascript_command_tree_size(child, depth + 1);
-        if (child_size > std::numeric_limits<std::size_t>::max() - total)
-            throw_runtime_diagnostic("P_JS_SCOPE_LIMIT",
-                                            "JavaScript structured-concurrency command tree is too large");
-        total += child_size;
-    };
-    if (command.kind() == JavaScriptCommandKind::Await) {
-        add(JavaScriptCommand::from_json(arguments.at("command")));
-    } else if (command.kind() == JavaScriptCommandKind::Join) {
-        const auto& members = arguments.at("members");
-        for (const auto& encoded : members)
-            add(JavaScriptCommand::from_json(encoded));
     }
-    return total;
+    return detail::JavaScriptCommandAccess::tree_size(command);
 }
 
 void append_trace(PlanExecution& target, PlanExecution&& source) {
@@ -902,21 +1184,21 @@ std::uint64_t await_remaining_ms(std::uint64_t started_at, std::uint64_t timeout
     return elapsed >= timeout_ms ? 0U : timeout_ms - elapsed;
 }
 
-void collect_launch_await_starts(const JavaScriptCommand&  command,
-                                 const std::string&        operation_id,
-                                 std::size_t               depth,
-                                 const json&               recorded_starts,
-                                 std::vector<std::string>& out) {
+void collect_launch_await_starts(const JavaScriptCommand&                    command,
+                                 const std::string&                          operation_id,
+                                 std::size_t                                 depth,
+                                 const std::map<std::string, std::uint64_t>& recorded_starts,
+                                 std::vector<std::string>&                   out) {
     if (depth > kMaxJavaScriptStructuredScopeDepth) return;
     if (command.protocol_version() != JavaScriptCommand::PROTOCOL_VERSION) return;
     if (command.kind() != JavaScriptCommandKind::Await ||
         command.import_slot() != JAVASCRIPT_IMPORT_SLOT_AWAIT)
         return;
-    const auto arguments = command.arguments();
+    const auto& arguments = detail::JavaScriptCommandAccess::arguments_ref(command);
     if (!arguments.is_object() || !arguments.contains("timeout_ms") ||
         !arguments.at("timeout_ms").is_number_unsigned())
         return;
-    if (!recorded_starts.is_object() || !recorded_starts.contains(operation_id)) {
+    if (!recorded_starts.contains(operation_id)) {
         out.push_back(operation_id);
     }
 }
@@ -950,7 +1232,7 @@ JavaScriptCallCoreCommand parse_javascript_call_core_command(const JavaScriptCom
         throw_runtime_diagnostic("P_JS_CONTROL_COMMAND",
                                  "JavaScript control command import_slot is not admitted");
     }
-    const auto arguments = command.arguments();
+    const auto& arguments = detail::JavaScriptCommandAccess::arguments_ref(command);
     if (!arguments.contains("name") || !arguments.at("name").is_string() ||
         arguments.at("name").get<std::string>().empty()) {
         throw_runtime_diagnostic("P_JS_CONTROL_COMMAND",
@@ -961,7 +1243,7 @@ JavaScriptCallCoreCommand parse_javascript_call_core_command(const JavaScriptCom
                                  "JavaScript control call_core command requires input");
     }
     return JavaScriptCallCoreCommand{arguments.at("name").get<std::string>(),
-                                     arguments.at("input")};
+                                     detail::owned_json_copy(arguments.at("input"))};
 }
 
 std::string javascript_command_operation_id(std::uint64_t command_ordinal) {
@@ -988,18 +1270,18 @@ std::optional<std::string> javascript_call_core_operation_for_thread(
                    ? std::optional<std::string>{std::move(operation_id)}
                    : std::nullopt;
     }
-    const auto arguments = command.arguments();
     if (command.kind() == JavaScriptCommandKind::Await) {
-        return javascript_call_core_operation_for_thread(
-            control, JavaScriptCommand::from_json(arguments.at("command")), operation_id + "/await",
-            core_thread_id, depth + 1);
+        const auto* child = detail::JavaScriptCommandAccess::await_child(command);
+        return child ? javascript_call_core_operation_for_thread(
+                           control, *child, operation_id + "/await", core_thread_id, depth + 1)
+                     : std::nullopt;
     }
     if (command.kind() == JavaScriptCommandKind::Join) {
-        const auto& members = arguments.at("members");
+        const auto& members = detail::JavaScriptCommandAccess::join_members(command);
         for (std::size_t index = 0; index < members.size(); ++index) {
             auto found = javascript_call_core_operation_for_thread(
-                control, JavaScriptCommand::from_json(members.at(index)),
-                operation_id + "/member/" + std::to_string(index), core_thread_id, depth + 1);
+                control, members[index], operation_id + "/member/" + std::to_string(index),
+                core_thread_id, depth + 1);
             if (found) return found;
         }
     }
@@ -1029,27 +1311,30 @@ bool checkpoint_of_a_completed_command(
 // (#391 records it before the await dispatches anything). False when the
 // command holds work of another kind (a native call, a child, an emit),
 // which a checkpoint cannot recover.
-bool collect_call_core_operations(const JavaScriptCommand& command, std::string operation_id,
-                                  const json& await_starts, bool unstarted,
-                                  std::vector<std::pair<std::string, bool>>& out,
-                                  std::size_t depth = 0) {
+bool collect_call_core_operations(const JavaScriptCommand&                    command,
+                                  std::string                                 operation_id,
+                                  const std::map<std::string, std::uint64_t>& await_starts,
+                                  bool                                        unstarted,
+                                  std::vector<std::pair<std::string, bool>>&  out,
+                                  std::size_t                                 depth = 0) {
     if (depth > kMaxJavaScriptStructuredScopeDepth) return false;
     if (command.kind() == JavaScriptCommandKind::CallCore) {
         out.emplace_back(std::move(operation_id), unstarted);
         return true;
     }
-    const auto arguments = command.arguments();
     if (command.kind() == JavaScriptCommandKind::Await) {
-        const bool timed = arguments.contains("timeout_ms") && !arguments.at("timeout_ms").is_null();
-        const bool recorded = await_starts.is_object() && await_starts.contains(operation_id);
-        return collect_call_core_operations(JavaScriptCommand::from_json(arguments.at("command")),
-                                            operation_id + "/await", await_starts,
-                                            unstarted || (timed && !recorded), out, depth + 1);
+        const auto& arguments = detail::JavaScriptCommandAccess::arguments_ref(command);
+        const bool  timed = arguments.contains("timeout_ms") && !arguments.at("timeout_ms").is_null();
+        const bool  recorded = await_starts.contains(operation_id);
+        const auto* child    = detail::JavaScriptCommandAccess::await_child(command);
+        return child && collect_call_core_operations(*child, operation_id + "/await", await_starts,
+                                                     unstarted || (timed && !recorded), out,
+                                                     depth + 1);
     }
     if (command.kind() == JavaScriptCommandKind::Join) {
-        const auto& members = arguments.at("members");
+        const auto& members = detail::JavaScriptCommandAccess::join_members(command);
         for (std::size_t index = 0; index < members.size(); ++index)
-            if (!collect_call_core_operations(JavaScriptCommand::from_json(members.at(index)),
+            if (!collect_call_core_operations(members[index],
                                               operation_id + "/member/" + std::to_string(index),
                                               await_starts, unstarted, out, depth + 1))
                 return false;
@@ -1073,7 +1358,7 @@ struct JavaScriptRecovery {
 };
 asio::awaitable<std::optional<JavaScriptRecovery>> javascript_recovery_checkpoints(
     std::shared_ptr<RunControl> control, JavaScriptCommand command, std::string operation_id,
-    json await_starts) {
+    std::map<std::string, std::uint64_t> await_starts) {
     if (!control->checkpoints) co_return std::nullopt;
     std::vector<std::pair<std::string, bool>> calls;
     if (!collect_call_core_operations(command, operation_id, await_starts, false, calls) ||
@@ -1485,6 +1770,31 @@ void retain_provider_failure(ProgramFailure& failure, const std::exception_ptr& 
     }
 }
 
+// The document limit that `cause` passed, when it is the typed limit error: a Core call whose output, or a record built
+// from it, passed a stored document's limit. Decided by the error's type, never by its text.
+std::optional<::neograph::detail::JsonLimit> json_limit_of(const std::exception_ptr& cause) noexcept {
+    if (!cause) return std::nullopt;
+    try {
+        std::rethrow_exception(cause);
+    } catch (const ::neograph::detail::JsonLimitExceeded& limit) {
+        return limit.limit();
+    } catch (...) {
+    }
+    return std::nullopt;
+}
+
+// A Core call that passed a document limit fails with the transition limit code, its message and the witness that
+// names the limit, as a publication refused for that limit does; what the failure already records is kept. The error's
+// type does not say which document: here the code means that a JSON document of the run, built or read during the Core
+// call, passed a document limit.
+void apply_json_limit(ProgramFailure& failure, ::neograph::detail::JsonLimit limit) {
+    const auto diagnostic = transition_too_large_error(limit).diagnostic();
+    failure.code          = diagnostic.code;
+    failure.message       = diagnostic.message;
+    if (!failure.witness.is_object()) failure.witness = json::object();
+    for (const auto& [name, value] : diagnostic.witness.items()) failure.witness[name] = value;
+}
+
 // #399: the result of a plan branch whose Core node failed, which the branch
 // threw as a NestedOperationFailure: the failure the run would have reported
 // had it ended there, now the branch's own Failed result. Empty for anything
@@ -1701,13 +2011,15 @@ void cancel_deadline_timer(const asio::any_io_executor&      executor,
 }
 asio::awaitable<void> cancel_after_timer(std::shared_ptr<async::HostTimer> timer,
                                          std::shared_ptr<graph::CancelToken> token,
-                                         std::shared_ptr<std::atomic<bool>> expired) {
+                                         std::shared_ptr<std::atomic<bool>> expired,
+                                         std::function<void()> before_cancel = {}) {
     asio::error_code wait_error;
     co_await         timer->async_wait(asio::redirect_error(asio::use_awaitable, wait_error));
     if (!wait_error) {
         // Cancelling the child can complete its branch before this timer's
         // co_spawn completion is delivered. Record the cause first.
         expired->store(true, std::memory_order_release);
+        if (before_cancel) before_cancel();
         token->cancel();
     }
 }
@@ -1964,13 +2276,51 @@ PlanExecution replay_branch_record(const json& record, const RunControl& control
 std::string javascript_command_effect_identity(std::string_view         bundle_id,
                                                std::uint64_t            command_ordinal,
                                                const JavaScriptCommand& command) {
-    json payload = json::object();
-    payload["bundle_id"]       = std::string(bundle_id);
-    payload["command_ordinal"] = command_ordinal;
-    payload["command"]         = command.to_json();
-    return detail::sha256_identity(
-        "program-javascript-command-effect/v1",
-        detail::canonical_json_bytes(payload));
+    const auto is_plain = [](std::string_view value) noexcept {
+        for (const unsigned char ch : value) {
+            if (ch < 0x20u || ch == '"' || ch == '\\' || ch >= 0x7fu) return false;
+        }
+        return true;
+    };
+    constexpr std::size_t  kWrapperFixedCharge = 80;
+    const std::string_view command_canon = detail::JavaScriptCommandAccess::canonical_bytes(command);
+    const std::size_t      command_bound =
+        neograph::detail::canonical_json_text_charge_bound(command_canon.size());
+    const bool fast_safe =
+        detail::JavaScriptCommandAccess::arguments_depth(command) <=
+            neograph::detail::MAX_JSON_DEPTH - 2 &&
+        bundle_id.size() <= neograph::detail::MAX_JSON_BYTES / 4u &&
+        is_plain(bundle_id) &&
+        command_bound <= neograph::detail::MAX_JSON_BYTES - (kWrapperFixedCharge + bundle_id.size());
+    if (!fast_safe) {
+        const std::size_t bundle_charge = neograph::detail::canonical_json_string_charge(bundle_id);
+        if (bundle_charge > neograph::detail::MAX_JSON_BYTES - 14u) {
+            throw neograph::detail::JsonLimitExceeded(
+                neograph::detail::JsonLimit::Bytes,
+                "Program JSON exceeds the 16 MiB materialized limit");
+        }
+        const json payload{{"bundle_id", std::string(bundle_id)},
+                           {"command_ordinal", command_ordinal},
+                           {"command", command.to_json()}};
+        return detail::sha256_identity("program-javascript-command-effect/v1",
+                                       detail::canonical_json_bytes(payload));
+    }
+    char ordinal_buf[32];
+    const auto [ptr, ec] =
+        std::to_chars(ordinal_buf, ordinal_buf + sizeof(ordinal_buf), command_ordinal);
+    (void)ec;
+    const std::string_view ordinal_s(ordinal_buf, static_cast<std::size_t>(ptr - ordinal_buf));
+
+    std::string payload;
+    payload.reserve(48 + bundle_id.size() + command_canon.size() + ordinal_s.size());
+    payload.append("{\"bundle_id\":\"");
+    payload.append(bundle_id);
+    payload.append("\",\"command\":");
+    payload.append(command_canon);
+    payload.append(",\"command_ordinal\":");
+    payload.append(ordinal_s);
+    payload.push_back('}');
+    return detail::sha256_identity("program-javascript-command-effect/v1", payload);
 }
 
 CommandBudgetReservation reserve_command_resources(RunBudget available, const RunBudget& withheld) noexcept {
@@ -2079,6 +2429,9 @@ asio::awaitable<void> execute_run_attempt(std::shared_ptr<RunControl> control,
         ? std::shared_ptr<ProgramMonetaryAccount>{}
         : std::make_shared<ProgramMonetaryAccount>(control->granted_budget.monetary_microunits,
                                                    control->attempt);
+    // Each priced call's record takes room beside the run's barest end (end_room.h).
+    if (monetary)
+        if (const auto room = control->end_room()) monetary->set_end_room(room);
     control->set_monetary_account(monetary);
     // #402: a journaling broker charges this attempt, when it binds an
     // operation, the tokens of the calls the attempt journaled before a
@@ -2138,11 +2491,6 @@ asio::awaitable<void> execute_run_attempt(std::shared_ptr<RunControl> control,
         plan_withheld_money.store(kept.monetary_microunits, std::memory_order_release);
         apply_core_ceiling();
     };
-    // Program operations are debited up front, so the children's operations come off the parent's own ceiling.
-    const auto spendable_operations = [&]() {
-        return subtract_saturated(control->granted_budget.max_program_operations,
-                                  control->children_held().max_program_operations);
-    };
     const auto plan_spendable = [&]() {
         ProgramUsage current_usage;
         current_usage.model_tokens        = model_tokens(usage);
@@ -2174,6 +2522,9 @@ asio::awaitable<void> execute_run_attempt(std::shared_ptr<RunControl> control,
         std::string       effect_identity;
     };
     std::optional<ActiveJavaScriptCommand> active_javascript_command;
+    // The store's refusal, for its size, of the active command's result publication: the command ran and its outcome is
+    // held here, but the store holds only its pending entry and reservation.
+    std::exception_ptr                     refused_command_result;
     std::uint64_t                          settled_javascript_wall_time_ms = 0;
     const auto settle_unreserved_javascript_wall = [&](RunBudget remaining) {
         ProgramUsage unreserved;
@@ -2194,6 +2545,18 @@ asio::awaitable<void> execute_run_attempt(std::shared_ptr<RunControl> control,
         try {
             const auto latest = (co_await control->transitions->latest(control->owner_scope, control->run_id));
             if (!latest || !has_resource_reservation(latest->inflight_reservation)) co_return;
+            if (refused_command_result && terminal.failure &&
+                terminal.failure->code == TRANSITION_TOO_LARGE_CODE) {
+                // The store refused the command's result for its size: the command ran and its outcome is known, and
+                // nothing of its result is stored. The run ends Failed with the refusal's code, from what the store
+                // holds: the command's pending entry stays as stored, and the remaining budget is the stored one
+                // beneath the reservation, none of which is given back. An outcome that is not known stays below.
+                terminal.remaining_budget = latest->remaining_budget;
+                terminal.status           = ProgramTerminalStatus::Failed;
+                terminal.interrupt.reset();
+                control->end_from_stored_head(refused_command_result);
+                co_return;
+            }
             if (terminal.failure && terminal.failure->provider_outcome) {
                 // Publication failed after a known provider outcome. Retain
                 // its evidence and all still-held command authority.
@@ -2244,6 +2607,24 @@ asio::awaitable<void> execute_run_attempt(std::shared_ptr<RunControl> control,
     // #443: the plan completed over a budget, and `outcome` has the record of it.
     bool                                  completed_over_budget = false;
     std::optional<graph::CheckpointWriteFenceRefusal> outer_refusal;
+    std::exception_ptr                    store_write_error;
+    bool                                  allow_js_ambiguous_disposition_on_store_failure = false;
+    struct RetainedPausedChildren {
+        PureMutex                                mutex;
+        std::vector<std::shared_ptr<RunControl>> children;
+
+        void retain(std::shared_ptr<RunControl> child) {
+            if (!child) return;
+            std::lock_guard lock(mutex);
+            children.push_back(std::move(child));
+        }
+
+        void clear() {
+            std::lock_guard lock(mutex);
+            children.clear();
+        }
+    };
+    auto retained_paused_children = std::make_shared<RetainedPausedChildren>();
     try {
         const auto control_source = control->materialized->bundle.control_source();
         // A resume of an interrupted callCore reserves the capacity of the call in the journal, and the call settles
@@ -2254,16 +2635,22 @@ asio::awaitable<void> execute_run_attempt(std::shared_ptr<RunControl> control,
         if (control_source) unreconciled_javascript_remaining = co_await held_command_remainder(*control);
         // What the run's children hold is read once here, so that a resumed or recovered attempt reserves a command
         // without it; the run's own launches refresh it as they happen.
-        co_await control->refresh_children_held();
+        if (!(control->is_fresh_in_process() && control->children_held_is_synced())) {
+            co_await control->refresh_children_held();
+        }
         // A plan publishes no spend while it runs, so the remainder its record stores is what the attempt was granted.
         // A child it launches is held against what the attempt has not spent (see RunControl::set_live_remaining_budget);
-        // the provider owns what it reads, so it stays valid whatever the attempt's frame does.
+        // the provider holds only a weak reference so it cannot keep the control alive across its own lifetime.
         if (!control_source && !control->recorded_replay)
             control->set_live_remaining_budget(
-                [granted = control->granted_budget, usage, monetary, core_progress]() {
+                [weak_control = std::weak_ptr<const RunControl>(control), granted = control->granted_budget, usage,
+                 monetary, core_progress]() {
                     ProgramUsage spent;
                     spent.model_tokens        = model_tokens(usage);
                     spent.monetary_microunits = monetary ? monetary->used() : 0;
+                    if (const auto self = weak_control.lock()) {
+                        spent.program_operations = self->live_operations();
+                    }
                     spent.core_steps          = core_progress->steps();
                     return settle_budget(granted, spent);
                 });
@@ -2309,7 +2696,90 @@ asio::awaitable<void> execute_run_attempt(std::shared_ptr<RunControl> control,
             throw_runtime_diagnostic("P_RUNTIME_PLAN",
                                      "Admitted Program root operation is missing");
 
-        OperationLock                        dynamic_compile_turn;
+        OperationLock dynamic_compile_turn;
+        struct SoftCancelledTokens {
+            PureMutex                                            mutex;
+            std::vector<std::weak_ptr<const graph::CancelToken>> soft;
+            std::vector<std::weak_ptr<const graph::CancelToken>> hard;
+            std::vector<std::pair<std::weak_ptr<const graph::CancelToken>,
+                                  std::weak_ptr<const graph::CancelToken>>>
+                parents;
+
+            void prune_locked() {
+                std::erase_if(soft, [](const auto& weak) { return weak.expired(); });
+                std::erase_if(hard, [](const auto& weak) { return weak.expired(); });
+                std::erase_if(parents, [](const auto& edge) {
+                    return edge.first.expired() || edge.second.expired();
+                });
+            }
+
+            void link_parent(const std::shared_ptr<const graph::CancelToken>& child,
+                             const std::shared_ptr<const graph::CancelToken>& parent) {
+                if (!child || !parent || child == parent) return;
+                std::lock_guard lock(mutex);
+                prune_locked();
+                parents.emplace_back(child, parent);
+            }
+
+            void mark_soft(const std::vector<std::shared_ptr<graph::CancelToken>>& tokens) {
+                std::lock_guard lock(mutex);
+                prune_locked();
+                for (const auto& token : tokens)
+                    if (token) soft.push_back(token);
+            }
+
+            void mark_soft(const std::shared_ptr<graph::CancelToken>& token) {
+                if (!token) return;
+                std::lock_guard lock(mutex);
+                prune_locked();
+                soft.push_back(token);
+            }
+
+            void mark_hard(const std::shared_ptr<graph::CancelToken>& token) {
+                if (!token) return;
+                std::lock_guard lock(mutex);
+                prune_locked();
+                hard.push_back(token);
+            }
+
+            bool is_soft(const std::shared_ptr<const graph::CancelToken>& token) {
+                if (!token) return false;
+                std::lock_guard lock(mutex);
+                prune_locked();
+                bool                                      found_soft = false;
+                std::shared_ptr<const graph::CancelToken> current    = token;
+                const std::size_t                         max_hops   = parents.size() + 1;
+                for (std::size_t step = 0; step < max_hops && current; ++step) {
+                    for (const auto& weak : hard)
+                        if (weak.lock() == current) return false;
+                    if (!found_soft) {
+                        for (const auto& weak : soft)
+                            if (weak.lock() == current) {
+                                found_soft = true;
+                                break;
+                            }
+                    }
+                    std::shared_ptr<const graph::CancelToken> next;
+                    for (const auto& [child_weak, parent_weak] : parents) {
+                        if (child_weak.lock() == current) {
+                            next = parent_weak.lock();
+                            break;
+                        }
+                    }
+                    if (next == current) break;
+                    current = std::move(next);
+                }
+                return found_soft;
+            }
+        };
+        auto       soft_cancelled_tokens = std::make_shared<SoftCancelledTokens>();
+        const auto preserves_token_paused_children =
+            [control, soft_cancelled_tokens](
+                const std::shared_ptr<graph::CancelToken>& token) -> bool {
+            if (control->preserves_paused_children()) return true;
+            if (control->cancellation_cause() != CancellationCause::None) return false;
+            return soft_cancelled_tokens->is_soft(token);
+        };
         std::optional<std::string>            resume_id = checkpoint_id;
         std::optional<CoreCheckpointIdentity> last_root_checkpoint;
         // #384, #386: a resumed plan continues the Core call its pending
@@ -2370,6 +2840,13 @@ asio::awaitable<void> execute_run_attempt(std::shared_ptr<RunControl> control,
             return detail::owned_json_copy(record.value());
         };
         std::map<std::string, std::uint64_t>  spawn_occurrences;
+        std::map<std::string, std::uint64_t>  dynamic_compile_counts_by_lineage;
+        const auto append_iteration_path = [](const std::string& base, std::uint64_t index) -> std::string {
+            return base.empty() ? std::to_string(index) : base + "." + std::to_string(index);
+        };
+        const auto iteration_key_suffix = [](const std::string& path) -> std::string {
+            return path.empty() ? std::string("0") : path;
+        };
         auto root_checkpoint = [&]() -> std::optional<CoreCheckpointIdentity> {
             std::lock_guard lock(plan_mutex);
             return last_root_checkpoint;
@@ -2385,25 +2862,26 @@ asio::awaitable<void> execute_run_attempt(std::shared_ptr<RunControl> control,
             while (previous < current && !peak_concurrency.compare_exchange_weak(
                                              previous, current, std::memory_order_relaxed)) {}
         };
-        auto charge_operation = [&](std::string_view operation_id) -> std::optional<PlanExecution> {
-            std::lock_guard lock(plan_mutex);
-            if (operation_count >= spendable_operations())
-                return plan_failure(
+        auto reserve_operations = [&](std::string operation_id,
+                                      std::size_t count) -> asio::awaitable<std::optional<PlanExecution>> {
+            const auto charge = co_await control->charge_live_operations_async(
+                static_cast<std::uint64_t>(count));
+            if (charge.status == detail::LiveOperationChargeStatus::Cancelled) {
+                if (control->refusal_claimed()) co_return PlanExecution{};
+                co_return plan_failure(
+                    ProgramTerminalStatus::Cancelled, "P_RUNTIME_CANCELLED",
+                    "Program operation cancelled before dispatch", std::move(operation_id));
+            }
+            if (charge.status == detail::LiveOperationChargeStatus::Exhausted)
+                co_return plan_failure(
                     ProgramTerminalStatus::BudgetExhausted, "P_PROGRAM_OPERATION_BUDGET",
-                    "Program operation budget exhausted", std::string(operation_id));
-            ++operation_count;
-            return std::nullopt;
+                    "Program operation budget exhausted", std::move(operation_id));
+            std::lock_guard lock(plan_mutex);
+            operation_count = std::max(operation_count, charge.new_total);
+            co_return std::nullopt;
         };
-        auto reserve_operations = [&](std::string_view operation_id,
-                                      std::size_t      count) -> std::optional<PlanExecution> {
-            std::lock_guard lock(plan_mutex);
-            const auto      limit = spendable_operations();
-            if (count > limit || operation_count > limit - count)
-                return plan_failure(
-                    ProgramTerminalStatus::BudgetExhausted, "P_PROGRAM_OPERATION_BUDGET",
-                    "Program operation budget exhausted", std::string(operation_id));
-            operation_count += count;
-            return std::nullopt;
+        auto charge_operation = [&](std::string operation_id) -> asio::awaitable<std::optional<PlanExecution>> {
+            co_return (co_await reserve_operations(std::move(operation_id), 1));
         };
 
         std::function<asio::awaitable<std::optional<PlanExecution>>(const JavaScriptCommand&, std::string,
@@ -2455,9 +2933,10 @@ asio::awaitable<void> execute_run_attempt(std::shared_ptr<RunControl> control,
                         ProgramTerminalStatus::Failed, "P_JS_HOST_CAPABILITY_BINDING",
                         "JavaScript host capability import slot is absent from the admitted run");
                 try {
-                    const auto input = command.arguments().at("input");
-                    validate_contract_value(input, native->second.binding.metadata().input_contract,
-                                            "Native binding input");
+                    const auto& input =
+                        detail::JavaScriptCommandAccess::arguments_ref(command).at("input");
+                    detail::ProgramBundleAccess::validate_admitted_contract_value(
+                        input, native->second.binding.metadata().input_contract, "Native binding input");
                     if (detail::canonical_json_bytes(input).size() >
                         native->second.binding.metadata().resource_declaration.max_input_bytes)
                         co_return fail(ProgramTerminalStatus::Failed, "P_JS_HOST_CAPABILITY_INPUT",
@@ -2468,7 +2947,7 @@ asio::awaitable<void> execute_run_attempt(std::shared_ptr<RunControl> control,
                 }
             }
 
-            const auto arguments = command.arguments();
+            const auto& arguments = detail::JavaScriptCommandAccess::arguments_ref(command);
             try {
                 if (command.kind() == JavaScriptCommandKind::CallCore) {
                     if (arguments.at("name").get<std::string>() !=
@@ -2480,25 +2959,28 @@ asio::awaitable<void> execute_run_attempt(std::shared_ptr<RunControl> control,
                     (co_await control->validate_child_binding(
                         arguments.at("child_binding").get<std::string>(), operation_id));
                 } else if (command.kind() == JavaScriptCommandKind::Await) {
-                    const auto child = JavaScriptCommand::from_json(arguments.at("command"));
+                    const auto* child = detail::JavaScriptCommandAccess::await_child(command);
+                    if (!child)
+                        co_return fail(ProgramTerminalStatus::Failed, "P_JS_CONTROL_COMMAND",
+                                    "JavaScript await command is missing child");
                     if (auto child_failure = (co_await validate_javascript_command(
-                            child, operation_id + "/await", scope_depth + 1)))
+                            *child, operation_id + "/await", scope_depth + 1)))
                         co_return child_failure;
                 } else if (command.kind() == JavaScriptCommandKind::Join) {
-                    const auto  mode            = arguments.at("mode").get<std::string>();
-                    const auto& encoded_members = arguments.at("members");
+                    const auto  mode    = arguments.at("mode").get<std::string>();
+                    const auto& members = detail::JavaScriptCommandAccess::join_members(command);
                     if ((mode != "all" && mode != "race" && mode != "quorum") ||
-                        !encoded_members.is_array() || encoded_members.empty() ||
-                        encoded_members.size() > 1'000'000u)
+                        !arguments.at("members").is_array() || members.empty() ||
+                        members.size() > 1'000'000u)
                         co_return fail(ProgramTerminalStatus::Failed, "P_JS_SCOPE_LIMIT",
                                     "JavaScript join member bounds are invalid");
-                    if (mode == "race" && encoded_members.size() < 2)
+                    if (mode == "race" && members.size() < 2)
                         co_return fail(ProgramTerminalStatus::Failed, "P_JS_CONTROL_COMMAND",
                                     "JavaScript race requires at least two members");
                     if (mode == "quorum") {
                         const auto required =
                             arguments.at("required_successes").get<std::uint64_t>();
-                        if (required == 0 || required > encoded_members.size())
+                        if (required == 0 || required > members.size())
                             co_return fail(ProgramTerminalStatus::Failed, "P_JS_CONTROL_COMMAND",
                                         "JavaScript quorum bounds are invalid");
                     }
@@ -2512,10 +2994,9 @@ asio::awaitable<void> execute_run_attempt(std::shared_ptr<RunControl> control,
                                         "JavaScript join max_in_flight exceeds its admitted "
                                         "concurrency budget");
                     }
-                    for (std::size_t index = 0; index < encoded_members.size(); ++index) {
-                        const auto member = JavaScriptCommand::from_json(encoded_members.at(index));
+                    for (std::size_t index = 0; index < members.size(); ++index) {
                         if (auto member_failure = (co_await validate_javascript_command(
-                                member, operation_id + "/member/" + std::to_string(index),
+                                members[index], operation_id + "/member/" + std::to_string(index),
                                 scope_depth + 1)))
                             co_return member_failure;
                     }
@@ -2543,9 +3024,9 @@ asio::awaitable<void> execute_run_attempt(std::shared_ptr<RunControl> control,
         collect_spawn_grants = [&](const JavaScriptCommand& command, std::string operation_id,
                                    std::size_t scope_depth, RunBudget& total) -> asio::awaitable<bool> {
             if (scope_depth > kMaxJavaScriptStructuredScopeDepth) co_return false;
-            const auto arguments = command.arguments();
             if (command.kind() == JavaScriptCommandKind::Spawn) {
-                const auto binding = arguments.at("child_binding").get<std::string>();
+                const auto& arguments = detail::JavaScriptCommandAccess::arguments_ref(command);
+                const auto  binding   = arguments.at("child_binding").get<std::string>();
                 if ((co_await control->can_recover_child(binding, arguments.at("input"), operation_id)) ==
                     ChildRecoveryMode::Existing)
                     co_return true;
@@ -2557,14 +3038,15 @@ asio::awaitable<void> execute_run_attempt(std::shared_ptr<RunControl> control,
                 if (!sum) co_return false;
                 total = *sum;
             } else if (command.kind() == JavaScriptCommandKind::Await) {
-                co_return co_await collect_spawn_grants(JavaScriptCommand::from_json(arguments.at("command")),
-                                                        operation_id + "/await", scope_depth + 1, total);
+                const auto* child = detail::JavaScriptCommandAccess::await_child(command);
+                co_return child && co_await collect_spawn_grants(*child, operation_id + "/await",
+                                                                 scope_depth + 1, total);
             } else if (command.kind() == JavaScriptCommandKind::Join) {
-                const auto& members = arguments.at("members");
+                const auto& members = detail::JavaScriptCommandAccess::join_members(command);
                 for (std::size_t index = 0; index < members.size(); ++index) {
-                    if (!(co_await collect_spawn_grants(JavaScriptCommand::from_json(members.at(index)),
-                                                        operation_id + "/member/" + std::to_string(index),
-                                                        scope_depth + 1, total)))
+                    if (!(co_await collect_spawn_grants(
+                            members[index], operation_id + "/member/" + std::to_string(index),
+                            scope_depth + 1, total)))
                         co_return false;
                 }
             }
@@ -2609,9 +3091,16 @@ asio::awaitable<void> execute_run_attempt(std::shared_ptr<RunControl> control,
         // children of a parallel_map or an expand_task_graph that an earlier attempt launched) is counted again on top
         // of what the run's children hold, which can refuse a resumed attempt whose budget is tight and never
         // overspends.
-        std::function<asio::awaitable<bool>(const std::string&, const json&, bool, RunBudget&)>
+        std::function<asio::awaitable<bool>(const std::string&,
+                                            const json&,
+                                            bool,
+                                            const std::string&,
+                                            const std::string&,
+                                            RunBudget&)>
             collect_plan_spawn_grants;
         collect_plan_spawn_grants = [&](const std::string& id, const json& state, bool exact_input,
+                                        const std::string& thread_id,
+                                        const std::string& iteration_path,
                                         RunBudget& total) -> asio::awaitable<bool> {
             {
                 std::lock_guard lock(plan_mutex);
@@ -2626,8 +3115,18 @@ asio::awaitable<void> execute_run_attempt(std::shared_ptr<RunControl> control,
                 case ProgramOperationKind::Spawn: {
                     if (!node->child_binding()) co_return true;
                     const auto& binding = *node->child_binding();
+                    std::string expected_key;
+                    {
+                        std::lock_guard lock(plan_mutex);
+                        const auto key_base =
+                            thread_id + ":" + id + ":" + iteration_key_suffix(iteration_path);
+                        const auto found_occ = spawn_occurrences.find(key_base);
+                        const std::uint64_t occ =
+                            found_occ == spawn_occurrences.end() ? 0 : found_occ->second;
+                        expected_key = occ == 0 ? key_base : key_base + ":" + std::to_string(occ);
+                    }
                     if (exact_input &&
-                        (co_await control->can_recover_child(binding, state, id)) ==
+                        (co_await control->can_recover_child(binding, state, id, expected_key)) ==
                             ChildRecoveryMode::Existing)
                         co_return true;
                     const auto grant = co_await control->child_grant(binding);
@@ -2642,22 +3141,87 @@ asio::awaitable<void> execute_run_attempt(std::shared_ptr<RunControl> control,
                 case ProgramOperationKind::Await:
                 case ProgramOperationKind::Checkpoint:
                     if (node->body())
-                        co_return co_await collect_plan_spawn_grants(*node->body(), state,
-                                                                     exact_input, total);
+                        co_return co_await collect_plan_spawn_grants(
+                            *node->body(), state, exact_input, thread_id, iteration_path, total);
                     co_return true;
-                case ProgramOperationKind::Parallel:
-                case ProgramOperationKind::Race:
-                    for (const auto& branch_id : node->branches()) {
-                        if (!(co_await collect_plan_spawn_grants(branch_id, state, exact_input,
-                                                                 total)))
+                case ProgramOperationKind::Parallel: {
+                    const auto& branch_ids = node->branches();
+                    for (std::size_t index = 0; index < branch_ids.size(); ++index) {
+                        const auto& branch_id = branch_ids[index];
+                        const auto branch_thread =
+                            index == 0 ? thread_id : operation_thread_id(*control, branch_id);
+                        if (!(co_await collect_plan_spawn_grants(
+                                branch_id, state, exact_input, branch_thread, iteration_path, total)))
                             co_return false;
                     }
                     co_return true;
+                }
+                case ProgramOperationKind::Race: {
+                    const auto& branch_ids = node->branches();
+                    std::optional<std::size_t> reentry_winner;
+                    {
+                        std::lock_guard lock(plan_mutex);
+                        const auto record = replay_records.find(id);
+                        if (record != replay_records.end() && record.value().is_object() &&
+                            record.value().value("kind", std::string{}) == "entered" &&
+                            record.value().contains("winner") &&
+                            record.value().at("winner").is_number_unsigned()) {
+                            const auto winner_idx =
+                                record.value().at("winner").get<std::uint64_t>();
+                            if (winner_idx < branch_ids.size()) {
+                                reentry_winner = static_cast<std::size_t>(winner_idx);
+                            }
+                        }
+                    }
+                    if (reentry_winner) {
+                        const auto& branch_id = branch_ids[*reentry_winner];
+                        const auto branch_thread =
+                            *reentry_winner == 0 ? thread_id
+                                                 : operation_thread_id(*control, branch_id);
+                        co_return co_await collect_plan_spawn_grants(
+                            branch_id, state, exact_input, branch_thread, iteration_path, total);
+                    }
+                    for (std::size_t index = 0; index < branch_ids.size(); ++index) {
+                        const auto& branch_id = branch_ids[index];
+                        const auto branch_thread =
+                            index == 0 ? thread_id : operation_thread_id(*control, branch_id);
+                        if (!(co_await collect_plan_spawn_grants(
+                                branch_id, state, exact_input, branch_thread, iteration_path, total)))
+                            co_return false;
+                    }
+                    co_return true;
+                }
                 case ProgramOperationKind::Sequence: {
-                    bool child_exact = exact_input;
-                    for (const auto& child_id : node->children()) {
-                        if (!(co_await collect_plan_spawn_grants(child_id, state, child_exact,
-                                                                 total)))
+                    const auto& children = node->children();
+                    std::size_t first    = 0;
+                    json        first_state;
+                    bool        has_saved_state = false;
+                    {
+                        std::lock_guard lock(plan_mutex);
+                        const auto record = replay_records.find(id);
+                        if (record != replay_records.end() && record.value().is_object() &&
+                            record.value().value("kind", std::string{}) == "entered" &&
+                            record.value().contains("next") &&
+                            record.value().at("next").is_number_unsigned()) {
+                            const auto next_idx = record.value().at("next").get<std::uint64_t>();
+                            if (next_idx < children.size()) {
+                                first = static_cast<std::size_t>(next_idx);
+                                if (record.value().contains("state")) {
+                                    first_state =
+                                        detail::owned_json_copy(record.value().at("state"));
+                                    has_saved_state = true;
+                                }
+                            }
+                        }
+                    }
+                    bool child_exact =
+                        has_saved_state || (first == 0 && exact_input);
+                    for (std::size_t index = first; index < children.size(); ++index) {
+                        const json& child_state =
+                            (index == first && has_saved_state) ? first_state : state;
+                        if (!(co_await collect_plan_spawn_grants(
+                                children[index], child_state, child_exact, thread_id,
+                                iteration_path, total)))
                             co_return false;
                         child_exact = false;
                     }
@@ -2668,11 +3232,11 @@ asio::awaitable<void> execute_run_attempt(std::shared_ptr<RunControl> control,
                     RunBudget else_total;
                     if (node->then_id() &&
                         !(co_await collect_plan_spawn_grants(*node->then_id(), state, exact_input,
-                                                             then_total)))
+                                                             thread_id, iteration_path, then_total)))
                         co_return false;
                     if (node->else_id() &&
                         !(co_await collect_plan_spawn_grants(*node->else_id(), state, exact_input,
-                                                             else_total)))
+                                                             thread_id, iteration_path, else_total)))
                         co_return false;
                     const auto larger = larger_permanent_budget(then_total, else_total);
                     const auto sum = transition::add_permanent_budget(total, larger);
@@ -2690,9 +3254,13 @@ asio::awaitable<void> execute_run_attempt(std::shared_ptr<RunControl> control,
                             : node->dispatch().operation == ProgramOperationKind::Retry
                                   ? node->max_attempts().value_or(0)
                                   : static_cast<std::uint64_t>(node->items().size());
+                    const auto& body_thread =
+                        (node->dispatch().operation == ProgramOperationKind::Map && id != root_id)
+                            ? operation_thread_id(*control, id)
+                            : thread_id;
                     RunBudget body_total;
                     if (!(co_await collect_plan_spawn_grants(*node->body(), state, false,
-                                                             body_total)))
+                                                             body_thread, iteration_path, body_total)))
                         co_return false;
                     const auto scaled = multiply_permanent_budget(body_total, bound);
                     if (!scaled) co_return false;
@@ -2724,6 +3292,47 @@ asio::awaitable<void> execute_run_attempt(std::shared_ptr<RunControl> control,
                                     ? std::min<std::uint64_t>(items, selected->size())
                                     : 0;
                     }
+                    std::optional<std::pair<std::uint64_t, std::uint64_t>> map_reentry;
+                    {
+                        std::lock_guard lock(plan_mutex);
+                        const auto record = replay_records.find(id);
+                        if (record != replay_records.end() && record.value().is_object() &&
+                            record.value().value("kind", std::string{}) == "entered" &&
+                            record.value().contains("claimed") &&
+                            record.value().at("claimed").is_number_unsigned() &&
+                            record.value().contains("ordinal") &&
+                            record.value().at("ordinal").is_number_unsigned()) {
+                            map_reentry.emplace(record.value().at("claimed").get<std::uint64_t>(),
+                                                record.value().at("ordinal").get<std::uint64_t>());
+                        }
+                    }
+                    if (!control->is_fresh_in_process() && (map_reentry || exact_input)) {
+                        std::uint64_t check_count      = items;
+                        std::uint64_t expected_ordinal = 0;
+                        if (map_reentry) {
+                            check_count      = std::min(items, map_reentry->first);
+                            expected_ordinal = map_reentry->second;
+                        } else {
+                            std::lock_guard lock(plan_mutex);
+                            const auto      base      = thread_id + ":" + id + ":parallel-map";
+                            const auto      found_occ = spawn_occurrences.find(base);
+                            expected_ordinal =
+                                found_occ == spawn_occurrences.end() ? 0 : found_occ->second;
+                        }
+                        const std::string prefix =
+                            thread_id + ":" + id + ":parallel-map:" +
+                            std::to_string(expected_ordinal);
+                        std::uint64_t unrecorded = 0;
+                        for (std::uint64_t item_idx = 0; item_idx < check_count; ++item_idx) {
+                            if (co_await control->has_recorded_child_relation(
+                                    map->child_binding, id,
+                                    prefix + ":" + std::to_string(item_idx))) {
+                                continue;
+                            }
+                            ++unrecorded;
+                        }
+                        items = unrecorded;
+                    }
                     const auto scaled = multiply_permanent_budget(*permanent, items);
                     if (!scaled) co_return false;
                     const auto sum = transition::add_permanent_budget(total, *scaled);
@@ -2740,6 +3349,78 @@ asio::awaitable<void> execute_run_attempt(std::shared_ptr<RunControl> control,
                     // launches a child.
                     const auto& spec = node->expand_task_graph();
                     if (!spec) co_return true;
+                    if (exact_input && !control->is_fresh_in_process()) {
+                        if (const auto store = control->task_graph_fragments()) {
+                            const std::string lineage_operation_id =
+                                iteration_path.empty() ? id : id + ":" + iteration_path;
+                            try {
+                                const auto recovered = co_await store->find_published_lineage(
+                                    control->owner_scope, control->run_id, lineage_operation_id);
+                                const bool lineage_matches =
+                                    recovered && recovered->published &&
+                                    recovered->fragment.owner_scope() == control->owner_scope &&
+                                    recovered->fragment.parent_run_id() == control->run_id &&
+                                    recovered->fragment.expansion_operation_id() ==
+                                        lineage_operation_id &&
+                                    recovered->fragment.parent_program_version_id() ==
+                                        control->program_version_id &&
+                                    recovered->fragment.child_depth() ==
+                                        control->persisted_invocation.child_depth;
+                                if (lineage_matches) {
+                                    if (recovered->terminal) co_return true;
+                                    std::unordered_map<std::string_view, const TaskGraphTaskRecord*>
+                                        records;
+                                    records.reserve(recovered->tasks.size());
+                                    for (const auto& rec : recovered->tasks) {
+                                        records.emplace(rec.task_id, &rec);
+                                    }
+                                    RunBudget fragment_total = total;
+                                    for (const auto& task : recovered->fragment.tasks()) {
+                                        const auto found = records.find(task.task_id);
+                                        const TaskGraphTaskRecord* rec =
+                                            found != records.end() ? found->second : nullptr;
+                                        if (rec &&
+                                            (rec->state == TaskGraphTaskState::Completed ||
+                                             rec->state == TaskGraphTaskState::Failed ||
+                                             rec->state == TaskGraphTaskState::Cancelled)) {
+                                            continue;
+                                        }
+                                        if (rec && rec->state == TaskGraphTaskState::Active &&
+                                            !rec->attempt_identity.empty() &&
+                                            (co_await control->has_recorded_child_relation(
+                                                task.child_binding, id, rec->attempt_identity))) {
+                                            continue;
+                                        }
+                                        const auto grant =
+                                            co_await control->child_grant(task.child_binding);
+                                        if (!grant) continue;
+                                        auto permanent =
+                                            transition::child_permanent_reservation(*grant);
+                                        if (!permanent) co_return false;
+                                        permanent->wall_time_ms = 0;  // a clock, not held for children
+                                        const auto sum = transition::add_permanent_budget(
+                                            fragment_total, *permanent);
+                                        if (!sum) co_return false;
+                                        fragment_total = *sum;
+                                    }
+                                    total = fragment_total;
+                                    co_return true;
+                                }
+                            } catch (const StoreWriteFailure&) {
+                                throw;
+                            } catch (const graph::detail::CheckpointWriteStoreError&) {
+                                throw;
+                            } catch (const ProgramDiagnosticError&) {
+                                throw;
+                            } catch (const std::logic_error&) {
+                                throw;
+                            } catch (const std::bad_alloc&) {
+                                throw;
+                            } catch (const std::exception&) {
+                                // Let execute_expand surface P_EXPAND_RECOVERY or recover below.
+                            }
+                        }
+                    }
                     const auto policy = control->task_graph_policy(id);
                     if (!policy) co_return true;
                     std::uint64_t tasks = spec->max_tasks;
@@ -2842,8 +3523,9 @@ asio::awaitable<void> execute_run_attempt(std::shared_ptr<RunControl> control,
                 op_guard.release();
                 co_return CoreInvocation{};
             }
-            auto next_resume = std::move(resume);
-            auto next_input = std::move(core_input);
+            auto next_resume            = std::move(resume);
+            auto next_input             = std::move(core_input);
+            auto call_resume_content_id = resume_checkpoint_content_id;
             std::optional<graph::CheckpointWriteFenceRefusal> refusal_to_handle;
             try {
                 for (;;) {
@@ -2872,6 +3554,8 @@ asio::awaitable<void> execute_run_attempt(std::shared_ptr<RunControl> control,
                     config.model_token_budget_bounded = !control->recorded_replay;
                     config.budget_exhausted   = control->budget_exhausted;
                     config.native_history_archive = control->native_history_archive;
+                    config.portable_provider_history_without_archive =
+                        control->portable_provider_history_without_archive;
 
                     graph::RunMetadata metadata;
                     metadata.deadline    = deadline;
@@ -2894,11 +3578,11 @@ asio::awaitable<void> execute_run_attempt(std::shared_ptr<RunControl> control,
                         resumes_recovery_checkpoint = recovery_checkpoint_ids.count(*next_resume) != 0;
                     }
                     auto operation_checkpoints = control->fenced_checkpoints();
-                    if (next_resume && resume_checkpoint_content_id && !resumes_recovery_checkpoint) {
+                    if (next_resume && call_resume_content_id && !resumes_recovery_checkpoint) {
                         operation_checkpoints = std::make_shared<graph::FencedCheckpointStore>(
                             std::make_shared<ExactCheckpointContentStore>(
                                 control->checkpoints, *next_resume,
-                                *resume_checkpoint_content_id),
+                                *call_resume_content_id),
                             control->owner_scope, control->run_id, control->fence);
                     }
                     graph::RunResources resources{operation_checkpoints, control->state_store};
@@ -2937,8 +3621,8 @@ asio::awaitable<void> execute_run_attempt(std::shared_ptr<RunControl> control,
                     graph::GraphStreamCallback callback =
                         [control, core_progress, operation_id](const graph::GraphEvent& event) {
                             core_progress->observe(event);
-                            control->emit(operation_id, ProgramEventKind::Core,
-                                          graph::to_typed_event(event));
+                            (void)control->stage_event(operation_id, ProgramEventKind::Core,
+                                                       graph::to_typed_event(event));
                         };
                     auto safe_point_request = control->graph_safe_point_request();
                     graph::RunResult result;
@@ -2962,12 +3646,30 @@ asio::awaitable<void> execute_run_attempt(std::shared_ptr<RunControl> control,
                                          std::move(callback), std::move(metadata),
                                          std::move(resources));
                     } else {
+                        if (control->claim_fresh_core_thread_first_use(thread_id)) {
+                            graph::detail::CheckpointDeltaAccess::note_fresh_unmanaged_thread(
+                                control->checkpoints, thread_id);
+                        }
                         result = co_await control->materialized->root->engine->run_stream_async(
                             std::move(config), std::move(callback), std::move(metadata),
                             std::move(resources));
                     }
 
-                    auto checkpoint = co_await inspect_checkpoint_for(control, result.checkpoint_id, thread_id);
+                    std::optional<CoreCheckpointIdentity> checkpoint;
+                    if (!next_resume && !safe_point_request &&
+                        result.status() != graph::RunStatus::SafePoint && !result.checkpoint_id.empty()) {
+                        if (const auto meta = graph::detail::CheckpointDeltaAccess::peek_saved_metadata(
+                                control->checkpoints, result.checkpoint_id, thread_id);
+                            meta && meta->id == result.checkpoint_id && meta->thread_id == thread_id) {
+                            checkpoint = CoreCheckpointIdentity{
+                                control->materialized->root->core_name,
+                                control->materialized->root->compiled_plan_identity,
+                                meta->thread_id, meta->id, meta->schema_version};
+                        }
+                    }
+                    if (!checkpoint) {
+                        checkpoint = co_await inspect_checkpoint_for(control, result.checkpoint_id, thread_id);
+                    }
                     if (checkpoint && checkpoint->core_thread_id != thread_id) checkpoint.reset();
                     if (result.status() != graph::RunStatus::SafePoint) {
                         op_guard.release();
@@ -2986,7 +3688,10 @@ asio::awaitable<void> execute_run_attempt(std::shared_ptr<RunControl> control,
                     consumed.wall_time_ms = elapsed_ms(started_at);
                     consumed.model_tokens = model_tokens(usage);
                     consumed.monetary_microunits = monetary_used();
-                    consumed.program_operations = operation_count;
+                    {
+                        std::lock_guard lock(plan_mutex);
+                        consumed.program_operations = operation_count;
+                    }
                     consumed.core_steps = core_progress->steps();
                     consumed.peak_concurrency =
                         peak_concurrency.load(std::memory_order_relaxed);
@@ -2995,7 +3700,7 @@ asio::awaitable<void> execute_run_attempt(std::shared_ptr<RunControl> control,
                         *captured, settle_budget(control->granted_budget, consumed));
                     operation_token->throw_if_cancelled("graph migration safe point");
                     next_resume = captured->checkpoint().id;
-                    resume_checkpoint_content_id =
+                    call_resume_content_id =
                         graph_migration_checkpoint_content_id(captured->checkpoint());
                     next_input = json::object();
                 }
@@ -3028,13 +3733,15 @@ asio::awaitable<void> execute_run_attempt(std::shared_ptr<RunControl> control,
         };
 
         struct ExpansionTaskRun {
-            std::string                   task_id;
-            std::uint32_t                 attempt = 0;
-            std::string                   attempt_identity;
-            std::optional<std::string>    child_run_id;
-            ProgramTerminalStatus         status = ProgramTerminalStatus::Failed;
-            json                          output = json::object();
-            std::optional<ProgramFailure> failure;
+            std::string                     task_id;
+            std::uint32_t                   attempt = 0;
+            std::string                     attempt_identity;
+            std::optional<std::string>      child_run_id;
+            ProgramTerminalStatus           status = ProgramTerminalStatus::Failed;
+            json                            output = json::object();
+            std::optional<ProgramInterrupt> interrupt;
+            std::optional<ProgramFailure>   failure;
+            std::shared_ptr<RunControl>     child;
         };
 
         struct ExpansionBatchState {
@@ -3045,6 +3752,7 @@ asio::awaitable<void> execute_run_attempt(std::shared_ptr<RunControl> control,
             std::vector<std::shared_ptr<RunControl>>     children;
             std::size_t                                  remaining = 0;
             StrandJoinSignal                             join;
+            std::exception_ptr                           store_error;
             bool                                         failed = false;
             bool                                         stop_launching = false;
         };
@@ -3059,7 +3767,8 @@ asio::awaitable<void> execute_run_attempt(std::shared_ptr<RunControl> control,
             std::shared_ptr<TaskGraphFragmentStore> store;
         };
         auto execute_expand = [&](const ProgramPlanNode& operation, json state,
-                                  std::shared_ptr<graph::CancelToken> operation_token)
+                                  std::shared_ptr<graph::CancelToken> operation_token,
+                                  const std::string& iteration_path)
             -> asio::awaitable<PlanExecution> {
             const auto& spec = operation.expand_task_graph();
             if (!spec) {
@@ -3067,18 +3776,20 @@ asio::awaitable<void> execute_run_attempt(std::shared_ptr<RunControl> control,
                                        "expand_task_graph has no typed expansion contract",
                                        operation.id());
             }
+            const std::string lineage_operation_id =
+                iteration_path.empty() ? operation.id() : operation.id() + ":" + iteration_path;
             const auto                            store = control->task_graph_fragments();
             std::shared_ptr<ExpansionRecordState> durable;
             if (store) {
                 try {
                     const auto recovered = co_await store->find_published_lineage(
-                        control->owner_scope, control->run_id, operation.id());
+                        control->owner_scope, control->run_id, lineage_operation_id);
                     if (recovered) {
                         const auto& fragment = recovered->fragment;
                         if (!recovered->published ||
                             fragment.owner_scope() != control->owner_scope ||
                             fragment.parent_run_id() != control->run_id ||
-                            fragment.expansion_operation_id() != operation.id() ||
+                            fragment.expansion_operation_id() != lineage_operation_id ||
                             fragment.parent_program_version_id() != control->program_version_id ||
                             fragment.child_depth() != control->persisted_invocation.child_depth) {
                             co_return plan_failure(
@@ -3139,7 +3850,7 @@ asio::awaitable<void> execute_run_attempt(std::shared_ptr<RunControl> control,
                                                    : control->granted_budget.max_total_children);
 
                 TaskGraphProposalOptions proposal_options;
-                proposal_options.source_id          = control->run_id + ":" + operation.id();
+                proposal_options.source_id          = control->run_id + ":" + lineage_operation_id;
                 proposal_options.limits             = limits;
                 proposal_options.template_allowlist = policy->template_allowlist;
 
@@ -3167,9 +3878,9 @@ asio::awaitable<void> execute_run_attempt(std::shared_ptr<RunControl> control,
                             json{{"operation_id", operation.id()}});
                     }
                 }();
-                const auto recovered =
-                    co_await store->find_published(control->owner_scope, control->run_id, operation.id(),
-                                          parsed_proposal.proposal_hash());
+                const auto recovered = co_await store->find_published(
+                    control->owner_scope, control->run_id, lineage_operation_id,
+                    parsed_proposal.proposal_hash());
                 if (recovered) {
                     if (!recovered->published) {
                         co_return plan_failure(
@@ -3180,8 +3891,6 @@ asio::awaitable<void> execute_run_attempt(std::shared_ptr<RunControl> control,
                     durable->record = *recovered;
                     durable->store  = store;
                 } else {
-                    const auto compile_limit = std::min<std::uint64_t>(
-                        spec->max_dynamic_compiles, control->granted_budget.max_dynamic_compiles);
                     {
                         // consume_dynamic_compile publishes a transition, so expansions take turns
                         // on an OperationLock; plan_mutex guards the counter and nothing else.
@@ -3189,10 +3898,19 @@ asio::awaitable<void> execute_run_attempt(std::shared_ptr<RunControl> control,
                         bool       within_limit = false;
                         {
                             std::lock_guard lock(plan_mutex);
-                            within_limit = dynamic_compile_count < compile_limit;
+                            const auto found_lineage =
+                                dynamic_compile_counts_by_lineage.find(lineage_operation_id);
+                            const std::uint64_t lineage_count =
+                                found_lineage == dynamic_compile_counts_by_lineage.end()
+                                    ? 0
+                                    : found_lineage->second;
+                            within_limit =
+                                lineage_count < spec->max_dynamic_compiles &&
+                                dynamic_compile_count < control->granted_budget.max_dynamic_compiles;
                         }
-                        const bool consumed = within_limit && co_await control->consume_dynamic_compile();
-                        if (!consumed) {
+                        const auto consumption = co_await control->consume_dynamic_compile(
+                            lineage_operation_id, parsed_proposal.proposal_hash(), within_limit);
+                        if (consumption == RunControl::DynamicCompileConsumption::Denied) {
                             if (control->taken_over()) {
                                 co_return plan_failure(
                                     ProgramTerminalStatus::Failed, "P_RUN_TAKEN_OVER",
@@ -3205,13 +3923,16 @@ asio::awaitable<void> execute_run_attempt(std::shared_ptr<RunControl> control,
                                 operation.id());
                         }
                         std::lock_guard lock(plan_mutex);
-                        ++dynamic_compile_count;
+                        if (consumption == RunControl::DynamicCompileConsumption::Consumed) {
+                            ++dynamic_compile_count;
+                        }
+                        ++dynamic_compile_counts_by_lineage[lineage_operation_id];
                     }
 
                     TaskGraphFragmentCompileOptions compile_options;
                     compile_options.owner_scope               = control->owner_scope;
                     compile_options.parent_run_id             = control->run_id;
-                    compile_options.expansion_operation_id    = operation.id();
+                    compile_options.expansion_operation_id    = lineage_operation_id;
                     compile_options.parent_program_version_id = control->program_version_id;
                     compile_options.child_depth = control->persisted_invocation.child_depth;
                     compile_options.limits      = limits;
@@ -3347,8 +4068,13 @@ asio::awaitable<void> execute_run_attempt(std::shared_ptr<RunControl> control,
                 found->failure      = std::move(failure);
                 candidate.revision  = durable->record.revision + 1;
                 candidate.published = true;
-                const auto result   = co_await durable->store->compare_update(
-                    durable->record.fragment.fragment_id(), durable->record.revision, candidate);
+                TaskGraphPublishResult result;
+                try {
+                    result = co_await durable->store->compare_update(
+                        durable->record.fragment.fragment_id(), durable->record.revision, candidate);
+                } catch (...) {
+                    rethrow_as_store_write_failure_if_transient(std::current_exception());
+                }
                 if (result != TaskGraphPublishResult::Published &&
                     result != TaskGraphPublishResult::AlreadyPresent)
                     throw_runtime_diagnostic(
@@ -3447,6 +4173,17 @@ asio::awaitable<void> execute_run_attempt(std::shared_ptr<RunControl> control,
             // of allowing Asio cancellation to unwind those borrowed locals.
             co_await asio::this_coro::reset_cancellation_state(asio::disable_cancellation());
 
+            auto stop_executing_child = [](std::shared_ptr<RunControl> child) {
+                while (child) {
+                    auto next = child->following_successor();
+                    if (!next) break;
+                    child = std::move(next);
+                }
+                if (child)
+                    (void)child->cancel_without_waiting(CancellationCause::ParentTerminal,
+                                                        false, true);
+            };
+
             auto run_task = [&](const CompiledTaskGraphTask&                task,
                                 const std::shared_ptr<ExpansionBatchState>& batch_state)
                 -> asio::awaitable<ExpansionTaskRun> {
@@ -3513,22 +4250,49 @@ asio::awaitable<void> execute_run_attempt(std::shared_ptr<RunControl> control,
                                                                     : task.reserved_budget,
                                                        exact_budget));
                     result.child_run_id = child->run_id;
-                    bool cancel_child = false;
+                    result.child        = child;
+                    bool cancel_child         = false;
+                    bool cancel_child_durably = false;
+                    bool abort_for_store      = false;
                     {
                         std::lock_guard lock(batch_state->mutex);
-                        cancel_child = batch_state->stop_launching ||
-                                       operation_token->is_cancelled();
-                        if (!cancel_child) batch_state->children.push_back(child);
+                        abort_for_store =
+                            static_cast<bool>(batch_state->store_error) ||
+                            control->aborted_for_store_failure();
+                        cancel_child_durably =
+                            !abort_for_store &&
+                            operation_token->is_cancelled() &&
+                            !preserves_token_paused_children(operation_token);
+                        cancel_child =
+                            batch_state->stop_launching || operation_token->is_cancelled() ||
+                            abort_for_store;
+                        if (abort_for_store || !cancel_child) batch_state->children.push_back(child);
                     }
-                    if (cancel_child) (void)child->cancel(CancellationCause::ParentTerminal);
+                    if (cancel_child_durably)
+                        (void)child->cancel(CancellationCause::ParentTerminal);
+                    else if (abort_for_store)
+                        child->abort_attempt_for_store_failure();
+                    else if (cancel_child)
+                        stop_executing_child(child);
+                    AwaitedChildScope awaited_scope(control, child);
                     const auto child_result = co_await child->wait_async();
+                    throw_if_child_store_failure(child);
+                    if (is_paused_status(child_result.status())) {
+                        awaited_scope.keep();
+                        retained_paused_children->retain(child);
+                    }
                     result.status           = child_result.status();
                     result.output           = child_result.output();
+                    result.interrupt        = child_result.interrupt();
                     result.failure          = child_result.failure();
                     if (result.status == ProgramTerminalStatus::Completed && !result.failure) {
                         result.failure = validate_task_output(task, result.output, exact_budget);
                         if (result.failure) result.status = ProgramTerminalStatus::Failed;
                     }
+                } catch (const StoreWriteFailure&) {
+                    throw;
+                } catch (const graph::detail::CheckpointWriteStoreError&) {
+                    throw;
                 } catch (const ProgramDiagnosticError& error) {
                     const auto& diagnostic = error.diagnostic();
                     result.failure         = ProgramFailure{
@@ -3565,6 +4329,10 @@ asio::awaitable<void> execute_run_attempt(std::shared_ptr<RunControl> control,
 
                 if (operation_token->is_cancelled() ||
                     control->cancellation_cause() != CancellationCause::None) {
+                    if (control->aborted_for_store_failure()) {
+                        throw StoreWriteFailure(
+                            "Task graph expansion aborted due to durable store write failure");
+                    }
                     for (const auto& task : fragment.tasks()) {
                         if (states[task.task_id] == TaskGraphTaskState::Completed ||
                             states[task.task_id] == TaskGraphTaskState::Failed ||
@@ -3638,18 +4406,46 @@ asio::awaitable<void> execute_run_attempt(std::shared_ptr<RunControl> control,
                         std::make_shared<ExpansionBatchState>(completion_executor);
                     batch_state->results.resize(count);
                     batch_state->remaining = count;
-                    const auto cancel_scope = [scope = batch_state.get(), &completion_executor] {
+                    const auto cancel_scope = [scope = batch_state.get(), &completion_executor,
+                                               operation_token, preserves_token_paused_children,
+                                               stop_executing_child, control] {
                         std::vector<std::shared_ptr<RunControl>> children;
                         {
                             std::lock_guard lock(scope->mutex);
                             scope->stop_launching = true;
                             children.swap(scope->children);
                         }
-                        if (!children.empty())
-                            asio::post(completion_executor, [children = std::move(children)] {
-                                for (const auto& child : children)
-                                    (void)child->cancel(CancellationCause::ParentTerminal);
-                            });
+                        if (!children.empty()) {
+                            if (control->aborted_for_store_failure()) {
+                                for (const auto& child : children) {
+                                    if (child) child->abort_attempt_for_store_failure();
+                                }
+                                return;
+                            }
+                            const bool preserve =
+                                preserves_token_paused_children(operation_token);
+                            asio::post(completion_executor,
+                                       [children = std::move(children), preserve, operation_token,
+                                        preserves_token_paused_children, stop_executing_child,
+                                        control] {
+                                           if (control->aborted_for_store_failure()) {
+                                               for (const auto& child : children) {
+                                                   if (child) child->abort_attempt_for_store_failure();
+                                               }
+                                               return;
+                                           }
+                                           const bool preserve_now =
+                                               preserve &&
+                                               preserves_token_paused_children(operation_token);
+                                           for (const auto& child : children) {
+                                               if (preserve_now)
+                                                   stop_executing_child(child);
+                                               else
+                                                   (void)child->cancel(
+                                                       CancellationCause::ParentTerminal);
+                                           }
+                                       });
+                        }
                     };
                     std::optional<std::stop_callback<decltype(cancel_scope)>> scoped_cancellation;
                     if (operation_token != control->cancel_token)
@@ -3722,12 +4518,21 @@ asio::awaitable<void> execute_run_attempt(std::shared_ptr<RunControl> control,
                                 executor, run_task(*task, batch_state),
                                 asio::bind_executor(
                                     completion_executor,
-                                    [batch_state, index](std::exception_ptr error,
-                                                         ExpansionTaskRun result) {
-                                        bool complete = false;
+                                    [batch_state, index, control](std::exception_ptr error,
+                                                                  ExpansionTaskRun result) {
+                                        bool complete       = false;
+                                        bool abort_children = false;
+                                        std::vector<std::shared_ptr<RunControl>> children;
                                         {
                                             std::lock_guard lock(batch_state->mutex);
-                                            if (error) {
+                                            if (is_store_write_failure(error)) {
+                                                if (!batch_state->store_error) {
+                                                    batch_state->store_error    = error;
+                                                    batch_state->stop_launching = true;
+                                                    children                    = batch_state->children;
+                                                    abort_children              = true;
+                                                }
+                                            } else if (error) {
                                                 result.status  = ProgramTerminalStatus::Failed;
                                                 result.failure =
                                                     ProgramFailure{"P_TASK_DISPATCH",
@@ -3740,20 +4545,36 @@ asio::awaitable<void> execute_run_attempt(std::shared_ptr<RunControl> control,
                                             batch_state->results[index] = std::move(result);
                                             complete = --batch_state->remaining == 0;
                                         }
+                                        if (abort_children) {
+                                            control->abort_attempt_for_store_failure();
+                                            for (const auto& child : children) {
+                                                if (child) child->abort_attempt_for_store_failure();
+                                            }
+                                        }
                                         if (complete) batch_state->join.signal();
                                     }));
                             ++index;
                         }
                     } catch (...) {
-                        launch_error = std::current_exception();
+                        launch_error           = std::current_exception();
+                        const bool store_abort = is_store_write_failure(launch_error);
                         std::vector<std::shared_ptr<RunControl>> children;
                         {
                             std::lock_guard lock(batch_state->mutex);
+                            if (store_abort && !batch_state->store_error)
+                                batch_state->store_error = launch_error;
                             batch_state->stop_launching = true;
                             children.swap(batch_state->children);
                         }
-                        for (const auto& child : children)
-                            (void)child->cancel(CancellationCause::ParentTerminal);
+                        if (store_abort) {
+                            control->abort_attempt_for_store_failure();
+                            for (const auto& child : children) {
+                                if (child) child->abort_attempt_for_store_failure();
+                            }
+                        } else {
+                            for (const auto& child : children)
+                                stop_executing_child(child);
+                        }
                     }
                     if (index != count) {
                         bool complete = false;
@@ -3773,11 +4594,29 @@ asio::awaitable<void> execute_run_attempt(std::shared_ptr<RunControl> control,
                         },
                         asio::use_awaitable);
                     if (launch_error) std::rethrow_exception(launch_error);
+                    std::exception_ptr batch_store_error;
+                    {
+                        std::lock_guard lock(batch_state->mutex);
+                        batch_store_error = batch_state->store_error;
+                    }
+                    if (batch_store_error) std::rethrow_exception(batch_store_error);
+                    if (control->aborted_for_store_failure()) {
+                        throw StoreWriteFailure(
+                            "Task graph expansion aborted due to durable store write failure");
+                    }
                     std::vector<std::optional<ExpansionTaskRun>> results;
                     {
                         std::lock_guard lock(batch_state->mutex);
                         results = std::move(batch_state->results);
                     }
+                    enum class UnsettledTaskKind { Reconciliation, Question, Ambiguous };
+                    struct UnsettledTask {
+                        UnsettledTaskKind               kind;
+                        std::string                     child_run_id;
+                        std::optional<ProgramInterrupt> interrupt;
+                        std::shared_ptr<RunControl>     child;
+                    };
+                    std::map<std::string, UnsettledTask, std::less<>> unsettled;
                     for (auto& maybe_result : results) {
                         if (!maybe_result) continue;
                         auto&      task_result = *maybe_result;
@@ -3793,6 +4632,27 @@ asio::awaitable<void> execute_run_attempt(std::shared_ptr<RunControl> control,
                             co_await update_task(task_result.task_id, TaskGraphTaskState::Completed,
                                         task_result.attempt, task_result.output, std::nullopt,
                                         task_result.attempt_identity, child_id);
+                        } else if (task_result.status == ProgramTerminalStatus::Interrupted ||
+                                   task_result.status == ProgramTerminalStatus::AmbiguousEffect) {
+                            states[task_result.task_id] = TaskGraphTaskState::Active;
+                            co_await update_task(
+                                task_result.task_id, TaskGraphTaskState::Active,
+                                task_result.attempt, std::nullopt,
+                                failures.contains(task_result.task_id)
+                                    ? std::optional<json>{failures[task_result.task_id]}
+                                    : std::nullopt,
+                                task_result.attempt_identity, child_id);
+                            unsettled.emplace(
+                                task_result.task_id,
+                                UnsettledTask{
+                                    task_result.status == ProgramTerminalStatus::AmbiguousEffect
+                                        ? UnsettledTaskKind::Ambiguous
+                                        : (reconciliation_interrupt(task_result.interrupt)
+                                               ? UnsettledTaskKind::Reconciliation
+                                               : UnsettledTaskKind::Question),
+                                    child_id.value_or(std::string{}),
+                                    std::move(task_result.interrupt),
+                                    std::move(task_result.child)});
                         } else if (task_result.status == ProgramTerminalStatus::Failed &&
                                    retryable_task_failure(task_result.failure) &&
                                    task_result.attempt <
@@ -3823,10 +4683,187 @@ asio::awaitable<void> execute_run_attempt(std::shared_ptr<RunControl> control,
                         failed = failed || states[task.task_id] == TaskGraphTaskState::Failed ||
                                  states[task.task_id] == TaskGraphTaskState::Cancelled;
                     }
+                    bool has_reconciliation = false;
+                    bool has_question       = false;
+                    bool has_ambiguous      = false;
+                    for (const auto& [_, entry] : unsettled) {
+                        if (entry.kind == UnsettledTaskKind::Reconciliation)
+                            has_reconciliation = true;
+                        else if (entry.kind == UnsettledTaskKind::Question)
+                            has_question = true;
+                        else if (entry.kind == UnsettledTaskKind::Ambiguous)
+                            has_ambiguous = true;
+                    }
+                    auto make_pause = [&](bool reconciliation_only) {
+                        PlanExecution paused;
+                        paused.status = ProgramTerminalStatus::Interrupted;
+                        paused.output = make_output();
+                        std::optional<ProgramInterrupt> first_reconciliation;
+                        std::optional<ProgramInterrupt> first_question;
+                        for (const auto& task : fragment.tasks()) {
+                            const auto found = unsettled.find(task.task_id);
+                            if (found == unsettled.end()) continue;
+                            const auto& entry = found->second;
+                            if (entry.kind == UnsettledTaskKind::Reconciliation) {
+                                if (!first_reconciliation) first_reconciliation = entry.interrupt;
+                            } else if (!reconciliation_only &&
+                                       entry.kind == UnsettledTaskKind::Question) {
+                                if (!first_question) first_question = entry.interrupt;
+                            } else if (entry.kind != UnsettledTaskKind::Ambiguous) {
+                                continue;
+                            }
+                            paused.settled_members[task.operation_id] =
+                                json{{"kind", "entered"},
+                                     {"child_run_id", entry.child_run_id}};
+                        }
+                        paused.interrupt = first_reconciliation ? std::move(first_reconciliation)
+                                                                : std::move(first_question);
+                        return paused;
+                    };
+                    auto make_ambiguous = [&](bool include_kept_active = false) {
+                        PlanExecution ambiguous;
+                        ambiguous.status = ProgramTerminalStatus::AmbiguousEffect;
+                        ambiguous.output = make_output();
+                        for (const auto& task : fragment.tasks()) {
+                            const auto found = unsettled.find(task.task_id);
+                            if (found == unsettled.end()) continue;
+                            if (found->second.kind == UnsettledTaskKind::Ambiguous) {
+                                if (!ambiguous.interrupt) ambiguous.interrupt = found->second.interrupt;
+                                ambiguous.settled_members[task.operation_id] =
+                                    json{{"kind", "entered"},
+                                         {"child_run_id", found->second.child_run_id}};
+                            } else if (include_kept_active &&
+                                       states[task.task_id] == TaskGraphTaskState::Active) {
+                                ambiguous.settled_members[task.operation_id] =
+                                    json{{"kind", "entered"},
+                                         {"child_run_id", found->second.child_run_id}};
+                            }
+                        }
+                        return ambiguous;
+                    };
+                    if (operation_token->is_cancelled() ||
+                        control->cancellation_cause() != CancellationCause::None) {
+                        if (control->aborted_for_store_failure()) {
+                            throw StoreWriteFailure(
+                                "Task graph expansion aborted due to durable store write failure");
+                        }
+                        for (auto& [_, entry] : unsettled) {
+                            if (entry.kind == UnsettledTaskKind::Ambiguous || !entry.child) continue;
+                            const auto status =
+                                co_await inspect_latest_child_pause(*control, entry.child);
+                            if (status.kind == ChildPauseRefresh::Ambiguous) {
+                                entry.kind = UnsettledTaskKind::Ambiguous;
+                                if (status.interrupt) entry.interrupt = *status.interrupt;
+                                has_ambiguous = true;
+                            }
+                        }
+                        if (has_ambiguous) {
+                            const bool preserve_non_ambig =
+                                preserves_token_paused_children(operation_token);
+                            if (!preserve_non_ambig) {
+                                for (const auto& task : fragment.tasks()) {
+                                    const auto found_unsettled = unsettled.find(task.task_id);
+                                    const bool keep_ambiguous =
+                                        found_unsettled != unsettled.end() &&
+                                        found_unsettled->second.kind == UnsettledTaskKind::Ambiguous;
+                                    if (keep_ambiguous) continue;
+                                    if (states[task.task_id] == TaskGraphTaskState::Pending ||
+                                        states[task.task_id] == TaskGraphTaskState::Active) {
+                                        if (found_unsettled != unsettled.end() &&
+                                            found_unsettled->second.child) {
+                                            const auto latest =
+                                                latest_child_control(found_unsettled->second.child);
+                                            const bool cancelled_child =
+                                                latest &&
+                                                co_await latest->cancel_async(
+                                                    CancellationCause::ParentTerminal);
+                                            if (!cancelled_child) {
+                                                const auto status =
+                                                    co_await inspect_latest_child_pause(
+                                                        *control, found_unsettled->second.child);
+                                                if (status.kind == ChildPauseRefresh::Ambiguous) {
+                                                    found_unsettled->second.kind =
+                                                        UnsettledTaskKind::Ambiguous;
+                                                    if (status.interrupt)
+                                                        found_unsettled->second.interrupt =
+                                                            *status.interrupt;
+                                                    states[task.task_id] = TaskGraphTaskState::Active;
+                                                    continue;
+                                                }
+                                                if (status.kind ==
+                                                    ChildPauseRefresh::UncancellableInterrupted) {
+                                                    found_unsettled->second.kind =
+                                                        UnsettledTaskKind::Reconciliation;
+                                                    has_reconciliation   = true;
+                                                    states[task.task_id] = TaskGraphTaskState::Active;
+                                                    continue;
+                                                }
+                                            }
+                                        }
+                                        states[task.task_id] = TaskGraphTaskState::Cancelled;
+                                        const auto failure   = json{
+                                            {"code", "P_TASK_CANCELLED"},
+                                            {"message", "Parent expansion was cancelled"},
+                                            {"operation_id", task.operation_id}};
+                                        failures[task.task_id] = failure;
+                                        co_await update_task(
+                                            task.task_id, TaskGraphTaskState::Cancelled,
+                                            attempts[task.task_id], std::nullopt, failure,
+                                            attempt_identities[task.task_id],
+                                            child_run_ids.contains(task.task_id)
+                                                ? std::optional<std::string>{child_run_ids[task.task_id]}
+                                                : std::nullopt);
+                                    }
+                                }
+                            }
+                            co_return make_ambiguous(/*include_kept_active=*/true);
+                        }
+                        break;
+                    }
                     if (failed && spec->failure_policy == ProgramTaskGraphFailurePolicy::FailFast) {
                         for (const auto& task : fragment.tasks()) {
+                            const auto found_unsettled = unsettled.find(task.task_id);
+                            const bool is_question =
+                                found_unsettled != unsettled.end() &&
+                                found_unsettled->second.kind == UnsettledTaskKind::Question;
+                            const bool keep_unsettled =
+                                found_unsettled != unsettled.end() &&
+                                (found_unsettled->second.kind ==
+                                     UnsettledTaskKind::Reconciliation ||
+                                 found_unsettled->second.kind == UnsettledTaskKind::Ambiguous);
                             if (states[task.task_id] == TaskGraphTaskState::Pending ||
-                                states[task.task_id] == TaskGraphTaskState::Active) {
+                                (states[task.task_id] == TaskGraphTaskState::Active &&
+                                 !keep_unsettled)) {
+                                if (is_question && found_unsettled->second.child) {
+                                    const auto latest =
+                                        latest_child_control(found_unsettled->second.child);
+                                    const bool cancelled_child =
+                                        latest &&
+                                        co_await latest->cancel_async(
+                                            CancellationCause::ParentTerminal);
+                                    if (!cancelled_child) {
+                                        const auto status = co_await inspect_latest_child_pause(
+                                            *control, found_unsettled->second.child);
+                                        if (status.kind == ChildPauseRefresh::Ambiguous) {
+                                            found_unsettled->second.kind =
+                                                UnsettledTaskKind::Ambiguous;
+                                            if (status.interrupt)
+                                                found_unsettled->second.interrupt =
+                                                    *status.interrupt;
+                                            has_ambiguous        = true;
+                                            states[task.task_id] = TaskGraphTaskState::Active;
+                                            continue;
+                                        }
+                                        if (status.kind ==
+                                            ChildPauseRefresh::UncancellableInterrupted) {
+                                            found_unsettled->second.kind =
+                                                UnsettledTaskKind::Reconciliation;
+                                            has_reconciliation   = true;
+                                            states[task.task_id] = TaskGraphTaskState::Active;
+                                            continue;
+                                        }
+                                    }
+                                }
                                 states[task.task_id] = TaskGraphTaskState::Cancelled;
                                 const auto failure =
                                     json{{"code", "P_TASK_FAIL_FAST"},
@@ -3843,13 +4880,20 @@ asio::awaitable<void> execute_run_attempt(std::shared_ptr<RunControl> control,
                                         : std::nullopt);
                             }
                         }
-                    }
-                    offset += count;
-                    if (failed && spec->failure_policy == ProgramTaskGraphFailurePolicy::FailFast)
+                        if (has_reconciliation) co_return make_pause(true);
+                        if (has_ambiguous) co_return make_ambiguous();
                         break;
+                    }
+                    if (has_reconciliation || has_question) co_return make_pause(false);
+                    if (has_ambiguous) co_return make_ambiguous();
+                    offset += count;
                 }
             }
 
+            if (control->aborted_for_store_failure()) {
+                throw StoreWriteFailure(
+                    "Task graph expansion aborted due to durable store write failure");
+            }
             bool                          failed    = false;
             bool                          cancelled = false;
             std::optional<ProgramFailure> first_failure;
@@ -3873,8 +4917,13 @@ asio::awaitable<void> execute_run_attempt(std::shared_ptr<RunControl> control,
                 candidate.terminal     = true;
                 candidate.published       = true;
                 candidate.revision        = durable->record.revision + 1;
-                const auto result         = co_await durable->store->compare_update(
-                    durable->record.fragment.fragment_id(), durable->record.revision, candidate);
+                TaskGraphPublishResult result;
+                try {
+                    result = co_await durable->store->compare_update(
+                        durable->record.fragment.fragment_id(), durable->record.revision, candidate);
+                } catch (...) {
+                    rethrow_as_store_write_failure_if_transient(std::current_exception());
+                }
                 if (result != TaskGraphPublishResult::Published &&
                     result != TaskGraphPublishResult::AlreadyPresent)
                     throw_runtime_diagnostic(
@@ -3905,17 +4954,19 @@ asio::awaitable<void> execute_run_attempt(std::shared_ptr<RunControl> control,
         };
 
         std::function<asio::awaitable<PlanExecution>(std::string, json, std::string, std::uint32_t,
-                                                     std::shared_ptr<graph::CancelToken>)>
+                                                     std::shared_ptr<graph::CancelToken>,
+                                                     std::string)>
             execute;
         // One operation. `entered` is its record when the paused run this
         // attempt resumes was executing it (#386).
         std::function<asio::awaitable<PlanExecution>(std::string, json, std::string, std::uint32_t,
                                                      std::shared_ptr<graph::CancelToken>,
-                                                     const json*)>
+                                                     std::string, const json*)>
             run_operation;
         run_operation = [&](std::string operation_id, json state, std::string thread_id,
                             std::uint32_t                       child_depth,
                             std::shared_ptr<graph::CancelToken> operation_token,
+                            std::string                         iteration_path,
                             const json* entered) -> asio::awaitable<PlanExecution> {
             const auto* found = typed_plan.find(operation_id);
             if (!found) {
@@ -3933,6 +4984,7 @@ asio::awaitable<void> execute_run_attempt(std::shared_ptr<RunControl> control,
                 co_return plan_failure(ProgramTerminalStatus::Cancelled, "P_RUNTIME_CANCELLED",
                                        "Program operation cancelled before dispatch", operation_id);
             }
+            control->note_dispatch();
             const ProgramOperationEvent coordinate{
                 std::string(to_string(op)),
                 detail::sha256_identity("program-operation-input/v1",
@@ -3952,8 +5004,8 @@ asio::awaitable<void> execute_run_attempt(std::shared_ptr<RunControl> control,
             // A re-entered operation was charged, and reported, when it started.
             if (op != ProgramOperationKind::CallCore && !entered) {
                 if (!control->recorded_replay)
-                    if (auto failure = charge_operation(operation_id)) co_return std::move(*failure);
-                control->emit(operation_id, ProgramEventKind::OperationStarted, coordinate);
+                    if (auto failure = (co_await charge_operation(operation_id))) co_return std::move(*failure);
+                (void)control->stage_event(operation_id, ProgramEventKind::OperationStarted, coordinate);
             }
             if (op == ProgramOperationKind::CallCore) {
                 std::optional<std::string> resume;
@@ -3974,6 +5026,7 @@ asio::awaitable<void> execute_run_attempt(std::shared_ptr<RunControl> control,
                     recovered_call = true;
                     state          = json();
                 }
+                bool should_charge = false;
                 {
                     std::lock_guard lock(plan_mutex);
                     if (!recovered_call && resume_id &&
@@ -3986,15 +5039,14 @@ asio::awaitable<void> execute_run_attempt(std::shared_ptr<RunControl> control,
                         if (resume_checkpoint) thread_id = resume_checkpoint->core_thread_id;
                         state = resume_answer ? detail::owned_json_copy(*resume_answer) : json();
                     } else if (!control->recorded_replay) {
-                        if (operation_count >= spendable_operations())
-                            co_return plan_failure(ProgramTerminalStatus::BudgetExhausted,
-                                                   "P_PROGRAM_OPERATION_BUDGET",
-                                                   "Program operation budget exhausted",
-                                                   operation_id);
-                        ++operation_count;
+                        should_charge = true;
                     }
                 }
-                control->emit(operation_id, ProgramEventKind::OperationStarted, coordinate);
+                if (should_charge) {
+                    if (auto failure = (co_await charge_operation(operation_id)))
+                        co_return std::move(*failure);
+                }
+                (void)control->stage_event(operation_id, ProgramEventKind::OperationStarted, coordinate);
                 // Concurrency is a run-wide resource, not merely a property of
                 // the immediate parallel node.  Nested parallel/race plans can
                 // otherwise pass their local branch-count checks and dispatch
@@ -4028,6 +5080,12 @@ asio::awaitable<void> execute_run_attempt(std::shared_ptr<RunControl> control,
                     invocation =
                         co_await run_core(operation_id, std::move(state), std::move(resume),
                                           std::move(thread_id), operation_token);
+                } catch (const StoreWriteFailure&) {
+                    active_concurrency.fetch_sub(1, std::memory_order_relaxed);
+                    throw;
+                } catch (const graph::detail::CheckpointWriteStoreError&) {
+                    active_concurrency.fetch_sub(1, std::memory_order_relaxed);
+                    throw;
                 } catch (const EventSinkError&) {
                     active_concurrency.fetch_sub(1, std::memory_order_relaxed);
                     throw;
@@ -4116,12 +5174,12 @@ asio::awaitable<void> execute_run_attempt(std::shared_ptr<RunControl> control,
                 }
                 for (std::size_t index = first; index < children.size(); ++index) {
                     auto child_result = co_await execute(children[index], result.output, thread_id,
-                                                         child_depth, operation_token);
+                                                         child_depth, operation_token, iteration_path);
                     if (control->refusal_claimed()) {
                         co_return PlanExecution{};
                     }
                     std::optional<json> reentry;
-                    if (child_result.status == ProgramTerminalStatus::Interrupted) {
+                    if (is_paused_status(child_result.status)) {
                         reentry = json{{"next", index}};
                         if (index > 0) (*reentry)["state"] = result.output;
                     }
@@ -4144,7 +5202,7 @@ asio::awaitable<void> execute_run_attempt(std::shared_ptr<RunControl> control,
                     co_return result;
                 }
                 co_return co_await execute(*selected, std::move(state), std::move(thread_id),
-                                           child_depth, operation_token);
+                                           child_depth, operation_token, std::move(iteration_path));
             }
 
             if (op == ProgramOperationKind::Loop) {
@@ -4165,12 +5223,13 @@ asio::awaitable<void> execute_run_attempt(std::shared_ptr<RunControl> control,
                         !condition_matches(result.output, operation.condition()))
                         break;
                     auto body = co_await execute(*dispatch.body, result.output, thread_id,
-                                                 child_depth, operation_token);
+                                                 child_depth, operation_token,
+                                                 append_iteration_path(iteration_path, iteration));
                     if (control->refusal_claimed()) {
                         co_return PlanExecution{};
                     }
                     std::optional<json> reentry;
-                    if (body.status == ProgramTerminalStatus::Interrupted) {
+                    if (is_paused_status(body.status)) {
                         reentry = json{{"iteration", iteration}};
                         if (iteration > 0) (*reentry)["state"] = result.output;
                     }
@@ -4201,16 +5260,17 @@ asio::awaitable<void> execute_run_attempt(std::shared_ptr<RunControl> control,
                                                 : 0;
                 for (std::uint64_t attempt = first; attempt < maximum; ++attempt) {
                     try {
-                        auto attempt_result = co_await execute(*dispatch.body, state, thread_id,
-                                                               child_depth, operation_token);
+                        auto attempt_result = co_await execute(
+                            *dispatch.body, state, thread_id, child_depth, operation_token,
+                            append_iteration_path(iteration_path, attempt));
                         if (control->refusal_claimed()) {
                             co_return PlanExecution{};
                         }
                         if (attempt_result.status == ProgramTerminalStatus::Completed)
                             co_return attempt_result;
-                        if (attempt_result.status == ProgramTerminalStatus::Interrupted && attempt > 0)
+                        if (is_paused_status(attempt_result.status) && attempt > 0)
                             attempt_result.reentry = json{{"attempt", attempt}};
-                        if (attempt_result.status == ProgramTerminalStatus::Interrupted ||
+                        if (is_paused_status(attempt_result.status) ||
                             attempt_result.status == ProgramTerminalStatus::Cancelled ||
                             attempt_result.status == ProgramTerminalStatus::TimedOut ||
                             attempt_result.status == ProgramTerminalStatus::BudgetExhausted)
@@ -4218,6 +5278,12 @@ asio::awaitable<void> execute_run_attempt(std::shared_ptr<RunControl> control,
                         if (attempt_result.failure && attempt_result.failure->provider_outcome)
                             co_return attempt_result;
                         last_result = std::move(attempt_result);
+                    } catch (const StoreWriteFailure&) {
+                        throw;
+                    } catch (const graph::detail::CheckpointWriteStoreError&) {
+                        throw;
+                    } catch (const EventSinkError&) {
+                        throw;
                     } catch (const graph::CancelledException&) {
                         throw;
                     } catch (const NestedOperationFailure& error) {
@@ -4276,8 +5342,12 @@ asio::awaitable<void> execute_run_attempt(std::shared_ptr<RunControl> control,
                                                apply_plan_withheld);
                 if (carving_scope.is_outermost) {
                     RunBudget total = control->children_held();
-                    for (const auto& branch_id : branches) {
-                        if (!(co_await collect_plan_spawn_grants(branch_id, state, true, total)))
+                    for (std::size_t index = 0; index < branches.size(); ++index) {
+                        const auto& branch_id = branches[index];
+                        const auto branch_thread =
+                            index == 0 ? thread_id : operation_thread_id(*control, branch_id);
+                        if (!(co_await collect_plan_spawn_grants(
+                                branch_id, state, true, branch_thread, iteration_path, total)))
                             co_return plan_failure(
                                 ProgramTerminalStatus::Failed, "P_CHILD_BUDGET",
                                 "Child budget exceeds the range of the parent's allocation",
@@ -4322,7 +5392,9 @@ asio::awaitable<void> execute_run_attempt(std::shared_ptr<RunControl> control,
                         completion_executor, 1);
                 parallel->branch_tokens.reserve(branches.size());
                 for (std::size_t index = 0; index < branches.size(); ++index) {
-                    parallel->branch_tokens.push_back(operation_token->fork());
+                    auto branch_token = operation_token->fork();
+                    soft_cancelled_tokens->link_parent(branch_token, operation_token);
+                    parallel->branch_tokens.push_back(std::move(branch_token));
                 }
                 for (std::size_t index = 0; index < branches.size(); ++index) {
                     const auto& branch_id = branches[index];
@@ -4334,22 +5406,29 @@ asio::awaitable<void> execute_run_attempt(std::shared_ptr<RunControl> control,
                     auto branch_token = parallel->branch_tokens[index];
                     asio::co_spawn(
                         executor,
-                        execute(branch_id, state, branch_thread, child_depth, branch_token),
+                        execute(branch_id, state, branch_thread, child_depth, branch_token,
+                                iteration_path),
                         asio::bind_executor(
                             completion_executor,
-                            [parallel, index](std::exception_ptr error, PlanExecution result) {
+                            [parallel, index, control, operation_token,
+                             soft_cancelled_tokens](std::exception_ptr error,
+                                                    PlanExecution      result) {
                                 bool cancel_siblings = false;
+                                bool store_abort     = false;
                                 bool all_done        = false;
                                 {
                                     std::lock_guard lock(parallel->mutex);
                                     if (error) {
-                                        // The first error stops the join; a
-                                        // sibling's cancellation never
-                                        // replaces it (#379).
-                                        if (!parallel->error) {
+                                        // The first error stops the join; a transient durable
+                                        // store write failure takes precedence so the run stays
+                                        // recoverable.
+                                        if (!parallel->error ||
+                                            (is_store_write_failure(error) &&
+                                             !is_store_write_failure(parallel->error))) {
                                             parallel->error       = error;
                                             parallel->error_index = index;
                                         }
+                                        store_abort     = is_store_write_failure(parallel->error);
                                         cancel_siblings = true;
                                     } else {
                                         parallel->results[index] = std::move(result);
@@ -4357,6 +5436,22 @@ asio::awaitable<void> execute_run_attempt(std::shared_ptr<RunControl> control,
                                     all_done = --parallel->remaining == 0;
                                 }
                                 if (cancel_siblings) {
+                                    const bool outer_hard_cancelled =
+                                        (control->cancellation_cause() !=
+                                             CancellationCause::None &&
+                                         !control->preserves_paused_children()) ||
+                                        (operation_token->is_cancelled() &&
+                                         !control->preserves_paused_children() &&
+                                         !soft_cancelled_tokens->is_soft(operation_token));
+                                    if (store_abort && !outer_hard_cancelled) {
+                                        control->abort_attempt_for_store_failure();
+                                    }
+                                    if (!outer_hard_cancelled) {
+                                        soft_cancelled_tokens->mark_soft(parallel->branch_tokens);
+                                    } else {
+                                        for (const auto& token : parallel->branch_tokens)
+                                            soft_cancelled_tokens->mark_hard(token);
+                                    }
                                     for (const auto& token : parallel->branch_tokens)
                                         if (token) token->cancel();
                                 }
@@ -4395,19 +5490,54 @@ asio::awaitable<void> execute_run_attempt(std::shared_ptr<RunControl> control,
                 // unknown, the parallel pauses on it instead: the failure is
                 // recorded, and ends the run once the parallel is resumed, and
                 // a branch the failure cancelled runs again.
+                if (parallel_error && is_store_write_failure(parallel_error)) {
+                    std::rethrow_exception(parallel_error);
+                }
+                if (control->aborted_for_store_failure()) {
+                    throw StoreWriteFailure(
+                        "Parallel operation aborted due to durable store write failure");
+                }
+                for (auto& branch : parallel_results) {
+                    if (branch) co_await refresh_typed_paused_branch(*control, *branch);
+                }
                 std::vector<bool> rerun(parallel_results.size(), false);
                 if (parallel_error) {
+                    const bool has_ambiguous = std::any_of(
+                        parallel_results.begin(), parallel_results.end(),
+                        [](const std::optional<PlanExecution>& branch) {
+                            return branch &&
+                                   branch->status == ProgramTerminalStatus::AmbiguousEffect;
+                        });
                     const auto reconciling_branch = std::find_if(
                         parallel_results.begin(), parallel_results.end(),
                         [](const std::optional<PlanExecution>& branch) {
-                            return branch && reconciliation_pause(*branch);
+                            return branch && (reconciliation_pause(*branch) ||
+                                              branch->status == ProgramTerminalStatus::AmbiguousEffect);
                         });
-                    std::optional<PlanExecution> failed_branch;
-                    if (reconciling_branch != parallel_results.end() && error_index &&
-                        !operation_token->is_cancelled())
-                        failed_branch = failed_branch_of(parallel_error);
-                    if (!failed_branch) std::rethrow_exception(parallel_error);
-                    parallel_results[*error_index] = std::move(*failed_branch);
+                    bool cancelled_error = false;
+                    try {
+                        std::rethrow_exception(parallel_error);
+                    } catch (const graph::CancelledException&) {
+                        cancelled_error = true;
+                    } catch (...) {
+                    }
+                    const bool allow_hold_on_error =
+                        error_index && !is_store_write_failure(parallel_error) &&
+                        control->cancellation_cause() != CancellationCause::RuntimeShutdown;
+                    if (has_ambiguous && allow_hold_on_error && cancelled_error) {
+                        rerun[*error_index] = true;
+                        PlanExecution cancelled_branch;
+                        cancelled_branch.status        = ProgramTerminalStatus::Cancelled;
+                        parallel_results[*error_index] = std::move(cancelled_branch);
+                    } else {
+                        std::optional<PlanExecution> failed_branch;
+                        if (reconciling_branch != parallel_results.end() && allow_hold_on_error &&
+                            (has_ambiguous || !operation_token->is_cancelled())) {
+                            failed_branch = failed_branch_of(parallel_error);
+                        }
+                        if (!failed_branch) std::rethrow_exception(parallel_error);
+                        parallel_results[*error_index] = std::move(*failed_branch);
+                    }
                     for (std::size_t index = 0; index < parallel_results.size(); ++index) {
                         if (parallel_results[index]) continue;
                         rerun[index] = true;
@@ -4426,18 +5556,25 @@ asio::awaitable<void> execute_run_attempt(std::shared_ptr<RunControl> control,
                 // first paused branch in declaration order, and records the
                 // others (#384). Whenever it pauses, a branch paused on an
                 // uncertain effect is asked before an ordinary question (#401).
+                // A branch whose awaited child ended AmbiguousEffect holds the
+                // parallel in AmbiguousEffect beside failures or cancellations.
                 std::optional<std::size_t> cancelled;
                 std::optional<std::size_t> failed;
                 std::optional<std::size_t> paused;
                 std::optional<std::size_t> reconciling;
+                std::optional<std::size_t> ambiguous;
                 for (std::size_t index = 0; index < parallel_results.size(); ++index) {
                     const auto& branch = parallel_results[index];
                     if (!branch)
                         throw_runtime_diagnostic("P_RUNTIME_PARALLEL",
                                                  "Parallel branch completed without a result");
-                    if (branch->status == ProgramTerminalStatus::Interrupted) {
+                    if (is_paused_status(branch->status)) {
                         if (!paused) paused = index;
-                        if (!reconciling && reconciliation_pause(*branch)) reconciling = index;
+                        if (branch->status == ProgramTerminalStatus::AmbiguousEffect) {
+                            if (!ambiguous) ambiguous = index;
+                        } else if (!reconciling && reconciliation_pause(*branch)) {
+                            reconciling = index;
+                        }
                     } else if (branch->status == ProgramTerminalStatus::Cancelled) {
                         if (!cancelled && !rerun[index]) cancelled = index;
                     } else if (branch->status != ProgramTerminalStatus::Completed && !failed) {
@@ -4445,8 +5582,21 @@ asio::awaitable<void> execute_run_attempt(std::shared_ptr<RunControl> control,
                     }
                 }
                 if (cancelled) failed = cancelled;
-                const bool pause = !cancelled && paused && (!failed || reconciling);
-                if (pause && reconciling) paused = reconciling;
+                const bool parallel_cancelled =
+                    cancelled.has_value() || operation_token->is_cancelled() ||
+                    control->cancellation_cause() != CancellationCause::None;
+                const bool pause = paused && ((!cancelled && (!failed || reconciling)) || ambiguous);
+                if (pause) {
+                    if (ambiguous && parallel_cancelled) {
+                        paused = ambiguous;
+                    } else if (reconciling &&
+                               !(ambiguous &&
+                                 paused_branch_record(*parallel_results[*reconciling]).has_value())) {
+                        paused = reconciling;
+                    } else if (ambiguous) {
+                        paused = ambiguous;
+                    }
+                }
                 PlanExecution result;
                 result.output = json::array();
                 for (std::size_t index = 0; index < parallel_results.size(); ++index) {
@@ -4461,9 +5611,9 @@ asio::awaitable<void> execute_run_attempt(std::shared_ptr<RunControl> control,
                         std::make_move_iterator(branch.execution_trace.end()));
                     if (branch.returned) result.returned = true;
                     if (!pause) continue;
-                    if (branch.status != ProgramTerminalStatus::Interrupted) {
+                    if (!is_paused_status(branch.status)) {
                         // #398: with its provider evidence, as a quorum records it.
-                        if (!rerun[index])
+                        if (!rerun[index] && branch.status != ProgramTerminalStatus::Cancelled)
                             if (auto record = settled_branch_record_of(branch, *control))
                                 result.settled_members[branches[index]] = std::move(*record);
                         continue;
@@ -4506,9 +5656,9 @@ asio::awaitable<void> execute_run_attempt(std::shared_ptr<RunControl> control,
                     auto result = co_await execute(
                         branches[winner], std::move(state),
                         winner == 0 ? thread_id : operation_thread_id(*control, branches[winner]),
-                        child_depth, operation_token);
+                        child_depth, operation_token, std::move(iteration_path));
                     if (control->refusal_claimed()) co_return PlanExecution{};
-                    if (result.status == ProgramTerminalStatus::Interrupted)
+                    if (is_paused_status(result.status))
                         result.reentry = json{{"winner", winner}};
                     co_return result;
                 }
@@ -4516,8 +5666,12 @@ asio::awaitable<void> execute_run_attempt(std::shared_ptr<RunControl> control,
                                                apply_plan_withheld);
                 if (carving_scope.is_outermost) {
                     RunBudget total = control->children_held();
-                    for (const auto& branch_id : branches) {
-                        if (!(co_await collect_plan_spawn_grants(branch_id, state, true, total)))
+                    for (std::size_t index = 0; index < branches.size(); ++index) {
+                        const auto& branch_id = branches[index];
+                        const auto branch_thread =
+                            index == 0 ? thread_id : operation_thread_id(*control, branch_id);
+                        if (!(co_await collect_plan_spawn_grants(
+                                branch_id, state, true, branch_thread, iteration_path, total)))
                             co_return plan_failure(
                                 ProgramTerminalStatus::Failed, "P_CHILD_BUDGET",
                                 "Child budget exceeds the range of the parent's allocation",
@@ -4556,8 +5710,11 @@ asio::awaitable<void> execute_run_attempt(std::shared_ptr<RunControl> control,
                 race->completion =
                     std::make_shared<asio::experimental::channel<void(asio::error_code, int)>>(
                         completion_executor, 1);
-                race->tokens.push_back(operation_token->fork());
-                race->tokens.push_back(operation_token->fork());
+                for (int i = 0; i < 2; ++i) {
+                    auto branch_token = operation_token->fork();
+                    soft_cancelled_tokens->link_parent(branch_token, operation_token);
+                    race->tokens.push_back(std::move(branch_token));
+                }
                 const std::array<std::string, 2> ids{first, second};
                 for (std::size_t index = 0; index < ids.size(); ++index) {
                     // #386: branch 0 continues on the race's own Core thread.
@@ -4565,8 +5722,13 @@ asio::awaitable<void> execute_run_attempt(std::shared_ptr<RunControl> control,
                         index == 0 ? thread_id : operation_thread_id(*control, ids[index]);
                     asio::co_spawn(
                         executor,
-                        execute(ids[index], state, branch_thread, child_depth, race->tokens[index]),
-                        asio::bind_executor(completion_executor, [race, index, completion_executor](
+                        execute(ids[index], state, branch_thread, child_depth, race->tokens[index],
+                                iteration_path),
+                        asio::bind_executor(completion_executor, [race, index, completion_executor,
+                                                                  operation_token,
+                                                                  soft_cancelled_tokens,
+                                                                  preserves_token_paused_children,
+                                                                  control](
                                                                      std::exception_ptr error,
                                                                      PlanExecution      result) {
                             bool schedule_selection = false;
@@ -4588,19 +5750,37 @@ asio::awaitable<void> execute_run_attempt(std::shared_ptr<RunControl> control,
                                 all_done = race->winner && race->completed == race->tokens.size();
                             }
                             if (schedule_selection) {
-                                asio::post(completion_executor, [race]() {
+                                asio::post(completion_executor, [race, operation_token,
+                                                                 soft_cancelled_tokens,
+                                                                 preserves_token_paused_children,
+                                                                 control]() {
                                     std::optional<std::size_t> winner;
                                     bool                       cancel_loser = false;
+                                    bool                       store_abort  = false;
                                     bool                       all_done     = false;
                                     {
                                         std::lock_guard lock(race->mutex);
                                         if (!race->winner) {
                                             for (std::size_t candidate = 0;
                                                  candidate < race->finished.size(); ++candidate) {
-                                                if (race->finished[candidate]) {
+                                                if (race->finished[candidate] &&
+                                                    is_store_write_failure(
+                                                        race->errors[candidate])) {
                                                     race->winner = candidate;
                                                     cancel_loser = true;
+                                                    store_abort  = true;
                                                     break;
+                                                }
+                                            }
+                                            if (!race->winner) {
+                                                for (std::size_t candidate = 0;
+                                                     candidate < race->finished.size();
+                                                     ++candidate) {
+                                                    if (race->finished[candidate]) {
+                                                        race->winner = candidate;
+                                                        cancel_loser = true;
+                                                        break;
+                                                    }
                                                 }
                                             }
                                         }
@@ -4608,9 +5788,25 @@ asio::awaitable<void> execute_run_attempt(std::shared_ptr<RunControl> control,
                                         all_done = winner && race->completed == race->tokens.size();
                                     }
                                     if (cancel_loser) {
+                                        const bool outer_hard_cancelled =
+                                            operation_token->is_cancelled() &&
+                                            !preserves_token_paused_children(operation_token);
+                                        const bool preserve_loser =
+                                            (store_abort && !outer_hard_cancelled) ||
+                                            (operation_token->is_cancelled() &&
+                                             preserves_token_paused_children(operation_token));
+                                        if (store_abort && !outer_hard_cancelled) {
+                                            control->abort_attempt_for_store_failure();
+                                        }
                                         for (std::size_t sibling = 0; sibling < race->tokens.size();
-                                             ++sibling)
-                                            if (sibling != *winner) race->tokens[sibling]->cancel();
+                                             ++sibling) {
+                                            if (sibling != *winner) {
+                                                if (!preserve_loser)
+                                                    soft_cancelled_tokens->mark_hard(
+                                                        race->tokens[sibling]);
+                                                race->tokens[sibling]->cancel();
+                                            }
+                                        }
                                     }
                                     if (all_done)
                                         (void)race->completion->try_send(asio::error_code(), 1);
@@ -4641,15 +5837,77 @@ asio::awaitable<void> execute_run_attempt(std::shared_ptr<RunControl> control,
                     results = std::move(race->results);
                     errors  = std::move(race->errors);
                 }
+                for (const auto& branch_error : errors) {
+                    if (is_store_write_failure(branch_error)) std::rethrow_exception(branch_error);
+                }
                 if (!winner)
                     throw_runtime_diagnostic("P_RUNTIME_RACE", "Race completed without a winner");
+                if (control->aborted_for_store_failure()) {
+                    throw StoreWriteFailure(
+                        "Race operation aborted due to durable store write failure");
+                }
+                for (std::size_t i = 0; i < results.size(); ++i) {
+                    if (!errors[i] && results[i])
+                        co_await refresh_typed_paused_branch(*control, *results[i]);
+                }
                 const auto index = *winner;
-                if (errors[index]) std::rethrow_exception(errors[index]);
-                if (!results[index])
-                    throw_runtime_diagnostic("P_RUNTIME_RACE", "Race winner has no result");
-                if (results[index]->status == ProgramTerminalStatus::Interrupted)
-                    results[index]->reentry = json{{"winner", index}};
-                co_return std::move(*results[index]);
+                const auto other = 1 - index;
+                const bool other_ambiguous =
+                    !errors[other] && results[other] &&
+                    results[other]->status == ProgramTerminalStatus::AmbiguousEffect;
+                if (!other_ambiguous) {
+                    if (errors[index]) std::rethrow_exception(errors[index]);
+                    if (!results[index])
+                        throw_runtime_diagnostic("P_RUNTIME_RACE", "Race winner has no result");
+                    if (is_paused_status(results[index]->status))
+                        results[index]->reentry = json{{"winner", index}};
+                    co_return std::move(*results[index]);
+                }
+                PlanExecution winner_exec;
+                if (errors[index]) {
+                    auto failed_winner = failed_branch_of(errors[index]);
+                    if (!failed_winner) std::rethrow_exception(errors[index]);
+                    winner_exec = std::move(*failed_winner);
+                } else {
+                    if (!results[index])
+                        throw_runtime_diagnostic("P_RUNTIME_RACE", "Race winner has no result");
+                    winner_exec = std::move(*results[index]);
+                }
+                auto append_other_trace = [&](PlanExecution& target) {
+                    target.execution_trace.insert(
+                        target.execution_trace.end(),
+                        std::make_move_iterator(results[other]->execution_trace.begin()),
+                        std::make_move_iterator(results[other]->execution_trace.end()));
+                };
+                if (winner_exec.status == ProgramTerminalStatus::AmbiguousEffect) {
+                    winner_exec.reentry = json{{"winner", index}};
+                    for (const auto& [key, record] : results[other]->settled_members.items())
+                        winner_exec.settled_members[key] = record;
+                    append_other_trace(winner_exec);
+                    co_return winner_exec;
+                }
+                PlanExecution held;
+                held.status               = ProgramTerminalStatus::AmbiguousEffect;
+                held.execution_trace      = std::move(winner_exec.execution_trace);
+                append_other_trace(held);
+                held.interrupt            = std::move(results[other]->interrupt);
+                held.interrupt_checkpoint = std::move(results[other]->interrupt_checkpoint);
+                for (const auto& [key, record] : results[other]->settled_members.items())
+                    held.settled_members[key] = record;
+                if (is_paused_status(winner_exec.status)) {
+                    for (const auto& [key, record] : winner_exec.settled_members.items())
+                        held.settled_members[key] = record;
+                    if (auto record = paused_branch_record(winner_exec)) {
+                        const auto call = record->at("operation_id").get<std::string>();
+                        held.settled_members[call] = std::move(*record);
+                    }
+                    held.reentry = json{{"winner", index}};
+                } else if (winner_exec.status != ProgramTerminalStatus::Cancelled) {
+                    if (auto record = settled_branch_record_of(winner_exec, *control))
+                        held.settled_members[branches[index]] = std::move(*record);
+                    held.reentry = json{{"winner", index}};
+                }
+                co_return held;
             }
             if (op == ProgramOperationKind::Quorum) {
                 const auto&   branches = dispatch.branches;
@@ -4683,7 +5941,7 @@ asio::awaitable<void> execute_run_attempt(std::shared_ptr<RunControl> control,
                     try {
                         branch_result = co_await execute(
                             branches[index], state, operation_thread_id(*control, branches[index]),
-                            child_depth, operation_token);
+                            child_depth, operation_token, iteration_path);
                     } catch (const NestedOperationFailure&) {
                         branch_error = std::current_exception();
                     } catch (...) {
@@ -4700,16 +5958,17 @@ asio::awaitable<void> execute_run_attempt(std::shared_ptr<RunControl> control,
                     result.execution_trace.insert(result.execution_trace.end(),
                                                   branch_result.execution_trace.begin(),
                                                   branch_result.execution_trace.end());
-                    if (branch_result.status == ProgramTerminalStatus::Interrupted) {
+                    if (is_paused_status(branch_result.status)) {
                         // Already met or out of reach, the quorum would have
                         // ended before this branch; it pauses on it.
                         // #397: an effect whose outcome is unknown pauses
                         // the quorum even when it is out of reach.
                         if (successes + 1 + remaining < required &&
+                            branch_result.status != ProgramTerminalStatus::AmbiguousEffect &&
                             !reconciliation_pause(branch_result))
                             co_return unreachable();
                         PlanExecution paused;
-                        paused.status               = ProgramTerminalStatus::Interrupted;
+                        paused.status               = branch_result.status;
                         paused.output               = std::move(result.output);
                         paused.execution_trace      = std::move(result.execution_trace);
                         paused.interrupt            = std::move(branch_result.interrupt);
@@ -4757,10 +6016,12 @@ asio::awaitable<void> execute_run_attempt(std::shared_ptr<RunControl> control,
                     result.returned = entered->value("returned", false);
                 }
                 for (std::size_t index = first; index < items.size(); ++index) {
-                    auto mapped = co_await execute(*dispatch.body,
-                                                   detail::owned_json_copy(items[index]),
-                                                   operation_thread_id(*control, operation_id),
-                                                   child_depth, operation_token);
+                    auto mapped = co_await execute(
+                        *dispatch.body, detail::owned_json_copy(items[index]),
+                        operation_id == root_id ? thread_id
+                                                : operation_thread_id(*control, operation_id),
+                        child_depth, operation_token,
+                        append_iteration_path(iteration_path, index));
                     if (control->refusal_claimed()) co_return PlanExecution{};
                     result.execution_trace.insert(
                         result.execution_trace.end(),
@@ -4773,7 +6034,7 @@ asio::awaitable<void> execute_run_attempt(std::shared_ptr<RunControl> control,
                         result.failure              = std::move(mapped.failure);
                         result.interrupt_checkpoint = std::move(mapped.interrupt_checkpoint);
                         result.settled_members      = std::move(mapped.settled_members);
-                        if (result.status == ProgramTerminalStatus::Interrupted)
+                        if (is_paused_status(result.status))
                             result.reentry = json{{"item", index},
                                                   {"outputs", result.output},
                                                   {"returned", result.returned}};
@@ -4838,11 +6099,29 @@ asio::awaitable<void> execute_run_attempt(std::shared_ptr<RunControl> control,
                     co_return result;
                 }
 
+                const bool    reentry_mode    = entered && entered->contains("claimed");
+                std::uint64_t reentry_ordinal = 0;
+                std::size_t   claim_limit     = items.size();
+                std::optional<std::size_t> recorded_failed_item;
+                if (reentry_mode) {
+                    reentry_ordinal = reentry_position(
+                        *entered, "ordinal", std::numeric_limits<std::uint64_t>::max());
+                    const auto claimed = reentry_position(
+                        *entered, "claimed", static_cast<std::uint64_t>(items.size()) + 1);
+                    if (claimed == 0) (void)reentry_position(*entered, "claimed", 0);
+                    claim_limit = static_cast<std::size_t>(claimed);
+                    if (entered->contains("failed_item")) {
+                        recorded_failed_item = static_cast<std::size_t>(
+                            reentry_position(*entered, "failed_item", claimed));
+                    }
+                }
+
                 struct ParallelMapState {
                     explicit ParallelMapState(const asio::any_io_executor& completion_executor)
                         : join(completion_executor) {}
                     PureMutex                                mutex;
                     std::vector<std::optional<PlanExecution>> results;
+                    std::vector<std::shared_ptr<RunControl>>  item_children;
                     std::vector<std::shared_ptr<RunControl>>  children;
                     std::exception_ptr                        error;
                     std::optional<std::size_t>                first_fail_fast_failure;
@@ -4854,41 +6133,70 @@ asio::awaitable<void> execute_run_attempt(std::shared_ptr<RunControl> control,
 
                 const auto executor = co_await asio::this_coro::executor;
                 const auto                     completion_executor = asio::make_strand(executor);
-                const auto worker_count = std::min<std::size_t>(map.max_in_flight, items.size());
+                const auto worker_count = std::min<std::size_t>(map.max_in_flight, claim_limit);
                 auto parallel_map = std::make_shared<ParallelMapState>(completion_executor);
                 parallel_map->results.resize(items.size());
-                parallel_map->workers_remaining = worker_count;
+                parallel_map->item_children.resize(items.size());
+                parallel_map->first_fail_fast_failure = recorded_failed_item;
+                parallel_map->workers_remaining       = worker_count;
 
-                std::string execution_key_prefix;
+                std::uint64_t ordinal = 0;
+                std::string   execution_key_prefix;
                 {
                     std::lock_guard lock(plan_mutex);
-                    const auto      base    = thread_id + ":" + operation_id + ":parallel-map";
-                    const auto      ordinal = spawn_occurrences[base]++;
-                    execution_key_prefix    = base + ":" + std::to_string(ordinal);
+                    const auto      base = thread_id + ":" + operation_id + ":parallel-map";
+                    if (reentry_mode) {
+                        ordinal            = reentry_ordinal;
+                        auto& next_ordinal = spawn_occurrences[base];
+                        next_ordinal       = std::max(next_ordinal, ordinal + 1);
+                    } else {
+                        ordinal = spawn_occurrences[base]++;
+                    }
+                    execution_key_prefix = base + ":" + std::to_string(ordinal);
                 }
 
-                auto cancel_children =
-                    [](const std::vector<std::shared_ptr<RunControl>>& children) {
-                        for (const auto& child : children)
-                            if (child) (void)child->cancel(CancellationCause::ParentTerminal);
-                    };
+                auto stop_executing_child = [](std::shared_ptr<RunControl> child,
+                                             bool                        preserve_paused = true) {
+                    while (child) {
+                        auto next = child->following_successor();
+                        if (!next) break;
+                        child = std::move(next);
+                    }
+                    if (child)
+                        (void)child->cancel_without_waiting(CancellationCause::ParentTerminal,
+                                                            false, preserve_paused);
+                };
 
                 // Shield the complete borrowing lifetime, not just the eventual timer wait.
                 // The exact operation token below still stops dispatch and cancels children.
                 co_await asio::this_coro::reset_cancellation_state(asio::disable_cancellation());
 
-                const auto cancel_scope = [scope = parallel_map.get(), &completion_executor] {
+                const auto cancel_scope = [scope = parallel_map.get(), &completion_executor,
+                                           operation_token, preserves_token_paused_children,
+                                           stop_executing_child] {
                     std::vector<std::shared_ptr<RunControl>> children;
                     {
                         std::lock_guard lock(scope->mutex);
                         scope->stop_launching = true;
                         children.swap(scope->children);
                     }
-                    if (!children.empty())
-                        asio::post(completion_executor, [children = std::move(children)] {
-                            for (const auto& child : children)
-                                (void)child->cancel(CancellationCause::ParentTerminal);
-                        });
+                    if (!children.empty()) {
+                        const bool preserve = preserves_token_paused_children(operation_token);
+                        asio::post(completion_executor,
+                                   [children = std::move(children), preserve, operation_token,
+                                    preserves_token_paused_children, stop_executing_child] {
+                                       const bool preserve_now =
+                                           preserve &&
+                                           preserves_token_paused_children(operation_token);
+                                       for (const auto& child : children) {
+                                           if (preserve_now)
+                                               stop_executing_child(child, true);
+                                           else
+                                               (void)child->cancel(
+                                                   CancellationCause::ParentTerminal);
+                                       }
+                                   });
+                    }
                 };
                 std::optional<std::stop_callback<decltype(cancel_scope)>> scoped_cancellation;
                 // Root cancellation already cascades through RunControl::attach_child.
@@ -4901,7 +6209,7 @@ asio::awaitable<void> execute_run_attempt(std::shared_ptr<RunControl> control,
                         {
                             std::lock_guard lock(parallel_map->mutex);
                             if (parallel_map->stop_launching || operation_token->is_cancelled() ||
-                                parallel_map->next_item == items.size())
+                                parallel_map->next_item == claim_limit)
                                 break;
                             item_index = parallel_map->next_item++;
                         }
@@ -4955,19 +6263,55 @@ asio::awaitable<void> execute_run_attempt(std::shared_ptr<RunControl> control,
                                                 execution_key_prefix + ":" +
                                                     std::to_string(item_index),
                                                 std::nullopt));
-                                            bool cancel_child = false;
+                                            bool cancel_child         = false;
+                                            bool cancel_child_durably = false;
+                                            bool abort_for_store      = false;
+                                            bool preserve_paused      = true;
                                             {
                                                 std::lock_guard lock(parallel_map->mutex);
-                                                cancel_child = parallel_map->stop_launching ||
-                                                               operation_token->is_cancelled();
-                                                if (!cancel_child)
+                                                parallel_map->item_children[item_index] = child;
+                                                const bool outer_cancelled =
+                                                    operation_token->is_cancelled() ||
+                                                    control->cancellation_cause() !=
+                                                        CancellationCause::None;
+                                                const bool outer_preserves =
+                                                    preserves_token_paused_children(operation_token);
+                                                abort_for_store =
+                                                    is_store_write_failure(parallel_map->error) ||
+                                                    control->aborted_for_store_failure();
+                                                cancel_child_durably =
+                                                    !abort_for_store &&
+                                                    outer_cancelled && !outer_preserves;
+                                                cancel_child =
+                                                    parallel_map->stop_launching ||
+                                                    static_cast<bool>(parallel_map->error) ||
+                                                    outer_cancelled || abort_for_store;
+                                                // FailFast sibling failure (without a worker exception or outer soft-cancel)
+                                                // stops a newly launched sibling without preserving paused descendants.
+                                                preserve_paused =
+                                                    static_cast<bool>(parallel_map->error) ||
+                                                    outer_preserves ||
+                                                    !parallel_map->first_fail_fast_failure
+                                                         .has_value();
+                                                if (abort_for_store || !cancel_child)
                                                     parallel_map->children.push_back(child);
                                             }
-                                            if (cancel_child)
+                                            if (cancel_child_durably)
                                                 (void)child->cancel(
                                                     CancellationCause::ParentTerminal);
-                                            mapped = plan_result_from_child(
-                                                co_await child->wait_async());
+                                            else if (abort_for_store)
+                                                child->abort_attempt_for_store_failure();
+                                            else if (cancel_child)
+                                                stop_executing_child(child, preserve_paused);
+                                            AwaitedChildScope awaited_scope(control, child);
+                                            const auto waited_child_result =
+                                                co_await child->wait_async();
+                                            throw_if_child_store_failure(child);
+                                            mapped = plan_result_from_child(waited_child_result);
+                                            if (is_paused_status(mapped.status)) {
+                                                awaited_scope.keep();
+                                                retained_paused_children->retain(child);
+                                            }
                                         } catch (...) {
                                             active_concurrency.fetch_sub(1,
                                                                          std::memory_order_relaxed);
@@ -4996,20 +6340,35 @@ asio::awaitable<void> execute_run_attempt(std::shared_ptr<RunControl> control,
                             }
                         }
 
-                        const bool failed = mapped.status != ProgramTerminalStatus::Completed;
-                        std::vector<std::shared_ptr<RunControl>> children_to_cancel;
+                        const bool failed =
+                            mapped.status != ProgramTerminalStatus::Completed &&
+                            mapped.status != ProgramTerminalStatus::Interrupted &&
+                            mapped.status != ProgramTerminalStatus::AmbiguousEffect;
+                        std::vector<std::shared_ptr<RunControl>> children_to_stop;
                         {
                             std::lock_guard lock(parallel_map->mutex);
                             parallel_map->results[item_index] = std::move(mapped);
                             if (failed &&
-                                map.failure_policy == ProgramParallelMapFailurePolicy::FailFast &&
-                                !parallel_map->stop_launching) {
-                                parallel_map->stop_launching          = true;
-                                parallel_map->first_fail_fast_failure = item_index;
-                                children_to_cancel                    = parallel_map->children;
+                                map.failure_policy == ProgramParallelMapFailurePolicy::FailFast) {
+                                if (!parallel_map->first_fail_fast_failure)
+                                    parallel_map->first_fail_fast_failure = item_index;
+                                if (!reentry_mode && !parallel_map->stop_launching) {
+                                    parallel_map->stop_launching = true;
+                                    for (std::size_t i = 0; i < parallel_map->item_children.size();
+                                         ++i) {
+                                        if (!parallel_map->results[i] &&
+                                            parallel_map->item_children[i]) {
+                                            children_to_stop.push_back(
+                                                parallel_map->item_children[i]);
+                                        }
+                                    }
+                                }
                             }
                         }
-                        cancel_children(children_to_cancel);
+                        const bool preserve_fail_fast =
+                            preserves_token_paused_children(operation_token);
+                        for (auto& child : children_to_stop)
+                            stop_executing_child(std::move(child), preserve_fail_fast);
                     }
                     co_return;
                 };
@@ -5022,31 +6381,55 @@ asio::awaitable<void> execute_run_attempt(std::shared_ptr<RunControl> control,
                             executor, worker(),
                             asio::bind_executor(
                                 completion_executor,
-                                [parallel_map, cancel_children](std::exception_ptr error) {
+                                [parallel_map, stop_executing_child,
+                                 control](std::exception_ptr error) {
                                     std::vector<std::shared_ptr<RunControl>> children_to_cancel;
-                                    bool all_done = false;
+                                    bool store_abort = false;
+                                    bool all_done    = false;
                                     {
                                         std::lock_guard lock(parallel_map->mutex);
-                                        if (error && !parallel_map->error) {
+                                        if (error &&
+                                            (!parallel_map->error ||
+                                             (is_store_write_failure(error) &&
+                                              !is_store_write_failure(parallel_map->error)))) {
                                             parallel_map->error          = error;
                                             parallel_map->stop_launching = true;
                                             children_to_cancel           = parallel_map->children;
+                                            store_abort                  = is_store_write_failure(error);
                                         }
                                         all_done = --parallel_map->workers_remaining == 0;
                                     }
-                                    cancel_children(children_to_cancel);
+                                    if (store_abort) {
+                                        control->abort_attempt_for_store_failure();
+                                        for (const auto& child : children_to_cancel)
+                                            if (child) child->abort_attempt_for_store_failure();
+                                    } else {
+                                        for (const auto& child : children_to_cancel)
+                                            stop_executing_child(child);
+                                    }
                                     if (all_done) parallel_map->join.signal();
                                 }));
                     }
                 } catch (...) {
+                    const auto error       = std::current_exception();
+                    const bool store_abort = is_store_write_failure(error);
                     std::vector<std::shared_ptr<RunControl>> children_to_cancel;
                     {
                         std::lock_guard lock(parallel_map->mutex);
-                        if (!parallel_map->error) parallel_map->error = std::current_exception();
+                        if (!parallel_map->error ||
+                            (store_abort && !is_store_write_failure(parallel_map->error)))
+                            parallel_map->error = error;
                         parallel_map->stop_launching = true;
                         children_to_cancel.swap(parallel_map->children);
                     }
-                    cancel_children(children_to_cancel);
+                    if (store_abort) {
+                        control->abort_attempt_for_store_failure();
+                        for (const auto& child : children_to_cancel)
+                            if (child) child->abort_attempt_for_store_failure();
+                    } else {
+                        for (const auto& child : children_to_cancel)
+                            stop_executing_child(child);
+                    }
                 }
                 if (workers_started != worker_count) {
                     bool all_done = false;
@@ -5071,15 +6454,173 @@ asio::awaitable<void> execute_run_attempt(std::shared_ptr<RunControl> control,
 
                 std::exception_ptr                        parallel_error;
                 std::vector<std::optional<PlanExecution>> map_results;
+                std::vector<std::shared_ptr<RunControl>>  item_children;
                 std::optional<std::size_t>                first_fail_fast_failure;
+                std::size_t                               claimed_items = 0;
                 {
                     std::lock_guard lock(parallel_map->mutex);
                     parallel_error          = parallel_map->error;
                     map_results             = std::move(parallel_map->results);
+                    item_children           = std::move(parallel_map->item_children);
                     first_fail_fast_failure = parallel_map->first_fail_fast_failure;
+                    claimed_items           = parallel_map->next_item;
                 }
                 if (parallel_error) std::rethrow_exception(parallel_error);
-                if (operation_token->is_cancelled()) {
+                bool has_reconciliation = false;
+                bool has_question       = false;
+                bool has_ambiguous      = false;
+                for (const auto& mapped : map_results) {
+                    if (!mapped) continue;
+                    if (mapped->status == ProgramTerminalStatus::Interrupted) {
+                        if (reconciliation_interrupt(mapped->interrupt))
+                            has_reconciliation = true;
+                        else
+                            has_question = true;
+                    } else if (mapped->status == ProgramTerminalStatus::AmbiguousEffect) {
+                        has_ambiguous = true;
+                    }
+                }
+
+                auto populate_interim = [&](PlanExecution& interim) {
+                    interim.output = json::array();
+                    for (std::size_t index = 0; index < map_results.size(); ++index) {
+                        auto& mapped = map_results[index];
+                        if (!mapped) {
+                            interim.output.push_back(json(nullptr));
+                            continue;
+                        }
+                        interim.output.push_back(
+                            mapped->status == ProgramTerminalStatus::Completed
+                                ? std::move(mapped->output)
+                                : json(nullptr));
+                        interim.execution_trace.insert(
+                            interim.execution_trace.end(),
+                            std::make_move_iterator(mapped->execution_trace.begin()),
+                            std::make_move_iterator(mapped->execution_trace.end()));
+                    }
+                };
+
+                auto make_reentry = [&]() {
+                    json reentry{{"ordinal", ordinal},
+                                 {"claimed", static_cast<std::uint64_t>(claimed_items)}};
+                    if (map.failure_policy == ProgramParallelMapFailurePolicy::FailFast &&
+                        first_fail_fast_failure) {
+                        reentry["failed_item"] =
+                            static_cast<std::uint64_t>(*first_fail_fast_failure);
+                    }
+                    return reentry;
+                };
+
+                std::vector<bool> uncancellable(map_results.size(), false);
+                auto make_pause = [&](bool reconciliation_only) {
+                    PlanExecution paused;
+                    paused.status = ProgramTerminalStatus::Interrupted;
+                    std::optional<ProgramInterrupt> first_reconciliation;
+                    std::optional<ProgramInterrupt> first_question;
+                    for (std::size_t index = 0; index < map_results.size(); ++index) {
+                        const auto& mapped = map_results[index];
+                        if (!mapped) continue;
+                        if (mapped->status == ProgramTerminalStatus::Interrupted) {
+                            if (reconciliation_interrupt(mapped->interrupt) ||
+                                uncancellable[index]) {
+                                if (!first_reconciliation) first_reconciliation = mapped->interrupt;
+                            } else if (!reconciliation_only) {
+                                if (!first_question) first_question = mapped->interrupt;
+                            } else {
+                                continue;
+                            }
+                        } else if (mapped->status != ProgramTerminalStatus::AmbiguousEffect) {
+                            continue;
+                        }
+                        if (item_children[index]) {
+                            const auto& child_id             = item_children[index]->run_id;
+                            paused.settled_members[child_id] =
+                                json{{"kind", "entered"}, {"child_run_id", child_id}};
+                        }
+                    }
+                    populate_interim(paused);
+                    paused.interrupt = first_reconciliation ? std::move(first_reconciliation)
+                                                            : std::move(first_question);
+                    paused.reentry   = make_reentry();
+                    return paused;
+                };
+
+                const bool preserve_non_ambig =
+                    preserves_token_paused_children(operation_token);
+                auto make_ambiguous = [&](bool include_kept_interrupted = false) {
+                    PlanExecution ambiguous;
+                    ambiguous.status = ProgramTerminalStatus::AmbiguousEffect;
+                    for (std::size_t index = 0; index < map_results.size(); ++index) {
+                        const auto& mapped = map_results[index];
+                        if (!mapped) continue;
+                        if (mapped->status == ProgramTerminalStatus::AmbiguousEffect) {
+                            if (!ambiguous.interrupt) ambiguous.interrupt = mapped->interrupt;
+                        } else if (!(include_kept_interrupted &&
+                                     mapped->status == ProgramTerminalStatus::Interrupted &&
+                                     (preserve_non_ambig || uncancellable[index]))) {
+                            continue;
+                        }
+                        if (item_children[index]) {
+                            const auto& child_id = item_children[index]->run_id;
+                            ambiguous.settled_members[child_id] =
+                                json{{"kind", "entered"}, {"child_run_id", child_id}};
+                        }
+                    }
+                    populate_interim(ambiguous);
+                    ambiguous.reentry = make_reentry();
+                    return ambiguous;
+                };
+
+                if (operation_token->is_cancelled() ||
+                    control->cancellation_cause() != CancellationCause::None) {
+                    if (control->aborted_for_store_failure()) {
+                        throw StoreWriteFailure(
+                            "Parallel map aborted due to durable store write failure");
+                    }
+                    for (std::size_t index = 0; index < map_results.size(); ++index) {
+                        auto& mapped = map_results[index];
+                        if (!mapped || mapped->status != ProgramTerminalStatus::Interrupted ||
+                            !item_children[index])
+                            continue;
+                        const auto status =
+                            co_await inspect_latest_child_pause(*control, item_children[index]);
+                        if (status.kind == ChildPauseRefresh::Ambiguous) {
+                            mapped->status = ProgramTerminalStatus::AmbiguousEffect;
+                            if (status.interrupt) mapped->interrupt = *status.interrupt;
+                            has_ambiguous = true;
+                        }
+                    }
+                    if (has_ambiguous) {
+                        if (!preserve_non_ambig) {
+                            for (std::size_t index = 0; index < map_results.size(); ++index) {
+                                auto& mapped = map_results[index];
+                                if (mapped &&
+                                    mapped->status == ProgramTerminalStatus::Interrupted &&
+                                    item_children[index]) {
+                                    const auto latest =
+                                        latest_child_control(item_children[index]);
+                                    const bool cancelled_child =
+                                        latest &&
+                                        co_await latest->cancel_async(
+                                            CancellationCause::ParentTerminal);
+                                    if (!cancelled_child) {
+                                        const auto status = co_await inspect_latest_child_pause(
+                                            *control, item_children[index]);
+                                        if (status.kind == ChildPauseRefresh::Ambiguous) {
+                                            mapped->status =
+                                                ProgramTerminalStatus::AmbiguousEffect;
+                                            if (status.interrupt)
+                                                mapped->interrupt = *status.interrupt;
+                                        } else if (status.kind ==
+                                                   ChildPauseRefresh::UncancellableInterrupted) {
+                                            uncancellable[index] = true;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        co_return make_ambiguous(/*include_kept_interrupted=*/true);
+                    }
                     for (auto& mapped : map_results) {
                         if (!mapped) continue;
                         result.execution_trace.insert(
@@ -5090,6 +6631,41 @@ asio::awaitable<void> execute_run_attempt(std::shared_ptr<RunControl> control,
                     auto cancelled            = cancellation();
                     cancelled.execution_trace = std::move(result.execution_trace);
                     co_return cancelled;
+                }
+
+                if (map.failure_policy == ProgramParallelMapFailurePolicy::FailFast &&
+                    first_fail_fast_failure &&
+                    !preserves_token_paused_children(operation_token) &&
+                    !control->refusal_claimed()) {
+                    for (std::size_t index = 0; index < map_results.size(); ++index) {
+                        auto& mapped = map_results[index];
+                        if (mapped && mapped->status == ProgramTerminalStatus::Interrupted &&
+                            !reconciliation_interrupt(mapped->interrupt) &&
+                            item_children[index]) {
+                            const auto latest = latest_child_control(item_children[index]);
+                            const bool cancelled_child =
+                                latest &&
+                                co_await latest->cancel_async(CancellationCause::ParentTerminal);
+                            if (!cancelled_child) {
+                                const auto status = co_await inspect_latest_child_pause(
+                                    *control, item_children[index]);
+                                if (status.kind == ChildPauseRefresh::Ambiguous) {
+                                    mapped->status = ProgramTerminalStatus::AmbiguousEffect;
+                                    if (status.interrupt) mapped->interrupt = *status.interrupt;
+                                    has_ambiguous = true;
+                                } else if (status.kind ==
+                                           ChildPauseRefresh::UncancellableInterrupted) {
+                                    uncancellable[index] = true;
+                                    has_reconciliation   = true;
+                                }
+                            }
+                        }
+                    }
+                    if (has_reconciliation) co_return make_pause(true);
+                    if (has_ambiguous) co_return make_ambiguous();
+                } else {
+                    if (has_reconciliation || has_question) co_return make_pause(false);
+                    if (has_ambiguous) co_return make_ambiguous();
                 }
 
                 std::optional<std::size_t> first_failure =
@@ -5157,8 +6733,8 @@ asio::awaitable<void> execute_run_attempt(std::shared_ptr<RunControl> control,
             }
 
             if (op == ProgramOperationKind::ExpandTaskGraph) {
-                auto result =
-                    co_await execute_expand(operation, std::move(state), operation_token);
+                auto result = co_await execute_expand(operation, std::move(state), operation_token,
+                                                     iteration_path);
                 if (result.failure && result.failure->operation_id != operation_id) {
                     auto& witness = result.failure->witness;
                     if (!witness.is_object()) witness = json::object();
@@ -5176,17 +6752,20 @@ asio::awaitable<void> execute_run_attempt(std::shared_ptr<RunControl> control,
                 std::string execution_key;
                 {
                     std::lock_guard lock(plan_mutex);
-                    const auto      base    = thread_id + ":" + operation_id;
-                    const auto      ordinal = spawn_occurrences[base]++;
-                    execution_key           = base + ":" + std::to_string(ordinal);
+                    const auto key_base =
+                        thread_id + ":" + operation_id + ":" + iteration_key_suffix(iteration_path);
+                    const auto dup_ordinal = spawn_occurrences[key_base]++;
+                    execution_key =
+                        dup_ordinal == 0 ? key_base : key_base + ":" + std::to_string(dup_ordinal);
                 }
                 const bool reconnect_existing =
                     (co_await control->can_recover_child(*operation.child_binding(), state,
-                                                         operation_id)) ==
+                                                         operation_id, execution_key)) ==
                         ChildRecoveryMode::Existing;
                 auto child = reconnect_existing
                                  ? (co_await control->reconnect_existing_child(
-                                       *operation.child_binding(), std::move(state), operation_id))
+                                       *operation.child_binding(), std::move(state), operation_id,
+                                       execution_key))
                                  : (co_await control->launch_child(
                                        *operation.child_binding(), std::move(state), operation_id,
                                        execution_key, std::nullopt));
@@ -5198,7 +6777,9 @@ asio::awaitable<void> execute_run_attempt(std::shared_ptr<RunControl> control,
             }
 
             if (op == ProgramOperationKind::Cancel) {
-                control->cancel(CancellationCause::User);
+                if (!(co_await control->has_ambiguous_awaited_child())) {
+                    control->cancel(CancellationCause::User);
+                }
                 PlanExecution result;
                 result.status = ProgramTerminalStatus::Cancelled;
                 result.output = std::move(state);
@@ -5219,23 +6800,27 @@ asio::awaitable<void> execute_run_attempt(std::shared_ptr<RunControl> control,
                     child_operation->operation() == ProgramOperationKind::Spawn) {
                     auto         launched =
                         co_await execute(child_id, std::move(state), std::move(thread_id),
-                                         child_depth, operation_token);
+                                         child_depth, operation_token, std::move(iteration_path));
                     if (launched.status != ProgramTerminalStatus::Completed) co_return launched;
                     if (!launched.spawned_child) {
                         co_return plan_failure(ProgramTerminalStatus::Failed, "P_AWAIT_HANDLE",
                                                "Program await body did not produce a child handle",
                                                operation_id);
                     }
-                    auto child = std::move(launched.spawned_child);
-                    const auto with_child_reentry = [&](PlanExecution awaited) {
-                        if (awaited.status == ProgramTerminalStatus::Interrupted) {
+                    auto              child = std::move(launched.spawned_child);
+                    AwaitedChildScope awaited_scope(control, child);
+                    const auto        with_child_reentry = [&](PlanExecution awaited) {
+                        if (is_paused_status(awaited.status)) {
+                            awaited_scope.keep();
+                            retained_paused_children->retain(child);
                             awaited.reentry = json{{"child_run_id", child->run_id}};
                         }
                         return awaited;
                     };
                     if (!operation.timeout_ms()) {
-                        co_return with_child_reentry(
-                            plan_result_from_child(co_await child->wait_async()));
+                        const auto awaited = co_await child->wait_async();
+                        throw_if_child_store_failure(child);
+                        co_return with_child_reentry(plan_result_from_child(awaited));
                     }
 
                     const auto executor       = co_await asio::this_coro::executor;
@@ -5263,18 +6848,36 @@ asio::awaitable<void> execute_run_attempt(std::shared_ptr<RunControl> control,
                             .async_wait(asio::experimental::wait_for_one(), asio::use_awaitable);
                     if (order[0] == 0) {
                         if (child_error) std::rethrow_exception(child_error);
+                        throw_if_child_store_failure(child);
                         co_return with_child_reentry(plan_result_from_child(child_result));
                     }
                     (void)timeout_error;
-                    if (const auto terminal = child->try_result())
+                    if (const auto terminal = child->try_result()) {
+                        throw_if_child_store_failure(child);
                         co_return with_child_reentry(plan_result_from_child(*terminal));
-                    (void)child->cancel(CancellationCause::ParentTerminal);
+                    }
+                    if (!(co_await child->cancel_async(CancellationCause::ParentTerminal))) {
+                        if (const auto terminal = child->try_result();
+                            terminal &&
+                            terminal->status() == ProgramTerminalStatus::AmbiguousEffect) {
+                            throw_if_child_store_failure(child);
+                            co_return with_child_reentry(plan_result_from_child(*terminal));
+                        }
+                        if (co_await child->has_ambiguous_awaited_child()) {
+                            const auto waited = co_await child->wait_async();
+                            throw_if_child_store_failure(child);
+                            if (waited.status() == ProgramTerminalStatus::AmbiguousEffect) {
+                                co_return with_child_reentry(plan_result_from_child(waited));
+                            }
+                        }
+                    }
                     co_return plan_failure(ProgramTerminalStatus::TimedOut, "P_AWAIT_TIMEOUT",
                                            "Program await operation timed out", operation_id);
                 }
                 if (!operation.timeout_ms()) {
                     co_return co_await execute(child_id, std::move(state), std::move(thread_id),
-                                               child_depth, operation_token);
+                                               child_depth, operation_token,
+                                               std::move(iteration_path));
                 }
                 // #391: the deadline is absolute. An await the paused run was
                 // executing keeps the start its record holds, and has only the
@@ -5297,9 +6900,17 @@ asio::awaitable<void> execute_run_attempt(std::shared_ptr<RunControl> control,
                 } else {
                     timeout->arm_never();
                 }
-                auto child_token       = operation_token->fork();
+                auto child_token = operation_token->fork();
+                soft_cancelled_tokens->link_parent(child_token, operation_token);
                 auto timeout_expired   = std::make_shared<std::atomic<bool>>(false);
-                auto timeout_operation = cancel_after_timer(timeout, child_token, timeout_expired);
+                auto timeout_operation = cancel_after_timer(
+                    timeout, child_token, timeout_expired,
+                    [operation_token, child_token, soft_cancelled_tokens,
+                     preserves_token_paused_children] {
+                        if (!operation_token->is_cancelled() ||
+                            !preserves_token_paused_children(operation_token))
+                            soft_cancelled_tokens->mark_hard(child_token);
+                    });
                 // Await races the child completion (including a child error)
                 // against the timeout.  The awaitable `||` operator waits for
                 // one *successful* operation, which would mask an immediate
@@ -5310,18 +6921,32 @@ asio::awaitable<void> execute_run_attempt(std::shared_ptr<RunControl> control,
                 // Register the deadline before starting child work. co_spawn can
                 // enter a synchronous host publication before its initiation returns;
                 // that publication may need cancellation to release its wait.
+                auto body_operation = [&execute, executor, child_id, state = std::move(state),
+                                       thread_id = std::move(thread_id), child_depth, child_token,
+                                       iteration_path = std::move(iteration_path)]() mutable
+                    -> asio::awaitable<PlanExecution> {
+                    co_await asio::this_coro::throw_if_cancelled(false);
+                    co_return co_await asio::co_spawn(
+                        executor,
+                        execute(child_id, std::move(state), std::move(thread_id), child_depth,
+                                child_token, std::move(iteration_path)),
+                        asio::bind_cancellation_slot(asio::cancellation_slot{},
+                                                     asio::use_awaitable));
+                };
                 auto [order, timeout_error, child_error, child_result] =
                     co_await asio::experimental::make_parallel_group(
                         asio::co_spawn(executor, std::move(timeout_operation), asio::deferred),
-                        asio::co_spawn(executor,
-                                       execute(child_id, std::move(state), std::move(thread_id),
-                                               child_depth, child_token),
-                                       asio::deferred))
+                        asio::co_spawn(executor, std::move(body_operation), asio::deferred))
                         .async_wait(asio::experimental::wait_for_one(), asio::use_awaitable);
+                if (!child_error &&
+                    child_result.status == ProgramTerminalStatus::AmbiguousEffect) {
+                    child_result.reentry = json{{"started_at_unix_ms", started_at}};
+                    co_return std::move(child_result);
+                }
                 if (order[0] == 1 && !timeout_expired->load(std::memory_order_acquire)) {
                     if (child_error) std::rethrow_exception(child_error);
                     // A paused await records when it started (#391).
-                    if (child_result.status == ProgramTerminalStatus::Interrupted)
+                    if (is_paused_status(child_result.status))
                         child_result.reentry = json{{"started_at_unix_ms", started_at}};
                     co_return std::move(child_result);
                 }
@@ -5333,31 +6958,29 @@ asio::awaitable<void> execute_run_attempt(std::shared_ptr<RunControl> control,
             if (op == ProgramOperationKind::Checkpoint) {
                 if (dispatch.body) {
                     auto body = co_await execute(*dispatch.body, state, thread_id, child_depth,
-                                                 operation_token);
+                                                 operation_token, std::move(iteration_path));
                     if (body.status != ProgramTerminalStatus::Completed) co_return body;
                     state                = std::move(body.output);
                     PlanExecution result = std::move(body);
                     if (const auto checkpoint = root_checkpoint()) {
-                        auto event = control->stage_event(operation_id,
-                                                          ProgramEventKind::CheckpointPublished,
-                                                          ProgramCheckpointEvent{*checkpoint});
-                        control->deliver_event(event);
+                        (void)control->stage_event(operation_id,
+                                                   ProgramEventKind::CheckpointPublished,
+                                                   ProgramCheckpointEvent{*checkpoint});
                     }
                     co_return result;
                 }
                 PlanExecution result;
                 result.output = std::move(state);
                 if (const auto checkpoint = root_checkpoint()) {
-                    auto event =
-                        control->stage_event(operation_id, ProgramEventKind::CheckpointPublished,
-                                             ProgramCheckpointEvent{*checkpoint});
-                    control->deliver_event(event);
+                    (void)control->stage_event(operation_id,
+                                               ProgramEventKind::CheckpointPublished,
+                                               ProgramCheckpointEvent{*checkpoint});
                 }
                 co_return result;
             }
             if (op == ProgramOperationKind::Emit) {
-                control->emit(operation_id, ProgramEventKind::Emit,
-                              ProgramEmitEvent{operation_id, operation.value()});
+                (void)control->stage_event(operation_id, ProgramEventKind::Emit,
+                                           ProgramEmitEvent{operation_id, operation.value()});
                 PlanExecution result;
                 result.output = std::move(state);
                 co_return result;
@@ -5379,7 +7002,8 @@ asio::awaitable<void> execute_run_attempt(std::shared_ptr<RunControl> control,
         // pauses records how far it got, and the root the plan's input.
         execute = [&](std::string operation_id, json state, std::string thread_id,
                       std::uint32_t                       child_depth,
-                      std::shared_ptr<graph::CancelToken> operation_token)
+                      std::shared_ptr<graph::CancelToken> operation_token,
+                      std::string                         iteration_path)
             -> asio::awaitable<PlanExecution> {
             const auto record  = take_replay_record(operation_id);
             const bool entered = record && record->is_object() && record->contains("kind") &&
@@ -5395,8 +7019,9 @@ asio::awaitable<void> execute_run_attempt(std::shared_ptr<RunControl> control,
             auto       result = co_await run_operation(std::move(operation_id), std::move(state),
                                                        std::move(thread_id), child_depth,
                                                        std::move(operation_token),
+                                                       std::move(iteration_path),
                                                        entered ? &*record : nullptr);
-            if (result.status == ProgramTerminalStatus::Interrupted && !call) {
+            if (is_paused_status(result.status) && !call) {
                 json position{{"kind", "entered"}};
                 if (result.reentry)
                     for (const auto& [field, value] : result.reentry->items()) position[field] = value;
@@ -5415,11 +7040,34 @@ asio::awaitable<void> execute_run_attempt(std::shared_ptr<RunControl> control,
             [&](JavaScriptGenerator& session) -> asio::awaitable<PlanExecution> {
             const auto executor = co_await                     asio::this_coro::executor;
             std::vector<ProgramJavaScriptCommandJournalEntry>  durable_commands;
-            if (!control->recorded_replay)
+            if (!control->recorded_replay && !control->consume_fresh_initial_no_commands())
                 durable_commands = co_await control->async_transitions().load_javascript_commands(
                     control->owner_scope, control->run_id);
             auto* const attempt_commands =
                 control->recorded_replay ? nullptr : &durable_commands;
+            // Incremental index from command_ordinal to its latest entry position; invalidated on reload/source swap.
+            std::unordered_map<std::uint64_t, std::size_t>            latest_prior_command_index;
+            const std::vector<ProgramJavaScriptCommandJournalEntry>*  indexed_prior_source = nullptr;
+            std::size_t                                               indexed_prior_count  = 0;
+            std::string                                               indexed_prior_tail_id;
+            const auto sync_prior_command_index =
+                [&](const std::vector<ProgramJavaScriptCommandJournalEntry>& cmds) {
+                    const bool valid_prefix =
+                        indexed_prior_source == &cmds &&
+                        cmds.size() >= indexed_prior_count &&
+                        (indexed_prior_count == 0 ||
+                         cmds[indexed_prior_count - 1].id() == indexed_prior_tail_id);
+                    if (!valid_prefix) {
+                        latest_prior_command_index.clear();
+                        indexed_prior_count  = 0;
+                        indexed_prior_source = &cmds;
+                    }
+                    for (std::size_t i = indexed_prior_count; i < cmds.size(); ++i) {
+                        latest_prior_command_index[cmds[i].command_ordinal()] = i;
+                    }
+                    indexed_prior_count   = cmds.size();
+                    indexed_prior_tail_id = cmds.empty() ? std::string{} : cmds.back().id();
+                };
             std::optional<std::pair<std::string, std::string>> exact_core_resume;
             // The settled members of the paused join this attempt resumes (#380).
             json resumed_join_members = json::object();
@@ -5428,9 +7076,9 @@ asio::awaitable<void> execute_run_attempt(std::shared_ptr<RunControl> control,
             // #391: when each await of the current command started, in Unix
             // milliseconds by operation id: recorded in its command journal by
             // an earlier attempt, or by this one when the await starts.
-            PureMutex     await_starts_mutex;
-            OperationLock await_start_publication;
-            json          await_starts = json::object();
+            PureMutex                            await_starts_mutex;
+            OperationLock                        await_start_publication;
+            std::map<std::string, std::uint64_t> await_starts;
             struct PendingAwaitBatch {
                 std::vector<std::string> ids;
                 std::uint64_t            started_at = 0;
@@ -5475,7 +7123,7 @@ asio::awaitable<void> execute_run_attempt(std::shared_ptr<RunControl> control,
                                                error.diagnostic().code, error.diagnostic().message,
                                                operation_id);
                     }
-                    if (auto failure = reserve_operations(operation_id, command_count))
+                    if (auto failure = (co_await reserve_operations(operation_id, command_count)))
                         co_return std::move(*failure);
                     if (auto failure =
                             (co_await validate_javascript_command(command, operation_id, scope_depth)))
@@ -5485,9 +7133,10 @@ asio::awaitable<void> execute_run_attempt(std::shared_ptr<RunControl> control,
                     co_return plan_failure(ProgramTerminalStatus::Cancelled, "P_RUNTIME_CANCELLED",
                                            "JavaScript command scope was cancelled before dispatch",
                                            operation_id);
+                control->note_dispatch();
 
-                const auto arguments = command.arguments();
-                const auto fail      = [&](ProgramTerminalStatus status, std::string code,
+                const auto& arguments = detail::JavaScriptCommandAccess::arguments_ref(command);
+                const auto  fail      = [&](ProgramTerminalStatus status, std::string code,
                                       std::string message) {
                     return plan_failure(status, std::move(code), std::move(message), operation_id);
                 };
@@ -5648,24 +7297,32 @@ asio::awaitable<void> execute_run_attempt(std::shared_ptr<RunControl> control,
 
                     const auto thread_id = operation_thread_id(*control, operation_id);
                     std::optional<std::string> command_resume;
+                    auto                       core_input = std::move(parsed.input);
                     if (exact_core_resume && exact_core_resume->first == operation_id) {
-                        command_resume                = exact_core_resume->second;
+                        command_resume = exact_core_resume->second;
+                        std::lock_guard lock(plan_mutex);
                         supplied_core_resume_consumed = true;
+                        if (!recovered_resume && javascript_core_resume_value) {
+                            core_input = std::move(*javascript_core_resume_value);
+                            javascript_core_resume_value.reset();
+                        }
                     }
-                    auto core_input = std::move(parsed.input);
                     if (recovered_resume) {
                         // #402: continue the call where it stopped, answering nothing.
                         command_resume = std::move(recovered_resume);
                         core_input     = json();
-                    } else if (command_resume && javascript_core_resume_value) {
-                        core_input = std::move(*javascript_core_resume_value);
-                        javascript_core_resume_value.reset();
                     }
                     CoreInvocation invocation;
                     try {
                         invocation = co_await run_core(operation_id, std::move(core_input),
                                                        std::move(command_resume), thread_id,
                                                        operation_token);
+                    } catch (const StoreWriteFailure&) {
+                        active_concurrency.fetch_sub(1, std::memory_order_relaxed);
+                        throw;
+                    } catch (const graph::detail::CheckpointWriteStoreError&) {
+                        active_concurrency.fetch_sub(1, std::memory_order_relaxed);
+                        throw;
                     } catch (const EventSinkError&) {
                         active_concurrency.fetch_sub(1, std::memory_order_relaxed);
                         throw;
@@ -5689,6 +7346,8 @@ asio::awaitable<void> execute_run_attempt(std::shared_ptr<RunControl> control,
                         auto result = fail(ProgramTerminalStatus::Failed, "P_RUNTIME_CORE_FAILURE",
                                            error.what());
                         retain_provider_failure(*result.failure, std::current_exception());
+                        if (const auto limit = json_limit_of(std::current_exception()))
+                            apply_json_limit(*result.failure, *limit);
                         co_return result;
                     } catch (...) {
                         active_concurrency.fetch_sub(1, std::memory_order_relaxed);
@@ -5755,7 +7414,11 @@ asio::awaitable<void> execute_run_attempt(std::shared_ptr<RunControl> control,
                 }
 
                 if (command.kind() == JavaScriptCommandKind::Await) {
-                    const auto child = JavaScriptCommand::from_json(arguments.at("command"));
+                    const auto* child_ptr = detail::JavaScriptCommandAccess::await_child(command);
+                    if (!child_ptr)
+                        co_return fail(ProgramTerminalStatus::Failed, "P_JS_CONTROL_COMMAND",
+                                       "JavaScript await command is missing child");
+                    const auto child = *child_ptr;
                     const auto timeout =
                         arguments.contains("timeout_ms")
                             ? std::optional<std::uint64_t>{arguments.at("timeout_ms")
@@ -5770,8 +7433,18 @@ asio::awaitable<void> execute_run_attempt(std::shared_ptr<RunControl> control,
                                                                  reconnect_child_only);
                         if (launched.status != ProgramTerminalStatus::Completed) co_return launched;
                         if (!launched.spawned_child) co_return std::move(launched);
-                        co_return plan_result_from_child(
-                            co_await launched.spawned_child->wait_async());
+                        AwaitedChildScope awaited_scope(control, launched.spawned_child);
+                        const auto        awaited_child =
+                            co_await launched.spawned_child->wait_async();
+                        throw_if_child_store_failure(launched.spawned_child);
+                        auto awaited = plan_result_from_child(awaited_child);
+                        if (is_paused_status(awaited.status)) {
+                            awaited_scope.keep();
+                            retained_paused_children->retain(launched.spawned_child);
+                            awaited.js_waited_children.emplace_back(
+                                operation_id + "/await", launched.spawned_child->run_id);
+                        }
+                        co_return awaited;
                     };
                     if (!timeout) co_return co_await run_awaited(operation_token);
 
@@ -5781,8 +7454,26 @@ asio::awaitable<void> execute_run_attempt(std::shared_ptr<RunControl> control,
                     // only the time that remains; none left is a timeout,
                     // before anything is dispatched.
                     const auto now_unix = unix_time_ms();
-                    std::uint64_t started_at = now_unix;
+                    std::uint64_t started_at       = now_unix;
+                    bool          fast_recorded    = false;
+                    bool          fast_batch_failed = false;
                     {
+                        std::lock_guard lock(await_starts_mutex);
+                        if (const auto found_start = await_starts.find(operation_id);
+                            found_start != await_starts.end()) {
+                            started_at    = found_start->second;
+                            fast_recorded = true;
+                        } else if (const auto found = pending_await_batches.find(operation_id);
+                                   found != pending_await_batches.end() && found->second &&
+                                   found->second->failed) {
+                            fast_batch_failed = true;
+                        }
+                    }
+                    if (fast_batch_failed)
+                        co_return fail(ProgramTerminalStatus::Failed, "P_JS_COMMAND_JOURNAL",
+                                       "Could not durably record the start of a "
+                                       "JavaScript await");
+                    if (!fast_recorded) {
                         // The publication reads the command's head and appends to it, so two awaits
                         // that start together record their starts one after the other. The mutex
                         // guards the map only; the store is never reached while it is held.
@@ -5792,8 +7483,9 @@ asio::awaitable<void> execute_run_attempt(std::shared_ptr<RunControl> control,
                         std::shared_ptr<PendingAwaitBatch> batch;
                         {
                             std::lock_guard lock(await_starts_mutex);
-                            if (await_starts.contains(operation_id)) {
-                                started_at = recorded_start_ms(await_starts[operation_id]);
+                            if (const auto found_start = await_starts.find(operation_id);
+                                found_start != await_starts.end()) {
+                                started_at = found_start->second;
                                 recorded   = true;
                             } else if (const auto found = pending_await_batches.find(operation_id);
                                        found != pending_await_batches.end()) {
@@ -5825,22 +7517,37 @@ asio::awaitable<void> execute_run_attempt(std::shared_ptr<RunControl> control,
                                 std::nullopt, std::nullopt, std::nullopt, std::nullopt,
                                 starts_to_publish, attempt_commands);
                             const auto  published = co_await std::move(publish_call_1);
-                            if (published != ProgramTransitionPublishResult::Published &&
-                                published != ProgramTransitionPublishResult::AlreadyPresent) {
-                                if (batch) {
-                                    std::lock_guard lock(await_starts_mutex);
-                                    batch->failed = true;
-                                }
-                                if (control->taken_over())
-                                    co_return fail(ProgramTerminalStatus::Failed, "P_RUN_TAKEN_OVER",
-                                                   "Program run was taken over by another recovery");
-                                co_return fail(ProgramTerminalStatus::Failed, "P_JS_COMMAND_JOURNAL",
-                                               "Could not durably record the start of a "
-                                               "JavaScript await");
+                            switch (published) {
+                                case ProgramTransitionPublishResult::Published:
+                                case ProgramTransitionPublishResult::AlreadyPresent: break;
+                                // Stale ends the attempt taken over: the command publication marks the control
+                                // taken over and reports the conflict.
+                                case ProgramTransitionPublishResult::Conflict:
+                                case ProgramTransitionPublishResult::Stale:
+                                case ProgramTransitionPublishResult::RetryableConflict:
+                                    if (batch) {
+                                        std::lock_guard lock(await_starts_mutex);
+                                        batch->failed = true;
+                                    }
+                                    if (control->taken_over())
+                                        co_return fail(ProgramTerminalStatus::Failed, "P_RUN_TAKEN_OVER",
+                                                       "Program run was taken over by another recovery");
+                                    co_return fail(ProgramTerminalStatus::Failed, "P_JS_COMMAND_JOURNAL",
+                                                   "Could not durably record the start of a "
+                                                   "JavaScript await");
+                                case ProgramTransitionPublishResult::Collected:
+                                    if (batch) {
+                                        std::lock_guard lock(await_starts_mutex);
+                                        batch->failed = true;
+                                    }
+                                    co_return fail(ProgramTerminalStatus::Failed, "P_STORAGE_COLLECTED",
+                                                   "JavaScript await referenced a collected storage object");
+                                case ProgramTransitionPublishResult::Unknown:
+                                    throw_publish_result_unknown();
                             }
                             std::lock_guard lock(await_starts_mutex);
                             for (const auto& [id, recorded_start] : starts_to_publish.items()) {
-                                await_starts[id] = recorded_start;
+                                await_starts[id] = recorded_start_ms(recorded_start);
                                 pending_await_batches.erase(id);
                             }
                         }
@@ -5876,6 +7583,7 @@ asio::awaitable<void> execute_run_attempt(std::shared_ptr<RunControl> control,
                         std::make_shared<asio::experimental::channel<void(asio::error_code, int)>>(
                             completion_executor, 1);
                     auto awaited_token = operation_token->fork();
+                    soft_cancelled_tokens->link_parent(awaited_token, operation_token);
 
                     asio::co_spawn(
                         executor, run_awaited(awaited_token),
@@ -5903,8 +7611,9 @@ asio::awaitable<void> execute_run_attempt(std::shared_ptr<RunControl> control,
                             }));
                     asio::co_spawn(
                         completion_executor,
-                        [await_state, completion_executor, scope,
-                         awaited_token]() -> asio::awaitable<void> {
+                        [await_state, completion_executor, scope, awaited_token, operation_token,
+                         soft_cancelled_tokens,
+                         preserves_token_paused_children]() -> asio::awaitable<void> {
                             {
                                 std::lock_guard lock(await_state->mutex);
                                 if (await_state->finished) co_return;
@@ -5913,7 +7622,9 @@ asio::awaitable<void> execute_run_attempt(std::shared_ptr<RunControl> control,
                             co_await         await_state->timer->async_wait(
                                 asio::redirect_error(asio::use_awaitable, error));
                             if (error) co_return;
-                            asio::post(completion_executor, [await_state, scope, awaited_token] {
+                            asio::post(completion_executor,
+                                       [await_state, scope, awaited_token, operation_token,
+                                        soft_cancelled_tokens, preserves_token_paused_children] {
                                 bool cancel = false;
                                 {
                                     std::lock_guard lock(await_state->mutex);
@@ -5923,7 +7634,15 @@ asio::awaitable<void> execute_run_attempt(std::shared_ptr<RunControl> control,
                                     }
                                 }
                                 if (cancel) {
-                                    scope->cancel_children(CancellationCause::Timeout);
+                                    const bool preserve =
+                                        operation_token->is_cancelled() &&
+                                        preserves_token_paused_children(operation_token);
+                                    if (!preserve)
+                                        soft_cancelled_tokens->mark_hard(awaited_token);
+                                    scope->cancel_children(
+                                        preserve ? CancellationCause::ParentTerminal
+                                                 : CancellationCause::Timeout,
+                                        preserve);
                                     awaited_token->cancel();
                                 }
                             });
@@ -5952,9 +7671,13 @@ asio::awaitable<void> execute_run_attempt(std::shared_ptr<RunControl> control,
                     }
                     // A child cancelled by the timeout may fail with an error; the
                     // timeout is still the outcome.
-                    if (timed_out)
+                    if (timed_out) {
+                        if (awaited_result &&
+                            awaited_result->status == ProgramTerminalStatus::AmbiguousEffect)
+                            co_return std::move(*awaited_result);
                         co_return fail(ProgramTerminalStatus::TimedOut, "P_AWAIT_TIMEOUT",
                                        "JavaScript await operation timed out");
+                    }
                     if (awaited_error) std::rethrow_exception(awaited_error);
                     if (!awaited_result)
                         co_return fail(ProgramTerminalStatus::Failed, "P_JS_AWAIT",
@@ -5963,8 +7686,8 @@ asio::awaitable<void> execute_run_attempt(std::shared_ptr<RunControl> control,
                 }
 
                 if (command.kind() == JavaScriptCommandKind::Emit) {
-                    control->emit(operation_id, ProgramEventKind::Emit,
-                                  ProgramEmitEvent{operation_id, arguments.at("value")});
+                    (void)control->stage_event(operation_id, ProgramEventKind::Emit,
+                                               ProgramEmitEvent{operation_id, arguments.at("value")});
                     PlanExecution result;
                     result.output = arguments.at("value");
                     co_return result;
@@ -5985,9 +7708,15 @@ asio::awaitable<void> execute_run_attempt(std::shared_ptr<RunControl> control,
                         scope_name != "nested")
                         co_return fail(ProgramTerminalStatus::Failed, "P_JS_SCOPE",
                                        "JavaScript cancelScope references an unknown scope");
-                    scope->cancel_children(CancellationCause::User);
                     if (scope_name == "run" || scope_name == "root") {
-                        (void)control->cancel(CancellationCause::User);
+                        const bool blocked_by_ambiguous =
+                            co_await control->has_ambiguous_awaited_child();
+                        if (!blocked_by_ambiguous) {
+                            scope->cancel_children(CancellationCause::User);
+                            (void)control->cancel(CancellationCause::User);
+                        }
+                    } else {
+                        scope->cancel_children(CancellationCause::User);
                     }
                     co_return fail(ProgramTerminalStatus::Cancelled, "P_RUNTIME_CANCELLED",
                                    arguments.contains("reason")
@@ -5999,13 +7728,10 @@ asio::awaitable<void> execute_run_attempt(std::shared_ptr<RunControl> control,
                     co_return fail(ProgramTerminalStatus::Failed, "P_JS_CONTROL_COMMAND",
                                    "JavaScript command kind is not implemented");
 
-                const auto                     mode = arguments.at("mode").get<std::string>();
-                const auto&                    encoded_members = arguments.at("members");
-                std::vector<JavaScriptCommand> members;
-                members.reserve(encoded_members.size());
-                for (const auto& encoded : encoded_members)
-                    members.push_back(JavaScriptCommand::from_json(encoded));
-                if (members.empty() || members.size() > 1'000'000u)
+                const auto  mode    = arguments.at("mode").get<std::string>();
+                const auto& members = detail::JavaScriptCommandAccess::join_members(command);
+                if (!arguments.at("members").is_array() || members.empty() ||
+                    members.size() > 1'000'000u)
                     co_return fail(ProgramTerminalStatus::Failed, "P_JS_SCOPE_LIMIT",
                                    "JavaScript join member count exceeds its bound");
 
@@ -6043,10 +7769,11 @@ asio::awaitable<void> execute_run_attempt(std::shared_ptr<RunControl> control,
                 // with the resume value and runs every other member again.
                 std::vector<std::optional<PlanExecution>> replayed(members.size());
                 std::vector<std::optional<json>>          replay_records(members.size());
+                const json& settled_members = resumed_join_members;
                 for (std::size_t index = 0; index < members.size(); ++index) {
                     const auto member_operation = operation_id + "/member/" + std::to_string(index);
-                    const auto record           = resumed_join_members.find(member_operation);
-                    if (record == resumed_join_members.end()) continue;
+                    const auto record           = settled_members.find(member_operation);
+                    if (record == settled_members.end()) continue;
                     auto recorded = decode_javascript_command_result(record.value(), *control);
                     PlanExecution settled;
                     settled.status  = recorded.status;
@@ -6054,7 +7781,7 @@ asio::awaitable<void> execute_run_attempt(std::shared_ptr<RunControl> control,
                     settled.failure = std::move(recorded.failure);
                     // Its nodes ran, and were reported, in an earlier attempt (#374).
                     replayed[index]       = std::move(settled);
-                    replay_records[index] = record.value();
+                    replay_records[index] = detail::owned_json_copy(record.value());
                 }
 
                 struct JoinState {
@@ -6078,12 +7805,17 @@ asio::awaitable<void> execute_run_attempt(std::shared_ptr<RunControl> control,
                     bool                       initial_launches_registered                 = false;
                     std::optional<std::size_t> winner;
                     std::vector<std::size_t>   finish_order;
-                    std::vector<std::size_t>   quorum_members;  // successes that met it
+                    std::size_t                quorum_successes = 0;
+                    std::size_t                quorum_waiting   = 0;
+                    bool                       has_quorum       = false;
+                    std::vector<std::uint8_t>  in_quorum;  // 1 if member settled quorum
                     // #400: the member this attempt answers, and the members it
                     // replays. A decision is held while the answered member runs.
-                    std::vector<bool>          replayed;
-                    std::optional<std::size_t> answered;
-                    bool                       held = false;
+                    std::vector<bool>                         replayed;
+                    std::optional<std::size_t>                answered;
+                    bool                                      held = false;
+                    std::vector<detail::CoalescerWriterGuard> member_writer_guards;
+                    std::exception_ptr                        store_error;
                     std::shared_ptr<asio::experimental::channel<void(asio::error_code, int)>>
                         completion;
                 };
@@ -6094,7 +7826,9 @@ asio::awaitable<void> execute_run_attempt(std::shared_ptr<RunControl> control,
                 state->finished.resize(members.size(), false);
                 state->tokens.resize(members.size());
                 state->scopes.resize(members.size());
+                state->in_quorum.resize(members.size(), 0);
                 state->replayed.resize(members.size(), false);
+                state->member_writer_guards.resize(members.size());
                 for (std::size_t index = 0; index < members.size(); ++index) {
                     state->replayed[index] = replayed[index].has_value();
                     if (!exact_core_resume) continue;
@@ -6127,10 +7861,10 @@ asio::awaitable<void> execute_run_attempt(std::shared_ptr<RunControl> control,
                 state->completion =
                     std::make_shared<asio::experimental::channel<void(asio::error_code, int)>>(
                         completion_executor, 1);
-                // An interrupted member is paused: it has not settled.
+                // An interrupted or ambiguous member is paused: it has not settled.
                 const auto interrupted = [](const std::exception_ptr&           error,
                                             const std::optional<PlanExecution>& result) {
-                    return !error && result && result->status == ProgramTerminalStatus::Interrupted;
+                    return !error && result && is_paused_status(result->status);
                 };
                 // The join has nothing left to wait for once it is decided, or
                 // every member finished, or it is paused and none is running.
@@ -6141,23 +7875,53 @@ asio::awaitable<void> execute_run_attempt(std::shared_ptr<RunControl> control,
                            (join.completed == member_count || join.paused);
                 };
 
-                // A member can complete before the initial launch loop finishes. Completion
+                struct PreparedLaunch {
+                    std::size_t                           index    = 0;
+                    std::shared_ptr<graph::CancelToken>   token;
+                    std::shared_ptr<JavaScriptScopeState> scope;
+                    bool                                  replayed = false;
+                };
+                // Must be called with state->mutex held so cancellation and dispatch never
+                // observe partially initialized started/tokens/scopes slots.
+                const auto prepare_launches_locked =
+                    [operation_token, control, soft_cancelled_tokens](
+                        JoinState& join, const std::vector<std::size_t>& indices) {
+                    std::vector<PreparedLaunch> prepared;
+                    prepared.reserve(indices.size());
+                    for (const auto index : indices) {
+                        auto token = operation_token->fork();
+                        soft_cancelled_tokens->link_parent(token, operation_token);
+                        auto scope          = std::make_shared<JavaScriptScopeState>();
+                        join.started[index] = true;
+                        ++join.active;
+                        join.tokens[index] = token;
+                        join.scopes[index] = scope;
+                        if (!join.replayed[index]) {
+                            join.member_writer_guards[index] = control->transitions.acquire_writer_slot();
+                        }
+                        prepared.push_back(PreparedLaunch{
+                            index, std::move(token), std::move(scope), join.replayed[index]});
+                    }
+                    return prepared;
+                };
+
+                // A member can complete before a batch dispatch loop finishes. Completion
                 // handlers therefore retain this dispatcher rather than a reference to a
                 // stack-local std::function.
                 auto launch_members =
-                    std::make_shared<std::function<void(const std::vector<std::size_t>&)>>();
-                *launch_members = [&](const std::vector<std::size_t>& batch) {
-                    if (batch.empty()) return;
+                    std::make_shared<std::function<void(const std::vector<PreparedLaunch>&)>>();
+                *launch_members = [&](const std::vector<PreparedLaunch>& prepared) {
+                    if (prepared.empty()) return;
                     if (!operation_token->is_cancelled()) {
                         const auto               now_unix = unix_time_ms();
                         std::vector<std::string> batch_await_ids;
                         {
                             std::lock_guard lock(await_starts_mutex);
-                            for (const auto index : batch) {
-                                if (replayed[index]) continue;
+                            for (const auto& item : prepared) {
+                                if (item.replayed) continue;
                                 collect_launch_await_starts(
-                                    members[index],
-                                    operation_id + "/member/" + std::to_string(index),
+                                    members[item.index],
+                                    operation_id + "/member/" + std::to_string(item.index),
                                     scope_depth + 1, await_starts, batch_await_ids);
                             }
                             if (!batch_await_ids.empty()) {
@@ -6169,49 +7933,56 @@ asio::awaitable<void> execute_run_attempt(std::shared_ptr<RunControl> control,
                             }
                         }
                     }
-                    for (const auto index : batch) {
-                        if (const auto observer =
-                                join_member_launch_observer.load(std::memory_order_acquire))
-                            observer(index, replayed[index].has_value());
-                        {
-                            std::lock_guard lock(state->mutex);
-                            state->started[index] = true;
-                            ++state->active;
-                            state->tokens[index] = operation_token->fork();
-                            state->scopes[index] = std::make_shared<JavaScriptScopeState>();
-                        }
-                        asio::co_spawn(
-                            completion_executor,
-                            replayed[index]
-                                ? replay_settled_member(*replayed[index])
-                                : execute_command(members[index],
-                                                  operation_id + "/member/" + std::to_string(index),
-                                                  state->tokens[index], state->scopes[index],
-                                                  scope_depth + 1, false, reconnect_child_only),
-                            asio::bind_executor(
-                                completion_executor,
-                                [state, index, launch_members, &members, mode, collect, required,
-                                 cap, operation_token, completion_executor, interrupted,
-                                 settled](std::exception_ptr error, PlanExecution result) {
-                                    bool                     post_selection = false;
-                                    bool                     cancel_all     = false;
-                                    std::vector<std::size_t> to_launch;
-                                    bool                     signal_completion = false;
+                    const auto is_immediate_join_member = [](JavaScriptCommandKind kind) noexcept {
+                        return kind == JavaScriptCommandKind::Emit ||
+                               kind == JavaScriptCommandKind::Checkpoint ||
+                               kind == JavaScriptCommandKind::CancelScope;
+                    };
+                    for (std::size_t pos = 0; pos < prepared.size(); ++pos) {
+                        const auto& item  = prepared[pos];
+                        const auto  index = item.index;
+                        try {
+                            if (const auto observer =
+                                    join_member_launch_observer.load(std::memory_order_acquire))
+                                observer(index, item.replayed);
+                            auto on_complete =
+                                [state, index, launch_members, prepare_launches_locked, &members,
+                                 mode, collect, required, cap, operation_token,
+                                 soft_cancelled_tokens, preserves_token_paused_children,
+                                 completion_executor, interrupted, settled, control](
+                                    std::exception_ptr error, PlanExecution result) {
+                                    bool                        post_selection    = false;
+                                    bool                        cancel_all        = false;
+                                    bool                        cancel_all_preserve = false;
+                                    bool                        cancel_all_store_abort = false;
+                                    std::vector<PreparedLaunch> to_launch;
+                                    bool                        signal_completion = false;
+                                    detail::CoalescerWriterGuard finished_writer_guard;
                                     {
                                         std::lock_guard lock(state->mutex);
                                         state->errors[index] = error;
+                                        if (is_store_write_failure(error) && !state->store_error)
+                                            state->store_error = error;
                                         if (!error) state->results[index] = std::move(result);
                                         state->finished[index] = true;
                                         state->finish_order.push_back(index);
                                         ++state->completed;
                                         if (state->active != 0) --state->active;
+                                        finished_writer_guard = std::move(state->member_writer_guards[index]);
 
-                                        const bool paused =
-                                            interrupted(state->errors[index], state->results[index]);
+                                        const bool paused = interrupted(state->errors[index],
+                                                                        state->results[index]);
                                         const bool member_failed =
                                             !paused && (error || state->results[index]->status !=
                                                                      ProgramTerminalStatus::Completed);
-                                        if (paused) state->paused = true;
+                                        if (paused) {
+                                            state->paused = true;
+                                            ++state->quorum_waiting;
+                                        } else if (state->results[index] &&
+                                                   state->results[index]->status ==
+                                                       ProgramTerminalStatus::Completed) {
+                                            ++state->quorum_successes;
+                                        }
                                         // #400: a replayed member settles at once. While the
                                         // member this attempt answers runs, the decision it
                                         // would take is held, so that member consumes the
@@ -6224,9 +7995,18 @@ asio::awaitable<void> execute_run_attempt(std::shared_ptr<RunControl> control,
                                         const bool release = state->held && state->answered &&
                                                              index == *state->answered;
                                         if (release) state->held = false;
-                                        if (operation_token->is_cancelled() && !state->terminal) {
-                                            state->terminal = true;
-                                            cancel_all      = true;
+                                        if (state->store_error && !state->terminal) {
+                                            state->terminal        = true;
+                                            cancel_all             = true;
+                                            cancel_all_store_abort = !(operation_token->is_cancelled() &&
+                                                                       !preserves_token_paused_children(
+                                                                           operation_token));
+                                            cancel_all_preserve = cancel_all_store_abort;
+                                        } else if (operation_token->is_cancelled() && !state->terminal) {
+                                            state->terminal     = true;
+                                            cancel_all          = true;
+                                            cancel_all_preserve = preserves_token_paused_children(
+                                                operation_token);
                                         } else if (mode == "race" && (!paused || release) &&
                                                    !state->terminal) {
                                             if (hold) {
@@ -6244,17 +8024,8 @@ asio::awaitable<void> execute_run_attempt(std::shared_ptr<RunControl> control,
                                                 post_selection             = true;
                                             }
                                         } else if (mode == "quorum" && !state->terminal) {
-                                            std::size_t successes = 0;
-                                            std::size_t waiting   = 0;
-                                            for (std::size_t i = 0; i < state->results.size(); ++i) {
-                                                if (!state->finished[i]) continue;
-                                                if (interrupted(state->errors[i], state->results[i]))
-                                                    ++waiting;
-                                                else if (state->results[i] &&
-                                                         state->results[i]->status ==
-                                                             ProgramTerminalStatus::Completed)
-                                                    ++successes;
-                                            }
+                                            const std::size_t successes = state->quorum_successes;
+                                            const std::size_t waiting   = state->quorum_waiting;
                                             // A paused member may still succeed once it resumes.
                                             const bool decided =
                                                 successes >= required ||
@@ -6267,10 +8038,13 @@ asio::awaitable<void> execute_run_attempt(std::shared_ptr<RunControl> control,
                                                 if (successes >= required) {
                                                     for (std::size_t i = 0;
                                                          i < state->results.size(); ++i)
-                                                        if (state->finished[i] && state->results[i] &&
+                                                        if (state->finished[i] &&
+                                                            state->results[i] &&
                                                             state->results[i]->status ==
-                                                                ProgramTerminalStatus::Completed)
-                                                            state->quorum_members.push_back(i);
+                                                                ProgramTerminalStatus::Completed) {
+                                                            state->in_quorum[i] = 1;
+                                                            state->has_quorum   = true;
+                                                        }
                                                 }
                                                 state->terminal = true;
                                                 cancel_all      = true;
@@ -6279,28 +8053,51 @@ asio::awaitable<void> execute_run_attempt(std::shared_ptr<RunControl> control,
 
                                         if (state->initial_launches_registered && !state->terminal &&
                                             !state->paused && !state->selection_scheduled &&
-                                            !state->held &&
-                                            !post_selection && state->next < state->order.size()) {
-                                            // A member counts as active only once it launches, so the
-                                            // members chosen here count against the cap as well.
+                                            !state->held && !post_selection &&
+                                            state->next < state->order.size()) {
+                                            // Pre-register every chosen replacement inside state->mutex
+                                            // so active/tokens/scopes reflect them before dispatch.
+                                            std::vector<std::size_t> to_launch_indices;
                                             while (state->next < state->order.size() &&
-                                                   state->active + to_launch.size() < cap)
-                                                to_launch.push_back(state->order[state->next++]);
+                                                   state->active + to_launch_indices.size() < cap)
+                                                to_launch_indices.push_back(
+                                                    state->order[state->next++]);
+                                            if (!to_launch_indices.empty())
+                                                to_launch = prepare_launches_locked(
+                                                    *state, to_launch_indices);
                                         }
                                         signal_completion =
                                             to_launch.empty() && settled(*state, members.size());
                                     }
+                                    finished_writer_guard.release();
                                     if (post_selection) {
                                         asio::post(completion_executor, [state, mode, collect,
-                                                                         operation_token, interrupted,
-                                                                         settled,
+                                                                         operation_token,
+                                                                         soft_cancelled_tokens,
+                                                                         preserves_token_paused_children,
+                                                                         interrupted, settled,
+                                                                         control,
                                                                          member_count =
                                                                              members.size()]() {
-                                            std::vector<std::size_t> to_cancel;
-                                            bool                     signal_completion = false;
+                                            std::vector<std::pair<std::shared_ptr<JavaScriptScopeState>,
+                                                                  std::shared_ptr<graph::CancelToken>>>
+                                                 to_cancel;
+                                            bool store_abort       = false;
+                                            bool signal_completion = false;
                                             {
                                                 std::lock_guard lock(state->mutex);
-                                                if (!state->terminal) {
+                                                if (state->store_error && !state->terminal) {
+                                                    state->terminal = true;
+                                                    store_abort = !(operation_token->is_cancelled() &&
+                                                                    !preserves_token_paused_children(
+                                                                        operation_token));
+                                                    for (std::size_t i = 0;
+                                                         i < state->started.size(); ++i)
+                                                        if (state->started[i])
+                                                            to_cancel.emplace_back(
+                                                                state->scopes[i],
+                                                                state->tokens[i]);
+                                                } else if (!state->terminal) {
                                                     // Settle on the first member to finish; a
                                                     // paused member has not finished.
                                                     std::optional<std::size_t> selected;
@@ -6323,72 +8120,240 @@ asio::awaitable<void> execute_run_attempt(std::shared_ptr<RunControl> control,
                                                         for (std::size_t i = 0;
                                                              i < state->started.size(); ++i)
                                                             if (state->started[i] && i != *selected)
-                                                                to_cancel.push_back(i);
+                                                                to_cancel.emplace_back(
+                                                                    state->scopes[i],
+                                                                    state->tokens[i]);
                                                     } else {
                                                         state->selection_scheduled = false;
                                                     }
                                                 }
                                                 signal_completion = settled(*state, member_count);
                                             }
-                                            for (const auto index : to_cancel) {
-                                                if (state->scopes[index])
-                                                    state->scopes[index]->cancel_children(
-                                                        CancellationCause::ParentTerminal);
-                                                if (state->tokens[index])
-                                                    state->tokens[index]->cancel();
+                                            if (store_abort) {
+                                                control->abort_attempt_for_store_failure();
+                                                for (const auto& [cancel_scope, cancel_token] : to_cancel) {
+                                                    if (cancel_scope)
+                                                        cancel_scope->abort_children_for_store_failure();
+                                                    if (cancel_token) cancel_token->cancel();
+                                                }
+                                            } else {
+                                                const bool preserve_post =
+                                                    operation_token->is_cancelled() &&
+                                                    preserves_token_paused_children(operation_token);
+                                                for (const auto& [cancel_scope, cancel_token] : to_cancel) {
+                                                    if (cancel_token && !preserve_post)
+                                                        soft_cancelled_tokens->mark_hard(cancel_token);
+                                                    if (cancel_scope)
+                                                        cancel_scope->cancel_children(
+                                                            CancellationCause::ParentTerminal,
+                                                            preserve_post);
+                                                    if (cancel_token) cancel_token->cancel();
+                                                }
                                             }
                                             if (signal_completion)
                                                 state->completion->try_send(asio::error_code(), 1);
                                         });
                                     }
                                     if (cancel_all) {
-                                        std::vector<std::size_t> to_cancel;
+                                        std::vector<std::pair<std::shared_ptr<JavaScriptScopeState>,
+                                                              std::shared_ptr<graph::CancelToken>>>
+                                            to_cancel;
                                         {
                                             std::lock_guard lock(state->mutex);
                                             for (std::size_t i = 0; i < state->started.size(); ++i)
-                                                if (state->started[i]) to_cancel.push_back(i);
+                                                if (state->started[i])
+                                                    to_cancel.emplace_back(state->scopes[i],
+                                                                           state->tokens[i]);
                                         }
-                                        for (const auto member_index : to_cancel) {
-                                            if (state->scopes[member_index])
-                                                state->scopes[member_index]->cancel_children(
-                                                    CancellationCause::ParentTerminal);
-                                            if (state->tokens[member_index])
-                                                state->tokens[member_index]->cancel();
+                                        if (cancel_all_store_abort) {
+                                            control->abort_attempt_for_store_failure();
+                                            for (const auto& [cancel_scope, cancel_token] : to_cancel) {
+                                                if (cancel_scope)
+                                                    cancel_scope->abort_children_for_store_failure();
+                                                if (cancel_token) cancel_token->cancel();
+                                            }
+                                        } else {
+                                            for (const auto& [cancel_scope, cancel_token] : to_cancel) {
+                                                if (cancel_token && !cancel_all_preserve)
+                                                    soft_cancelled_tokens->mark_hard(cancel_token);
+                                                if (cancel_scope)
+                                                    cancel_scope->cancel_children(
+                                                        CancellationCause::ParentTerminal,
+                                                        cancel_all_preserve);
+                                                if (cancel_token) cancel_token->cancel();
+                                            }
                                         }
                                     }
                                     if (!to_launch.empty()) (*launch_members)(to_launch);
                                     if (signal_completion)
                                         state->completion->try_send(asio::error_code(), 1);
-                                }));
+                                };
+                            if (item.replayed) {
+                                asio::post(completion_executor,
+                                           [on_complete    = std::move(on_complete),
+                                            settled_result = PlanExecution(*replayed[index])]() mutable {
+                                               on_complete(std::exception_ptr{},
+                                                           std::move(settled_result));
+                                           });
+                            } else if (is_immediate_join_member(members[index].kind())) {
+                                asio::co_spawn(
+                                    completion_executor,
+                                    run_posted_join_member(
+                                        completion_executor, execute_command, members[index],
+                                        operation_id + "/member/" + std::to_string(index),
+                                        item.token, item.scope, scope_depth + 1,
+                                        reconnect_child_only),
+                                    asio::bind_executor(completion_executor,
+                                                        std::move(on_complete)));
+                            } else {
+                                asio::co_spawn(
+                                    executor,
+                                    run_posted_join_member(
+                                        executor, execute_command, members[index],
+                                        operation_id + "/member/" + std::to_string(index),
+                                        item.token, item.scope, scope_depth + 1,
+                                        reconnect_child_only),
+                                    asio::bind_executor(completion_executor,
+                                                        std::move(on_complete)));
+                            }
+                        } catch (...) {
+                            const auto dispatch_error = std::current_exception();
+                            const bool store_abort    = is_store_write_failure(dispatch_error);
+                            std::vector<std::pair<std::shared_ptr<JavaScriptScopeState>,
+                                                  std::shared_ptr<graph::CancelToken>>>
+                                                                      to_cancel;
+                            bool                                      signal_completion = false;
+                            std::vector<detail::CoalescerWriterGuard> failed_writer_guards;
+                            {
+                                std::lock_guard lock(state->mutex);
+                                if (store_abort && !state->store_error)
+                                    state->store_error = dispatch_error;
+                                for (std::size_t rem = pos; rem < prepared.size(); ++rem) {
+                                    const auto rem_idx       = prepared[rem].index;
+                                    state->errors[rem_idx]   = dispatch_error;
+                                    state->finished[rem_idx] = true;
+                                    state->finish_order.push_back(rem_idx);
+                                    ++state->completed;
+                                    if (state->active != 0) --state->active;
+                                    failed_writer_guards.push_back(std::move(state->member_writer_guards[rem_idx]));
+                                }
+                                if (mode == "all" && !collect && !state->winner)
+                                    state->winner = prepared[pos].index;
+                                state->terminal = true;
+                                for (std::size_t i = 0; i < state->started.size(); ++i) {
+                                    if (state->started[i] && !state->finished[i])
+                                        to_cancel.emplace_back(state->scopes[i], state->tokens[i]);
+                                }
+                                signal_completion = settled(*state, members.size());
+                            }
+                            failed_writer_guards.clear();
+                            if (store_abort) {
+                                control->abort_attempt_for_store_failure();
+                                for (const auto& [cancel_scope, cancel_token] : to_cancel) {
+                                    if (cancel_scope) cancel_scope->abort_children_for_store_failure();
+                                    if (cancel_token) cancel_token->cancel();
+                                }
+                            } else {
+                                const bool preserve_dispatch =
+                                    (control->cancellation_cause() == CancellationCause::None ||
+                                     control->preserves_paused_children()) &&
+                                    (!operation_token->is_cancelled() ||
+                                     preserves_token_paused_children(operation_token));
+                                for (const auto& [cancel_scope, cancel_token] : to_cancel) {
+                                    if (cancel_token) {
+                                        if (preserve_dispatch)
+                                            soft_cancelled_tokens->mark_soft(cancel_token);
+                                        else
+                                            soft_cancelled_tokens->mark_hard(cancel_token);
+                                    }
+                                    if (cancel_scope)
+                                        cancel_scope->cancel_children(
+                                            CancellationCause::ParentTerminal, preserve_dispatch);
+                                    if (cancel_token) cancel_token->cancel();
+                                }
+                            }
+                            if (signal_completion) {
+                                try {
+                                    asio::post(completion_executor, [state] {
+                                        (void)state->completion->try_send(asio::error_code(), 1);
+                                    });
+                                } catch (...) {
+                                    (void)state->completion->try_send(asio::error_code(), 1);
+                                }
+                            }
+                            return;
+                        }
                     }
                 };
-                state->next = first_launches;
-                std::vector<std::size_t> initial_launches(
-                    state->order.begin(),
-                    state->order.begin() + static_cast<std::ptrdiff_t>(first_launches));
-                (*launch_members)(initial_launches);
-                std::vector<std::size_t> deferred_launches;
-                bool                     signal_completion = false;
+                if (mode == "all" && !collect && replay_count == 0 && !operation_token->is_cancelled() &&
+                    !control->recorded_replay && active_javascript_command) {
+                    std::vector<std::string> initial_await_ids;
+                    {
+                        std::lock_guard lock(await_starts_mutex);
+                        for (std::size_t pos = 0; pos < first_launches; ++pos) {
+                            const auto index = state->order[pos];
+                            if (state->replayed[index]) continue;
+                            collect_launch_await_starts(
+                                members[index],
+                                operation_id + "/member/" + std::to_string(index),
+                                scope_depth + 1, await_starts, initial_await_ids);
+                        }
+                    }
+                    if (!initial_await_ids.empty()) {
+                        const auto publication = co_await await_start_publication.lock_async();
+                        const auto now_unix    = unix_time_ms();
+                        json       starts_to_publish = json::object();
+                        {
+                            std::lock_guard lock(await_starts_mutex);
+                            for (const auto& id : initial_await_ids) {
+                                if (!await_starts.contains(id)) starts_to_publish[id] = now_unix;
+                            }
+                        }
+                        if (!starts_to_publish.empty()) {
+                            const auto& active    = *active_javascript_command;
+                            auto publish_call_pre = control->publish_javascript_command(
+                                active.ordinal, active.command, active.effect_identity,
+                                std::nullopt, std::nullopt, std::nullopt, std::nullopt,
+                                starts_to_publish, attempt_commands);
+                            const auto published = co_await std::move(publish_call_pre);
+                            switch (published) {
+                                case ProgramTransitionPublishResult::Published:
+                                case ProgramTransitionPublishResult::AlreadyPresent: break;
+                                case ProgramTransitionPublishResult::Conflict:
+                                case ProgramTransitionPublishResult::Stale:
+                                case ProgramTransitionPublishResult::RetryableConflict:
+                                    if (control->taken_over())
+                                        co_return fail(ProgramTerminalStatus::Failed, "P_RUN_TAKEN_OVER",
+                                                       "Program run was taken over by another recovery");
+                                    co_return fail(ProgramTerminalStatus::Failed, "P_JS_COMMAND_JOURNAL",
+                                                   "Could not durably record the start of a "
+                                                   "JavaScript await");
+                                case ProgramTransitionPublishResult::Collected:
+                                    co_return fail(ProgramTerminalStatus::Failed, "P_STORAGE_COLLECTED",
+                                                   "JavaScript await referenced a collected storage object");
+                                case ProgramTransitionPublishResult::Unknown:
+                                    throw_publish_result_unknown();
+                            }
+                            std::lock_guard lock(await_starts_mutex);
+                            for (const auto& [id, recorded_start] : starts_to_publish.items()) {
+                                await_starts[id] = recorded_start_ms(recorded_start);
+                                pending_await_batches.erase(id);
+                            }
+                        }
+                    }
+                }
+                std::vector<PreparedLaunch> initial_prepared;
                 {
                     std::lock_guard lock(state->mutex);
-                    // A fast member may finish while this loop is still registering its
-                    // siblings. Do not permit that completion to close the join early.
+                    state->next = first_launches;
+                    std::vector<std::size_t> initial_indices(
+                        state->order.begin(),
+                        state->order.begin() + static_cast<std::ptrdiff_t>(first_launches));
+                    initial_prepared = prepare_launches_locked(*state, initial_indices);
                     state->initial_launches_registered = true;
-                    if (!state->terminal && !state->paused && !state->selection_scheduled &&
-                        !state->held && state->next < state->order.size()) {
-                        while (state->next < state->order.size() &&
-                               state->active + deferred_launches.size() < cap)
-                            deferred_launches.push_back(state->order[state->next++]);
-                    }
-                    signal_completion =
-                        deferred_launches.empty() && settled(*state, members.size());
                 }
-                if (!deferred_launches.empty()) (*launch_members)(deferred_launches);
-                // Sent on the channel's strand, as every member's completion is:
-                // the channel is not thread-safe.
-                if (signal_completion)
-                    asio::post(completion_executor,
-                               [state] { (void)state->completion->try_send(asio::error_code(), 1); });
+                auto parent_pause_guard = control->transitions.pause_writer_slot();
+                (*launch_members)(initial_prepared);
 
                 co_await asio::co_spawn(
                     completion_executor,
@@ -6399,6 +8364,7 @@ asio::awaitable<void> execute_run_attempt(std::shared_ptr<RunControl> control,
                         (void)ignored;
                     },
                     asio::use_awaitable);
+                parent_pause_guard.release();
                 if (control->refusal_claimed()) co_return PlanExecution{};
 
                 PlanExecution joined;
@@ -6406,17 +8372,32 @@ asio::awaitable<void> execute_run_attempt(std::shared_ptr<RunControl> control,
                 std::vector<std::optional<PlanExecution>> results;
                 std::vector<std::exception_ptr>           errors;
                 std::optional<std::size_t>                winner;
-                std::vector<std::size_t>                  quorum_members;
+                bool                                      has_quorum = false;
+                std::vector<std::uint8_t>                 in_quorum;
                 bool                                      decided = false;
                 bool                                      paused  = false;
+                std::exception_ptr                        store_error;
                 {
                     std::lock_guard lock(state->mutex);
-                    results        = std::move(state->results);
-                    errors         = std::move(state->errors);
-                    winner         = state->winner;
-                    quorum_members = state->quorum_members;
-                    decided        = state->terminal;
-                    paused         = state->paused;
+                    results     = std::move(state->results);
+                    errors      = std::move(state->errors);
+                    winner      = state->winner;
+                    has_quorum  = state->has_quorum;
+                    in_quorum   = std::move(state->in_quorum);
+                    decided     = state->terminal;
+                    paused      = state->paused;
+                    store_error = state->store_error;
+                }
+                if (store_error) std::rethrow_exception(store_error);
+                if (control->aborted_for_store_failure()) {
+                    throw StoreWriteFailure(
+                        "JavaScript join aborted due to durable store write failure");
+                }
+                for (std::size_t i = 0; i < results.size(); ++i) {
+                    if (!errors[i] && results[i] &&
+                        (co_await refresh_js_paused_member(*control, *results[i]))) {
+                        paused = true;
+                    }
                 }
                 // #397: the join ends by the rule of a Core step (#392). A
                 // cancelled join ends cancelled. Otherwise a member paused on
@@ -6430,6 +8411,7 @@ asio::awaitable<void> execute_run_attempt(std::shared_ptr<RunControl> control,
                 // failure; in every join that pauses, a member paused on an
                 // uncertain effect is asked before an ordinary question.
                 std::optional<std::size_t> reconciling;
+                std::optional<std::size_t> ambiguous;
                 bool                       member_failed = false;
                 for (std::size_t i = 0; i < results.size(); ++i) {
                     if (errors[i]) {
@@ -6439,6 +8421,8 @@ asio::awaitable<void> execute_run_attempt(std::shared_ptr<RunControl> control,
                     if (!results[i]) continue;
                     if (reconciliation_pause(*results[i])) {
                         if (!reconciling) reconciling = i;
+                    } else if (results[i]->status == ProgramTerminalStatus::AmbiguousEffect) {
+                        if (!ambiguous) ambiguous = i;
                     } else if (results[i]->status != ProgramTerminalStatus::Completed &&
                                results[i]->status != ProgramTerminalStatus::Interrupted &&
                                results[i]->status != ProgramTerminalStatus::Cancelled) {
@@ -6448,19 +8432,23 @@ asio::awaitable<void> execute_run_attempt(std::shared_ptr<RunControl> control,
                 const bool decided_by_success =
                     (mode == "race" && winner && !errors[*winner] && results[*winner] &&
                      results[*winner]->status == ProgramTerminalStatus::Completed) ||
-                    (mode == "quorum" && !quorum_members.empty());
+                    (mode == "quorum" && has_quorum);
                 const bool hold_for_reconciliation =
                     reconciling && !operation_token->is_cancelled() && !decided_by_success &&
                     (decided || member_failed);
-                if (paused && (!decided || hold_for_reconciliation)) {
+                const bool hold_for_ambiguous = ambiguous.has_value();
+                const bool join_cancelled =
+                    operation_token->is_cancelled() ||
+                    control->cancellation_cause() != CancellationCause::None;
+                if (paused && (!decided || hold_for_reconciliation || hold_for_ambiguous)) {
                     // The join is Interrupted on its first member paused on
                     // an uncertain effect, else on its first paused member
-                    // (#401). Its output holds the results so far in
+                    // (#401), or AmbiguousEffect when held only by ambiguous
+                    // members. Its output holds the results so far in
                     // declaration order.
                     PlanExecution paused_join;
-                    paused_join.status = ProgramTerminalStatus::Interrupted;
                     paused_join.output = json::array();
-                    std::optional<std::size_t> resumed_member = reconciling;
+                    std::optional<std::size_t> interrupted_member;
                     for (std::size_t i = 0; i < results.size(); ++i) {
                         const auto& member = results[i];
                         paused_join.output.push_back(
@@ -6471,11 +8459,18 @@ asio::awaitable<void> execute_run_attempt(std::shared_ptr<RunControl> control,
                         paused_join.execution_trace.insert(paused_join.execution_trace.end(),
                                                            member->execution_trace.begin(),
                                                            member->execution_trace.end());
-                        if (member->status == ProgramTerminalStatus::Interrupted) {
-                            if (!resumed_member) resumed_member = i;
-                            // A paused nested join keeps the members that settled in it.
+                        if (is_paused_status(member->status)) {
+                            if (member->status == ProgramTerminalStatus::Interrupted &&
+                                !interrupted_member)
+                                interrupted_member = i;
+                            // A paused nested join keeps the members that settled in it,
+                            // and any awaited ambiguous child identities.
                             for (const auto& [key, record] : member->settled_members.items())
                                 paused_join.settled_members[key] = record;
+                            paused_join.js_waited_children.insert(
+                                paused_join.js_waited_children.end(),
+                                member->js_waited_children.begin(),
+                                member->js_waited_children.end());
                             continue;
                         }
                         // Only a member's own end is kept; one cancelled with the
@@ -6510,9 +8505,31 @@ asio::awaitable<void> execute_run_attempt(std::shared_ptr<RunControl> control,
                             javascript_command_terminal_result(
                                 recorded, to_string(recorded.status), ProgramUsage{});
                     }
-                    auto& resumed = *results[*resumed_member];
+                    const auto preferred_interrupted =
+                        reconciling ? reconciling : interrupted_member;
+                    const bool prefer_ambiguous =
+                        hold_for_ambiguous &&
+                        (join_cancelled || decided_by_success ||
+                         (decided && !hold_for_reconciliation) ||
+                         !preferred_interrupted ||
+                         results[*preferred_interrupted]->interrupt_checkpoint.has_value());
+                    const auto resumed_member =
+                        prefer_ambiguous ? ambiguous : preferred_interrupted;
+                    auto& resumed                    = *results[*resumed_member];
+                    paused_join.status               = resumed.status;
                     paused_join.interrupt            = std::move(resumed.interrupt);
                     paused_join.interrupt_checkpoint = std::move(resumed.interrupt_checkpoint);
+                    if (paused_join.status == ProgramTerminalStatus::AmbiguousEffect) {
+                        paused_join.js_waited_children.clear();
+                        for (const auto& member : results) {
+                            if (member && member->status == ProgramTerminalStatus::AmbiguousEffect) {
+                                paused_join.js_waited_children.insert(
+                                    paused_join.js_waited_children.end(),
+                                    member->js_waited_children.begin(),
+                                    member->js_waited_children.end());
+                            }
+                        }
+                    }
                     co_return paused_join;
                 }
                 const auto make_member_failure =
@@ -6544,9 +8561,7 @@ asio::awaitable<void> execute_run_attempt(std::shared_ptr<RunControl> control,
                     // finish while the rest are cancelled do not join the result.
                     std::size_t successes = 0;
                     for (std::size_t i = 0; i < results.size(); ++i) {
-                        if (!quorum_members.empty() &&
-                            std::find(quorum_members.begin(), quorum_members.end(), i) ==
-                                quorum_members.end())
+                        if (has_quorum && !in_quorum[i])
                             continue;
                         if (results[i] && results[i]->status == ProgramTerminalStatus::Completed) {
                             ++successes;
@@ -6598,10 +8613,11 @@ asio::awaitable<void> execute_run_attempt(std::shared_ptr<RunControl> control,
                 co_return joined;
             };
 
-            PlanExecution       result;
-            std::optional<json> response;
-            std::uint64_t       command_sequence = 0;
-            const auto          root_scope       = std::make_shared<JavaScriptScopeState>();
+            PlanExecution                   result;
+            std::optional<json>             response;
+            std::uint64_t                   command_sequence = 0;
+            const auto                      root_scope       = std::make_shared<JavaScriptScopeState>();
+            std::optional<ProgramRunRecord> cached_replay_run;
             for (;;) {
                 if (control->refusal_claimed()) co_return PlanExecution{};
                 if (control->cancel_token->is_cancelled()) {
@@ -6630,6 +8646,12 @@ asio::awaitable<void> execute_run_attempt(std::shared_ptr<RunControl> control,
                     }
                     const auto& recorded_commands = control->recorded_replay
                         ? control->recorded_replay->commands : durable_commands;
+                    std::unordered_map<std::uint64_t, std::size_t> max_completed_index;
+                    for (std::size_t index = 0; index < recorded_commands.size(); ++index) {
+                        if (recorded_commands[index].completed()) {
+                            max_completed_index[recorded_commands[index].command_ordinal()] = index;
+                        }
+                    }
                     for (std::size_t index = 0; index < recorded_commands.size(); ++index) {
                         const auto& recorded = recorded_commands[index];
                         if (recorded.bundle_id() != control->bundle_id ||
@@ -6642,13 +8664,10 @@ asio::awaitable<void> execute_run_attempt(std::shared_ptr<RunControl> control,
                                      {"coordinate_id", recorded.coordinate_id()}});
                         }
                         if (recorded.pending()) {
-                            const auto completed = std::find_if(
-                                recorded_commands.begin() + static_cast<std::ptrdiff_t>(index + 1),
-                                recorded_commands.end(), [&](const auto& later) {
-                                    return later.command_ordinal() == recorded.command_ordinal() &&
-                                           later.completed();
-                                });
-                            if (completed == recorded_commands.end()) {
+                            const auto completed =
+                                max_completed_index.find(recorded.command_ordinal());
+                            if (completed == max_completed_index.end() ||
+                                completed->second <= index) {
                                 throw_runtime_diagnostic(
                                     "P_JS_COMMAND_JOURNAL_MISMATCH",
                                     "JavaScript command journal contains an unconsumed entry",
@@ -6677,13 +8696,14 @@ asio::awaitable<void> execute_run_attempt(std::shared_ptr<RunControl> control,
                     ? control->recorded_replay->commands : durable_commands;
                 bool       child_resume_authorized      = false;
                 auto       child_recovery_mode = ChildRecoveryMode::None;
-                const auto found_prior = std::find_if(
-                    prior_commands.rbegin(), prior_commands.rend(),
-                    [&](const auto& entry) { return entry.command_ordinal() == ordinal; });
+                sync_prior_command_index(prior_commands);
+                const auto found_prior = latest_prior_command_index.find(ordinal);
                 const std::optional<ProgramJavaScriptCommandJournalEntry> prior =
-                    found_prior != prior_commands.rend()
-                        ? std::optional<ProgramJavaScriptCommandJournalEntry>(*found_prior)
+                    found_prior != latest_prior_command_index.end()
+                        ? std::optional<ProgramJavaScriptCommandJournalEntry>(
+                              prior_commands[found_prior->second])
                         : std::nullopt;
+                std::optional<json> prior_settled_members;
                 std::function<asio::awaitable<ChildRecoveryMode>(
                     const JavaScriptCommand&, std::string, std::size_t)>
                     can_resume_command_child;
@@ -6693,8 +8713,8 @@ asio::awaitable<void> execute_run_attempt(std::shared_ptr<RunControl> control,
                     if (depth > kMaxJavaScriptStructuredScopeDepth)
                         co_return ChildRecoveryMode::None;
                     if (candidate.kind() == JavaScriptCommandKind::Spawn) {
-                        const auto args = candidate.arguments();
-                        const auto mode = (co_await control->can_recover_child(
+                        const auto& args = detail::JavaScriptCommandAccess::arguments_ref(candidate);
+                        const auto  mode = (co_await control->can_recover_child(
                             args.at("child_binding").get<std::string>(),
                             args.at("input"), child_operation));
                         if (mode == ChildRecoveryMode::Existing)
@@ -6702,14 +8722,14 @@ asio::awaitable<void> execute_run_attempt(std::shared_ptr<RunControl> control,
                         co_return mode;
                     }
                     if (candidate.kind() == JavaScriptCommandKind::Await) {
-                        co_return (co_await can_resume_command_child(
-                            JavaScriptCommand::from_json(candidate.arguments().at("command")),
-                            child_operation + "/await", depth + 1));
+                        const auto* child = detail::JavaScriptCommandAccess::await_child(candidate);
+                        co_return child ? (co_await can_resume_command_child(
+                                              *child, child_operation + "/await", depth + 1))
+                                        : ChildRecoveryMode::None;
                     }
                     if (candidate.kind() == JavaScriptCommandKind::Join) {
-                        const auto& members = candidate.arguments().at("members");
-                        const auto settled_members =
-                            prior ? prior->settled_members() : std::optional<json>{};
+                        const auto& members = detail::JavaScriptCommandAccess::join_members(candidate);
+                        const auto& settled_members = prior_settled_members;
                         auto combined = ChildRecoveryMode::None;
                         for (std::size_t index = 0; index < members.size(); ++index) {
                             const auto member_op =
@@ -6719,8 +8739,7 @@ asio::awaitable<void> execute_run_attempt(std::shared_ptr<RunControl> control,
                                 continue;
                             }
                             const auto mode = co_await can_resume_command_child(
-                                JavaScriptCommand::from_json(members.at(index)), member_op,
-                                depth + 1);
+                                members[index], member_op, depth + 1);
                             if (mode == ChildRecoveryMode::None)
                                 co_return ChildRecoveryMode::None;
                             if (mode == ChildRecoveryMode::Synthesis)
@@ -6740,8 +8759,19 @@ asio::awaitable<void> execute_run_attempt(std::shared_ptr<RunControl> control,
                     existing_child_operations.clear();
                     const auto mode =
                         (co_await can_resume_command_child(command_value, operation_id, 0));
-                    co_return mode == ChildRecoveryMode::Unrecorded ? ChildRecoveryMode::None
-                                                                    : mode;
+                    if (mode == ChildRecoveryMode::Unrecorded) {
+                        const bool settled_join_continuation =
+                            control->rejoin_paused_children &&
+                            command_value.kind() == JavaScriptCommandKind::Join &&
+                            prior_settled_members.has_value() &&
+                            prior_settled_members->is_object() &&
+                            !prior_settled_members->empty();
+                        if (!control->recover_existing_child_commands &&
+                            !settled_join_continuation) {
+                            co_return ChildRecoveryMode::None;
+                        }
+                    }
+                    co_return mode;
                 };
                 if (control->recorded_replay) {
                     if (!prior || !prior->completed() ||
@@ -6756,8 +8786,8 @@ asio::awaitable<void> execute_run_attempt(std::shared_ptr<RunControl> control,
 
                 if (prior) {
                     if (prior->bundle_id() != control->bundle_id ||
-                        detail::canonical_json_bytes(prior->command().to_json()) !=
-                            detail::canonical_json_bytes(command_value.to_json()) ||
+                        detail::JavaScriptCommandAccess::canonical_bytes(prior->command()) !=
+                            detail::JavaScriptCommandAccess::canonical_bytes(command_value) ||
                         prior->effect_identity() != std::optional<std::string>(effect_id)) {
                         throw_runtime_diagnostic(
                             "P_JS_COMMAND_JOURNAL_MISMATCH",
@@ -6775,6 +8805,7 @@ asio::awaitable<void> execute_run_attempt(std::shared_ptr<RunControl> control,
                         auto recorded =
                             decode_javascript_command_result(*prior->terminal_result(), *control);
                         if (control->recorded_replay) {
+                            cached_replay_run.reset();
                             const auto durable_before_dispatch =
                                 co_await control->async_transitions().load(control->owner_scope, control->run_id);
                             if (!durable_before_dispatch)
@@ -6796,13 +8827,22 @@ asio::awaitable<void> execute_run_attempt(std::shared_ptr<RunControl> control,
                                 reservation.remaining, reservation.reservation, std::nullopt,
                                 std::nullopt, attempt_commands);
                             const auto pending = co_await std::move(publish_call_2);
-                            if (pending != ProgramTransitionPublishResult::Published &&
-                                pending != ProgramTransitionPublishResult::AlreadyPresent) {
-                                if (control->taken_over())
-                                    throw_runtime_diagnostic("P_RUN_TAKEN_OVER",
-                                        "Program run was taken over by another recovery");
-                                throw_runtime_diagnostic("P_REPLAY_COMMAND",
-                                    "Captured command target coordinate lost its CAS");
+                            switch (pending) {
+                                case ProgramTransitionPublishResult::Published:
+                                case ProgramTransitionPublishResult::AlreadyPresent: break;
+                                case ProgramTransitionPublishResult::Conflict:
+                                case ProgramTransitionPublishResult::Stale:
+                                case ProgramTransitionPublishResult::RetryableConflict:
+                                    if (control->taken_over())
+                                        throw_runtime_diagnostic("P_RUN_TAKEN_OVER",
+                                            "Program run was taken over by another recovery");
+                                    throw_runtime_diagnostic("P_REPLAY_COMMAND",
+                                        "Captured command target coordinate lost its CAS");
+                                case ProgramTransitionPublishResult::Collected:
+                                    throw_runtime_diagnostic("P_STORAGE_COLLECTED",
+                                        "Captured command target coordinate referenced a collected storage object");
+                                case ProgramTransitionPublishResult::Unknown:
+                                    throw_publish_result_unknown();
                             }
                             // If result publication fails, the owned work stays spent;
                             // do not refund its reservation or invent an external effect.
@@ -6847,13 +8887,22 @@ asio::awaitable<void> execute_run_attempt(std::shared_ptr<RunControl> control,
                                 remaining, RunBudget{}, std::nullopt, std::nullopt,
                                 attempt_commands);
                             const auto completed = co_await std::move(publish_call_3);
-                            if (completed != ProgramTransitionPublishResult::Published &&
-                                completed != ProgramTransitionPublishResult::AlreadyPresent) {
-                                if (control->taken_over())
-                                    throw_runtime_diagnostic("P_RUN_TAKEN_OVER",
-                                        "Program run was taken over by another recovery");
-                                throw_runtime_diagnostic("P_REPLAY_COMMAND",
-                                    "Captured command result lost its exact target CAS");
+                            switch (completed) {
+                                case ProgramTransitionPublishResult::Published:
+                                case ProgramTransitionPublishResult::AlreadyPresent: break;
+                                case ProgramTransitionPublishResult::Conflict:
+                                case ProgramTransitionPublishResult::Stale:
+                                case ProgramTransitionPublishResult::RetryableConflict:
+                                    if (control->taken_over())
+                                        throw_runtime_diagnostic("P_RUN_TAKEN_OVER",
+                                            "Program run was taken over by another recovery");
+                                    throw_runtime_diagnostic("P_REPLAY_COMMAND",
+                                        "Captured command result lost its exact target CAS");
+                                case ProgramTransitionPublishResult::Collected:
+                                    throw_runtime_diagnostic("P_STORAGE_COLLECTED",
+                                        "Captured command result referenced a collected storage object");
+                                case ProgramTransitionPublishResult::Unknown:
+                                    throw_publish_result_unknown();
                             }
                             unreconciled_javascript_remaining = remaining;
                             settled_javascript_wall_time_ms = replay_work.wall_time_ms;
@@ -6874,22 +8923,36 @@ asio::awaitable<void> execute_run_attempt(std::shared_ptr<RunControl> control,
                             replayed.execution_trace = std::move(recorded.execution_trace);
                             co_return replayed;
                         }
-                        if (const auto durable_replay =
-                                co_await control->async_transitions().load(control->owner_scope, control->run_id)) {
-                            unreconciled_javascript_remaining = durable_replay->remaining_budget();
+                        if (!cached_replay_run) {
+                            cached_replay_run = co_await control->async_transitions().load(
+                                control->owner_scope, control->run_id);
+                        }
+                        if (cached_replay_run) {
+                            unreconciled_javascript_remaining = cached_replay_run->remaining_budget();
                         }
                         if (command_value.kind() == JavaScriptCommandKind::Checkpoint) {
                             co_await control->hold_latest_handoff_if_requested(ordinal);
+                            cached_replay_run.reset();
                         }
                         response = std::move(recorded.output);
                         continue;
                     }
 
+                    cached_replay_run.reset();
+                    prior_settled_members = prior->settled_members();
+
                     // #391: an await of this command that started in an
                     // earlier attempt keeps its recorded start.
                     if (const auto starts = prior->await_started_at()) {
+                        if (!starts->is_object())
+                            throw_runtime_diagnostic("P_JS_COMMAND_JOURNAL",
+                                                     "Recorded await start is malformed");
+                        std::map<std::string, std::uint64_t> parsed_starts;
+                        for (const auto& [op_id, ts] : starts->items()) {
+                            parsed_starts.emplace(op_id, recorded_start_ms(ts));
+                        }
                         std::lock_guard lock(await_starts_mutex);
-                        await_starts = *starts;
+                        await_starts = std::move(parsed_starts);
                     }
                     child_recovery_mode = co_await can_resume_child();
                     if (command_value.kind() == JavaScriptCommandKind::Checkpoint) {
@@ -6905,7 +8968,7 @@ asio::awaitable<void> execute_run_attempt(std::shared_ptr<RunControl> control,
                                 (co_await validate_javascript_command(command_value, operation_id, 0)))
                             co_return std::move(*failure);
                         child_resume_authorized = true;
-                        if (const auto settled = prior->settled_members()) {
+                        if (const auto& settled = prior_settled_members) {
                             const auto member_prefix = operation_id + "/member/";
                             for (const auto& [member, record] : settled->items()) {
                                 if (!member.starts_with(member_prefix))
@@ -6938,7 +9001,7 @@ asio::awaitable<void> execute_run_attempt(std::shared_ptr<RunControl> control,
                         // join recorded it as settled, before the process stopped: its
                         // answer is spent, and recovery replays it like every other
                         // settled member instead of resuming its Core again.
-                        const auto settled = prior->settled_members();
+                        const auto& settled = prior_settled_members;
                         if (!settled || !settled->contains(*resume_operation)) {
                             exact_core_resume = std::pair{*resume_operation, *checkpoint_id};
                             supplied_core_resume_required = true;
@@ -6956,8 +9019,10 @@ asio::awaitable<void> execute_run_attempt(std::shared_ptr<RunControl> control,
                             resumed_join_members = *settled;
                         }
                     } else if (auto saved = co_await javascript_recovery_checkpoints(
-                                   control, command_value, operation_id,
-                                   prior->await_started_at().value_or(json::object()))) {
+                                   control, command_value, operation_id, [&] {
+                                       std::lock_guard lock(await_starts_mutex);
+                                       return await_starts;
+                                   }())) {
                         // #402: the command's calls that saved a Core checkpoint
                         // continue from it; one that saved none is reconciled.
                         if (auto failure =
@@ -6991,6 +9056,8 @@ asio::awaitable<void> execute_run_attempt(std::shared_ptr<RunControl> control,
                                                  *control, ordinal, command_value, effect_id)};
                         co_return result;
                     }
+                } else {
+                    cached_replay_run.reset();
                 }
                 if (exact_resume_authorized || child_resume_authorized ||
                     checkpoint_resume_authorized || recovery_resume_authorized) {
@@ -7049,7 +9116,7 @@ asio::awaitable<void> execute_run_attempt(std::shared_ptr<RunControl> control,
                                                error.diagnostic().code, error.diagnostic().message,
                                                operation_id);
                     }
-                    if (auto failure = reserve_operations(operation_id, command_count))
+                    if (auto failure = (co_await reserve_operations(operation_id, command_count)))
                         co_return std::move(*failure);
                     if (auto failure = (co_await validate_javascript_command(command_value, operation_id, 0)))
                         co_return std::move(*failure);
@@ -7091,26 +9158,36 @@ asio::awaitable<void> execute_run_attempt(std::shared_ptr<RunControl> control,
                         ordinal, command_value, effect_id, std::nullopt, pending_remaining,
                         resource_reservation, std::nullopt, std::nullopt, attempt_commands);
                     const auto pending_published = co_await std::move(publish_call_4);
-                    if (pending_published == ProgramTransitionPublishResult::AlreadyPresent) {
-                        unreconciled_javascript_remaining = pending_remaining;
-                        result.status                     = ProgramTerminalStatus::Interrupted;
-                        result.interrupt =
-                            ProgramInterrupt{"javascript", command_value.to_json(), std::nullopt,
-                                             javascript_command_pending_effect(
-                                                 *control, ordinal, command_value, effect_id)};
-                        co_return result;
-                    }
-                    if (pending_published != ProgramTransitionPublishResult::Published) {
-                        if (control->taken_over()) {
+                    switch (pending_published) {
+                        case ProgramTransitionPublishResult::Published: break;
+                        case ProgramTransitionPublishResult::AlreadyPresent:
+                            unreconciled_javascript_remaining = pending_remaining;
+                            result.status                     = ProgramTerminalStatus::Interrupted;
+                            result.interrupt =
+                                ProgramInterrupt{"javascript", command_value.to_json(), std::nullopt,
+                                                 javascript_command_pending_effect(
+                                                     *control, ordinal, command_value, effect_id)};
+                            co_return result;
+                        case ProgramTransitionPublishResult::Conflict:
+                        case ProgramTransitionPublishResult::Stale:
+                        case ProgramTransitionPublishResult::RetryableConflict:
+                            if (control->taken_over()) {
+                                throw_runtime_diagnostic(
+                                    "P_RUN_TAKEN_OVER",
+                                    "Program run was taken over by another recovery",
+                                    json{{"command_ordinal", ordinal}, {"effect_identity", effect_id}});
+                            }
                             throw_runtime_diagnostic(
-                                "P_RUN_TAKEN_OVER",
-                                "Program run was taken over by another recovery",
+                                "P_JS_COMMAND_JOURNAL",
+                                "Could not durably publish the JavaScript command before dispatch",
                                 json{{"command_ordinal", ordinal}, {"effect_identity", effect_id}});
-                        }
-                        throw_runtime_diagnostic(
-                            "P_JS_COMMAND_JOURNAL",
-                            "Could not durably publish the JavaScript command before dispatch",
-                            json{{"command_ordinal", ordinal}, {"effect_identity", effect_id}});
+                        case ProgramTransitionPublishResult::Collected:
+                            throw_runtime_diagnostic(
+                                "P_STORAGE_COLLECTED",
+                                "JavaScript command publication referenced a collected storage object",
+                                json{{"command_ordinal", ordinal}, {"effect_identity", effect_id}});
+                        case ProgramTransitionPublishResult::Unknown:
+                            throw_publish_result_unknown();
                     }
                     unreconciled_javascript_remaining = pending_remaining;
                     active_javascript_command =
@@ -7127,9 +9204,16 @@ asio::awaitable<void> execute_run_attempt(std::shared_ptr<RunControl> control,
                 // A handler cannot await: the read of the durable remainder waits for the end of the chain.
                 bool reload_remaining_after_child_recovery = false;
                 try {
+                    const bool reconnect_child_ops =
+                        child_recovery_mode == ChildRecoveryMode::Existing ||
+                        child_recovery_mode == ChildRecoveryMode::Unrecorded;
                     command_result = co_await execute_command(
                         command_value, operation_id, control->cancel_token, root_scope, 0, false,
-                        child_recovery_mode == ChildRecoveryMode::Existing);
+                        reconnect_child_ops);
+                } catch (const StoreWriteFailure&) {
+                    throw;
+                } catch (const graph::detail::CheckpointWriteStoreError&) {
+                    throw;
                 } catch (const EventSinkError& error) {
                     command_result = plan_failure(ProgramTerminalStatus::Failed, "P_EVENT_SINK",
                                                   error.what(), operation_id);
@@ -7138,7 +9222,8 @@ asio::awaitable<void> execute_run_attempt(std::shared_ptr<RunControl> control,
                         plan_failure(ProgramTerminalStatus::Cancelled, "P_RUNTIME_CANCELLED",
                                      error.what(), operation_id);
                 } catch (const ProgramDiagnosticError& error) {
-                    if (child_recovery_mode == ChildRecoveryMode::Existing &&
+                    if ((child_recovery_mode == ChildRecoveryMode::Existing ||
+                         child_recovery_mode == ChildRecoveryMode::Unrecorded) &&
                         error.diagnostic().code == "P_CHILD_RECOVERY") {
                         reload_remaining_after_child_recovery = true;
                         active_javascript_command.reset();
@@ -7172,7 +9257,7 @@ asio::awaitable<void> execute_run_attempt(std::shared_ptr<RunControl> control,
                 existing_child_operations.clear();
                 {
                     std::lock_guard lock(await_starts_mutex);
-                    await_starts = json::object();
+                    await_starts.clear();
                     pending_await_batches.clear();
                 }
                 if (recovery_active) {
@@ -7221,7 +9306,7 @@ asio::awaitable<void> execute_run_attempt(std::shared_ptr<RunControl> control,
                                               std::numeric_limits<std::uint32_t>::max()))};
                 settled_javascript_wall_time_ms += command_usage.wall_time_ms;
 
-                if (command_result.status == ProgramTerminalStatus::Interrupted) {
+                if (is_paused_status(command_result.status)) {
                     // A join resumes the member it paused on, whichever member
                     // wrote the last checkpoint (#380).
                     if (command_result.interrupt_checkpoint) {
@@ -7237,25 +9322,45 @@ asio::awaitable<void> execute_run_attempt(std::shared_ptr<RunControl> control,
                             std::nullopt, command_result.settled_members, std::nullopt,
                             attempt_commands);
                         const auto recorded = co_await std::move(publish_call_5);
-                        if (recorded != ProgramTransitionPublishResult::Published &&
-                            recorded != ProgramTransitionPublishResult::AlreadyPresent) {
-                            if (control->taken_over()) {
+                        switch (recorded) {
+                            case ProgramTransitionPublishResult::Published:
+                            case ProgramTransitionPublishResult::AlreadyPresent: break;
+                            case ProgramTransitionPublishResult::Conflict:
+                            case ProgramTransitionPublishResult::Stale:
+                            case ProgramTransitionPublishResult::RetryableConflict:
+                                if (control->taken_over()) {
+                                    throw_runtime_diagnostic(
+                                        "P_RUN_TAKEN_OVER",
+                                        "Program run was taken over by another recovery",
+                                        json{{"command_ordinal", ordinal}, {"effect_identity", effect_id}});
+                                }
                                 throw_runtime_diagnostic(
-                                    "P_RUN_TAKEN_OVER",
-                                    "Program run was taken over by another recovery",
+                                    "P_JS_COMMAND_JOURNAL",
+                                    "Could not durably record the settled members of a paused join",
                                     json{{"command_ordinal", ordinal}, {"effect_identity", effect_id}});
-                            }
-                            throw_runtime_diagnostic(
-                                "P_JS_COMMAND_JOURNAL",
-                                "Could not durably record the settled members of a paused join",
-                                json{{"command_ordinal", ordinal}, {"effect_identity", effect_id}});
+                            case ProgramTransitionPublishResult::Collected:
+                                throw_runtime_diagnostic(
+                                    "P_STORAGE_COLLECTED",
+                                    "Paused join publication referenced a collected storage object",
+                                    json{{"command_ordinal", ordinal}, {"effect_identity", effect_id}});
+                            case ProgramTransitionPublishResult::Unknown:
+                                throw_publish_result_unknown();
                         }
+                    }
+                    if (command_result.status == ProgramTerminalStatus::AmbiguousEffect &&
+                        !command_result.js_waited_children.empty()) {
+                        json waited = json::object();
+                        for (const auto& [op_id, child_id] : command_result.js_waited_children) {
+                            waited[op_id] = json{{"kind", "entered"}, {"child_run_id", child_id}};
+                        }
+                        control->set_settled_branches(std::move(waited));
                     }
                     // The command's reservation is released only when it paused in a Core call of its own, at a
                     // checkpoint it wrote. A command that waits on a child (an await of a spawn) pauses at the
                     // checkpoint of an earlier call and keeps it (#658); the terminal record asks the same.
                     const auto checkpoint_now = root_checkpoint();
-                    if (detail::transition::interrupt_releases_command_reservation(
+                    if (command_result.status == ProgramTerminalStatus::Interrupted &&
+                        detail::transition::interrupt_releases_command_reservation(
                             checkpoint_before_command, checkpoint_now,
                             // A checkpoint that moved during the command was published with its event.
                             checkpoint_now && !(checkpoint_before_command && *checkpoint_before_command == *checkpoint_now),
@@ -7299,28 +9404,49 @@ asio::awaitable<void> execute_run_attempt(std::shared_ptr<RunControl> control,
                                                       resource_reservation, settlement_usage)
                         : settle_budget(durable->remaining_budget(), settlement_usage);
                 ProgramTransitionPublishResult published;
+                allow_js_ambiguous_disposition_on_store_failure =
+                    command_value.kind() != JavaScriptCommandKind::Spawn;
                 try {
                     auto publish_call_6 = control->publish_javascript_command(
                         ordinal, command_value, effect_id, terminal_result, remaining, RunBudget{},
                         std::nullopt, std::nullopt, attempt_commands);
                     published = co_await std::move(publish_call_6);
                 } catch (const EventSinkError&) {
+                    allow_js_ambiguous_disposition_on_store_failure = false;
                     unreconciled_javascript_remaining = remaining;
                     active_javascript_command.reset();
                     throw;
+                } catch (const ProgramDiagnosticError& error) {
+                    allow_js_ambiguous_disposition_on_store_failure = false;
+                    // A result refused for its size keeps the command active: its pending entry and reservation are
+                    // what the store holds, and the attempt's end is built from them.
+                    if (is_transition_too_large(error)) refused_command_result = std::current_exception();
+                    throw;
                 }
-                if (published != ProgramTransitionPublishResult::Published &&
-                    published != ProgramTransitionPublishResult::AlreadyPresent) {
-                    if (control->taken_over()) {
+                allow_js_ambiguous_disposition_on_store_failure = false;
+                switch (published) {
+                    case ProgramTransitionPublishResult::Published:
+                    case ProgramTransitionPublishResult::AlreadyPresent: break;
+                    case ProgramTransitionPublishResult::Conflict:
+                    case ProgramTransitionPublishResult::Stale:
+                    case ProgramTransitionPublishResult::RetryableConflict:
+                        if (control->taken_over()) {
+                            throw_runtime_diagnostic(
+                                "P_RUN_TAKEN_OVER",
+                                "Program run was taken over by another recovery",
+                                json{{"command_ordinal", ordinal}, {"effect_identity", effect_id}});
+                        }
                         throw_runtime_diagnostic(
-                            "P_RUN_TAKEN_OVER",
-                            "Program run was taken over by another recovery",
+                            "P_JS_COMMAND_JOURNAL",
+                            "Could not durably publish the JavaScript command result",
                             json{{"command_ordinal", ordinal}, {"effect_identity", effect_id}});
-                    }
-                    throw_runtime_diagnostic(
-                        "P_JS_COMMAND_JOURNAL",
-                        "Could not durably publish the JavaScript command result",
-                        json{{"command_ordinal", ordinal}, {"effect_identity", effect_id}});
+                    case ProgramTransitionPublishResult::Collected:
+                        throw_runtime_diagnostic(
+                            "P_STORAGE_COLLECTED",
+                            "JavaScript command result referenced a collected storage object",
+                            json{{"command_ordinal", ordinal}, {"effect_identity", effect_id}});
+                    case ProgramTransitionPublishResult::Unknown:
+                        throw_publish_result_unknown();
                 }
                 unreconciled_javascript_remaining = remaining;
                 active_javascript_command.reset();
@@ -7359,7 +9485,7 @@ asio::awaitable<void> execute_run_attempt(std::shared_ptr<RunControl> control,
                 // completed in it, as a define()-only attempt does (#359).
                 plan_result.execution_trace =
                     plan_result.status == ProgramTerminalStatus::Completed ||
-                            plan_result.status == ProgramTerminalStatus::Interrupted
+                            is_paused_status(plan_result.status)
                         ? std::move(javascript_trace)
                         : core_progress->completed_nodes();
             } catch (const JavaScriptCompileError& error) {
@@ -7384,11 +9510,11 @@ asio::awaitable<void> execute_run_attempt(std::shared_ptr<RunControl> control,
                 root_id, std::move(plan_input),
                 program_root_core_thread_id(control->run_id,
                                             control->materialized->root->compiled_plan_identity),
-                0, control->cancel_token);
+                0, control->cancel_token, std::string{});
             // A paused plan resumes the call it paused on, whichever call wrote
             // the last checkpoint, and its Interrupted record carries what it
             // recorded (#384, #386).
-            if (plan_result.status == ProgramTerminalStatus::Interrupted) {
+            if (is_paused_status(plan_result.status)) {
                 if (plan_result.interrupt_checkpoint) {
                     std::lock_guard lock(plan_mutex);
                     last_root_checkpoint = plan_result.interrupt_checkpoint;
@@ -7434,7 +9560,12 @@ asio::awaitable<void> execute_run_attempt(std::shared_ptr<RunControl> control,
             ? completed_run_overrun(control->granted_budget, outcome.usage,
                                     !control->recorded_replay, monetary && monetary->exceeded())
             : std::optional<BudgetOverrun>{};
-        if (apply_terminal_cause(control, outcome, terminal_cause, cancellation_message)) {
+        if (plan_result.status == ProgramTerminalStatus::AmbiguousEffect &&
+            terminal_cause != CancellationCause::EventSink) {
+            outcome.status    = plan_result.status;
+            outcome.interrupt = std::move(plan_result.interrupt);
+            outcome.failure.reset();
+        } else if (apply_terminal_cause(control, outcome, terminal_cause, cancellation_message)) {
         } else if (plan_result.status != ProgramTerminalStatus::Completed) {
             outcome.status    = plan_result.status;
             outcome.interrupt = std::move(plan_result.interrupt);
@@ -7444,8 +9575,9 @@ asio::awaitable<void> execute_run_attempt(std::shared_ptr<RunControl> control,
             completed_over_budget = true;
         } else {
             try {
-                validate_contract_value(outcome.output,
-                                        control->materialized->bundle.output_contract());
+                detail::ProgramBundleAccess::validate_admitted_contract_value(
+                    outcome.output,
+                    detail::ProgramBundleAccess::output_contract_ref(control->materialized->bundle));
                 outcome.status = ProgramTerminalStatus::Completed;
             } catch (const std::exception& error) {
                 outcome.status  = ProgramTerminalStatus::Failed;
@@ -7476,6 +9608,7 @@ asio::awaitable<void> execute_run_attempt(std::shared_ptr<RunControl> control,
         outcome.usage.peak_concurrency   = peak_concurrency.load(std::memory_order_relaxed);
         outcome.usage.node_retries       = node_retries_used();
         outcome.remaining_budget         = settle_budget(control->granted_budget, outcome.usage);
+        outcome.checkpoint               = control->latest_checkpoint();
         apply_terminal_cause(control, outcome, terminal_cause_at_deadline(control, deadline), error.what());
         needs_durable_disposition = true;
     } catch (const graph::CancelledException& error) {
@@ -7501,6 +9634,7 @@ asio::awaitable<void> execute_run_attempt(std::shared_ptr<RunControl> control,
             outcome.failure->core_node    = error.core_node;
             retain_provider_failure(*outcome.failure, error.cause);
             apply_node_failure(*outcome.failure, std::current_exception());
+            if (const auto limit = json_limit_of(error.cause)) apply_json_limit(*outcome.failure, *limit);
         }
         outcome.execution_trace          = core_progress->completed_nodes();
         outcome.usage.wall_time_ms       = elapsed_ms(started_at);
@@ -7558,6 +9692,10 @@ asio::awaitable<void> execute_run_attempt(std::shared_ptr<RunControl> control,
         needs_durable_disposition = true;
     } catch (const graph::CheckpointWriteFenceError& error) {
         outer_refusal = error.refusal();
+    } catch (const StoreWriteFailure&) {
+        store_write_error = std::current_exception();
+    } catch (const graph::detail::CheckpointWriteStoreError&) {
+        store_write_error = std::current_exception();
     } catch (const std::exception& error) {
         outcome = failed_outcome(control, "P_RUNTIME_CORE_FAILURE", error.what());
         retain_provider_failure(*outcome.failure, std::current_exception());
@@ -7599,6 +9737,54 @@ asio::awaitable<void> execute_run_attempt(std::shared_ptr<RunControl> control,
         co_return;
     }
 
+    if (store_write_error) {
+        bool keep_durable_js_outcome = false;
+        if (allow_js_ambiguous_disposition_on_store_failure) {
+            std::exception_ptr leaf_error = store_write_error;
+            std::string        message    = "Program durable store write failed";
+            try {
+                std::rethrow_exception(store_write_error);
+            } catch (const StoreWriteFailure& swf) {
+                message = swf.what();
+                if (swf.cause()) leaf_error = swf.cause();
+            } catch (const std::exception& error) {
+                message = error.what();
+            } catch (...) {
+            }
+            outcome = failed_outcome(control, "P_RUNTIME_CORE_FAILURE", message);
+            retain_provider_failure(*outcome.failure, leaf_error);
+            outcome.execution_trace           = core_progress->completed_nodes();
+            outcome.usage.wall_time_ms        = elapsed_ms(started_at);
+            outcome.usage.model_tokens        = model_tokens(usage);
+            outcome.usage.monetary_microunits = monetary_used();
+            outcome.usage.program_operations  = operation_count;
+            outcome.usage.core_steps          = failed_core_steps(*control, core_progress->steps());
+            outcome.usage.peak_concurrency    = peak_concurrency.load(std::memory_order_relaxed);
+            outcome.usage.node_retries        = node_retries_used();
+            outcome.remaining_budget          = settle_budget(control->granted_budget, outcome.usage);
+            const auto cause                  = terminal_cause_at_deadline(control, deadline);
+            if (!apply_terminal_cause(control, outcome, cause, message) && checkpoint_id) {
+                checkpoint_availability_owed_message = message;
+            }
+            if (checkpoint_availability_owed_message && checkpoint_id &&
+                !co_await checkpoint_is_available(control, *checkpoint_id)) {
+                apply_checkpoint_incompatible(outcome, control, *checkpoint_id, resume_checkpoint,
+                                              *checkpoint_availability_owed_message);
+            }
+            co_await apply_durable_javascript_disposition(outcome);
+            keep_durable_js_outcome =
+                outcome.status == ProgramTerminalStatus::AmbiguousEffect ||
+                (outcome.failure && outcome.failure->provider_outcome);
+        }
+        if (!keep_durable_js_outcome) {
+            co_await control->complete_store_failure_async(store_write_error);
+            cancel_deadline_timer(control->scheduler->deadlines(), std::move(timer));
+            retained_paused_children->clear();
+            co_return;
+        }
+        needs_durable_disposition = false;
+    }
+
     if (checkpoint_availability_owed_message && checkpoint_id &&
         !co_await checkpoint_is_available(control, *checkpoint_id)) {
         apply_checkpoint_incompatible(outcome, control, *checkpoint_id, resume_checkpoint,
@@ -7635,8 +9821,11 @@ asio::awaitable<void> execute_run_attempt(std::shared_ptr<RunControl> control,
     // A run that completed over a budget already has its record, with every
     // budget it exceeded (#443): it is not rewritten, and a run that completed
     // past its deadline stays TimedOut.
+    // Paused (Interrupted / AmbiguousEffect) results keep their interrupt and
+    // cannot be overwritten to BudgetExhausted.
     if (control->budget_exhausted->load(std::memory_order_acquire) &&
-        control->cancellation_cause() == CancellationCause::None && !completed_over_budget) {
+        control->cancellation_cause() == CancellationCause::None && !completed_over_budget &&
+        !is_paused_status(outcome.status)) {
         const auto granted = control->granted_budget.model_tokens;
         const auto used    = outcome.usage.model_tokens;
         if (!(outcome.failure && outcome.failure->provider_outcome)) {
@@ -7719,7 +9908,15 @@ asio::awaitable<void> execute_run_attempt(std::shared_ptr<RunControl> control,
     if (control->refusal_claimed()) {
         co_return;
     }
+    if (control->aborted_for_store_failure() &&
+        outcome.status == ProgramTerminalStatus::Cancelled &&
+        terminal_cause_at_deadline(control, deadline) != CancellationCause::Timeout) {
+        co_await control->complete_store_failure_async(nullptr);
+        retained_paused_children->clear();
+        co_return;
+    }
     (co_await control->complete_async(std::move(outcome)));
+    retained_paused_children->clear();
     co_return;
 }
 

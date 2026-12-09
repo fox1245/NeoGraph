@@ -5,6 +5,10 @@
 
 namespace neograph::program {
 
+namespace detail {
+class ProgramChildSynthesisRecordAccess;
+}  // namespace detail
+
 enum class ProgramChildSynthesisState {
     Reserved,
     Compiling,
@@ -38,6 +42,8 @@ struct ProgramChildSynthesisRecordData {
 class NEOGRAPH_PROGRAM_API ProgramChildSynthesisRecord final {
 public:
     static constexpr std::size_t           MAX_RECORD_BYTES = 8 * 1024 * 1024;
+    static constexpr std::uint32_t         MIN_STORAGE_SCHEMA_VERSION = 1;
+    static constexpr std::uint32_t         STORAGE_SCHEMA_VERSION     = 1;
     static ProgramChildSynthesisRecord     create(ProgramChildSynthesisRecordData data);
     static ProgramChildSynthesisRecord     parse(std::string_view bytes);
     const ProgramChildSynthesisRecordData& data() const noexcept;
@@ -47,6 +53,8 @@ public:
 private:
     struct Impl;
     explicit ProgramChildSynthesisRecord(std::shared_ptr<const Impl> impl);
+    static ProgramChildSynthesisRecord parse_json(const json& value);
+    friend class detail::ProgramChildSynthesisRecordAccess;
     std::shared_ptr<const Impl> impl_;
 };
 

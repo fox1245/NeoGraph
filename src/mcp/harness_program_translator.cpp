@@ -4,6 +4,8 @@
 #include "../program/canonical_json.h"
 #include "../core/json_walk.h"
 #include "../program/javascript.h"
+#include "../program/registry_access.h"
+#include "json_schema_internal.h"
 
 #include <algorithm>
 #include <array>
@@ -293,19 +295,6 @@ bool javascript_exports_runtime_main(const program::ProgramSource& source) {
         .has_control_generator;
 }
 
-std::optional<json> registry_metadata(const program::RegistrySnapshot& registry,
-                                      program::ExecutableKind          kind,
-                                      std::string_view                 name) {
-    const auto entries = registry.manifest().at("entries");
-    for (const auto& entry : entries) {
-        if (entry.value("kind", "") == program::to_string(kind) &&
-            entry.value("name", "") == name) {
-            return entry.at("metadata");
-        }
-    }
-    return std::nullopt;
-}
-
 struct CatalogTool {
     json                        definition;
     program::ExecutableManifest manifest;
@@ -317,19 +306,30 @@ std::map<std::string, CatalogTool> validate_tool_catalog(
     const program::RegistrySnapshot&  registry,
     const HarnessTranslationDefaults& defaults) {
     std::map<std::string, CatalogTool> result;
-    std::size_t                        index = 0;
+    const bool policy_read_only = request.value("policy", json::object()).value("read_only", false);
+    std::optional<std::set<std::string>> allowed_read_only_effects;
+    const auto ensure_allowed_effects = [&]() -> const std::set<std::string>& {
+        if (!allowed_read_only_effects) {
+            allowed_read_only_effects.emplace(defaults.read_only_effects.begin(),
+                                              defaults.read_only_effects.end());
+        }
+        return *allowed_read_only_effects;
+    };
+    std::size_t index = 0;
     for (const auto& tool : request.value("tool_catalog", json::array())) {
         const auto pointer = "/tool_catalog/" + std::to_string(index++);
         const auto id      = tool.at("id").get<std::string>();
         if (id.empty()) fail("H_TOOL_MISSING", pointer + "/id", "Harness tool id is empty");
         if (result.contains(id))
             fail("H_TOOL_DUPLICATE", pointer + "/id", "Harness tool id occurs more than once");
-        const auto manifest = registry.find(program::ExecutableKind::Tool, id);
+        const auto* manifest = program::detail::RegistrySnapshotAccess::find_manifest(
+            registry, program::ExecutableKind::Tool, id);
         if (!manifest)
             fail("H_TOOL_MISSING", pointer + "/id",
                  "Harness tool is absent from the immutable host registry");
 
-        const auto metadata = registry_metadata(registry, program::ExecutableKind::Tool, id);
+        const auto* metadata = program::detail::RegistrySnapshotAccess::find_metadata(
+            registry, program::ExecutableKind::Tool, id);
         if (!metadata ||
             metadata->value("input_schema", json::object()) != tool.at("input_schema") ||
             (tool.contains("output_schema") &&
@@ -338,12 +338,9 @@ std::map<std::string, CatalogTool> validate_tool_catalog(
                  "Harness tool schema disagrees with the host-pinned Tool metadata");
         }
 
-        const bool request_read_only =
-            request.value("policy", json::object()).value("read_only", false) ||
-            tool.value("read_only", false);
+        const bool request_read_only = policy_read_only || tool.value("read_only", false);
         if (request_read_only) {
-            const std::set<std::string> allowed(defaults.read_only_effects.begin(),
-                                                defaults.read_only_effects.end());
+            const auto& allowed = ensure_allowed_effects();
             for (const auto& effect : manifest->declared_effects) {
                 if (!allowed.contains(effect)) {
                     fail("H_EFFECT_UNDECLARED", pointer + "/read_only",
@@ -732,8 +729,10 @@ program::RunInvocation bind_harness_invocation(HarnessInvocationTemplate request
     return invocation;
 }
 
-json harness_program_request_schema() {
-    return json::parse(R"JSON({
+namespace {
+
+const json& cached_harness_program_request_schema() {
+    static const json kSchema = json::parse(R"JSON({
         "type":"object",
         "required":["task","harness","workers"],
         "properties":{
@@ -796,6 +795,13 @@ json harness_program_request_schema() {
         },
         "additionalProperties":false
     })JSON");
+    return kSchema;
+}
+
+}  // namespace
+
+json harness_program_request_schema() {
+    return cached_harness_program_request_schema();
 }
 
 json harness_program_output_schema() {
@@ -825,7 +831,9 @@ HarnessTranslation HarnessRequestTranslator::translate(const json&              
         fail("H_MIGRATION_PROGRAM_JSON", "/harness/mode",
              "Program JSON authoring is frozen; submit JavaScript generator main() source instead");
     try {
-        validate_json_value(request, harness_program_request_schema(), "Harness request", "$");
+        detail::validate_json_value_with_cached_schema(
+            request, "harness-program-request-v1", &cached_harness_program_request_schema,
+            "Harness request", "$");
     } catch (const std::exception& error) {
         fail("H_REQUEST_SCHEMA", "", error.what());
     }
@@ -937,8 +945,10 @@ HarnessTranslation HarnessRequestTranslator::translate(const json&              
     };
     if (!wire.workspace_revision.empty())
         wire.projection["workspace_revision"] = wire.workspace_revision;
+    std::optional<json> parsed_contract_manifest;
     if (contract) {
-        wire.projection["contract_manifest"]      = json::parse(contract->serialize_canonical());
+        parsed_contract_manifest                  = json::parse(contract->serialize_canonical());
+        wire.projection["contract_manifest"]      = *parsed_contract_manifest;
         wire.projection["contract_manifest_hash"] = contract->content_hash();
     }
 
@@ -983,7 +993,7 @@ HarnessTranslation HarnessRequestTranslator::translate(const json&              
                     ? std::vector<program::SourceMapEntry>{}
                     : source_map(document.at("root").at("definition"), source_id, wire.worker_ids);
     auto task = request.at("task");
-    if (contract) task["contract_manifest"] = json::parse(contract->serialize_canonical());
+    if (parsed_contract_manifest) task["contract_manifest"] = std::move(*parsed_contract_manifest);
     auto                      source = authored_source ? std::move(*authored_source)
                                                        : program::ProgramSource::from_cpp_builder(
                                         source_id, 1, std::move(document), {}, std::move(map));

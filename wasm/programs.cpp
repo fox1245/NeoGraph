@@ -45,6 +45,9 @@
 #ifdef NEOGRAPH_JS_STORES
 #include "js_stores.h"
 #endif
+#if NEOGRAPH_BUILD_SQLITE
+#include "sqlite_stores.h"
+#endif
 
 #include <algorithm>
 #include <cmath>
@@ -389,18 +392,20 @@ std::string_view child_synthesis_state_name(ProgramChildSynthesisState state) {
 }
 
 // One Programs object of JavaScript: the stores, the catalog that admits Programs into them, and the runtime that runs them.
-struct Host {
+struct Host : std::enable_shared_from_this<Host> {
     std::string owner;
     RegistrySnapshot registry = make_registry();
     AdmissionProfile profile  = make_profile(registry, MAX_SUPPORTED_CHILD_DEPTH);
     std::optional<PolicySnapshot> policy;
     std::shared_ptr<ProgramCompiler> compiler;
     RunBudget default_budget;
-    std::shared_ptr<ProgramStore>           programs;
-    std::shared_ptr<ProgramTransitionStore> transitions;
-    std::shared_ptr<ProgramCatalog>         catalog;
-    std::shared_ptr<ProgramSynthesisGateway> synthesis_gateway;
-    std::unique_ptr<ProgramRuntime>         runtime;
+    std::shared_ptr<ProgramStore>              programs;
+    std::shared_ptr<ProgramTransitionStore>    transitions;
+    std::shared_ptr<ProgramCoreToolGrantStore> grants;
+    std::shared_ptr<graph::CheckpointStore>    checkpoints;
+    std::shared_ptr<ProgramCatalog>            catalog;
+    std::shared_ptr<ProgramSynthesisGateway>   synthesis_gateway;
+    std::unique_ptr<ProgramRuntime>            runtime;
     // The handles of the runs this object started, by run id, for cancel. A run that reached its end is forgotten.
     std::map<std::string, ProgramHandle> live;
     // A run whose start, resume or fork has not returned its handle yet cannot be cancelled through it. A cancel that
@@ -411,7 +416,7 @@ struct Host {
     // or awaits it, and its entry is dropped by the next fork that finds it expired.
     std::map<std::string, std::weak_ptr<neograph::program::detail::OperationLock>> fork_turns;
     std::map<std::string, std::weak_ptr<neograph::program::detail::OperationLock>> handoff_turns;
-    std::map<std::string, ProgramHandoff> held_handoffs;
+    std::map<std::string, std::shared_ptr<ProgramHandoff>>                           held_handoffs;
     std::map<std::string, std::vector<std::function<void()>>> start_waiters;
     std::map<std::string, std::vector<std::function<void()>>> handoff_waiters;
     std::map<std::string, ProgramChildSynthesisGrant> synthesis_grants;
@@ -419,7 +424,17 @@ struct Host {
     ProgramSynthesisAsyncSemanticValidator synthesis_validator;
     // Runs whose held handoff a synthesis is using: releasing, replacing or cancelling them waits for it to finish.
     std::set<std::string> handoffs_in_use;
-    bool closed = false;
+    int  sqlite_stores_handle = 0;
+    bool closed               = false;
+
+    static void wake_all_waiters(std::map<std::string, std::vector<std::function<void()>>>& map) {
+        auto pending = std::move(map);
+        map.clear();
+        for (auto& [_, waiters] : pending) {
+            for (auto& wake : waiters)
+                if (wake) asio::post(loop().executor(), std::move(wake));
+        }
+    }
 
     static void wake_waiters(std::map<std::string, std::vector<std::function<void()>>>& map,
                              const std::string& run_id) {
@@ -441,7 +456,16 @@ struct Host {
             asio::use_awaitable);
     }
 
-    Host(const json& config, int stores_handle) {
+    Host() = default;
+
+    static asio::awaitable<ProgramSynthesisSemanticDecision> validate_synthesis_guarded(
+        std::shared_ptr<Host> host, const ProgramSynthesisProposal& proposal, const ProgramBundle& bundle,
+        const ProgramSynthesisReservation& reservation) {
+        if (!host || host->closed) throw std::invalid_argument("the Programs object was released");
+        co_return co_await host->validate_synthesis(proposal, bundle, reservation);
+    }
+
+    void init(const json& config, int stores_handle) {
         owner = config.value("owner", "js:programs");
         const auto max_supported_child_depth = child_depth_ceiling_from(config);
         profile = make_profile(registry, max_supported_child_depth);
@@ -458,7 +482,43 @@ struct Host {
 
         std::shared_ptr<const ModuleStore>      modules;
         std::shared_ptr<TaskGraphFragmentStore> fragments;
-        std::shared_ptr<graph::CheckpointStore> checkpoints;
+        const int sqlite_handle = config.value("sqlite_stores", 0);
+        if (sqlite_handle != 0 && stores_handle != 0) {
+            throw std::invalid_argument("cannot combine sqlite_stores and JavaScript stores on one Programs object");
+        }
+        neograph::wasm::JsStoreAdaptOptions adapt_options;
+        if (config.contains("contractVersion")) {
+            const auto& cv = config.at("contractVersion");
+            if (!cv.is_number_integer()) {
+                throw std::invalid_argument("contractVersion must be integer 2 or 3");
+            }
+            const auto ver = cv.get<int>();
+            if (ver != neograph::wasm::kJsTransitionContractV2 && ver != neograph::wasm::kJsTransitionContractV3) {
+                throw std::invalid_argument("contractVersion must be 2 or 3");
+            }
+            adapt_options.transition_contract_version = ver;
+            adapt_options.require_v3_contract         = (ver == neograph::wasm::kJsTransitionContractV3);
+        }
+#if NEOGRAPH_BUILD_SQLITE
+        if (sqlite_handle != 0) {
+            if (adapt_options.transition_contract_version == neograph::wasm::kJsTransitionContractV3) {
+                throw std::invalid_argument("contractVersion 3 is not supported with SQLite stores");
+            }
+            auto* sqlite_set = neograph::wasm::find_sqlite_stores(sqlite_handle);
+            if (!sqlite_set) {
+                throw std::invalid_argument("no SQLite stores under id " + std::to_string(sqlite_handle));
+            }
+            checkpoints          = sqlite_set->checkpoints;
+            programs             = sqlite_set->programs;
+            transitions          = sqlite_set->transitions;
+            grants               = sqlite_set->grants;
+            fragments            = sqlite_set->fragments;
+            modules              = sqlite_set->modules;
+            sqlite_stores_handle = sqlite_handle;
+        }
+#else
+        if (sqlite_handle != 0) throw std::invalid_argument("this module was built without SQLite stores");
+#endif
 #ifdef NEOGRAPH_JS_STORES
         if (stores_handle != 0) {
             // The registration lasts as long as an adapter does, so a run that is cancelled when the object is released can
@@ -467,11 +527,12 @@ struct Host {
                 ng_js_stores_free(*static_cast<const int*>(held));
                 delete static_cast<const int*>(held);
             });
-            auto set    = neograph::wasm::adapt_js_stores(stores_handle, std::move(lease));
+            auto set    = neograph::wasm::adapt_js_stores(stores_handle, adapt_options, std::move(lease));
             programs    = std::move(set.programs);
             modules     = std::move(set.modules);
             fragments   = std::move(set.fragments);
             transitions = std::move(set.transitions);
+            grants      = std::move(set.grants);
             checkpoints = std::move(set.checkpoints);
         }
 #else
@@ -507,14 +568,16 @@ struct Host {
         // `registerSynthesisValidator`); the module decides nothing itself. The gateway accepts it only when it names
         // the validator and contract of the host's grant.
         synthesis_config.validate_semantics_async =
-            [this](const ProgramSynthesisProposal&    proposal,
-                   const ProgramBundle&               bundle,
-                   const ProgramSynthesisReservation& reservation) {
-            return validate_synthesis(proposal, bundle, reservation);
+            [weak = weak_from_this()](const ProgramSynthesisProposal&    proposal,
+                                      const ProgramBundle&               bundle,
+                                      const ProgramSynthesisReservation& reservation) {
+            return validate_synthesis_guarded(weak.lock(), proposal, bundle, reservation);
         };
-        synthesis_config.admission = [this](const ProgramSynthesisProposal&, const ProgramBundle&,
-                                            const ProgramSynthesisReservation&) {
-            return ProgramAdmission{owner, profile, *policy, {}};
+        synthesis_config.admission = [weak = weak_from_this()](const ProgramSynthesisProposal&, const ProgramBundle&,
+                                                               const ProgramSynthesisReservation&) {
+            const auto self = weak.lock();
+            if (!self || self->closed) throw std::invalid_argument("the Programs object was released");
+            return ProgramAdmission{self->owner, self->profile, *self->policy, {}};
         };
         synthesis_gateway = std::make_shared<ProgramSynthesisGateway>(std::move(synthesis_config));
 
@@ -524,26 +587,45 @@ struct Host {
         runtime_config.transitions         = transitions;
         runtime_config.task_graph_fragments = fragments;
         runtime_config.executor            = loop().executor();
+        runtime_config.native_history_archive = nullptr;
+        runtime_config.portable_provider_history_without_archive = true;
         runtime_config.javascript_stack_bytes = javascript.stack_bytes;
         runtime_config.child_synthesis_gateway = synthesis_gateway;
         runtime_config.child_synthesis_grant_resolver =
-            [this](std::string_view scope, std::string_view parent_run, std::string_view grant_id)
+            [weak = weak_from_this()](std::string_view scope, std::string_view parent_run, std::string_view grant_id)
                 -> std::optional<ProgramChildSynthesisGrant> {
-            if (scope != owner) return std::nullopt;
-            const auto found = synthesis_grants.find(std::string(grant_id));
-            if (found == synthesis_grants.end() || found->second.data().parent_run_id != parent_run) return std::nullopt;
+            const auto self = weak.lock();
+            if (!self || self->closed || scope != self->owner) return std::nullopt;
+            const auto found = self->synthesis_grants.find(std::string(grant_id));
+            if (found == self->synthesis_grants.end() || found->second.data().parent_run_id != parent_run) {
+                return std::nullopt;
+            }
             return found->second;
         };
-        runtime_config.checkpoint_handler = [this](ProgramHandle handle, ProgramHandoff lease) {
-            if (closed) return;
+        runtime_config.checkpoint_handler = [weak = weak_from_this()](ProgramHandle handle, ProgramHandoff lease) {
+            const auto self = weak.lock();
+            if (!self || self->closed) return;
             const auto run_id = handle.run_id();
-            live.insert_or_assign(run_id, handle);
-            held_handoffs.insert_or_assign(run_id, std::move(lease));
-            wake_waiters(start_waiters, run_id);
-            wake_waiters(handoff_waiters, run_id);
-            wake_waiters(handoff_waiters, "");
+            self->live.insert_or_assign(run_id, handle);
+            self->held_handoffs.insert_or_assign(run_id, std::make_shared<ProgramHandoff>(std::move(lease)));
+            wake_waiters(self->start_waiters, run_id);
+            wake_waiters(self->handoff_waiters, run_id);
+            wake_waiters(self->handoff_waiters, "");
         };
         runtime = std::make_unique<ProgramRuntime>(std::move(runtime_config));
+    }
+
+    void begin_close() {
+        if (closed) return;
+        closed = true;
+        synthesis_validator = {};
+        std::erase_if(held_handoffs,
+                      [this](const auto& entry) { return !handoffs_in_use.contains(entry.first); });
+        for (const auto& id : starting) cancel_requested.insert(id);
+        for (auto& [id, run] : live)
+            if (!run.try_result()) (void)run.cancel();
+        wake_all_waiters(start_waiters);
+        wake_all_waiters(handoff_waiters);
     }
 
     asio::awaitable<ProgramSynthesisSemanticDecision> validate_synthesis(
@@ -726,39 +808,49 @@ struct Host {
     }
 
     asio::awaitable<ProgramHandle> wait_for_handle(const std::string& run_id) {
-        while (starting.contains(run_id) && !live.contains(run_id)) {
+        while (!closed && starting.contains(run_id) && !live.contains(run_id)) {
             co_await wait_on(start_waiters, run_id);
         }
+        if (closed) throw std::invalid_argument("the Programs object was released");
         if (const auto found = live.find(run_id); found != live.end()) co_return found->second;
         auto reconnected = co_await runtime->reconnect_async(owner, run_id);
+        if (closed) throw std::invalid_argument("the Programs object was released");
         live.insert_or_assign(run_id, reconnected);
         co_return reconnected;
     }
 
-    asio::awaitable<ProgramHandoff*> acquire_handoff(const std::string& run_id) {
+    asio::awaitable<std::shared_ptr<ProgramHandoff>> acquire_handoff(const std::string& run_id) {
         const auto turns = handoff_turns_of(run_id);
         const auto turn  = co_await turns->lock_async();
         if (run_id.empty()) {
             while (!closed) {
                 for (auto& [_, lease] : held_handoffs)
-                    if (lease) {
-                        (void)co_await lease.wait_async();
-                        co_return &lease;
+                    if (lease && *lease) {
+                        auto held = lease;
+                        (void)co_await held->wait_async();
+                        if (closed) throw std::invalid_argument("the Programs object was released");
+                        co_return held;
                     }
                 if (live.empty() && starting.empty()) break;
                 co_await wait_on(handoff_waiters, "");
             }
             throw std::invalid_argument("no active run with a held checkpoint handoff");
         }
-        if (const auto found = held_handoffs.find(run_id); found != held_handoffs.end() && found->second) {
-            (void)co_await found->second.wait_async();
-            co_return &found->second;
+        if (const auto found = held_handoffs.find(run_id);
+            found != held_handoffs.end() && found->second && *found->second) {
+            auto held = found->second;
+            (void)co_await held->wait_async();
+            if (closed) throw std::invalid_argument("the Programs object was released");
+            co_return held;
         }
         auto handle = co_await wait_for_handle(run_id);
         while (!closed) {
-            if (const auto found = held_handoffs.find(run_id); found != held_handoffs.end() && found->second) {
-                (void)co_await found->second.wait_async();
-                co_return &found->second;
+            if (const auto found = held_handoffs.find(run_id);
+                found != held_handoffs.end() && found->second && *found->second) {
+                auto held = found->second;
+                (void)co_await held->wait_async();
+                if (closed) throw std::invalid_argument("the Programs object was released");
+                co_return held;
             }
             if (handle.try_result().has_value()) break;
             if (const auto record = co_await transitions->load(owner, run_id);
@@ -784,7 +876,7 @@ struct Host {
                                 : (options.is_object() && options.contains("runId") && options.at("runId").is_string()
                                        ? options.at("runId").get<std::string>()
                                        : std::string{});
-        const auto* lease = co_await acquire_handoff(run_id);
+        const auto lease  = co_await acquire_handoff(run_id);
         co_return handoff_json(lease->reference(), lease->value());
     }
 
@@ -792,18 +884,19 @@ struct Host {
         if (handoffs_in_use.contains(run_id))
             throw std::invalid_argument("run " + run_id + " has a synthesis in progress on its handoff");
         const auto found = held_handoffs.find(run_id);
-        if (found == held_handoffs.end() || !found->second) co_return json(false);
+        if (found == held_handoffs.end() || !found->second || !*found->second) co_return json(false);
         held_handoffs.erase(found);
         co_return json(true);
     }
 
     asio::awaitable<ExactProgramHandoff> resolve_handoff_for_replace(const std::string& source_run) {
         if (held_handoffs.contains(source_run) || live.contains(source_run) || starting.contains(source_run)) {
-            const auto* lease = co_await acquire_handoff(source_run);
+            const auto lease = co_await acquire_handoff(source_run);
             co_return ExactProgramHandoff{lease->reference(), lease->value()};
         }
         const auto record   = co_await transitions->load(owner, source_run);
         const auto commands = co_await transitions->load_javascript_commands(owner, source_run);
+        if (closed) throw std::invalid_argument("the Programs object was released");
         if (!record || commands.empty() || !commands.back().completed() ||
             commands.back().command().kind() != JavaScriptCommandKind::Checkpoint) {
             throw std::invalid_argument("no checkpoint handoff for run " + source_run);
@@ -864,6 +957,7 @@ struct Host {
         // The exact reference: a refused replacement leaves the source run, and the hold on it, as they were.
         if (handoffs_in_use.contains(source_run))
             throw std::invalid_argument("run " + source_run + " has a synthesis in progress on its handoff");
+        if (closed) throw std::invalid_argument("the Programs object was released");
         auto handle = co_await runtime->replace_async(std::move(resolved.reference), std::move(request), std::move(sink));
         held_handoffs.erase(source_run);
         co_return handle;
@@ -908,6 +1002,7 @@ struct Host {
                 }
             }
         }
+        if (closed) throw std::invalid_argument("the Programs object was released");
         ProgramGraphMigrationTarget target{version, new_run, std::move(sink), std::move(adapter)};
         co_return co_await runtime->migrate_graph_async(source, std::move(target));
     }
@@ -920,7 +1015,7 @@ struct Host {
         const auto child_source = source_from(source_spec, "js:child:" + binding_name);
 
         auto parent_handle = co_await wait_for_handle(parent_run);
-        auto* lease        = co_await acquire_handoff(parent_run);
+        auto lease         = co_await acquire_handoff(parent_run);
         // The hold stays this synthesis's until it returns: no release, replacement or cancellation frees it meanwhile.
         if (!handoffs_in_use.insert(parent_run).second)
             throw std::invalid_argument("run " + parent_run + " has a synthesis in progress on its handoff");
@@ -933,6 +1028,7 @@ struct Host {
         const auto parent_lineage = co_await transitions->load_run_lineage(owner, parent_run);
         if (!parent_record || !parent_lineage) throw std::invalid_argument("no active run " + parent_run);
         const auto parent_version = co_await catalog->resolve_version_async(owner, parent_record->program_version_id());
+        if (closed) throw std::invalid_argument("the Programs object was released");
         if (!parent_version) throw std::invalid_argument("no parent version for run " + parent_run);
 
         // What the child asks for (`budget`, `requestedCapabilities`, `requestedEffects`) and what the host allows it
@@ -1085,6 +1181,7 @@ struct Host {
         const auto turns = fork_turns_of(source_run);
         const auto turn  = co_await turns->lock_async();
         const auto share = co_await fork_share_of(source_run, new_run);
+        if (closed) throw std::invalid_argument("the Programs object was released");
         auto request = invocation(options, version, new_run, budget_from(options.value("budget", json::object()), share),
                                   options.value("input", json::object()));
         request.message_sequence = 2;
@@ -1190,9 +1287,25 @@ int begin(int handle, int call, Make make) {
 // ng_error() set.
 extern "C" EMSCRIPTEN_KEEPALIVE int ng_programs_create(const char* config_json, int stores) {
     try {
-        auto host = std::make_shared<Host>(json::parse(config_json), stores);
-        hosts.emplace(++last_host, std::move(host));
-        return last_host;
+        auto host = std::make_shared<Host>();
+        host->init(json::parse(config_json), stores);
+        const int handle = ++last_host;
+        hosts.emplace(handle, host);
+#if NEOGRAPH_BUILD_SQLITE
+        if (host->sqlite_stores_handle != 0) {
+            if (auto* set = neograph::wasm::find_sqlite_stores(host->sqlite_stores_handle)) {
+                std::weak_ptr<Host> weak_host = host;
+                set->on_close.push_back([weak_host, handle]() {
+                    if (auto locked = weak_host.lock()) {
+                        locked->begin_close();
+                        const auto found = hosts.find(handle);
+                        if (found != hosts.end() && found->second == locked) hosts.erase(found);
+                    }
+                });
+            }
+        }
+#endif
+        return handle;
     } catch (const std::exception& error) {
         neograph::wasm::set_error(error.what());
     } catch (...) {
@@ -1299,13 +1412,7 @@ extern "C" EMSCRIPTEN_KEEPALIVE int ng_programs_result(int handle, int call, con
 extern "C" EMSCRIPTEN_KEEPALIVE void ng_programs_release(int handle) {
     const auto found = hosts.find(handle);
     if (found == hosts.end()) return;
-    auto host    = found->second;
-    host->closed = true;
+    auto host = found->second;
     hosts.erase(found);
-    host->synthesis_validator = {};
-    host->held_handoffs.clear();
-    for (const auto& id : host->starting) host->cancel_requested.insert(id);
-    // A run that is executing is cancelled. One that waits at an interrupt stays as it is in the stores.
-    for (auto& [id, run] : host->live)
-        if (!run.try_result()) (void)run.cancel();
+    host->begin_close();
 }

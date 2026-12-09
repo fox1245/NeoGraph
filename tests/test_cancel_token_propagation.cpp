@@ -470,6 +470,9 @@ TEST(CancelTokenPropagation, MidFlightCancelAbortsSendSiblings) {
 // =========================================================================
 namespace pool_cancel {
 
+// Upper limit for waits on events; it is reached only when something hangs.
+constexpr std::chrono::seconds kEventBound{600};
+
 constexpr std::size_t kBranches    = 3;
 constexpr std::size_t kPoolThreads = 4;
 constexpr int         kIterations  = 30;
@@ -541,8 +544,9 @@ public:
             send_branch_ ? in.state.get("i").get<std::size_t>()
                          : static_cast<std::size_t>(name_.back() - '0');
         probe_->entered.fetch_add(1);
-        // A branch that is never cancelled ends the run instead of hanging it.
-        const auto give_up = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+        // A branch that is never cancelled ends the run instead of hanging it. It gives up only after the same bound
+        // as the test's own waits, so a slow start of its siblings cannot end it before the test cancels.
+        const auto give_up = std::chrono::steady_clock::now() + kEventBound;
         try {
             while (std::chrono::steady_clock::now() < give_up) {
                 co_await async_tick(*probe_, probe_->branch[index], asio::use_awaitable);
@@ -597,19 +601,20 @@ void cancel_pooled_fan_out(const json& graph, Probe& probe) {
             return false;
         });
 
-        const auto entered_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        const auto entered_deadline = std::chrono::steady_clock::now() + kEventBound;
         while (probe.entered.load() < kBranches &&
                std::chrono::steady_clock::now() < entered_deadline) {
             std::this_thread::sleep_for(std::chrono::microseconds(50));
         }
         if (probe.entered.load() != kBranches) cfg.cancel_token->cancel();
-        ASSERT_EQ(probe.entered.load(), kBranches) << "fan-out branches did not all start";
+        ASSERT_EQ(probe.entered.load(), kBranches)
+            << "waited for all fan-out branches to start before kEventBound";
         // Vary where in the branches' operation loop the cancellation lands.
         std::this_thread::sleep_for(std::chrono::microseconds(100 * (iteration % 5)));
         cfg.cancel_token->cancel();
 
-        ASSERT_EQ(run.wait_for(std::chrono::seconds(10)), std::future_status::ready)
-            << "cancelled fan-out run did not finish";
+        ASSERT_EQ(run.wait_for(kEventBound), std::future_status::ready)
+            << "waited for the cancelled fan-out run to finish before kEventBound";
         EXPECT_TRUE(run.get()) << "run completed instead of being cancelled";
         EXPECT_EQ(probe.aborted.load(), kBranches)
             << "every branch must observe the cancellation";

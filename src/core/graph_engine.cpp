@@ -3,6 +3,8 @@
 
 #include "run_context_runtime.h"
 #include "canonical_json.h"
+#include "checkpoint_delta_internal.h"
+#include "coordinator_delta_internal.h"
 #include "failure_routing.h"
 #include "graph_v2_keys.h"
 #include "managed_budget_journal.h"
@@ -28,6 +30,7 @@
 #include <utility>
 #include <algorithm>
 #include <deque>
+#include <exception>
 #include <functional>
 #include <map>
 #include <optional>
@@ -40,6 +43,46 @@
 namespace neograph::graph {
 
 namespace {
+
+// The error a caller sees when a step failed and recording the finished node's
+// result also failed. The step's own failure is the nested exception; the
+// message carries what went wrong while recording.
+class PendingWriteSaveFailure final : public std::runtime_error, public std::nested_exception {
+public:
+    explicit PendingWriteSaveFailure(const std::string& message) : std::runtime_error(message) {}
+};
+
+// Must be called with both failures in hand; throws a PendingWriteSaveFailure
+// whose nested exception is `step_failure`.
+[[noreturn]] void throw_pending_write_save_failure(const std::exception_ptr& step_failure,
+                                                   const std::exception_ptr& save_failure) {
+    std::string message = "Recording the finished node result failed after the step failed: ";
+    try {
+        std::rethrow_exception(save_failure);
+    } catch (const std::exception& error) {
+        message += error.what();
+    } catch (...) {
+        message += "non-standard exception";
+    }
+    try {
+        std::rethrow_exception(step_failure);
+    } catch (...) {
+        // Constructed inside this handler: the nested exception is the step's failure.
+        throw PendingWriteSaveFailure(message);
+    }
+}
+
+// A node whose declared persistence says a resumed run cannot enter it again: a stateless
+// subgraph. Its result has to be on disk before its step commits, so a restart that lost
+// the commit replays the result instead of running the node.
+bool cannot_run_again_on_resume(const std::map<std::string, std::unique_ptr<GraphNode>>& nodes,
+                                const std::string& name) {
+    const auto found = nodes.find(name);
+    if (found == nodes.end()) return false;
+    const auto* child = dynamic_cast<const SubgraphNode*>(found->second.get());
+    return child && child->persistence() == SubgraphPersistence::Stateless;
+}
+
 class GraphGenerationIdentityCarrier final : public Tool {
 public:
     explicit GraphGenerationIdentityCarrier(GraphGenerationIdentity value)
@@ -536,6 +579,11 @@ std::unique_ptr<GraphEngine> GraphEngine::link_impl(CompiledGraph   cg,
             return child && (child->persistence() == SubgraphPersistence::PerInvocation ||
                              child->persistence() == SubgraphPersistence::PerThread);
         });
+    engine->has_stateless_subgraph_ = std::any_of(
+        engine->nodes_.begin(), engine->nodes_.end(), [](const auto& entry) {
+            const auto* child = dynamic_cast<const SubgraphNode*>(entry.second.get());
+            return child && child->persistence() == SubgraphPersistence::Stateless;
+        });
     engine->edges_             = std::move(cg.edges);
     engine->conditional_edges_ = std::move(cg.conditional_edges);
     engine->interrupt_before_  = std::move(cg.interrupt_before);
@@ -558,6 +606,7 @@ std::unique_ptr<GraphEngine> GraphEngine::link_impl(CompiledGraph   cg,
     engine->tool_execution_controller_ = std::move(config.tool_execution_controller);
     engine->hook_runtime_        = std::move(config.hook_runtime);
     engine->native_history_archive_ = std::move(config.native_history_archive);
+    engine->portable_provider_history_without_archive_ = config.portable_provider_history_without_archive;
     engine->tools_               = cg.tools.empty() ? std::move(resources.tools)
                                                    : std::move(cg.tools);
     engine->node_cache_.set_max_entries(config.node_cache_max_entries);
@@ -1170,6 +1219,10 @@ std::string GraphEngine::fork(const std::string& source_thread_id,
     forked.step            = cp_opt->step;
     forked.timestamp       = std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::system_clock::now().time_since_epoch()).count();
+    detail::materialize_subgraph_journal_for_fork(
+        *checkpoint_store_, *cp_opt, forked,
+        checkpoint_store_->retains_native_checkpoint() || bool(cp_opt->native_subgraph_writes),
+        native_history_archive_, portable_provider_history_without_archive_);
 
     if (fork_state.budget_managed() && fork_state.budget_original_ceiling() != 0)
         checkpoint_store_->publish_managed_budget_fork(*cp_opt, forked);
@@ -1188,16 +1241,11 @@ std::string GraphEngine::fork(const std::string& source_thread_id,
 void GraphEngine::init_state(GraphState& state) const {
     executor_->init_state(state);
     state.set_native_history_archive(native_history_archive_);
+    state.set_portable_provider_history_without_archive(portable_provider_history_without_archive_);
 }
 
 void GraphEngine::apply_input(GraphState& state, const json& input) const {
-    if (!input.is_object()) return;
-    auto known = state.channel_names();
-    for (const auto& [key, value] : input.items()) {
-        if (std::find(known.begin(), known.end(), key) != known.end()) {
-            state.write(key, value);
-        }
-    }
+    executor_->apply_input(state, input);
 }
 
 // =========================================================================
@@ -1665,15 +1713,24 @@ asio::awaitable<RunResult> GraphEngine::resume_execute_async(
         hook_context = {metadata.owner_scope, metadata.run_id, metadata.trace_id,
                         config.cancel_token, hook_deadline_for(metadata.deadline)};
     }
+    const bool portable_without_archive =
+        config.portable_provider_history_without_archive || portable_provider_history_without_archive_;
     CheckpointCoordinator coordinator(checkpoint_store, config.thread_id, hook_runtime_,
                                       std::move(hook_context),
-                                      config.native_history_archive ? config.native_history_archive : native_history_archive_);
+                                      config.native_history_archive ? config.native_history_archive : native_history_archive_,
+                                      nullptr,
+                                      portable_without_archive);
     ResumeContext resume_context;
     if (checkpoint_id) {
         resume_context =
             co_await coordinator.load_for_resume_by_id_async(*checkpoint_id);
     } else {
         resume_context = co_await coordinator.load_for_resume_async();
+    }
+    if (resume_context.have_cp) {
+        resources.loaded_checkpoint_id = resume_context.checkpoint_id;
+        resources.loaded_checkpoint_token =
+            detail::CoordinatorDeltaAccess::last_loaded_token(coordinator, resume_context.checkpoint_id);
     }
     if (!resume_context.have_cp) {
         if (checkpoint_id) {
@@ -1696,6 +1753,8 @@ asio::awaitable<RunResult> GraphEngine::resume_execute_async(
         GraphState completed_state;
         init_state(completed_state);
         if (config.native_history_archive) completed_state.set_native_history_archive(config.native_history_archive);
+        if (portable_without_archive)
+            completed_state.set_portable_provider_history_without_archive(true);
         const auto archive = config.native_history_archive ? config.native_history_archive : native_history_archive_;
         const bool finite_standalone = config.model_token_budget != 0 && !config.usage && !resources.provider_call_broker;
         const std::string_view budget_owner = metadata.owner_scope.empty() && archive && finite_standalone
@@ -1785,6 +1844,7 @@ asio::awaitable<GraphEngine::SubgraphRunResult> GraphEngine::run_subgraph_async(
         // The parent run's tool Hooks bound the subgraph's tool calls too,
         // before this engine's own.
         resources.parent_hook_runtime = parent_runtime->tool_hook_runtime;
+        resources.parent_step_durability_barrier = parent_runtime->step_durability_barrier;
         if (parent_runtime->recorded_replay_observation_only) {
             resources.recorded_replay_authority =
                 ::neograph::detail::recorded_replay_authority_token();
@@ -1824,7 +1884,9 @@ asio::awaitable<GraphEngine::SubgraphRunResult> GraphEngine::run_subgraph_async(
                 same_call = stored["_neograph"]["subgraph_parent_call_id"] == journal->parent_call_id;
             }
             if (same_call) {
-                detail::restore_subgraph_write_journal(*checkpoint, journal, parent.native_history_archive);
+                co_await detail::restore_subgraph_write_journal_async(
+                    **resources.checkpoint_store, *checkpoint, journal,
+                    parent.native_history_archive);
                 const json resume_value = parent.resume_value
                     ? *parent.resume_value
                     : json();
@@ -1886,20 +1948,27 @@ GraphEngine::execute_graph_async(
     std::shared_ptr<CheckpointStore> lease_store;
     std::shared_ptr<ProviderOutcomes> owned_outcomes;
     std::size_t source_outcome_count = 0;
+    auto checkpoint_store = resources && resources->checkpoint_store
+        ? *resources->checkpoint_store
+        : checkpoint_store_;
+    const auto parent_barrier = resources ? resources->parent_step_durability_barrier : nullptr;
+    const bool is_same_store_child =
+        checkpoint_store && parent_barrier && parent_barrier->store &&
+        parent_barrier->store.get() == checkpoint_store.get();
     auto execute = [&]() -> asio::awaitable<RunResult> {
 
     GraphState state;
     init_state(state);
     if (config.native_history_archive) state.set_native_history_archive(config.native_history_archive);
+    const bool portable_without_archive =
+        config.portable_provider_history_without_archive || portable_provider_history_without_archive_;
+    if (portable_without_archive) state.set_portable_provider_history_without_archive(true);
 
     // v1.0 (9d): the `state.set_run_cancel_token` smuggling channel is
     // gone — cancel flows through `RunContext::cancel_token` (set just
     // below) on every NodeInput.
 
     StreamMode stream_mode = config.stream_mode;
-    auto checkpoint_store = resources && resources->checkpoint_store
-        ? *resources->checkpoint_store
-        : checkpoint_store_;
     CheckpointHookContext hook_context;
     if (hook_runtime_) {
         hook_context = {metadata.owner_scope, metadata.run_id, metadata.trace_id,
@@ -1908,7 +1977,8 @@ GraphEngine::execute_graph_async(
     CheckpointCoordinator coord(checkpoint_store, config.thread_id, hook_runtime_,
                                 std::move(hook_context),
                                 config.native_history_archive ? config.native_history_archive : native_history_archive_,
-                                resources ? resources->subgraph_write_journal : nullptr);
+                                resources ? resources->subgraph_write_journal : nullptr,
+                                portable_without_archive);
     auto safe_point_request = resources ? resources->safe_point_request : nullptr;
     struct SafePointOperationGuard {
         std::shared_ptr<GraphSafePointRequest> request;
@@ -1945,6 +2015,7 @@ GraphEngine::execute_graph_async(
     ctx.cancel_token = config.cancel_token;
     ctx.provider_outcomes = config.provider_outcomes ? config.provider_outcomes : std::make_shared<ProviderOutcomes>();
     ctx.native_history_archive = config.native_history_archive ? config.native_history_archive : native_history_archive_;
+    ctx.portable_provider_history_without_archive = portable_without_archive;
     ctx.on_provider_event = config.on_provider_event;
     ctx.provider_loop_history = config.provider_loop_history ? config.provider_loop_history : std::make_shared<ProviderLoopHistory>();
     owned_outcomes = ctx.provider_outcomes;
@@ -2057,6 +2128,21 @@ GraphEngine::execute_graph_async(
     const auto step_interrupts = std::shared_ptr<detail::StepInterrupts>(bookkeeping,
                                                                           &bookkeeping->interrupts);
     runtime->step_interrupts   = step_interrupts;
+    const auto deferred_write = std::shared_ptr<detail::DeferredStepWrite>(
+        bookkeeping, &bookkeeping->deferred_write);
+    runtime->deferred_write = deferred_write;
+    std::shared_ptr<detail::StepDurabilityBarrier> step_durability_barrier;
+    if (checkpoint_store && checkpoint_store->durability() == CheckpointDurability::AtBarriers) {
+        step_durability_barrier = std::make_shared<detail::StepDurabilityBarrier>();
+        step_durability_barrier->store = checkpoint_store;
+        step_durability_barrier->parent = parent_barrier;
+    } else if (parent_barrier) {
+        // Stateless subgraphs have no checkpoint store of their own; forward
+        // the parent's barrier so effect gates inside the subgraph sync and
+        // mark the parent's super-step.
+        step_durability_barrier = parent_barrier;
+    }
+    runtime->step_durability_barrier = step_durability_barrier;
     // #396: on a resume of a gate's Before checkpoint, the gates of its step
     // that are answered: the ones the checkpoint carries, and the one it held,
     // which this resume answers. The step runs once every gate is answered.
@@ -2089,6 +2175,8 @@ GraphEngine::execute_graph_async(
     detail::ScopedRunContextRuntime runtime_scope(ctx, std::move(runtime));
 
     std::string last_checkpoint_id;
+    // The id of the step being committed, kept across steps so that a step allocates no string for it.
+    std::string committed_checkpoint_id;
     std::shared_ptr<const Checkpoint> budget_source;
     int start_step = 0;
 
@@ -2103,6 +2191,12 @@ GraphEngine::execute_graph_async(
             reject_missing_original_managed_bank();
         state.restore_checkpoint(
             loaded.channel_values, checkpoint_ephemeral_guard(loaded.metadata), loaded.native_history);
+        if (resources && resources->loaded_checkpoint_token != 0 &&
+            resources->loaded_checkpoint_id == loaded.checkpoint_id) {
+            detail::CoordinatorDeltaAccess::note_restored_checkpoint(
+                coord, state, loaded.checkpoint_id, resources->loaded_checkpoint_token,
+                loaded.channel_values);
+        }
         if (failure_state) failure_state->restore(loaded.metadata);
         budget_source = loaded.managed_budget_source;
         last_checkpoint_id = loaded.checkpoint_id;
@@ -2146,8 +2240,9 @@ GraphEngine::execute_graph_async(
         // checkpoint's recorded step so per-thread step numbering
         // stays meaningful in the trace.
         if (config.resume_if_exists && checkpoint_store) {
-            auto cp_opt =
-                co_await checkpoint_store->load_latest_async(config.thread_id);
+            auto [cp_opt, loaded_token] =
+                co_await detail::CheckpointDeltaAccess::load_latest_with_token_async(
+                    checkpoint_store, config.thread_id);
             if (cp_opt) {
                 if (cp_opt->step < 0 ||
                     cp_opt->step >= std::numeric_limits<int>::max()) {
@@ -2159,6 +2254,10 @@ GraphEngine::execute_graph_async(
                     reject_missing_original_managed_bank();
                 state.restore_checkpoint(
                     cp_opt->channel_values, checkpoint_ephemeral_guard(cp_opt->metadata), cp_opt->native_history);
+                if (loaded_token != 0) {
+                    detail::CoordinatorDeltaAccess::note_restored_checkpoint(
+                        coord, state, cp_opt->id, loaded_token, cp_opt->channel_values);
+                }
                 last_checkpoint_id = cp_opt->id;
                 start_step = static_cast<int>(cp_opt->step + 1);
                 budget_source = std::make_shared<const Checkpoint>(std::move(*cp_opt));
@@ -2236,6 +2335,8 @@ GraphEngine::execute_graph_async(
     const auto checkpoint_metadata = [&] {
         return detail::checkpoint_metadata_for(ctx, detail::CheckpointTiming::BetweenSteps);
     };
+    const bool atomic_step_commit =
+        coord.store() && coord.store()->commits_step_atomically();
     std::vector<Send> pending_sends;
     if (safe_point_request &&
         start_step >= std::numeric_limits<int>::max() - 1) {
@@ -2251,6 +2352,9 @@ GraphEngine::execute_graph_async(
         }
         const int step = static_cast<int>(step_value);
         ctx.step = step;
+        if (step_durability_barrier && step_durability_barrier->store == checkpoint_store) {
+            step_durability_barrier->reset_step();
+        }
         // A budget-aware node cancels the shared sibling scope, not the
         // operation token that owns this graph. Finish the current
         // super-step, persist its exact state, and return a step-limit
@@ -2264,7 +2368,7 @@ GraphEngine::execute_graph_async(
                 const std::string parent_cp_id = last_checkpoint_id;
                 auto checkpoint = co_await coord.commit_super_step_async(
                     state, trace_tag, ready, step, parent_cp_id, barrier_state,
-                    checkpoint_metadata());
+                    checkpoint_metadata(), nullptr, /*barrier=*/true);
                 last_checkpoint_id = std::move(checkpoint.id);
             }
             RunResult result;
@@ -2359,301 +2463,377 @@ GraphEngine::execute_graph_async(
         step_start->state.reset();
         step_interrupts->list.clear();
         step_interrupts->checkpoint_id.clear();
+        deferred_write->reset();
         const auto step_trace_size = trace.size();
 
         // Capture NodeInterrupt outside the catch (GCC-13-safe) so the
         // checkpoint lookup that follows can do its own work.
         // One empty optional, not a bool + two strings + a json: this runs on
         // every super-step of every run, and a default-constructed `json`
-        // allocates a yyjson document. An empty optional allocates nothing,
+        // allocates its backend null wrapper. An empty optional allocates nothing,
         // and the NodeInterrupt inside it is only ever built on the cold path.
         std::optional<NodeInterrupt> interrupt;
         std::vector<StepRouting>     send_routings;
         std::vector<json>            send_failures;
+        bool                         step_committed      = false;
+        bool                         step_fence_refused  = false;
+        std::exception_ptr           step_failure;
 
         try {
-            if (ready.size() == 1) {
-                step_results.push_back(co_await executor_->run_one_async(
-                    ready[0], step, state, replay_results,
-                    coord, last_checkpoint_id, barrier_state,
-                    trace, cb, stream_mode, ctx));
-            } else {
-                if (coord.enabled() && last_checkpoint_id.empty()) {
-                    last_checkpoint_id = co_await coord.save_super_step_async(
-                        state, kFirstStepAnchorNode, ready,
-                        CheckpointPhase::Before, step, last_checkpoint_id,
-                        barrier_state, checkpoint_metadata());
-                }
-                // Sem 3.7: full async fan-out via
-                // asio::experimental::make_parallel_group. The
-                // io_context's worker thread now stays free for other
-                // coroutines while the parallel branches run.
-                step_results = co_await executor_->run_parallel_async(
-                    ready, step, state, replay_results,
-                    coord, last_checkpoint_id, barrier_state,
-                    trace, cb, stream_mode, ctx);
-            }
-
-            // --- Collect Send requests ---
-            // Copied, not moved: the ready nodes' results keep their Sends, so
-            // that a Send that interrupts can record them for resume (#385).
-            for (std::size_t i = 0; i < step_results.size(); ++i) {
-                for (const auto& s : step_results[i].sends) {
-                    pending_sends.push_back(s);
-                    pending_sends.back().source_node = ready[i];
-                }
-            }
-
-            // --- Execute pending Sends BEFORE interrupt_after ---
-            // Sem 3.7.6: async fan-out, parallel_group-backed.
-            // 4.x: per-task StepRoutings flow back so each spawned task's
-            //      Command.goto / default outgoing edge contribute to the
-            //      next super-step routing decision (LangGraph parity).
-            // Most steps spawn no Send; calling the coroutine for an empty batch
-            // would still allocate and tear down its frame just to return nothing.
-            // #385: a Send target that interrupts pauses the run like a ready
-            // node, from a checkpoint that re-enters this whole step.
-            if (!pending_sends.empty()) {
-                const detail::SendStep send_step{ready, step_results, barrier_state};
-                if (coord.enabled() && last_checkpoint_id.empty()) {
-                    last_checkpoint_id = co_await executor_->save_send_step_anchor_async(
-                        send_step, kFirstStepAnchorNode, step, state, coord, ctx);
-                }
-                send_routings = co_await executor_->run_sends_impl_async(
-                    pending_sends, step, state, replay_results,
-                    coord, last_checkpoint_id, trace, cb, stream_mode, ctx, &send_failures,
-                    &send_step);
-            }
-        } catch (const NodeInterrupt& ni) {
-            interrupt = ni;
-        }
-
-        if (interrupt) {
-            RunResult result;
-            result.usage = ctx.usage->snapshot();   // #88
-            // The paused step is re-entered whole: the run reports the state it
-            // started from, like its checkpoint (#385).
-            result.output = step_start->state ? *step_start->state : state.serialize_runtime();
-            trace.resize(step_trace_size);
-            result.native_messages = state.captured_provider_messages().value_or(std::vector<sp::Message>{});
-            result.provider_outcomes = ctx.provider_outcomes->snapshot();
-            result.interrupted     = true;
-            // issue #94: the node that paused — not its reason. The executor
-            // stamps ni.node(); the fallback covers a NodeInterrupt that
-            // reached here without passing through it, which would otherwise
-            // leave the caller with an empty string.
-            result.interrupt_node  = interrupt->node().empty()
-                                       ? interrupt->reason()
-                                       : interrupt->node();
-            result.interrupt_value = detail::interrupt_value_of(*interrupt);
-            // #388: every interrupt of the step, the reported one first.
-            result.interrupts = std::move(step_interrupts->list);
-            step_interrupts->list.clear();
-            if (!result.interrupts.empty()) result.interrupt_id = result.interrupts.front().id;
-            result.execution_trace = std::move(trace);
-
-            // The checkpoint the executor saved for this pause, not the
-            // thread's latest: a store orders a thread's checkpoints by
-            // millisecond timestamp, then step, and every run on a thread
-            // starts again at step 0, so an earlier run's last checkpoint
-            // saved in the same millisecond is "latest" (#386).
-            if (coord.enabled()) {
-                if (!step_interrupts->checkpoint_id.empty()) {
-                    result.checkpoint_id = step_interrupts->checkpoint_id;
+            try {
+                if (ready.size() == 1) {
+                    deferred_write->allow_defer =
+                        atomic_step_commit && coord.records_pending_writes(last_checkpoint_id) &&
+                        !(has_stateless_subgraph_ &&
+                          cannot_run_again_on_resume(nodes_, ready[0]));
+                    step_results.push_back(co_await executor_->run_one_async(
+                        ready[0], step, state, replay_results,
+                        coord, last_checkpoint_id, barrier_state,
+                        trace, cb, stream_mode, ctx));
+                    deferred_write->allow_defer = false;
                 } else {
-                    auto cp_opt = co_await coord.store()->load_latest_async(coord.thread_id());
-                    if (cp_opt) result.checkpoint_id = cp_opt->id;
-                }
-            }
-            co_return result;
-        }
-
-        if (cb && has_mode(stream_mode, StreamMode::VALUES)) {
-            cb(GraphEvent{GraphEvent::Type::CHANNEL_WRITE, "__state__",
-                          state.serialize_runtime()});
-        }
-
-        // Plan the next super-step once, before interrupt_after: an After
-        // checkpoint must resume with the same barrier gating and command
-        // gotos as an uninterrupted run. Build the unified routing list:
-        // original ready-set first, then Send-spawned tasks in fan-in order.
-        // plan_impl unions everyone's edges and applies barrier gating. Per-task
-        // command_goto preempts via plan_impl's Pass 1, matching the
-        // documented "any command_goto wins" semantic.
-        std::vector<StepRouting> unified_routings;
-        unified_routings.reserve(step_results.size() + send_routings.size());
-        for (size_t i = 0; i < step_results.size(); ++i) {
-            StepRouting r;
-            r.node_name = ready[i];
-            if (step_results[i].command
-                && !step_results[i].command->goto_node.empty()) {
-                r.command_goto = step_results[i].command->goto_node;
-            }
-            unified_routings.push_back(std::move(r));
-        }
-        for (auto& sr : send_routings) {
-            unified_routings.push_back(std::move(sr));
-        }
-
-        // #364: which invocations failed as handled and route along their
-        // failure edge. The first record per target is the interrupt payload
-        // if the target has interruptBefore.
-        std::vector<bool> handled;
-        if (failure_routing && failure_routing->routes()) {
-            handled.assign(unified_routings.size(), false);
-            for (std::size_t i = 0; i < unified_routings.size(); ++i) {
-                const json* record = i < step_results.size()
-                    ? detail::failure_route_record(step_results[i])
-                    : (send_failures[i - step_results.size()].is_null()
-                           ? nullptr : &send_failures[i - step_results.size()]);
-                if (!record) continue;
-                handled[i] = true;
-                if (const auto* target = scheduler_->failure_target(unified_routings[i].node_name))
-                    failure_arrivals.emplace(*target, *record);
-            }
-            if (std::none_of(handled.begin(), handled.end(), [](bool value) { return value; }))
-                handled.clear();
-        }
-        // #364: a completed failure target resets the visit counters of the
-        // nodes routed to it; a completed failure-exit node ends the run.
-        for (std::size_t i = 0;
-             (failure_state || (failure_routing && !failure_routing->exits.empty())) &&
-             i < unified_routings.size();
-             ++i) {
-            if (!handled.empty() && handled[i]) continue;
-            const auto& completed = unified_routings[i].node_name;
-            if (failure_state) failure_state->target_completed(*failure_routing, completed);
-            if (!failure_exit) {
-                const auto exit = failure_routing->exits.find(completed);
-                if (exit != failure_routing->exits.end())
-                    failure_exit = json{{"node", completed}, {"code", exit->second}};
-            }
-        }
-
-        auto plan = handled.empty()
-            ? scheduler_->plan_next_step(unified_routings, state, barrier_state)
-            : scheduler_->plan_next_step(unified_routings, state, barrier_state, handled);
-        if (failure_exit) {
-            // An abort ends the run after this super-step, explicitly.
-            plan.ready.clear();
-            plan.hit_end          = true;
-            plan.hit_explicit_end = true;
-        }
-        // A run that stops with a join still holding signals (from members or
-        // not) stalled, unless this final step chose to finish: an edge or
-        // route to __end__, or Command.goto __end__. A node with no successors
-        // ends implicitly, and an end reached in an earlier step does not
-        // cover a signal that arrives later (#357).
-        if (plan.ready.empty() && !plan.hit_explicit_end) {
-            // The routes the scheduler takes: a node's first conditional edge,
-            // otherwise its static edges.
-            const auto successors = [this](const std::string& from) {
-                std::vector<std::string> targets;
-                // #364: a failure edge is a route too.
-                if (const auto* target = scheduler_->failure_target(from))
-                    targets.push_back(*target);
-                for (const auto& ce : conditional_edges_) {
-                    if (ce.from != from) continue;
-                    for (const auto& [key, target] : ce.routes) {
-                        (void)key;
-                        targets.push_back(target);
+                    if (coord.enabled() && last_checkpoint_id.empty()) {
+                        last_checkpoint_id = co_await coord.save_super_step_async(
+                            state, kFirstStepAnchorNode, ready,
+                            CheckpointPhase::Before, step, last_checkpoint_id,
+                            barrier_state, checkpoint_metadata());
                     }
-                    return targets;
+                    // Sem 3.7: full async fan-out via
+                    // asio::experimental::make_parallel_group. The
+                    // io_context's worker thread now stays free for other
+                    // coroutines while the parallel branches run.
+                    step_results = co_await executor_->run_parallel_async(
+                        ready, step, state, replay_results,
+                        coord, last_checkpoint_id, barrier_state,
+                        trace, cb, stream_mode, ctx);
                 }
-                for (const auto& e : edges_)
-                    if (e.from == from) targets.push_back(e.to);
-                return targets;
-            };
-            auto stalls = stalled_barriers(barrier_state, scheduler_->barrier_specs(),
-                                           scheduler_->join_specs(), trace, successors);
-            if (!stalls.empty()) barrier_stall = std::move(stalls);
-        }
 
-        // --- interrupt_after check ---
-        for (const auto& node_name : ready) {
-            if (interrupt_after_.count(node_name) && coord.enabled()) {
-                std::vector<std::string> nexts = plan.ready;
-                if (nexts.empty()) nexts.push_back(std::string(END_NODE));
+                // --- Collect Send requests ---
+                // Copied, not moved: the ready nodes' results keep their Sends, so
+                // that a Send that interrupts can record them for resume (#385).
+                for (std::size_t i = 0; i < step_results.size(); ++i) {
+                    for (const auto& s : step_results[i].sends) {
+                        pending_sends.push_back(s);
+                        pending_sends.back().source_node = ready[i];
+                    }
+                }
 
-                auto cp_id = co_await coord.save_super_step_async(state,
-                    node_name, nexts, CheckpointPhase::After, step,
-                    last_checkpoint_id, barrier_state,
-                    checkpoint_metadata());
+                // --- Execute pending Sends BEFORE interrupt_after ---
+                // Sem 3.7.6: async fan-out, parallel_group-backed.
+                // 4.x: per-task StepRoutings flow back so each spawned task's
+                //      Command.goto / default outgoing edge contribute to the
+                //      next super-step routing decision (LangGraph parity).
+                // Most steps spawn no Send; calling the coroutine for an empty batch
+                // would still allocate and tear down its frame just to return nothing.
+                // #385: a Send target that interrupts pauses the run like a ready
+                // node, from a checkpoint that re-enters this whole step.
+                if (!pending_sends.empty()) {
+                    const detail::SendStep send_step{ready, step_results, barrier_state};
+                    if (coord.enabled() && last_checkpoint_id.empty()) {
+                        last_checkpoint_id = co_await executor_->save_send_step_anchor_async(
+                            send_step, kFirstStepAnchorNode, step, state, coord, ctx);
+                    }
+                    send_routings = co_await executor_->run_sends_impl_async(
+                        pending_sends, step, state, replay_results,
+                        coord, last_checkpoint_id, trace, cb, stream_mode, ctx, &send_failures,
+                        &send_step);
+                }
+            } catch (const NodeInterrupt& ni) {
+                interrupt = ni;
+            }
 
+            if (interrupt) {
+                deferred_write->reset();
                 RunResult result;
                 result.usage = ctx.usage->snapshot();   // #88
-                result.output = state.serialize_runtime();
+                // The paused step is re-entered whole: the run reports the state it
+                // started from, like its checkpoint (#385).
+                result.output = step_start->state ? step_start->state->serialize_runtime()
+                                                  : state.serialize_runtime();
+                trace.resize(step_trace_size);
                 result.native_messages = state.captured_provider_messages().value_or(std::vector<sp::Message>{});
                 result.provider_outcomes = ctx.provider_outcomes->snapshot();
                 result.interrupted     = true;
-                result.interrupt_node  = node_name;
-                json iv;
-                iv["message"] = "Interrupt after node: " + node_name;
-                result.interrupt_value = iv;
-                result.checkpoint_id   = cp_id;
+                // issue #94: the node that paused — not its reason. The executor
+                // stamps ni.node(); the fallback covers a NodeInterrupt that
+                // reached here without passing through it, which would otherwise
+                // leave the caller with an empty string.
+                result.interrupt_node  = interrupt->node().empty()
+                                           ? interrupt->reason()
+                                           : interrupt->node();
+                result.interrupt_value = detail::interrupt_value_of(*interrupt);
+                // #388: every interrupt of the step, the reported one first.
+                result.interrupts = std::move(step_interrupts->list);
+                step_interrupts->list.clear();
+                if (!result.interrupts.empty()) result.interrupt_id = result.interrupts.front().id;
                 result.execution_trace = std::move(trace);
 
-                if (cb && has_mode(stream_mode, StreamMode::EVENTS)) {
-                    json data;
-                    data["phase"]         = "after";
-                    data["checkpoint_id"] = cp_id;
-                    cb(GraphEvent{GraphEvent::Type::INTERRUPT, node_name,
-                                  std::move(data)});
+                // The checkpoint the executor saved for this pause, not the
+                // thread's latest: a store orders a thread's checkpoints by
+                // millisecond timestamp, then step, and every run on a thread
+                // starts again at step 0, so an earlier run's last checkpoint
+                // saved in the same millisecond is "latest" (#386).
+                if (coord.enabled()) {
+                    if (!step_interrupts->checkpoint_id.empty()) {
+                        result.checkpoint_id = step_interrupts->checkpoint_id;
+                    } else {
+                        auto cp_opt = co_await coord.store()->load_latest_async(coord.thread_id());
+                        if (cp_opt) result.checkpoint_id = cp_opt->id;
+                    }
                 }
                 co_return result;
             }
+
+            if (cb && has_mode(stream_mode, StreamMode::VALUES)) {
+                cb(GraphEvent{GraphEvent::Type::CHANNEL_WRITE, "__state__",
+                              state.serialize_runtime()});
+            }
+
+            // Plan the next super-step once, before interrupt_after: an After
+            // checkpoint must resume with the same barrier gating and command
+            // gotos as an uninterrupted run. Build the unified routing list:
+            // original ready-set first, then Send-spawned tasks in fan-in order.
+            // plan_impl unions everyone's edges and applies barrier gating. Per-task
+            // command_goto preempts via plan_impl's Pass 1, matching the
+            // documented "any command_goto wins" semantic.
+            std::vector<StepRouting> unified_routings;
+            unified_routings.reserve(step_results.size() + send_routings.size());
+            for (size_t i = 0; i < step_results.size(); ++i) {
+                StepRouting r;
+                r.node_name = ready[i];
+                if (step_results[i].command
+                    && !step_results[i].command->goto_node.empty()) {
+                    r.command_goto = step_results[i].command->goto_node;
+                }
+                unified_routings.push_back(std::move(r));
+            }
+            for (auto& sr : send_routings) {
+                unified_routings.push_back(std::move(sr));
+            }
+
+            // #364: which invocations failed as handled and route along their
+            // failure edge. The first record per target is the interrupt payload
+            // if the target has interruptBefore.
+            std::vector<bool> handled;
+            if (failure_routing && failure_routing->routes()) {
+                handled.assign(unified_routings.size(), false);
+                for (std::size_t i = 0; i < unified_routings.size(); ++i) {
+                    const json* record = i < step_results.size()
+                        ? detail::failure_route_record(step_results[i])
+                        : (send_failures[i - step_results.size()].is_null()
+                               ? nullptr : &send_failures[i - step_results.size()]);
+                    if (!record) continue;
+                    handled[i] = true;
+                    if (const auto* target = scheduler_->failure_target(unified_routings[i].node_name))
+                        failure_arrivals.emplace(*target, *record);
+                }
+                if (std::none_of(handled.begin(), handled.end(), [](bool value) { return value; }))
+                    handled.clear();
+            }
+            // #364: a completed failure target resets the visit counters of the
+            // nodes routed to it; a completed failure-exit node ends the run.
+            for (std::size_t i = 0;
+                 (failure_state || (failure_routing && !failure_routing->exits.empty())) &&
+                 i < unified_routings.size();
+                 ++i) {
+                if (!handled.empty() && handled[i]) continue;
+                const auto& completed = unified_routings[i].node_name;
+                if (failure_state) failure_state->target_completed(*failure_routing, completed);
+                if (!failure_exit) {
+                    const auto exit = failure_routing->exits.find(completed);
+                    if (exit != failure_routing->exits.end())
+                        failure_exit = json{{"node", completed}, {"code", exit->second}};
+                }
+            }
+
+            auto plan = handled.empty()
+                ? scheduler_->plan_next_step(unified_routings, state, barrier_state)
+                : scheduler_->plan_next_step(unified_routings, state, barrier_state, handled);
+            if (failure_exit) {
+                // An abort ends the run after this super-step, explicitly.
+                plan.ready.clear();
+                plan.hit_end          = true;
+                plan.hit_explicit_end = true;
+            }
+            // A run that stops with a join still holding signals (from members or
+            // not) stalled, unless this final step chose to finish: an edge or
+            // route to __end__, or Command.goto __end__. A node with no successors
+            // ends implicitly, and an end reached in an earlier step does not
+            // cover a signal that arrives later (#357).
+            if (plan.ready.empty() && !plan.hit_explicit_end) {
+                // The routes the scheduler takes: a node's first conditional edge,
+                // otherwise its static edges.
+                const auto successors = [this](const std::string& from) {
+                    std::vector<std::string> targets;
+                    // #364: a failure edge is a route too.
+                    if (const auto* target = scheduler_->failure_target(from))
+                        targets.push_back(*target);
+                    for (const auto& ce : conditional_edges_) {
+                        if (ce.from != from) continue;
+                        for (const auto& [key, target] : ce.routes) {
+                            (void)key;
+                            targets.push_back(target);
+                        }
+                        return targets;
+                    }
+                    for (const auto& e : edges_)
+                        if (e.from == from) targets.push_back(e.to);
+                    return targets;
+                };
+                auto stalls = stalled_barriers(barrier_state, scheduler_->barrier_specs(),
+                                               scheduler_->join_specs(), trace, successors);
+                if (!stalls.empty()) barrier_stall = std::move(stalls);
+            }
+
+            // --- interrupt_after check ---
+            for (const auto& node_name : ready) {
+                if (interrupt_after_.count(node_name) && coord.enabled()) {
+                    std::vector<std::string> nexts = plan.ready;
+                    if (nexts.empty()) nexts.push_back(std::string(END_NODE));
+
+                    auto cp_id = co_await coord.save_super_step_async(state,
+                        node_name, nexts, CheckpointPhase::After, step,
+                        last_checkpoint_id, barrier_state,
+                        checkpoint_metadata(), &step_committed);
+                    deferred_write->reset();
+
+                    RunResult result;
+                    result.usage = ctx.usage->snapshot();   // #88
+                    result.output = state.serialize_runtime();
+                    result.native_messages = state.captured_provider_messages().value_or(std::vector<sp::Message>{});
+                    result.provider_outcomes = ctx.provider_outcomes->snapshot();
+                    result.interrupted     = true;
+                    result.interrupt_node  = node_name;
+                    json iv;
+                    iv["message"] = "Interrupt after node: " + node_name;
+                    result.interrupt_value = iv;
+                    result.checkpoint_id   = cp_id;
+                    result.execution_trace = std::move(trace);
+
+                    if (cb && has_mode(stream_mode, StreamMode::EVENTS)) {
+                        json data;
+                        data["phase"]         = "after";
+                        data["checkpoint_id"] = cp_id;
+                        cb(GraphEvent{GraphEvent::Type::INTERRUPT, node_name,
+                                      std::move(data)});
+                    }
+                    co_return result;
+                }
+            }
+
+            ready = std::move(plan.ready);
+
+            if (cb && has_mode(stream_mode, StreamMode::DEBUG)) {
+                if (plan.winning_command_goto) {
+                    json data;
+                    data["command_goto"] = *plan.winning_command_goto;
+                    cb(GraphEvent{GraphEvent::Type::NODE_START, "__routing__",
+                                  std::move(data)});
+                }
+                if (!ready.empty()) {
+                    json next_nodes_arr = json::array();
+                    for (const auto& n : ready) next_nodes_arr.push_back(n);
+                    json data;
+                    data["next_nodes"] = next_nodes_arr;
+                    data["step"]       = step;
+                    cb(GraphEvent{GraphEvent::Type::NODE_START, "__routing__",
+                                  std::move(data)});
+                }
+            }
+
+            if (!coord.enabled()) {
+                deferred_write->reset();
+                continue;
+            }
+
+            std::vector<std::string> next_nodes_for_cp =
+                ready.empty() ? std::vector<std::string>{std::string(END_NODE)}
+                              : ready;
+            // Guard against an executor path that returns without pushing to
+            // trace. Every committed super-step still receives a stable node key.
+            const std::string trace_tag = trace.empty()
+                ? (std::string("__step__") + std::to_string(step))
+                : trace.back();
+            // Only a run with a safe-point request needs the committed checkpoint itself;
+            // otherwise the store is handed the checkpoint as it was built.
+            std::optional<Checkpoint> safe_point_checkpoint;
+            if (safe_point_request) safe_point_checkpoint.emplace();
+            const bool step_had_effect =
+                step_durability_barrier &&
+                step_durability_barrier->store == checkpoint_store &&
+                step_durability_barrier->take_step_had_effect();
+            const bool run_finishing =
+                !is_same_store_child &&
+                (ready.empty() || (step_value + 1 >= end_step));
+            const bool step_barrier_required =
+                run_finishing || (safe_point_request != nullptr) || step_had_effect;
+            // `last_checkpoint_id` is the parent; it changes only after the commit has returned.
+            co_await coord.commit_super_step_id_async(
+                state, trace_tag, next_nodes_for_cp, step, last_checkpoint_id,
+                barrier_state, checkpoint_metadata(), &step_committed, committed_checkpoint_id,
+                safe_point_checkpoint ? &*safe_point_checkpoint : nullptr,
+                step_barrier_required);
+            deferred_write->reset();
+            last_checkpoint_id.swap(committed_checkpoint_id);
+            replay_results.clear();
+
+            if (safe_point_request &&
+                safe_point_request->capture(*safe_point_generation,
+                                            std::move(*safe_point_checkpoint),
+                                            ctx.cancel_token.get())) {
+                RunResult result;
+                result.usage = ctx.usage->snapshot();
+                result.output = state.serialize_runtime();
+                result.native_messages = state.captured_provider_messages().value_or(std::vector<sp::Message>{});
+                result.provider_outcomes = ctx.provider_outcomes->snapshot();
+                result.output["_neograph"] = json{{"safe_point", true}};
+                result.checkpoint_id = last_checkpoint_id;
+                result.execution_trace = std::move(trace);
+                co_return result;
+            }
+        } catch (const CheckpointWriteFenceError&) {
+            step_fence_refused = true;
+            step_failure       = std::current_exception();
+        } catch (...) {
+            step_failure = std::current_exception();
         }
 
-        ready = std::move(plan.ready);
-
-        if (cb && has_mode(stream_mode, StreamMode::DEBUG)) {
-            if (plan.winning_command_goto) {
-                json data;
-                data["command_goto"] = *plan.winning_command_goto;
-                cb(GraphEvent{GraphEvent::Type::NODE_START, "__routing__",
-                              std::move(data)});
+        if (step_failure) {
+            if (step_fence_refused) {
+                deferred_write->reset();
+                std::rethrow_exception(step_failure);
             }
-            if (!ready.empty()) {
-                json next_nodes_arr = json::array();
-                for (const auto& n : ready) next_nodes_arr.push_back(n);
-                json data;
-                data["next_nodes"] = next_nodes_arr;
-                data["step"]       = step;
-                cb(GraphEvent{GraphEvent::Type::NODE_START, "__routing__",
-                              std::move(data)});
+            // The step's commit either returned (`step_committed`) or it did not;
+            // no read of the store decides it. Only a step whose commit did not
+            // return still needs the finished node's result recorded.
+            if (!step_committed && deferred_write->staged && deferred_write->result.has_value()) {
+                const std::string pw_parent = std::move(deferred_write->parent_cp_id);
+                const std::string pw_task   = std::move(deferred_write->task_id);
+                const std::string pw_node   = std::move(deferred_write->node_name);
+                const int         pw_step   = deferred_write->step;
+                NodeResult        pw_result = std::move(*deferred_write->result);
+                deferred_write->reset();
+
+                // The node already ran. When the run's own cancellation has reached this
+                // coroutine, the next co_await would throw at once and the result would
+                // never be recorded, so the resumed run would execute the node twice.
+                // The recording write runs with cancellation off; `step_failure` (the
+                // cancellation itself, or whatever failed the commit) is still what the
+                // caller gets, and nothing is awaited after this write.
+                co_await asio::this_coro::reset_cancellation_state(asio::disable_cancellation());
+                try {
+                    co_await coord.record_pending_write_async(
+                        pw_parent, pw_task, pw_task, pw_node, pw_result, pw_step);
+                } catch (const CheckpointWriteFenceError&) {
+                    throw;
+                } catch (const detail::CheckpointWriteStoreError&) {
+                    throw;
+                } catch (...) {
+                    throw_pending_write_save_failure(step_failure,
+                                                             std::current_exception());
+                }
             }
-        }
-
-        if (!coord.enabled()) continue;
-
-        std::vector<std::string> next_nodes_for_cp =
-            ready.empty() ? std::vector<std::string>{std::string(END_NODE)}
-                          : ready;
-        const std::string parent_cp_id = last_checkpoint_id;
-        // Guard against an executor path that returns without pushing to
-        // trace. Every committed super-step still receives a stable node key.
-        const std::string trace_tag = trace.empty()
-            ? (std::string("__step__") + std::to_string(step))
-            : trace.back();
-        auto checkpoint = co_await coord.commit_super_step_async(
-            state, trace_tag, next_nodes_for_cp, step, parent_cp_id,
-            barrier_state, checkpoint_metadata());
-        last_checkpoint_id = checkpoint.id;
-        replay_results.clear();
-
-        if (safe_point_request &&
-            safe_point_request->capture(*safe_point_generation,
-                                        std::move(checkpoint),
-                                        ctx.cancel_token.get())) {
-            RunResult result;
-            result.usage = ctx.usage->snapshot();
-            result.output = state.serialize_runtime();
-            result.native_messages = state.captured_provider_messages().value_or(std::vector<sp::Message>{});
-            result.provider_outcomes = ctx.provider_outcomes->snapshot();
-            result.output["_neograph"] = json{{"safe_point", true}};
-            result.checkpoint_id = last_checkpoint_id;
-            result.execution_trace = std::move(trace);
-            co_return result;
+            std::rethrow_exception(step_failure);
         }
     }
 
@@ -2703,6 +2883,21 @@ GraphEngine::execute_graph_async(
             release_error = std::current_exception();
         }
     }
+    std::exception_ptr barrier_error;
+    if (!is_same_store_child &&
+        checkpoint_store &&
+        checkpoint_store->durability() == CheckpointDurability::AtBarriers) {
+        co_await asio::this_coro::reset_cancellation_state(asio::disable_cancellation());
+        try {
+            co_await checkpoint_store->sync_barrier_async();
+        } catch (...) {
+            try {
+                detail::rethrow_as_checkpoint_write_store_error_if_transient(checkpoint_store.get());
+            } catch (...) {
+                barrier_error = std::current_exception();
+            }
+        }
+    }
     if (release_error) {
         auto outcome = exception_provider_outcome(execution_error);
         if (!outcome && owned_outcomes) {
@@ -2718,6 +2913,7 @@ GraphEngine::execute_graph_async(
         catch (const ProviderFailure&) { throw; }
         catch (const NodeExecutionError&) { throw; }
         catch (const CheckpointWriteFenceError&) { throw; }
+        catch (const detail::CheckpointWriteStoreError&) { throw; }
         catch (...) {
             if (owned_lease && owned_outcomes) {
                 std::lock_guard lock(owned_outcomes->mutex);
@@ -2728,6 +2924,7 @@ GraphEngine::execute_graph_async(
             throw;
         }
     }
+    if (barrier_error) std::rethrow_exception(barrier_error);
     co_return std::move(*result);
 }
 

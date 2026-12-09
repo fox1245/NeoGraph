@@ -13,6 +13,7 @@
 #include <neograph/graph/scheduler.h>
 #include <neograph/graph/state.h>
 #include <neograph/graph/loader.h>  // ConditionRegistry
+#include <neograph/graph/registry.h>
 
 using namespace neograph::graph;
 using neograph::json;
@@ -537,4 +538,159 @@ TEST(SchedulerPlan, MatchesTheSetModelForRandomGraphsAndRoutings) {
             EXPECT_FALSE(plan->winning_command_goto.has_value());
         }
     }
+}
+
+TEST(SchedulerAdjacency, DeduplicatesConditionEvaluationPerUniqueNodeAndOutcome) {
+    static int* global_calls_ptr = []() {
+        static int calls = 0;
+        ConditionRegistry::instance().register_condition(
+            "sched_dedup_global_cond",
+            [](const GraphState& s) -> std::string {
+                ++calls;
+                return s.get("route").get<std::string>();
+            });
+        return &calls;
+    }();
+    int& global_calls = *global_calls_ptr;
+
+    auto reg = std::make_shared<GraphRegistry>();
+    int local_calls = 0;
+    reg->register_condition(
+        "sched_dedup_local_cond",
+        [&local_calls](const GraphState& s) -> std::string {
+            ++local_calls;
+            return s.get("route").get<std::string>();
+        });
+
+    std::vector<Edge> edges;
+    std::vector<ConditionalEdge> cedges = {{
+        "worker", "sched_dedup_local_cond",
+        {{"ok", "merge"}, {"done", std::string(END_NODE)}}
+    }};
+    BarrierSpecs barriers = {{"merge", {"worker"}}};
+    Scheduler sch(edges, cedges, barriers, {}, {{"worker", "fallback"}}, reg);
+
+    GraphState state;
+    fill_route(state, "route", "ok");
+
+    // 32 identical non-failed routings evaluate the condition only once.
+    std::vector<StepRouting> same_step(32, StepRouting{"worker", std::nullopt});
+    auto plan = sch.plan_next_step(same_step, state);
+    EXPECT_EQ(local_calls, 1);
+    ASSERT_EQ(plan.ready.size(), 1u);
+    EXPECT_EQ(plan.ready[0], "merge");
+
+    // Mixed non-failed + failed routings for the same node evaluate condition once and also honor failure route.
+    local_calls = 0;
+    BarrierState bstate;
+    const std::vector<StepRouting> mixed_step(4, StepRouting{"worker", std::nullopt});
+    const std::vector<bool> mixed_failed{false, false, true, true};
+    auto mixed_plan = sch.plan_next_step(mixed_step, state, bstate, mixed_failed);
+    EXPECT_EQ(local_calls, 1);
+    std::set<std::string> got(mixed_plan.ready.begin(), mixed_plan.ready.end());
+    EXPECT_EQ(got, (std::set<std::string>{"fallback", "merge"}));
+
+    // When registry is nullptr, global condition registered later still resolves dynamically.
+    std::vector<ConditionalEdge> global_cedges = {{
+        "worker", "sched_dedup_global_cond", {{"ok", "after_global"}}
+    }};
+    Scheduler late_sch(edges, global_cedges);
+    global_calls = 0;
+    auto late_plan = late_sch.plan_next_step(same_step, state);
+    EXPECT_EQ(global_calls, 1);
+    ASSERT_EQ(late_plan.ready.size(), 1u);
+    EXPECT_EQ(late_plan.ready[0], "after_global");
+}
+
+TEST(SchedulerAdjacency, NullRegistryResolvesConditionRegisteredAfterSchedulerConstruction) {
+    const std::string cond_name = "sched_late_registered_cond_v1";
+    std::vector<Edge> edges;
+    std::vector<ConditionalEdge> cedges = {{
+        "gate", cond_name, {{"yes", "next_step"}, {"no", std::string(END_NODE)}}
+    }};
+    Scheduler sch(edges, cedges);
+
+    ConditionRegistry::instance().register_condition(
+        cond_name, [](const GraphState& s) { return s.get("flag").get<std::string>(); });
+
+    GraphState s;
+    fill_route(s, "flag", "yes");
+    auto nexts = sch.resolve_next_nodes("gate", s);
+    ASSERT_EQ(nexts.size(), 1u);
+    EXPECT_EQ(nexts[0], "next_step");
+}
+
+TEST(SchedulerAdjacency, ConditionalParityEndsImplicitlyAndFirstEdgePrecedence) {
+    register_cond_once(
+        "sched_adj_parity_cond",
+        [](const GraphState& s) { return s.get("branch").get<std::string>(); });
+
+    std::vector<Edge> edges = {
+        {std::string(START_NODE), "n0"},
+        {std::string(START_NODE), "n2"},
+        {"n0", "n1"},
+        {"n0", "n3"},
+        {"duplicate_cond", "static_ignored"},
+    };
+    std::vector<ConditionalEdge> cedges = {
+        {"duplicate_cond", "sched_adj_parity_cond", {{"a", "first_target"}}},
+        {"duplicate_cond", "sched_adj_parity_cond", {{"a", "second_target"}}},
+    };
+    Scheduler sch(edges, cedges);
+
+    EXPECT_FALSE(sch.ends_implicitly("n0"));
+    EXPECT_FALSE(sch.ends_implicitly("duplicate_cond"));
+    EXPECT_TRUE(sch.ends_implicitly("n1"));
+    EXPECT_TRUE(sch.ends_implicitly("unconnected"));
+
+    EXPECT_EQ(sch.plan_start_step(), (std::vector<std::string>{"n0", "n2"}));
+
+    GraphState s;
+    fill_route(s, "branch", "a");
+    auto got = sch.resolve_next_nodes("duplicate_cond", s);
+    ASSERT_EQ(got.size(), 1u);
+    EXPECT_EQ(got[0], "first_target");
+}
+
+TEST(SchedulerAdjacency, LargeStaticFanoutAndDuplicateEdgesDeduplicateAndSortDeterministically) {
+    // Crossing small_direct_targets source-count cap (> 8 distinct source nodes) uses
+    // direct_targets map lookup; resolve_next_nodes returns raw static targets in edge order
+    // while plan_next_step deduplicates and sorts when plan.ready.size() > 1.
+    std::vector<Edge> edges = {
+        {std::string(START_NODE), "fan_root"},
+        {"fan_root", "t09"},
+        {"fan_root", "t01"},
+        {"fan_root", "t05"},
+        {"fan_root", "t03"},
+        {"fan_root", "t10"},
+        {"fan_root", "t02"},
+        {"fan_root", "t05"},  // duplicate
+        {"fan_root", "t07"},
+        {"fan_root", "t04"},
+        {"fan_root", "t08"},
+        {"fan_root", "t06"},
+        {"fan_root", "t01"},  // duplicate
+        {"s1", "t01"},
+        {"s2", "t02"},
+        {"s3", "t03"},
+        {"s4", "t04"},
+        {"s5", "t05"},
+        {"s6", "t06"},
+        {"s7", "t07"},
+        {"s8", "t08"},
+    };
+    Scheduler sch(edges, {});
+
+    GraphState s;
+    auto resolved = sch.resolve_next_nodes("fan_root", s);
+    EXPECT_EQ(resolved, (std::vector<std::string>{
+                            "t09", "t01", "t05", "t03", "t10", "t02", "t05", "t07", "t04", "t08",
+                            "t06", "t01"}));
+    EXPECT_EQ(sch.resolve_next_nodes("s8", s), (std::vector<std::string>{"t08"}));
+
+    StepRouting routing{"fan_root", std::nullopt};
+    const auto plan = sch.plan_next_step(std::vector<StepRouting>{routing}, s);
+    EXPECT_FALSE(plan.hit_end);
+    EXPECT_EQ(plan.ready, (std::vector<std::string>{
+                              "t01", "t02", "t03", "t04", "t05", "t06", "t07", "t08", "t09", "t10"}));
 }

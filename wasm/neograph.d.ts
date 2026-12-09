@@ -313,12 +313,24 @@ export interface ProgramRun {
   cancel(): Promise<boolean>;
 }
 
+/** Binary transition store adapter contract (`contractVersion: 3`). */
+export interface BinaryProgramTransitionStore {
+  contractVersion: 3;
+  hasLegacyData?: boolean;
+  readHeaderAndProfiles(): Uint8Array | Promise<Uint8Array>;
+  fetchLayout(request: Uint8Array): Uint8Array | Promise<Uint8Array>;
+  fetchSegments(request: Uint8Array): Uint8Array | Promise<Uint8Array>;
+  commitBatch?(request: Uint8Array): Uint8Array | Promise<Uint8Array>;
+  loadDictionary?(request: Uint8Array): Uint8Array | Promise<Uint8Array>;
+  [method: string]: unknown;
+}
+
 /**
  * The stores of the host. Each member is optional; one that is left out is the module's own in-memory store. Every method
  * may return its value or a Promise of it. See wasm/README.md for the methods and the shape of their values.
  */
 export interface ProgramStores {
-  transitions?: object;
+  transitions?: BinaryProgramTransitionStore | object;
   programs?: object;
   grants?: object;
   fragments?: object;
@@ -330,6 +342,72 @@ export interface ProgramStores {
 export interface MemoryStores extends ProgramStores {
   /** Drops the set. Do that when the runs on it have ended: a call on a dropped set fails. */
   release(): void;
+  close(): void;
+}
+
+export type SqliteJournalMode = 'rollback' | 'wal';
+
+export interface BinaryMemoryStoresOptions {
+  hasLegacyData?: boolean;
+  legacyTransitions?: object;
+  dictionaries?: Map<number, Uint8Array> | Record<string, Uint8Array>;
+  async?: boolean;
+}
+
+export interface SqliteStoresOptions {
+  /** Absolute host directory path to mount via NODEFS (Node.js only). */
+  directory?: string;
+  /** Database file name inside `directory` (defaults to the configured filename). */
+  filename?: string;
+  /** Open an in-memory SQLite database instead of a host directory. */
+  memory?: boolean;
+  /** SQLite journal mode ('rollback' by default on WebAssembly, or 'wal'). */
+  journalMode?: SqliteJournalMode;
+}
+
+export interface SqliteStores extends ProgramStores {
+  readonly transitions: object;
+  readonly programs: object;
+  readonly grants: object;
+  readonly fragments: object;
+  readonly modules: object;
+  readonly sqliteSet: number;
+  readonly dbPath: string;
+  readonly journalMode: SqliteJournalMode;
+  release(): void;
+  close(): void;
+  /** Resolves once SQLite handles close and any NODEFS mount / path reservation has finished releasing. */
+  whenClosed(): Promise<void>;
+}
+
+export interface PGliteQueryResult {
+  rows: Record<string, unknown>[];
+}
+
+/** Initialized `@electric-sql/pglite` instance or compatible PostgreSQL client with `query()` and `exec()`. */
+export interface PGliteLike {
+  readonly waitReady?: Promise<unknown>;
+  query(sql: string, params?: unknown[]): Promise<PGliteQueryResult>;
+  exec(sql: string): Promise<unknown>;
+}
+
+export interface PGliteStoresOptions {
+  /** Reserved for future PGlite adapter configuration. */
+  readonly [option: string]: unknown;
+}
+
+export interface PGliteStores extends ProgramStores {
+  readonly transitions: object;
+  readonly programs: object;
+  readonly grants: object;
+  readonly fragments: object;
+  readonly modules: object;
+  readonly checkpoints: object;
+  readonly db: PGliteLike;
+  initSchema(): Promise<void>;
+  release(): Promise<void>;
+  close(): Promise<void>;
+  whenClosed(): Promise<void>;
 }
 
 /**
@@ -357,7 +435,7 @@ export interface ProgramsConfig {
   provider: ProviderConfig;
   /** The owner scope of the Programs and runs. */
   owner?: string;
-  stores?: ProgramStores;
+  stores?: ProgramStores | SqliteStores | SqliteStoresOptions | string;
   /** The most any admitted Program may be given. */
   limits?: RunBudget;
   /** The budget of a run that gives none. */
@@ -366,6 +444,8 @@ export interface ProgramsConfig {
   maxSupportedChildDepth?: number;
   /** The limits of the control source's runtime. */
   javascript?: JavaScriptOptions;
+  /** Transition store bridge contract version (2 by default; 3 enables Format v3 read routing). */
+  contractVersion?: 2 | 3;
 }
 
 export interface Programs {
@@ -412,6 +492,12 @@ export interface NeoGraph {
   programs(config: ProgramsConfig): Programs;
   /** The reference store: the module's in-memory stores through the contract of `programs({ stores })`. */
   memoryStores(): MemoryStores;
+  /** Reference binary transition store paired with in-memory catalog, grant, fragment, module and checkpoint stores. */
+  binaryMemoryStores(options?: BinaryMemoryStoresOptions): MemoryStores;
+  /** SQLite-backed stores (`checkpoints`, `transitions`, `programs`, `grants` in SQLite; `fragments` and `modules` in memory). */
+  sqliteStores(options: SqliteStoresOptions | string): SqliteStores;
+  /** Optional PostgreSQL-backed stores over an initialized PGlite instance (works with SQLITE=ON and slim builds). */
+  pgliteStores(db: PGliteLike, options?: PGliteStoresOptions): Promise<PGliteStores>;
   compile(graph: object | string, provider: ProviderConfig): Graph;
   run(options: { graph: object | string; provider: ProviderConfig; input?: object } & GraphRunOptions): Promise<GraphResult>;
 }

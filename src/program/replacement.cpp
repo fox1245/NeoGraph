@@ -5,6 +5,7 @@
 #include <neograph/program/run_record.h>
 
 #include "canonical_json.h"
+#include "record_v3_typed.h"
 
 #include <limits>
 #include <stdexcept>
@@ -166,8 +167,7 @@ ProgramReplacementReceipt::ProgramReplacementReceipt(ProgramReplacementReceiptDa
 ProgramReplacementReceipt::ProgramReplacementReceipt(std::shared_ptr<const Impl> impl)
     : impl_(std::move(impl)) {}
 
-ProgramReplacementReceipt ProgramReplacementReceipt::parse(std::string_view stored_bytes) {
-    const auto value = detail::parse_json_strict(stored_bytes);
+ProgramReplacementReceipt detail::ReplacementReceiptAccess::parse_json(const json& value) {
     if (!value.is_object() || require_string(value, "format") != FORMAT) {
         throw std::invalid_argument("Stored Program replacement receipt has unknown format");
     }
@@ -181,7 +181,9 @@ ProgramReplacementReceipt ProgramReplacementReceipt::parse(std::string_view stor
          "target_run_id", "target_program_version_id", "target_bundle_id",
          "target_input_identity", "target_invocation_id", "target_binding_fingerprint",
          "target_initial_run_record_id", "target_initial_journal_head"});
-    if (require_uint32(value, "storage_schema_version") != STORAGE_SCHEMA_VERSION) {
+    const auto schema_version = require_uint32(value, "storage_schema_version");
+    if (schema_version < ProgramReplacementReceipt::MIN_STORAGE_SCHEMA_VERSION ||
+        schema_version > ProgramReplacementReceipt::STORAGE_SCHEMA_VERSION) {
         throw std::invalid_argument("Stored Program replacement receipt schema is unsupported");
     }
     ProgramReplacementReceipt parsed(ProgramReplacementReceiptData{
@@ -211,6 +213,11 @@ ProgramReplacementReceipt ProgramReplacementReceipt::parse(std::string_view stor
         throw std::invalid_argument("Stored Program replacement receipt id does not match content");
     }
     return parsed;
+}
+
+ProgramReplacementReceipt ProgramReplacementReceipt::parse(std::string_view stored_bytes) {
+    const auto value = detail::parse_json_strict(stored_bytes);
+    return detail::ReplacementReceiptAccess::parse_json(value);
 }
 
 #define NEOGRAPH_REPLACEMENT_STRING_ACCESSOR(name)                    \

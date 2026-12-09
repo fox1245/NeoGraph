@@ -1,11 +1,11 @@
 // Bidirectional marshalling between Python objects and neograph::json.
 //
-// neograph::json is a thin wrapper around yyjson (C). We don't want
-// pybind11 to know about yyjson, so the bridge lives in its own TU
-// and is the only place that handles type discrimination.
+// neograph::json is backed by neojson with an opaque Pimpl storage. We don't
+// want pybind11 to know about the backend representation, so the bridge lives
+// in its own TU and is the only place that handles type discrimination.
 //
 // Conversions are deep copies. The Python layer doesn't observe the
-// yyjson_mut_doc lifetime — round-tripping a large dict through the
+// backend document lifetime — round-tripping a large dict through the
 // bridge is O(N) in node count.
 
 #pragma once

@@ -31,6 +31,7 @@
 
 #include "canonical_json.h"
 #include "node_retry_budget.h"
+#include "vouched_text.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -179,7 +180,7 @@ inline bool valid_command_history_append(
 
 // Command-log append invariants and tail validation:
 // - Store write paths: InMemoryProgramTransitionStore::compare_publish_impl
-//   (src/program/transition_store.cpp) writes Stored::commands;
+//   (src/program/memory_transition_store.cpp) writes Stored::commands;
 //   SQLiteProgramTransitionStore::compare_publish_impl and migrate_legacy_schema
 //   (src/program/sqlite_transition_store.cpp) call append_javascript_commands (the sole
 //   INSERT INTO program_transition_javascript_command_log_v2; normalize_legacy_snapshot
@@ -618,8 +619,8 @@ private:
  */
 class TransitionReads {
 public:
-    /** Update: a database holds the row for the rest of its transaction. */
-    enum class Lock : std::uint8_t { None, Update };
+    /** Share: holds the row shared; Update: a database holds the row exclusive for the rest of its transaction. */
+    enum class Lock : std::uint8_t { None, Share, Update };
 
     virtual ~TransitionReads() = default;
 
@@ -646,6 +647,22 @@ public:
     virtual std::optional<std::string> run_lineage_id(std::string_view run_id) = 0;
     virtual Borrowed<std::vector<ProgramContextPublication>> context_history(
         std::string_view run_id) = 0;
+    struct LatestContextPublication {
+        bool                                   intact = true;
+        std::optional<ProgramContextPublication> latest;
+    };
+    /**
+     * The newest stored context publication of `run_id`, if any, and whether minimal
+     * tail invariants (e.g., unbroken starting sequence) hold. Used on the vouched
+     * publish path instead of re-reading and re-verifying the full context history.
+     */
+    virtual LatestContextPublication latest_context_publication(
+        std::string_view run_id) {
+        const auto history = context_history(run_id);
+        if (!context_history_is_intact(history.get())) return {false, std::nullopt};
+        if (history.get().empty()) return {true, std::nullopt};
+        return {true, history.get().back()};
+    }
     /**
      * Whether a history read from storage is a valid epoch chain. A backend that reads
      * a history back from bytes checks it here; one that only ever stores a history it
@@ -659,6 +676,18 @@ public:
     /** The current hook head of every invocation of the run; `run` is the run they bind. */
     virtual Borrowed<std::vector<HookOutboxEntry>> hook_heads(std::string_view       run_id,
                                                               const ProgramRunRecord& run) = 0;
+    /**
+     * The current hook head of `invocation_id` for `run_id`, if any (`run` is the run they bind).
+     * Used on the vouched publish path instead of scanning every hook head of the run.
+     */
+    virtual std::optional<HookOutboxEntry> hook_head_for_invocation(
+        std::string_view run_id, std::string_view invocation_id, const ProgramRunRecord& run) {
+        const auto heads = hook_heads(run_id, run);
+        for (const auto& entry : heads.get()) {
+            if (entry.data().invocation.id() == invocation_id) return entry;
+        }
+        return std::nullopt;
+    }
     /** The run's head journal record. */
     virtual std::optional<ProgramJournalRecord> journal_record(std::string_view run_id, Lock lock) = 0;
     /** The relation head of a parent, by its logical run id; absent while the parent has no rows. */
@@ -729,14 +758,17 @@ inline std::optional<RunBudget> restore_reservation(const RunBudget& available,
 
 /**
  * Whether a child's permanent reservation fits on top of what the parent's relation head already commits. One rule
- * for every backend and for the runtime: `limit` is the parent's restorable remainder, `committed` the head's
- * aggregate. Returns the aggregate after the insert, or nothing when the child does not fit.
+ * for every backend and for the runtime: `limit` is the parent's remainder plus restorable in-flight capacity
+ * (Program operations are debited up front and not restored from `parent_inflight`), `committed` the head's aggregate.
+ * Returns the aggregate after the insert, or nothing when the child does not fit.
  */
 inline std::optional<RunBudget> child_relation_insert_admits(const RunBudget& parent_remaining,
                                                               const RunBudget& parent_inflight,
                                                               const RunBudget& committed,
                                                               const RunBudget& child_granted) noexcept {
-    const auto limit       = restore_reservation(parent_remaining, parent_inflight);
+    RunBudget restorable_inflight              = parent_inflight;
+    restorable_inflight.max_program_operations = 0;
+    const auto limit                           = restore_reservation(parent_remaining, restorable_inflight);
     const auto reservation = child_permanent_reservation(child_granted);
     if (!limit || !reservation) return std::nullopt;
     const auto fits = [](auto bound, auto used, auto requested) noexcept {
@@ -758,6 +790,16 @@ inline std::optional<RunBudget> child_relation_insert_admits(const RunBudget& pa
 }
 
 /** What a relation write decided; a backend writes `row` and `head` when the status is Applied. */
+/// The head of a run as validation read it: the journal record's sequence, the run's fence and the journal head id. A
+/// write that validation planned from this read but does not move the run's ref can hand the tuple to its store, so
+/// that the store holds the run's ref at it when the write commits.
+struct RunRefRead {
+    std::string   run_id;
+    std::uint64_t sequence = 0;
+    std::uint64_t fence = 0;
+    std::string   head_id;
+};
+
 struct RelationPlan {
     ProgramChildRelationStatus              status  = ProgramChildRelationStatus::Refused;
     ProgramChildRelationRefusal             refusal = ProgramChildRelationRefusal::Invalid;
@@ -765,6 +807,9 @@ struct RelationPlan {
     std::optional<ProgramChildRelation>     row;
     /// Applied: the head to write. Otherwise the stored head, if any.
     std::optional<ProgramChildRelationHead> head;
+    /// The parent's run head the plan was made from, when the plan read it (an insert, or an update by the parent's
+    /// process); none when the writer is a child, whose own run the plan reads instead.
+    std::optional<RunRefRead>               parent_read;
 };
 
 inline RelationPlan relation_refused(ProgramChildRelationRefusal             refusal,
@@ -807,6 +852,11 @@ inline std::optional<ProgramRunPublicationHead> active_parent_head(TransitionRea
     return ProgramRunPublicationHead{std::move(*run), std::move(*journal)};
 }
 
+inline RunRefRead run_ref_read_of(const ProgramRunPublicationHead& head) {
+    return RunRefRead{head.run_record.run_id(), head.journal_record.sequence, head.run_record.continuation().fence,
+                      head.journal_record.id};
+}
+
 inline bool same_child_result_and_generation(const ProgramChildRecord& lhs, const ProgramChildRecord& rhs) {
     if (lhs.terminal_generation != rhs.terminal_generation) return false;
     if (lhs.terminal_result.has_value() != rhs.terminal_result.has_value()) return false;
@@ -824,7 +874,7 @@ inline bool relation_result_binds(TransitionReads&         reads,
                                   const ProgramRunRecord*  pending_child_run) {
     if (!child.terminal_generation) return true;
     const auto lineage_id = program_run_lineage_id(owner_scope, child.child_run_id);
-    const auto lineage    = reads.lineage_head(lineage_id, TransitionReads::Lock::None);
+    const auto lineage    = reads.lineage_head(lineage_id, TransitionReads::Lock::Share);
     const auto generation = reads.generation(lineage_id, child.terminal_generation);
     if (!lineage || !generation) return false;
     std::optional<ProgramRunRecord> stored;
@@ -832,7 +882,7 @@ inline bool relation_result_binds(TransitionReads&         reads,
     if (pending_child_run && pending_child_run->run_id() == generation->run_id()) {
         run = pending_child_run;
     } else {
-        stored = reads.run_record(generation->run_id(), TransitionReads::Lock::None);
+        stored = reads.run_record(generation->run_id(), TransitionReads::Lock::Share);
         if (!stored) return false;
         run = &*stored;
     }
@@ -848,7 +898,7 @@ inline RelationPlan plan_relation_insert(TransitionReads&          reads,
                                          const ProgramChildRecord& child,
                                          bool                      advance_publishing) {
     // Lock order, the same for every writer that touches both: the parent's head, then the relation head, then the row.
-    const auto parent      = active_parent_head(reads, owner_scope, parent_run_id, TransitionReads::Lock::Update);
+    const auto parent      = active_parent_head(reads, owner_scope, parent_run_id, TransitionReads::Lock::Share);
     const auto stored_head = reads.relation_head(parent_run_id, TransitionReads::Lock::Update);
     const auto existing = reads.relation_row(parent_run_id, child.child_run_id, TransitionReads::Lock::Update);
     const auto refuse = [&](ProgramChildRelationRefusal refusal) {
@@ -880,7 +930,7 @@ inline RelationPlan plan_relation_insert(TransitionReads&          reads,
             ++head_data.epoch;
             return RelationPlan{ProgramChildRelationStatus::Applied, ProgramChildRelationRefusal::None,
                                 ProgramChildRelation::create(std::move(next_data)),
-                                ProgramChildRelationHead::create(std::move(head_data))};
+                                ProgramChildRelationHead::create(std::move(head_data)), run_ref_read_of(*parent)};
         }
         if (head.closed()) return refuse(ProgramChildRelationRefusal::Closed);
         if (parent_run.continuation().state != ContinuationState::Running)
@@ -905,7 +955,7 @@ inline RelationPlan plan_relation_insert(TransitionReads&          reads,
             ProgramChildRelation::create(
                 ProgramChildRelationData{std::string(owner_scope), std::string(parent_run_id),
                                          head.count(), child, 1}),
-            ProgramChildRelationHead::create(std::move(head_data))};
+            ProgramChildRelationHead::create(std::move(head_data)), run_ref_read_of(*parent)};
     } catch (const std::invalid_argument&) {
         return refuse(ProgramChildRelationRefusal::Invalid);
     }
@@ -937,7 +987,7 @@ inline RelationPlan plan_relation_update(TransitionReads&          reads,
     const bool child_writes = ends || next.terminal_result.has_value();
     std::optional<ProgramRunPublicationHead> parent;
     // Lock order, the same for every writer that touches both: the parent's head, then the relation head, then the row.
-    if (!child_writes) parent = active_parent_head(reads, owner_scope, parent_run_id, TransitionReads::Lock::Update);
+    if (!child_writes) parent = active_parent_head(reads, owner_scope, parent_run_id, TransitionReads::Lock::Share);
     const auto stored_head = reads.relation_head(parent_run_id, TransitionReads::Lock::Update);
     const auto existing = reads.relation_row(parent_run_id, next.child_run_id, TransitionReads::Lock::Update);
     const auto refuse = [&](ProgramChildRelationRefusal refusal) {
@@ -964,14 +1014,14 @@ inline RelationPlan plan_relation_update(TransitionReads&          reads,
         // ran under. A row that was never started (no run) is ended by the parent's process instead.
         const std::string writer_run =
             next.terminal_result ? std::string(next.terminal_result->run_id()) : next.child_run_id;
-        if (const auto writer = reads.run_record(writer_run, TransitionReads::Lock::None)) {
+        if (const auto writer = reads.run_record(writer_run, TransitionReads::Lock::Share)) {
             if (writer->continuation().fence != writer_fence)
                 return refuse(ProgramChildRelationRefusal::FenceMismatch);
         } else {
             // A pause is the result of a run: a row with no run takes none.
             if (!ends) return refuse(ProgramChildRelationRefusal::InvalidTransition);
             const auto owner_parent =
-                active_parent_head(reads, owner_scope, parent_run_id, TransitionReads::Lock::None);
+                active_parent_head(reads, owner_scope, parent_run_id, TransitionReads::Lock::Share);
             if (!owner_parent || owner_parent->run_record.continuation().fence != writer_fence)
                 return refuse(ProgramChildRelationRefusal::FenceMismatch);
         }
@@ -997,17 +1047,19 @@ inline RelationPlan plan_relation_update(TransitionReads&          reads,
         ++head_data.epoch;
         if (existing->is_open() && !row.is_open()) --head_data.open_count;
         return RelationPlan{ProgramChildRelationStatus::Applied, ProgramChildRelationRefusal::None,
-                            std::move(row), ProgramChildRelationHead::create(std::move(head_data))};
+                            std::move(row), ProgramChildRelationHead::create(std::move(head_data)),
+                            parent ? std::optional<RunRefRead>(run_ref_read_of(*parent)) : std::nullopt};
     } catch (const std::invalid_argument&) {
         return refuse(ProgramChildRelationRefusal::Invalid);
     }
 }
 
 /** The closed head a final publication writes, or nothing when the parent has no rows or the head is closed. */
-inline std::optional<ProgramChildRelationHead> plan_relation_close(TransitionReads& reads,
-                                                                   std::string_view logical_run_id,
-                                                                   std::string_view journal_id) {
+inline std::optional<ProgramChildRelationHead> plan_relation_close(
+    TransitionReads& reads, std::string_view logical_run_id, std::string_view journal_id,
+    std::optional<std::optional<ProgramChildRelationHead>>* head_read = nullptr) {
     const auto head = reads.relation_head(logical_run_id, TransitionReads::Lock::Update);
+    if (head_read != nullptr) *head_read = head;
     if (!head || head->closed()) return std::nullopt;
     auto data = head->data();
     ++data.epoch;
@@ -1059,7 +1111,7 @@ inline std::optional<LegacyRelationPlan> plan_legacy_relations(const ProgramRunR
 
 /** Whether the parent has no rows: no head, or none counted. */
 inline bool relation_set_is_empty(TransitionReads& reads, std::string_view logical_run_id) {
-    const auto head = reads.relation_head(logical_run_id, TransitionReads::Lock::Update);
+    const auto head = reads.relation_head(logical_run_id, TransitionReads::Lock::Share);
     return !head || head->count() == 0;
 }
 
@@ -1097,6 +1149,8 @@ struct TransitionRequest {
     const ProgramExecutionLease*         expected_lease         = nullptr;
     const ProgramExecutionLease*         next_lease             = nullptr;
     bool                                 stored_history_vouched = false;
+    /// Optional vouched canonical publication bytes bound to `publication.journal_record.id`.
+    const record_v3::VouchedText*        vouched_publication    = nullptr;
 };
 
 struct TakeoverPublication {
@@ -1104,6 +1158,15 @@ struct TakeoverPublication {
     ProgramJournalRecord              journal_record;
     std::optional<ProgramRunLineage>  run_lineage;
 };
+
+/**
+ * Whether a writer was superseded: the fence it names is below the fence stored for the run, so another attempt took the
+ * run over. A store answers Stale for it before it reads anything else of the request; a fence equal to the stored one with a
+ * moved head, and a fence above it, are Conflicts that the validator decides.
+ */
+inline bool writer_fence_is_below_stored(std::uint64_t expected_fence, std::uint64_t stored_fence) noexcept {
+    return expected_fence < stored_fence;
+}
 
 inline bool valid_takeover_request(std::string_view owner_scope,
                                    std::string_view run_id,
@@ -1129,7 +1192,8 @@ inline std::optional<TakeoverPublication> prepare_takeover(
         current_run.run_id() != run_id ||
         current_run.run_id() != current_journal.run_id ||
         (current_run.continuation().state != ContinuationState::Running &&
-         current_run.continuation().state != ContinuationState::Interrupted) ||
+         current_run.continuation().state != ContinuationState::Interrupted &&
+         current_run.continuation().state != ContinuationState::AmbiguousEffect) ||
         current_journal.continuation.state != current_run.continuation().state ||
         current_run.continuation().fence != expected_fence ||
         current_journal.continuation.fence != expected_fence ||
@@ -1157,7 +1221,7 @@ inline std::optional<TakeoverPublication> prepare_takeover(
             current_journal.core_checkpoint,
             current_journal.timestamp_ms,
         });
-        auto next_run = ProgramRunRecord::create({
+        auto next_run = detail::RunRecordAccess::create_derived(current_run, {
             current_run.owner_scope(),
             current_run.run_id(),
             current_run.program_version_id(),
@@ -1249,15 +1313,22 @@ struct TransitionPlan {
     std::optional<ProgramChildRelationHead> relation_head;
     /// The run's own relation head, closed by its final publication.
     std::optional<ProgramChildRelationHead> closed_relation_head;
+    /// The run's own relation head as validation read it, when it read it: a store that holds the relation set's ref
+    /// at that head when the publication commits keeps the decision that rested on it. `head` is empty when the set
+    /// had none. Unset when validation did not read the head.
+    struct RelationHeadRead {
+        std::optional<ProgramChildRelationHead> head;
+    };
+    std::optional<RelationHeadRead> own_relation_read;
 };
 
 /**
- * The checks that need no stored state. Returns the publication's canonical bytes, or
- * nothing when the request is refused before any state is read. An expected head that
- * cannot be a journal head is one of those: it can match no stored head, so it is
- * refused without reading the possibly unreadable state it would be compared with.
+ * The checks that need no stored state. Returns the publication's vouched canonical bytes bound to
+ * `publication.journal_record.id`, or nothing when the request is refused before any state is read. An expected head
+ * that cannot be a journal head is one of those: it can match no stored head, so it is refused without reading the
+ * possibly unreadable state it would be compared with.
  */
-inline std::optional<std::string> prepare_transition(
+inline std::optional<record_v3::VouchedText> prepare_vouched_transition(
     std::string_view                     owner_scope,
     std::string_view                     expected_journal_head,
     std::uint64_t                        expected_fence,
@@ -1279,10 +1350,36 @@ inline std::optional<std::string> prepare_transition(
             return std::nullopt;
         if (!valid_effect_outbox_binding(publication.run_record, publication.effects))
             return std::nullopt;
-        return publication.serialize_canonical();
+        return record_v3::vouch_publication(publication);
+    } catch (const neograph::detail::JsonLimitExceeded&) {
+        // A publication over the document limits is a deterministic property of the write, not a lost race: it is
+        // carried out of the store as the typed limit error, never collapsed into a Conflict.
+        throw;
     } catch (const std::invalid_argument&) {
         return std::nullopt;
     }
+}
+
+/**
+ * The checks that need no stored state. Returns the publication's canonical bytes, or
+ * nothing when the request is refused before any state is read. An expected head that
+ * cannot be a journal head is one of those: it can match no stored head, so it is
+ * refused without reading the possibly unreadable state it would be compared with.
+ */
+inline std::optional<std::string> prepare_transition(
+    std::string_view                     owner_scope,
+    std::string_view                     expected_journal_head,
+    std::uint64_t                        expected_fence,
+    const ProgramTransitionPublication&  publication,
+    const ProgramGraphSafePointEvidence* safe_point_evidence,
+    const GraphMigrationCapsule*         safe_point_capsule,
+    const ProgramExecutionLease*         expected_lease,
+    const ProgramExecutionLease*         next_lease) {
+    auto vouched = prepare_vouched_transition(
+        owner_scope, expected_journal_head, expected_fence, publication, safe_point_evidence, safe_point_capsule,
+        expected_lease, next_lease);
+    if (!vouched) return std::nullopt;
+    return std::string(vouched->text());
 }
 
 /** An effect id is published once per run, and not twice by one publication. */
@@ -1368,14 +1465,16 @@ inline bool valid_increment(TransitionReads&                     reads,
  * aggregate, never lead it. A publication that decided from the relation set (it names the epoch it read) or that
  * starts a generation states the aggregate exactly. The value never decreases (the lineage transition rule).
  */
-inline bool lineage_ledger_binds(TransitionReads& reads, const ProgramTransitionPublication& publication) {
+inline bool lineage_ledger_binds(TransitionReads& reads, const ProgramTransitionPublication& publication,
+                                 TransitionPlan* plan = nullptr) {
     if (!publication.run_lineage) return true;
     const auto& claimed = publication.run_lineage->committed_descendant_budget();
     const bool  exact   = publication.run_generation.has_value() ||
                        (publication.child_relations && publication.child_relations->expected_epoch);
     // An ordinary publication that claims no permanent budget is at most any aggregate: the relation head is not read.
     if (!exact && permanent_budget_at_most(claimed, RunBudget{})) return true;
-    const auto head = reads.relation_head(publication.run_record.logical_run_id(), TransitionReads::Lock::Update);
+    const auto head = reads.relation_head(publication.run_record.logical_run_id(), TransitionReads::Lock::Share);
+    if (plan != nullptr) plan->own_relation_read = TransitionPlan::RelationHeadRead{head};
     const RunBudget aggregate = head ? head->committed_budget() : RunBudget{};
     if (exact) return claimed == aggregate;
     return permanent_budget_at_most(claimed, aggregate);
@@ -1390,7 +1489,8 @@ inline bool lineage_ledger_binds(TransitionReads& reads, const ProgramTransition
  */
 inline bool spend_keeps_children_funded(TransitionReads&                    reads,
                                         const CurrentHead*                  current,
-                                        const ProgramTransitionPublication& publication) {
+                                        const ProgramTransitionPublication& publication,
+                                        TransitionPlan*                     plan = nullptr) {
     if (!current) return true;
     // A run that ends grants nothing more: its relation head closes in the same transaction.
     if (is_final(publication.run_record.continuation().state)) return true;
@@ -1407,7 +1507,8 @@ inline bool spend_keeps_children_funded(TransitionReads&                    read
     if (!after) return false;
     if (before && permanent_budget_at_most(without_clock(*before), without_clock(*after)))
         return true;  // nothing was spent
-    const auto head = reads.relation_head(publication.run_record.logical_run_id(), TransitionReads::Lock::Update);
+    const auto head = reads.relation_head(publication.run_record.logical_run_id(), TransitionReads::Lock::Share);
+    if (plan != nullptr) plan->own_relation_read = TransitionPlan::RelationHeadRead{head};
     return !head || permanent_budget_at_most(without_clock(head->committed_budget()), without_clock(*after));
 }
 
@@ -1430,7 +1531,8 @@ inline bool lineage_binds(TransitionReads&                    reads,
 
     if (!publication.run_lineage) return true;
     const auto current_lineage =
-        reads.lineage_head(publication.run_lineage->lineage_id(), TransitionReads::Lock::Update);
+        reads.lineage_head(publication.run_lineage->lineage_id(),
+                           TransitionReads::Lock::Update);
     plan.lineage_head_exists = current_lineage.has_value();
     if (!current_lineage) {
         if (!publication.run_generation ||
@@ -1456,7 +1558,7 @@ inline bool lineage_binds(TransitionReads&                    reads,
                                              current_lineage->active_generation());
         if (!active || active->child_depth() != publication.run_generation->child_depth())
             return false;
-        const auto source = reads.run_record(active->run_id(), TransitionReads::Lock::Update);
+        const auto source = reads.run_record(active->run_id(), TransitionReads::Lock::Share);
         if (!source) return false;
         const auto graph_migration = publication.run_generation->graph_migration_receipt();
         const auto source_contexts = reads.context_history(active->run_id());
@@ -1517,7 +1619,7 @@ inline bool fork_source_binds(TransitionReads&                    reads,
         return false;
     const auto active = reads.generation(current_fork_source->lineage_id(),
                                          current_fork_source->active_generation());
-    const auto source = active ? reads.run_record(active->run_id(), TransitionReads::Lock::Update)
+    const auto source = active ? reads.run_record(active->run_id(), TransitionReads::Lock::Share)
                                : std::nullopt;
     std::optional<Borrowed<std::vector<ProgramContextPublication>>> source_contexts;
     if (active) source_contexts.emplace(reads.context_history(active->run_id()));
@@ -1539,7 +1641,7 @@ inline bool replay_source_binds(TransitionReads&                    reads,
     const auto& receipt = *publication.recorded_replay_source;
     const auto  lineage = reads.lineage_head(
         publication.recorded_replay_source_lineage->lineage_id(), TransitionReads::Lock::Update);
-    const auto source   = reads.run_record(receipt.run_id, TransitionReads::Lock::Update);
+    const auto source   = reads.run_record(receipt.run_id, TransitionReads::Lock::Share);
     const auto contexts = reads.context_history(receipt.run_id);
     return !current && lineage && source &&
            !has_blocking_hook_obligation(reads.hook_heads(receipt.run_id, *source).get()) &&
@@ -1561,7 +1663,8 @@ inline bool relation_parts_bind(TransitionReads&                    reads,
     const auto& run  = publication.run_record;
     const auto* part = publication.child_relations ? &*publication.child_relations : nullptr;
     if (part && part->expected_epoch) {
-        const auto head = reads.relation_head(run.logical_run_id(), TransitionReads::Lock::Update);
+        const auto head = reads.relation_head(run.logical_run_id(), TransitionReads::Lock::Share);
+        plan.own_relation_read = TransitionPlan::RelationHeadRead{head};
         if ((head ? head->epoch() : 0) != *part->expected_epoch) return false;
     }
     if (part && part->spawn) {
@@ -1593,9 +1696,12 @@ inline bool relation_parts_bind(TransitionReads&                    reads,
             plan.relation_head = std::move(planned.head);
         }
     }
-    if (is_final(run.continuation().state))
+    if (is_final(run.continuation().state)) {
+        std::optional<std::optional<ProgramChildRelationHead>> head_read;
         plan.closed_relation_head =
-            plan_relation_close(reads, run.logical_run_id(), publication.journal_record.id);
+            plan_relation_close(reads, run.logical_run_id(), publication.journal_record.id, &head_read);
+        if (head_read) plan.own_relation_read = TransitionPlan::RelationHeadRead{std::move(*head_read)};
+    }
     return true;
 }
 
@@ -1607,11 +1713,15 @@ inline bool relation_parts_bind(TransitionReads&                    reads,
  *   the live lease, the head compare-and-swap, the child results, the context, synthesis
  *   and hook histories, then the lineage, the fork source and the replay source.
  */
-inline TransitionVerdict validate_transition(const TransitionRequest&   request,
-                                             const CurrentHead*         current,
-                                             const ProgramExecutionLease* current_lease,
-                                             TransitionReads&           reads,
-                                             TransitionPlan&            plan) {
+/**
+ * Core validation before relation updates: checks everything except relation_parts_bind, enabling split-phase
+ * publication planning where relation state is bound under the commit write lock.
+ */
+inline TransitionVerdict validate_transition_core(const TransitionRequest&     request,
+                                                  const CurrentHead*           current,
+                                                  const ProgramExecutionLease* current_lease,
+                                                  TransitionReads&             reads,
+                                                  TransitionPlan&              plan) {
     const auto& publication = request.publication;
     const auto& run_id      = publication.run_record.run_id();
     // The writer's own fence checks are prepare_transition's; the stored head's are decided here.
@@ -1652,6 +1762,16 @@ inline TransitionVerdict validate_transition(const TransitionRequest&   request,
     if (request.next_lease &&
         !does_program_execution_lease_bind(*request.next_lease, publication, request.expected_lease))
         return TransitionVerdict::Conflict;
+    // A publication that carries a graph-safe-point capsule must be a valid graph safe point, whatever else it carries:
+    // the capsule binds this run and owner. A capsule that names another run or owner, and a capsule on a publication
+    // that is not a safe point, are refused. prepare_(vouched_)transition guarantees the evidence, the capsule and the
+    // expected lease are present together, and the run is current (checked above).
+    if (request.safe_point_evidence &&
+        (!request.safe_point_capsule || !request.expected_lease || current == nullptr ||
+         !is_valid_program_graph_safe_point_transition(current->run_record, current->journal_record, publication,
+                                                       *request.safe_point_evidence, *request.safe_point_capsule,
+                                                       *request.expected_lease)))
+        return TransitionVerdict::Conflict;
     if (!current && publication.fork_source_lineage) {
         const auto fork = publication.run_record.fork_receipt();
         if (!fork ||
@@ -1668,7 +1788,18 @@ inline TransitionVerdict validate_transition(const TransitionRequest&   request,
         return TransitionVerdict::Conflict;
     }
 
-    if (publication.context_publication || (current && !request.stored_history_vouched)) {
+    if (request.stored_history_vouched) {
+        if (publication.context_publication) {
+            auto tail_state = reads.latest_context_publication(run_id);
+            if (!tail_state.intact) return TransitionVerdict::Conflict;
+            std::vector<ProgramContextPublication> tail;
+            if (tail_state.latest) {
+                tail.push_back(std::move(*tail_state.latest));
+            }
+            if (!is_valid_program_context_history_append(tail, publication.context_publication))
+                return TransitionVerdict::Conflict;
+        }
+    } else if (publication.context_publication || current) {
         const auto context_history = reads.context_history(run_id);
         if (!reads.context_history_is_intact(context_history.get()) ||
             !is_valid_program_context_history_append(context_history.get(),
@@ -1680,7 +1811,24 @@ inline TransitionVerdict validate_transition(const TransitionRequest&   request,
             reads.synthesis_heads(run_id).get(), current ? &current->run_record : nullptr,
             publication))
         return TransitionVerdict::Conflict;
-    if (!publication.hook_outbox_entries.empty() || (current && !request.stored_history_vouched)) {
+    if (request.stored_history_vouched) {
+        if (!publication.hook_outbox_entries.empty()) {
+            const auto&                  head_run = current ? current->run_record : publication.run_record;
+            std::set<std::string_view>   seen_invocations;
+            std::vector<HookOutboxEntry> targeted_heads;
+            targeted_heads.reserve(publication.hook_outbox_entries.size());
+            for (const auto& entry : publication.hook_outbox_entries) {
+                const std::string_view inv_id = entry.data().invocation.id();
+                if (!seen_invocations.emplace(inv_id).second) continue;
+                if (auto head = reads.hook_head_for_invocation(run_id, inv_id, head_run)) {
+                    targeted_heads.push_back(std::move(*head));
+                }
+            }
+            if (!is_valid_program_hook_history_append(targeted_heads, publication.hook_outbox_entries,
+                                                      publication.run_record))
+                return TransitionVerdict::Conflict;
+        }
+    } else if (!publication.hook_outbox_entries.empty() || current) {
         const auto hook_heads =
             reads.hook_heads(run_id, current ? current->run_record : publication.run_record);
         if (!is_valid_program_hook_history_append(hook_heads.get(), publication.hook_outbox_entries,
@@ -1691,9 +1839,21 @@ inline TransitionVerdict validate_transition(const TransitionRequest&   request,
     if (!lineage_binds(reads, current, publication, request.next_lease, plan) ||
         !fork_source_binds(reads, current, publication) ||
         !replay_source_binds(reads, current, publication) ||
-        !lineage_ledger_binds(reads, publication) ||
-        !spend_keeps_children_funded(reads, current, publication) ||
-        !relation_parts_bind(reads, request.owner_scope, current != nullptr, publication, plan))
+        !lineage_ledger_binds(reads, publication, &plan) ||
+        !spend_keeps_children_funded(reads, current, publication, &plan))
+        return TransitionVerdict::Conflict;
+    return TransitionVerdict::Proceed;
+}
+
+inline TransitionVerdict validate_transition(const TransitionRequest&     request,
+                                             const CurrentHead*           current,
+                                             const ProgramExecutionLease* current_lease,
+                                             TransitionReads&             reads,
+                                             TransitionPlan&              plan) {
+    const TransitionVerdict core =
+        validate_transition_core(request, current, current_lease, reads, plan);
+    if (core != TransitionVerdict::Proceed) return core;
+    if (!relation_parts_bind(reads, request.owner_scope, current != nullptr, request.publication, plan))
         return TransitionVerdict::Conflict;
     return TransitionVerdict::Proceed;
 }

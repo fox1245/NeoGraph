@@ -21,6 +21,10 @@
 
 namespace neograph::program {
 
+namespace detail {
+class RunInvocationAccess;
+}  // namespace detail
+
 /** Terminal states accepted by the invocation contract. */
 enum class InvocationTerminalStatus : std::uint8_t {
     Unknown,
@@ -148,6 +152,10 @@ struct NEOGRAPH_PROGRAM_API RunInvocation {
 
     bool operator==(const RunInvocation& other) const;
 
+private:
+    friend class detail::RunInvocationAccess;
+    /// Reads the stored invocation body of @p value.
+    static RunInvocation parse_json(const json& value);
 };
 
 NEOGRAPH_PROGRAM_API void to_json(json& value, const RunInvocation& invocation);

@@ -4,6 +4,7 @@
 #include "../core/graph_v2_keys.h"
 #include "bundle_access.h"
 #include "canonical_json.h"
+#include "record_v3_typed.h"
 
 #include <algorithm>
 #include <array>
@@ -809,7 +810,7 @@ json bundle_body(const ProgramBundleData& data) {
     value["canonical_program_hash"] = data.canonical_program_hash;
     if (data.control_source) {
         value["control_source"] =
-            detail::parse_json_strict(data.control_source->serialize_canonical());
+            neograph::detail::parse_json_strict(data.control_source->serialize_canonical());
     }
     value["compiler_build_id"]             = data.compiler_build_id;
     value["program_schema_version"]        = data.program_schema_version;
@@ -904,7 +905,7 @@ ProgramBundleData parse_body(const json& value) {
     data.canonical_program_hash = require_string(value, "canonical_program_hash");
     if (value.contains("control_source")) {
         data.control_source =
-            ProgramSource::parse(detail::canonical_json_bytes(value.at("control_source")));
+            detail::ProgramSourceAccess::parse_json(value.at("control_source"));
     }
     data.compiler_build_id             = require_string(value, "compiler_build_id");
     data.program_schema_version        = require_uint32(value, "program_schema_version");
@@ -1061,81 +1062,126 @@ void validate_contract_schema_impl(const json& schema, const std::string& path, 
     }
 }
 
-void validate_contract_value_impl(const json&        value,
-                                  const json&        schema,
-                                  std::string_view   subject,
-                                  const std::string& path,
-                                  std::size_t        depth) {
-    check_contract_depth(depth, path);
-    if (schema.contains("const") && value != schema["const"]) {
-        throw std::invalid_argument(std::string(subject) + " at " + path + " does not match const");
+struct ContractPathFrame {
+    const ContractPathFrame*   parent = nullptr;
+    std::string_view           segment;
+    std::optional<std::size_t> index;
+};
+
+std::string format_contract_path(const ContractPathFrame& frame) {
+    std::vector<const ContractPathFrame*> chain;
+    for (const auto* cur = &frame; cur != nullptr; cur = cur->parent) {
+        chain.push_back(cur);
     }
-    if (schema.contains("enum")) {
-        bool matched = false;
-        for (const auto& candidate : schema["enum"]) {
+    std::string out;
+    for (auto it = chain.rbegin(); it != chain.rend(); ++it) {
+        const ContractPathFrame* node = *it;
+        if (node->parent != nullptr) {
+            out.push_back('/');
+        }
+        if (node->index.has_value()) {
+            out += std::to_string(*node->index);
+        } else {
+            out.append(node->segment);
+        }
+    }
+    return out;
+}
+
+void validate_contract_value_impl(const json&              value,
+                                  const json&              schema,
+                                  std::string_view         subject,
+                                  const ContractPathFrame& path,
+                                  std::size_t              depth) {
+    if (depth > kMaxContractSchemaDepth) {
+        check_contract_depth(depth, format_contract_path(path));
+    }
+    if (const auto const_it = schema.find("const"); const_it != schema.end() && value != *const_it) {
+        throw std::invalid_argument(std::string(subject) + " at " + format_contract_path(path) +
+                                    " does not match const");
+    }
+    if (const auto enum_it = schema.find("enum"); enum_it != schema.end()) {
+        const json allowed = *enum_it;
+        bool       matched = false;
+        for (const auto& candidate : allowed) {
             if (candidate == value) {
                 matched = true;
                 break;
             }
         }
         if (!matched) {
-            throw std::invalid_argument(std::string(subject) + " at " + path + " is not in enum");
+            throw std::invalid_argument(std::string(subject) + " at " + format_contract_path(path) +
+                                        " is not in enum");
         }
     }
-    if (schema.contains("type")) {
-        const auto& types   = schema["type"];
-        bool        matched = false;
+    if (const auto type_it = schema.find("type"); type_it != schema.end()) {
+        const json types   = *type_it;
+        bool       matched = false;
         if (types.is_string()) {
-            matched = contract_type_matches(value, types.get<std::string>());
+            matched = contract_type_matches(value, types.get<std::string_view>());
         } else {
             for (const auto& type : types) {
-                if (contract_type_matches(value, type.get<std::string>())) {
+                if (contract_type_matches(value, type.get<std::string_view>())) {
                     matched = true;
                     break;
                 }
             }
         }
         if (!matched) {
-            throw std::invalid_argument(std::string(subject) + " at " + path +
+            throw std::invalid_argument(std::string(subject) + " at " + format_contract_path(path) +
                                         " has the wrong JSON type");
         }
     }
     if (value.is_object()) {
-        if (schema.contains("required")) {
-            for (const auto& name : schema["required"]) {
-                const auto property = name.get<std::string>();
+        if (const auto req_it = schema.find("required"); req_it != schema.end()) {
+            const json required = *req_it;
+            for (const auto& name : required) {
+                const std::string property = name.get<std::string>();
                 if (!value.contains(property)) {
-                    throw std::invalid_argument(std::string(subject) + " at " + path +
+                    throw std::invalid_argument(std::string(subject) + " at " + format_contract_path(path) +
                                                 " is missing required property " + property);
                 }
             }
         }
-        const auto properties = schema.value("properties", json::object());
-        for (auto it = properties.begin(); it != properties.end(); ++it) {
-            if (value.contains(it.key())) {
-                validate_contract_value_impl(value[it.key()], it.value(), subject,
-                                             path + "/" + it.key(), depth + 1);
+        const auto props_it       = schema.find("properties");
+        const bool has_properties = props_it != schema.end();
+        const json properties     = has_properties ? *props_it : json();
+        if (has_properties) {
+            for (auto it = properties.begin(); it != properties.end(); ++it) {
+                const std::string key = it.key();
+                if (const auto val_it = value.find(key); val_it != value.end()) {
+                    const ContractPathFrame child_path{&path, key, std::nullopt};
+                    validate_contract_value_impl(*val_it, it.value(), subject, child_path, depth + 1);
+                }
             }
         }
-        if (schema.contains("additionalProperties")) {
-            const auto& additional = schema["additionalProperties"];
-            for (auto it = value.begin(); it != value.end(); ++it) {
-                if (properties.contains(it.key())) continue;
-                if (additional.is_boolean() && !additional.get<bool>()) {
-                    throw std::invalid_argument(std::string(subject) + " at " + path +
-                                                " has unexpected property " + it.key());
-                }
-                if (additional.is_object()) {
-                    validate_contract_value_impl(it.value(), additional, subject,
-                                                 path + "/" + it.key(), depth + 1);
+        if (const auto add_it = schema.find("additionalProperties"); add_it != schema.end()) {
+            const json additional   = *add_it;
+            const bool reject_extra = additional.is_boolean() && !additional.get<bool>();
+            const bool check_extra  = additional.is_object();
+            if (reject_extra || check_extra) {
+                for (auto it = value.begin(); it != value.end(); ++it) {
+                    const std::string key = it.key();
+                    if (has_properties && properties.contains(key)) continue;
+                    if (reject_extra) {
+                        throw std::invalid_argument(std::string(subject) + " at " + format_contract_path(path) +
+                                                    " has unexpected property " + key);
+                    }
+                    const ContractPathFrame child_path{&path, key, std::nullopt};
+                    validate_contract_value_impl(it.value(), additional, subject, child_path, depth + 1);
                 }
             }
         }
     }
-    if (value.is_array() && schema.contains("items")) {
-        for (std::size_t index = 0; index < value.size(); ++index) {
-            validate_contract_value_impl(value[index], schema["items"], subject,
-                                         path + "/" + std::to_string(index), depth + 1);
+    if (value.is_array()) {
+        if (const auto items_it = schema.find("items"); items_it != schema.end()) {
+            const json  items_schema = *items_it;
+            std::size_t index        = 0;
+            for (const auto& element : value) {
+                const ContractPathFrame child_path{&path, {}, index};
+                validate_contract_value_impl(element, items_schema, subject, child_path, depth + 1);
+                ++index;
+            }
         }
     }
 }
@@ -1153,7 +1199,8 @@ void validate_contract_value(const json&           value,
                              std::string_view      subject,
                              std::string_view      path) {
     validate_contract_schema(contract, path);
-    validate_contract_value_impl(value, contract.schema, subject, std::string(path), 0);
+    const ContractPathFrame root{nullptr, path, std::nullopt};
+    validate_contract_value_impl(value, contract.schema, subject, root, 0);
 }
 
 std::string_view to_string(ExecutionGuarantee guarantee) noexcept {
@@ -1298,14 +1345,7 @@ ProgramBundle detail::ProgramBundleAccess::compiled(ProgramBundleData       data
 
 ProgramBundle::ProgramBundle(std::shared_ptr<const Impl> impl) : impl_(std::move(impl)) {}
 
-ProgramBundle ProgramBundle::parse(std::string_view stored_bytes) {
-    json value;
-    try {
-        value = detail::parse_json_strict(stored_bytes);
-    } catch (const std::exception& error) {
-        throw std::invalid_argument(std::string("Invalid stored ProgramBundle JSON: ") +
-                                    error.what());
-    }
+ProgramBundle detail::ProgramBundleAccess::parse_json(const json& value) {
     if (!value.is_object() || require_string(value, "format") != BUNDLE_FORMAT) {
         throw std::invalid_argument("Stored ProgramBundle has unknown format");
     }
@@ -1339,7 +1379,7 @@ ProgramBundle ProgramBundle::parse(std::string_view stored_bytes) {
                                    "declared_budget_requirements",
                                    "source_map",
                                    "diagnostics"});
-    if (require_uint32(value, "storage_schema_version") != STORAGE_SCHEMA_VERSION) {
+    if (require_uint32(value, "storage_schema_version") != ProgramBundle::STORAGE_SCHEMA_VERSION) {
         throw std::invalid_argument("Stored ProgramBundle schema version is unsupported");
     }
     ProgramBundle parsed(parse_body(value));
@@ -1348,6 +1388,17 @@ ProgramBundle ProgramBundle::parse(std::string_view stored_bytes) {
         throw std::invalid_argument("Stored ProgramBundle id does not match its content");
     }
     return parsed;
+}
+
+ProgramBundle ProgramBundle::parse(std::string_view stored_bytes) {
+    json value;
+    try {
+        value = detail::parse_json_strict(stored_bytes);
+    } catch (const std::exception& error) {
+        throw std::invalid_argument(std::string("Invalid stored ProgramBundle JSON: ") +
+                                    error.what());
+    }
+    return detail::ProgramBundleAccess::parse_json(value);
 }
 
 const std::string& ProgramBundle::id() const noexcept {
@@ -1448,6 +1499,36 @@ std::vector<Diagnostic> ProgramBundle::compile_diagnostics() const {
 
 std::string ProgramBundle::serialize_canonical() const {
     return impl_->canonical_bytes;
+}
+
+const ContractRecord& detail::ProgramBundleAccess::input_contract_ref(const ProgramBundle& value) noexcept {
+    return value.impl_->data.input_contract;
+}
+
+const ContractRecord& detail::ProgramBundleAccess::output_contract_ref(const ProgramBundle& value) noexcept {
+    return value.impl_->data.output_contract;
+}
+
+std::string detail::ProgramBundleAccess::contract_record_fingerprint(const ContractRecord& contract) {
+    return detail::sha256_identity(
+        "program-module-port-contract/v1",
+        detail::canonical_json_bytes(
+            json{{"schema_version", contract.schema_version}, {"schema", contract.schema}}));
+}
+
+void detail::ProgramBundleAccess::validate_admitted_contract_value(const json&           value,
+                                                                   const ContractRecord& contract,
+                                                                   std::string_view      subject,
+                                                                   std::string_view      path) {
+    if (contract.schema_version != 1) {
+        throw std::invalid_argument("Program contract schema_version must be 1");
+    }
+    const ContractPathFrame root{nullptr, path, std::nullopt};
+    validate_contract_value_impl(value, contract.schema, subject, root, 0);
+}
+
+std::string_view detail::ProgramBundleAccess::canonical_bytes(const ProgramBundle& value) noexcept {
+    return value.impl_->canonical_bytes;
 }
 
 }  // namespace neograph::program

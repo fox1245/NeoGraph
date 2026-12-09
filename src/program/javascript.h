@@ -67,6 +67,9 @@ struct JavaScriptSourceEvaluation {
 NEOGRAPH_PROGRAM_API JavaScriptSourceEvaluation
 evaluate_javascript_source(const ProgramSource& source, const JavaScriptCompileLimits& limits);
 
+NEOGRAPH_PROGRAM_API std::uint64_t javascript_source_evaluation_cache_misses_for_testing() noexcept;
+NEOGRAPH_PROGRAM_API void          clear_javascript_source_evaluation_cache_for_testing() noexcept;
+
 struct JavaScriptGeneratorStep {
     bool done = false;
     json value;

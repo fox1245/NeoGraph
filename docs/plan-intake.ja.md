@@ -1,4 +1,4 @@
-<!-- neograph-i18n: source=docs/plan-intake.md locale=ja source_sha256=69600014da30bc764c1fde85c2622f45ee13bd5f0a98c35f647aeff50dc58cc9 -->
+<!-- neograph-i18n: source=docs/plan-intake.md locale=ja source_sha256=733d1c5ab95c775e889b932a47942c84895bd9b0f062c599fe046b049f47c920 -->
 # Plan intake と plan repair
 
 **Languages:** [English](plan-intake.md) | [한국어](plan-intake.ko.md) | [日本語](plan-intake.ja.md) | [简体中文](plan-intake.zh-CN.md)
@@ -182,6 +182,17 @@ task のまとまりが終わった後、子がノード失敗の分類器によ
 - 試行ごとに別の子があり、run id は試行 identity から導かれ、task の予算全体を受け取ります。
 - 再試行は、グラフを次にスキャンするときに起こります。新しく準備ができた task と同じ扱いです。再試行される task に依存する task は待ち、`fail_fast` ポリシーでも、再試行可能な失敗はほかの task をキャンセルしません。
 - 次の試行が始まる前にクラッシュしたときは、同じ試行を再起動します。その子はすでに失敗を持っているので、同じ判定が再び下されます。
+
+## 子が一時停止した task
+
+task の子が一時停止（`Interrupted`）するか `AmbiguousEffect` で終わると、下のランク付けがその task をキャンセルしない限り、task は fragment レコードに `child_run_id`、試行番号、試行 identity とともに `active` のまま残り、新しい子で再試行されることはありません。まとまりの終わりに、expansion は join の規則で task をランク付けします。
+
+- キャンセルが最優先ですが、待っている子が `AmbiguousEffect` の間の実行キャンセルは拒否されます。expansion の実行中に届いた、実行のキャンセル、祖先のキャンセル、expansion のスコープのキャンセルは expansion を終わらせ、`AmbiguousEffect` の task とその子は維持しつつ、それ以外の一時停止した task は `cancelled` と記録されその子がキャンセルされます。`AmbiguousEffect` の子孫を持たない一時停止した実行をキャンセルすると、その実行が待っている子がキャンセルされます。
+- `fail_fast` で失敗した task が並んでいる場合は、通常の質問は行いません。その task は `cancelled`（`P_TASK_FAIL_FAST`）と記録されてその子がキャンセルされ、開始されていない task もキャンセルされます。不確かな効果（`kind == "tool_effect_reconciliation"`）で一時停止した task は `fail_fast` がキャンセルすることはありません。expansion はそうした task でのみ一時停止し、それらが確定した後は、子が `AmbiguousEffect` で終わった task がない限り `Failed` で終わります。
+- そうでなければ、expansion は一時停止したすべての task で一時停止します。`collect` では、失敗が並んでいてもそうし、すべての task が確定した後は、子が `AmbiguousEffect` で終わった task がない限り失敗を報告します。
+- expansion が一時停止すると、親は `Interrupted` で終わり、親の再開や照合は `P_CHILD_INTERRUPTED` で拒否されます。`witness.child_run_ids` は、expansion がまだ待っている子を列挙します。fragment の task の順序にかかわらず、不確かな効果が通常の質問より先に報告されます。
+- expansion が一時停止する task がないとき、子が `AmbiguousEffect` で終わった task は親を `AmbiguousEffect` で終わらせ、待っている子を記録してその子を維持します。この状態の親に対する再開や照合も同様に `P_CHILD_INTERRUPTED` で拒否されます。
+- expansion が待っているすべての子が終わると、ランタイムは `Interrupted` または `AmbiguousEffect` の親を継続し、一時停止した各 task は同じ試行で既存の子に再合流します。
 
 ## plan repair
 

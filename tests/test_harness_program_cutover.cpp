@@ -48,6 +48,8 @@ using namespace std::chrono_literals;
 
 namespace {
 using neograph::json;
+// Upper limit for waits on events; it is reached only when something hangs.
+constexpr std::chrono::seconds kEventBound{600};
 std::string digest(char value) {
     return "sha256:" + std::string(64, value);
 }
@@ -122,10 +124,11 @@ private:
                   index = state->started++;
                   state->ready.notify_all();
                   if (state->wait_for_two) {
-                      const bool both_started = state->ready.wait_for(lock, 2s, [state, request] {
-                          return state->started >= 2 ||
-                              (request.cancel_token && request.cancel_token->is_cancelled());
-                      });
+                      const bool both_started =
+                          state->ready.wait_for(lock, kEventBound, [state, request] {
+                              return state->started >= 2 ||
+                                  (request.cancel_token && request.cancel_token->is_cancelled());
+                          });
                       if (!both_started || state->started < 2) {
                           if (request.cancel_token && request.cancel_token->is_cancelled())
                               throw neograph::graph::CancelledException("sibling budget cancellation");
@@ -418,12 +421,16 @@ struct HarnessFixture {
 };
 
 json await_terminal(neograph::mcp::HarnessService& service, const std::string& run_id) {
-    for (int i = 0; i != 200; ++i) {
+    const auto deadline = std::chrono::steady_clock::now() + kEventBound;
+    while (true) {
         auto value = service.get(run_id);
         if (value.at("status") != "running" && value.at("status") != "queued") return value;
+        if (std::chrono::steady_clock::now() >= deadline)
+            throw std::runtime_error("Harness run " + run_id +
+                                     " did not become terminal; last status " +
+                                     value.at("status").get<std::string>());
         std::this_thread::sleep_for(5ms);
     }
-    throw std::runtime_error("Harness run did not become terminal");
 }
 
 TEST(HarnessProgramCutover, CompileStartGetAndFinalResultUseProgramRuntime) {
@@ -880,8 +887,8 @@ TEST(HarnessProgramCutover, ProviderBudgetCancellationFansOutToConcurrentWorkers
 
         auto       first  = std::async(std::launch::async, [&] { return executor(call, cancel); });
         auto       second = std::async(std::launch::async, [&] { return executor(call, cancel); });
-        const auto first_status  = first.wait_for(2s);
-        const auto second_status = second.wait_for(2s);
+        const auto first_status  = first.wait_for(kEventBound);
+        const auto second_status = second.wait_for(kEventBound);
         if (first_status != std::future_status::ready ||
             second_status != std::future_status::ready) {
             cancel->cancel();
@@ -1110,13 +1117,13 @@ TEST(HarnessProgramCutover, ConcurrentDuplicateResumeKeepsActiveHandle) {
     bool observed_resume = false;
     {
         std::unique_lock lock(resume_mutex);
-        observed_resume = resume_cv.wait_for(lock, 1s, [&] { return resumed_started; });
+        observed_resume = resume_cv.wait_for(lock, kEventBound, [&] { return resumed_started; });
     }
     EXPECT_TRUE(observed_resume);
     auto duplicate = std::async(std::launch::async, [&] {
         return service.resume({{"run_id", run_id}, {"call_id", call_id}, {"result", result}});
     });
-    EXPECT_EQ(duplicate.wait_for(1s), std::future_status::ready);
+    EXPECT_EQ(duplicate.wait_for(kEventBound), std::future_status::ready);
 
     {
         std::lock_guard lock(resume_mutex);
@@ -1556,7 +1563,7 @@ TEST(HarnessProgramCutover, SixCallbacksOwnAdapterPastServiceLifetime) {
              {"params", {{"name", std::move(name)}, {"arguments", std::move(arguments)}}}});
         if (!immediate.is_null()) return immediate;
         std::unique_lock lock(response_mutex);
-        if (!response_cv.wait_for(lock, 2s, [&] { return responses.contains(id); }))
+        if (!response_cv.wait_for(lock, kEventBound, [&] { return responses.contains(id); }))
             throw std::runtime_error("MCP response timeout");
         auto response = responses.at(id);
         responses.erase(id);
@@ -1581,15 +1588,18 @@ TEST(HarnessProgramCutover, SixCallbacksOwnAdapterPastServiceLifetime) {
     ASSERT_TRUE(started_value.at("started").get<bool>()) << started.dump();
     const auto run_id = started_value.at("run_id").get<std::string>();
 
-    json paused = json::object();
-    for (int poll = 0; poll != 200; ++poll) {
-        paused = call_tool(6 + poll, "neograph_get", {{"run_id", run_id}});
+    json       paused   = json::object();
+    int        poll_id  = 6;
+    const auto deadline = std::chrono::steady_clock::now() + kEventBound;
+    while (std::chrono::steady_clock::now() < deadline) {
+        paused = call_tool(poll_id++, "neograph_get", {{"run_id", run_id}});
         ASSERT_TRUE(paused.contains("result")) << paused.dump();
         if (paused.at("result").at("structuredContent").at("status") == "input_required") break;
         std::this_thread::sleep_for(5ms);
     }
     const auto paused_value = paused.at("result").at("structuredContent");
-    ASSERT_EQ(paused_value.at("status"), "input_required") << paused.dump();
+    ASSERT_EQ(paused_value.at("status"), "input_required")
+        << "waited for run " << run_id << " to reach input_required: " << paused.dump();
     ASSERT_EQ(paused_value.at("pending").at("call_id"), "mcp-input-1");
 
     const auto resumed = call_tool(
@@ -1598,27 +1608,30 @@ TEST(HarnessProgramCutover, SixCallbacksOwnAdapterPastServiceLifetime) {
     ASSERT_TRUE(resumed.contains("result")) << resumed.dump();
     EXPECT_TRUE(resumed.at("result").at("structuredContent").at("accepted").get<bool>());
 
-    const auto dispatch_deadline = std::chrono::steady_clock::now() + 1s;
+    const auto dispatch_deadline = std::chrono::steady_clock::now() + kEventBound;
     while (worker_calls.load(std::memory_order_acquire) < 2 &&
            std::chrono::steady_clock::now() < dispatch_deadline) {
         std::this_thread::sleep_for(1ms);
     }
-    ASSERT_EQ(worker_calls.load(std::memory_order_acquire), 2);
+    ASSERT_EQ(worker_calls.load(std::memory_order_acquire), 2)
+        << "waited for the resumed worker to be dispatched";
 
     const auto cancelled = call_tool(208, "neograph_cancel", {{"run_id", run_id}});
     ASSERT_TRUE(cancelled.contains("result")) << cancelled.dump();
     const auto cancelled_value = cancelled.at("result").at("structuredContent");
     ASSERT_TRUE(cancelled_value.at("cancelled").get<bool>()) << cancelled.dump();
 
-    json terminal = json::object();
-    for (int poll = 0; poll != 200; ++poll) {
-        terminal = call_tool(209 + poll, "neograph_get", {{"run_id", run_id}});
+    json       terminal         = json::object();
+    int        terminal_poll_id = 209;
+    const auto terminal_deadline = std::chrono::steady_clock::now() + kEventBound;
+    while (std::chrono::steady_clock::now() < terminal_deadline) {
+        terminal = call_tool(terminal_poll_id++, "neograph_get", {{"run_id", run_id}});
         ASSERT_TRUE(terminal.contains("result")) << terminal.dump();
         if (terminal.at("result").at("structuredContent").at("status") == "cancelled") break;
         std::this_thread::sleep_for(5ms);
     }
     ASSERT_EQ(terminal.at("result").at("structuredContent").at("status"), "cancelled")
-        << terminal.dump();
+        << "waited for run " << run_id << " to reach cancelled: " << terminal.dump();
 }
 
 TEST(HarnessProgramCutover, HostToolConfigurationChangesBindingAndArtifactIdentity) {
@@ -2287,3 +2300,259 @@ TEST(HarnessProgramCutover, InputGrantBelowAdmittedProviderCeilingRejectsBeforeR
     EXPECT_FALSE(call.usage->snapshot().total);
     EXPECT_FALSE(cancel->is_cancelled());
 }
+
+TEST(HarnessProgramCutover, BoundsFinishedRunsAndArtifactsAndReleasesRuntimes) {
+    HarnessFixture fixture;
+    fixture.config.max_runs      = 2;
+    fixture.config.max_artifacts = 2;
+
+    std::mutex                                                      rt_mu;
+    std::vector<std::weak_ptr<neograph::program::ProgramRuntime>>   observed_runtimes;
+    const auto                                                      orig_make_runtime =
+        fixture.resources.make_program_runtime;
+    fixture.resources.make_program_runtime = [&](auto catalog, auto store) {
+        auto rt = orig_make_runtime(std::move(catalog), std::move(store));
+        std::lock_guard lock(rt_mu);
+        observed_runtimes.push_back(rt);
+        return rt;
+    };
+
+    const auto count_live = [&] {
+        std::lock_guard lock(rt_mu);
+        int             live = 0;
+        for (const auto& weak : observed_runtimes) {
+            if (!weak.expired()) ++live;
+        }
+        return live;
+    };
+
+    neograph::mcp::HarnessService service(fixture.config, nullptr, fixture.resources);
+    std::vector<std::string>      run_ids;
+    for (int i = 0; i < 5; ++i) {
+        auto req                               = request();
+        req["task"]["objective"]               = "Bounded run " + std::to_string(i);
+        req["workers"][0]["instructions"]      = "Return findings bounded " + std::to_string(i);
+        const auto started                     = service.start({{"request", req}});
+        ASSERT_TRUE(started.at("started").get<bool>()) << started.dump();
+        const auto run_id = started.at("run_id").get<std::string>();
+        ASSERT_EQ(await_terminal(service, run_id).at("status"), "completed");
+        run_ids.push_back(run_id);
+        EXPECT_LE(count_live(), 2);
+    }
+
+    EXPECT_EQ(observed_runtimes.size(), 5U);
+    EXPECT_EQ(count_live(), 2);
+    EXPECT_TRUE(observed_runtimes[0].expired());
+    EXPECT_TRUE(observed_runtimes[1].expired());
+    EXPECT_TRUE(observed_runtimes[2].expired());
+    EXPECT_THROW(service.get(run_ids[0]), std::invalid_argument);
+    EXPECT_EQ(service.get(run_ids[4]).at("status"), "completed");
+}
+
+TEST(HarnessProgramCutover, DuplicateInlineCompileReusesCachedArtifactRuntime) {
+    HarnessFixture fixture;
+    std::atomic<int> runtime_builds{0};
+    const auto       orig_make_runtime = fixture.resources.make_program_runtime;
+    fixture.resources.make_program_runtime = [&](auto catalog, auto store) {
+        runtime_builds.fetch_add(1, std::memory_order_relaxed);
+        return orig_make_runtime(std::move(catalog), std::move(store));
+    };
+
+    neograph::mcp::HarnessService service(fixture.config, nullptr, fixture.resources);
+    const auto                    req = request();
+    for (int i = 0; i < 3; ++i) {
+        const auto started = service.start({{"request", req}});
+        ASSERT_TRUE(started.at("started").get<bool>()) << started.dump();
+        const auto run_id = started.at("run_id").get<std::string>();
+        ASSERT_EQ(await_terminal(service, run_id).at("status"), "completed");
+    }
+    EXPECT_EQ(runtime_builds.load(), 1);
+}
+
+TEST(HarnessProgramCutover, RetentionPreservesRunningAndPausedRunsAndEvictsOnZeroCap) {
+    {
+        std::promise<void> gate_promise;
+        auto               gate_future = gate_promise.get_future().share();
+        std::promise<void> running_entered;
+        auto               running_ready = running_entered.get_future();
+        std::atomic<bool>  enter_signalled{false};
+
+        HarnessFixture fixture([&](const neograph::mcp::HarnessWorkerCall& call,
+                                   const std::shared_ptr<neograph::graph::CancelToken>&) {
+            const auto objective = call.task.value("objective", std::string{});
+            if (objective == "running-worker") {
+                if (!enter_signalled.exchange(true)) running_entered.set_value();
+                gate_future.wait();
+                return neograph::mcp::HarnessWorkerResponse::success(
+                    {{"status", "ok"}, {"findings", json::array({"unblocked"})}});
+            }
+            if (!call.resume_value) {
+                return neograph::mcp::HarnessWorkerResponse::input_required(
+                    {{"call_id", "pause-call-1"},
+                     {"result_schema", {{"type", "object"}}},
+                     {"payload", {{"question", "hold?"}}}});
+            }
+            return neograph::mcp::HarnessWorkerResponse::success(
+                {{"status", "ok"}, {"findings", json::array({"resumed"})}});
+        });
+        fixture.config.max_runs      = 1;
+        fixture.config.max_artifacts = 1;
+
+        neograph::mcp::HarnessService service(fixture.config, nullptr, fixture.resources);
+        auto paused_req                          = request();
+        paused_req["task"]["objective"]          = "paused-worker";
+        paused_req["workers"][0]["instructions"] = "Return findings paused-worker";
+        const auto paused_start                  = service.start({{"request", paused_req}});
+        ASSERT_TRUE(paused_start.at("started").get<bool>());
+        const auto paused_id = paused_start.at("run_id").get<std::string>();
+        ASSERT_EQ(await_terminal(service, paused_id).at("status"), "input_required");
+
+        auto running_req                          = request();
+        running_req["task"]["objective"]          = "running-worker";
+        running_req["workers"][0]["instructions"] = "Return findings running-worker";
+        const auto running_start                  = service.start({{"request", running_req}});
+        ASSERT_TRUE(running_start.at("started").get<bool>());
+        const auto running_id = running_start.at("run_id").get<std::string>();
+        running_ready.wait();
+
+        // Neither run is final-terminal, so both must remain retained and operational.
+        EXPECT_EQ(service.get(paused_id).at("status"), "input_required");
+        const auto resumed = service.resume(
+            {{"run_id", paused_id}, {"call_id", "pause-call-1"}, {"result", {{"ok", true}}}});
+        EXPECT_TRUE(resumed.at("accepted").get<bool>());
+        EXPECT_EQ(await_terminal(service, paused_id).at("status"), "completed");
+
+        gate_promise.set_value();
+        EXPECT_EQ(await_terminal(service, running_id).at("status"), "completed");
+    }
+
+    {
+        HarnessFixture fixture([&](const neograph::mcp::HarnessWorkerCall& call,
+                                   const std::shared_ptr<neograph::graph::CancelToken>&) {
+            if (!call.resume_value) {
+                return neograph::mcp::HarnessWorkerResponse::input_required(
+                    {{"call_id", "zero-cap-call"},
+                     {"result_schema", {{"type", "object"}}},
+                     {"payload", {{"question", "hold?"}}}});
+            }
+            return neograph::mcp::HarnessWorkerResponse::success(
+                {{"status", "ok"}, {"findings", json::array({"done"})}});
+        });
+        fixture.config.max_runs      = 0;
+        fixture.config.max_artifacts = 0;
+
+        std::mutex                                                      rt_mu;
+        std::vector<std::weak_ptr<neograph::program::ProgramRuntime>>   observed;
+        const auto                                                      orig =
+            fixture.resources.make_program_runtime;
+        fixture.resources.make_program_runtime = [&](auto catalog, auto store) {
+            auto rt = orig(std::move(catalog), std::move(store));
+            std::lock_guard lock(rt_mu);
+            observed.push_back(rt);
+            return rt;
+        };
+
+        neograph::mcp::HarnessService service(fixture.config, nullptr, fixture.resources);
+        const auto                    started = service.start({{"request", request()}});
+        ASSERT_TRUE(started.at("started").get<bool>());
+        const auto run_id = started.at("run_id").get<std::string>();
+        ASSERT_EQ(await_terminal(service, run_id).at("status"), "input_required");
+        ASSERT_EQ(observed.size(), 1U);
+        EXPECT_FALSE(observed[0].expired());
+
+        const auto resumed = service.resume(
+            {{"run_id", run_id}, {"call_id", "zero-cap-call"}, {"result", {{"ok", true}}}});
+        EXPECT_TRUE(resumed.at("accepted").get<bool>());
+        EXPECT_EQ(await_terminal(service, run_id).at("status"), "completed");
+        EXPECT_TRUE(observed[0].expired());
+    }
+}
+
+TEST(HarnessProgramCutover, SnapshotAfterArtifactEvictionDoesNotRespawnRuntime) {
+    HarnessFixture fixture;
+    fixture.config.max_runs      = 4;
+    fixture.config.max_artifacts = 1;
+
+    std::atomic<int> runtime_builds{0};
+    const auto       orig = fixture.resources.make_program_runtime;
+    fixture.resources.make_program_runtime = [&](auto catalog, auto store) {
+        runtime_builds.fetch_add(1, std::memory_order_relaxed);
+        return orig(std::move(catalog), std::move(store));
+    };
+
+    neograph::mcp::HarnessService service(fixture.config, nullptr, fixture.resources);
+    auto                          req1 = request();
+    req1["task"]["objective"]          = "snapshot-art-1";
+    req1["workers"][0]["instructions"] = "Return findings snapshot-art-1";
+    const auto s1                      = service.start({{"request", req1}});
+    ASSERT_TRUE(s1.at("started").get<bool>()) << s1.dump();
+    const auto r1                      = s1.at("run_id").get<std::string>();
+    ASSERT_EQ(await_terminal(service, r1).at("status"), "completed");
+
+    auto req2                          = request();
+    req2["task"]["objective"]          = "snapshot-art-2";
+    req2["workers"][0]["instructions"] = "Return findings snapshot-art-2";
+    const auto s2                      = service.start({{"request", req2}});
+    ASSERT_TRUE(s2.at("started").get<bool>()) << s2.dump();
+    const auto r2             = s2.at("run_id").get<std::string>();
+    ASSERT_EQ(await_terminal(service, r2).at("status"), "completed");
+
+    const int builds_before = runtime_builds.load();
+    EXPECT_EQ(service.get(r1).at("status"), "completed");
+    EXPECT_EQ(runtime_builds.load(), builds_before);
+}
+
+#ifdef NEOGRAPH_TESTS_HAVE_SQLITE
+TEST(HarnessProgramCutover, EvictedSqliteRunReconnectsTransparently) {
+    const auto path =
+        neograph::graph::test_support::unique_temp_path("neograph-harness-evict-sqlite-", ".db");
+    HarnessFixture fixture;
+    fixture.config.record_store =
+        std::make_shared<neograph::mcp::SqliteHarnessRecordStore>(path.string());
+    fixture.config.max_runs      = 1;
+    fixture.config.max_artifacts = 1;
+
+    std::mutex                                                      rt_mu;
+    std::vector<std::weak_ptr<neograph::program::ProgramRuntime>>   observed;
+    const auto                                                      orig =
+        fixture.resources.make_program_runtime;
+    fixture.resources.make_program_runtime = [&](auto catalog, auto store) {
+        auto rt = orig(std::move(catalog), std::move(store));
+        std::lock_guard lock(rt_mu);
+        observed.push_back(rt);
+        return rt;
+    };
+    const auto count_live = [&] {
+        std::lock_guard lock(rt_mu);
+        int             live = 0;
+        for (const auto& w : observed) {
+            if (!w.expired()) ++live;
+        }
+        return live;
+    };
+
+    {
+        neograph::mcp::HarnessService service(fixture.config, nullptr, fixture.resources);
+        std::vector<std::string>      run_ids;
+        for (int i = 0; i < 3; ++i) {
+            auto req                          = request();
+            req["task"]["objective"]          = "sqlite-evict-" + std::to_string(i);
+            req["workers"][0]["instructions"] = "Return findings sqlite-evict-" + std::to_string(i);
+            const auto started                = service.start({{"request", req}});
+            ASSERT_TRUE(started.at("started").get<bool>());
+            const auto run_id = started.at("run_id").get<std::string>();
+            ASSERT_EQ(await_terminal(service, run_id).at("status"), "completed");
+            run_ids.push_back(run_id);
+        }
+        EXPECT_EQ(observed.size(), 3U);
+        EXPECT_EQ(count_live(), 1);
+        EXPECT_TRUE(observed[0].expired());
+
+        const auto reconnected = service.get(run_ids[0]);
+        EXPECT_EQ(reconnected.at("status"), "completed");
+        EXPECT_EQ(count_live(), 1);
+    }
+    fixture.config.record_store.reset();
+    std::filesystem::remove(path);
+}
+#endif

@@ -22,6 +22,11 @@
 
 namespace neograph::program {
 
+namespace detail {
+class ChildRelationAccess;
+class ChildRelationHeadAccess;
+}  // namespace detail
+
 /** Canonical JSON of one child record, for hosts and publications that carry a row's content. */
 NEOGRAPH_PROGRAM_API std::string serialize_program_child_record(const ProgramChildRecord& child);
 NEOGRAPH_PROGRAM_API ProgramChildRecord parse_program_child_record(std::string_view stored_bytes);
@@ -43,9 +48,11 @@ struct ProgramChildRelationData {
 /** Canonical, content-addressed relation row. */
 class NEOGRAPH_PROGRAM_API ProgramChildRelation final {
 public:
-    static constexpr std::uint32_t STORAGE_SCHEMA_VERSION = 1;
+    static constexpr std::uint32_t MIN_STORAGE_SCHEMA_VERSION = 1;
+    static constexpr std::uint32_t STORAGE_SCHEMA_VERSION     = 2;
 
-    static ProgramChildRelation create(ProgramChildRelationData data);
+    static ProgramChildRelation create(ProgramChildRelationData data,
+                                       IdentityRule             rule = IdentityRule::Text);
     static ProgramChildRelation parse(std::string_view stored_bytes);
 
     const ProgramChildRelationData& data() const noexcept;
@@ -63,6 +70,11 @@ public:
 private:
     struct Impl;
     explicit ProgramChildRelation(std::shared_ptr<const Impl> impl);
+    static ProgramChildRelation seal_parsed(std::uint32_t                   storage_schema_version,
+                                            ProgramChildRelationData        data,
+                                            std::optional<std::string_view> stored_id,
+                                            std::string                     canonical_bytes);
+    friend class detail::ChildRelationAccess;
     std::shared_ptr<const Impl> impl_;
 };
 
@@ -106,6 +118,11 @@ public:
 private:
     struct Impl;
     explicit ProgramChildRelationHead(std::shared_ptr<const Impl> impl);
+    static ProgramChildRelationHead seal_parsed(std::uint32_t                   storage_schema_version,
+                                                ProgramChildRelationHeadData    data,
+                                                std::optional<std::string_view> stored_id,
+                                                std::string                     canonical_bytes);
+    friend class detail::ChildRelationHeadAccess;
     std::shared_ptr<const Impl> impl_;
 };
 

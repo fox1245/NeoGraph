@@ -1,6 +1,7 @@
 #include <neograph/program/source.h>
 
 #include "canonical_json.h"
+#include "record_v3_typed.h"
 
 #include <algorithm>
 #include <cstddef>
@@ -395,14 +396,7 @@ ProgramSource ProgramSource::from_cpp_builder(std::string                 source
     return ProgramSource(std::move(impl));
 }
 
-ProgramSource ProgramSource::parse(std::string_view stored_bytes) {
-    json value;
-    try {
-        value = detail::parse_json_strict(stored_bytes);
-    } catch (const std::exception& error) {
-        throw std::invalid_argument(std::string("Invalid stored ProgramSource JSON: ") +
-                                    error.what());
-    }
+ProgramSource detail::ProgramSourceAccess::parse_json(const json& value) {
     if (!value.is_object() || require_string(value, "format") != "neograph-program-source") {
         throw std::invalid_argument("Stored ProgramSource has unknown format");
     }
@@ -410,7 +404,8 @@ ProgramSource ProgramSource::parse(std::string_view stored_bytes) {
         value, "Stored ProgramSource",
         {"format", "storage_schema_version", "kind", "source_id", "program_schema_version",
          "document", "source_hash", "imports", "source_map", "sealed_modules"});
-    if (require_uint32(value, "storage_schema_version") != STORAGE_SCHEMA_VERSION) {
+    if (require_uint32(value, "storage_schema_version") !=
+        ProgramSource::STORAGE_SCHEMA_VERSION) {
         throw std::invalid_argument("Stored ProgramSource schema version is unsupported");
     }
     const auto kind                   = source_kind_from_string(require_string(value, "kind"));
@@ -456,29 +451,40 @@ ProgramSource ProgramSource::parse(std::string_view stored_bytes) {
     // the compiler rejects it before any operation-tree parsing or dispatch.
     ProgramSource parsed = [&]() {
         if (kind == SourceKind::JavaScript) {
-            if (program_schema_version != JAVASCRIPT_PROGRAM_SCHEMA_VERSION) {
+            if (program_schema_version != ProgramSource::JAVASCRIPT_PROGRAM_SCHEMA_VERSION) {
                 throw std::invalid_argument(
                     "Stored JavaScript ProgramSource schema version is unsupported");
             }
             validate_javascript_document(value["document"]);
-            return from_javascript(source_id, require_string(value["document"], "source"),
-                                   std::move(imports), std::move(source_map),
-                                   std::move(sealed_modules));
+            return ProgramSource::from_javascript(
+                source_id, require_string(value["document"], "source"), std::move(imports),
+                std::move(source_map), std::move(sealed_modules));
         }
         if (!sealed_modules.empty()) {
             throw std::invalid_argument(
                 "Stored non-JavaScript ProgramSource must not contain sealed_modules");
         }
-        return from_cpp_builder(source_id, program_schema_version, value["document"],
-                                std::move(imports), std::move(source_map));
+        return ProgramSource::from_cpp_builder(source_id, program_schema_version, value["document"],
+                                               std::move(imports), std::move(source_map));
     }();
-    auto impl                  = std::make_shared<Impl>(*parsed.impl_);
+    auto impl                  = std::make_shared<ProgramSource::Impl>(*parsed.impl_);
     impl->kind                 = kind;
     const auto stored_identity = require_string(value, "source_hash");
     if (!detail::is_sha256_identity(stored_identity) || stored_identity != impl->source_hash) {
         throw std::invalid_argument("Stored ProgramSource source_hash does not match its content");
     }
     return ProgramSource(std::move(impl));
+}
+
+ProgramSource ProgramSource::parse(std::string_view stored_bytes) {
+    json value;
+    try {
+        value = detail::parse_json_strict(stored_bytes);
+    } catch (const std::exception& error) {
+        throw std::invalid_argument(std::string("Invalid stored ProgramSource JSON: ") +
+                                    error.what());
+    }
+    return detail::ProgramSourceAccess::parse_json(value);
 }
 
 SourceKind ProgramSource::kind() const noexcept {

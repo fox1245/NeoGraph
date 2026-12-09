@@ -552,7 +552,7 @@ public:
     ProgramVersion                             effect        = admit(effect_document());
     ProgramVersion                             tool_only     = admit(tool_only_document());
     ProgramVersion                             child         = admit(child_program_document());
-    ProgramVersion                             parent        = admit(expand_task_graph_document(expansion_proposal()));
+    ProgramVersion                             parent        = admit(expand_task_graph_document(expansion_proposal(kGenerousChildWallTimeMs)));
     std::shared_ptr<ProgramCatalog>            catalog;
     std::shared_ptr<ProgramStore>              wrapped_programs;
     std::shared_ptr<ProgramTransitionStore>    wrapped_transitions;
@@ -724,7 +724,7 @@ TEST(ProgramHostPumpedStores, AChildIsStartedAndItsCompletionPublishedOverHostPu
 
     std::optional<ProgramResult> result;
     auto script = [&]() -> asio::awaitable<int> {
-        ProgramInvocation invocation{json{{"item", "seed"}}, RunBudget{10000, 1000, 1000, 1, 2, 20, 1, 2, 2},
+        ProgramInvocation invocation{json{{"item", "seed"}}, RunBudget{10000, 1000, 1000, 1, 3, 20, 1, 2, 2},
                                      "trace-parent", {}};
         invocation.requested_run_id = "parent-1";
         auto handle = co_await host.runtime->start_async(kOwner, host.parent, std::move(invocation));
@@ -1020,8 +1020,8 @@ export function* main(input) {
 }
 )JS";
 
-// Acts on the first event of a kind: by default of the Core call that a resume continues, when no node of the call has
-// run yet.
+// Acts on the first durable event of a kind: for ProgramEventKind::Core on resume, after the durable Core transition
+// has committed.
 class FirstCoreEventSink final : public ProgramEventSink {
 public:
     void on_event(const ProgramEvent& event) override {
@@ -1154,7 +1154,11 @@ ResumedJavaScriptEnd end_a_resumed_javascript_run(EndOfAResumedRun how, const st
         co_return 0;
     };
     host.run(reconnect_script());
-    EXPECT_EQ(approvals_run.load(), 1) << "no node ran after the resume";
+    const unsigned expected_approvals =
+        (how == EndOfAResumedRun::CancelAtTheStartOfTheCall || how == EndOfAResumedRun::HandlerThrowsAtTheStartOfTheCall)
+            ? 2U
+            : 1U;
+    EXPECT_EQ(approvals_run.load(), expected_approvals);
     EXPECT_COMPLETED_ON_THE_HOST_THREAD(host);
     return end;
 }
@@ -2207,7 +2211,7 @@ TEST(ProgramHostPumpedStores, AProgramLifecycleRunsInHostTurnsWithoutBlockingOrB
         forked           = co_await fork_handle.wait_async();
 
         // A child spawn: the parent expands a task graph into two child runs.
-        ProgramInvocation parent_invocation{json{{"item", "seed"}}, RunBudget{10000, 1000, 1000, 1, 2, 20, 1, 2, 2},
+        ProgramInvocation parent_invocation{json{{"item", "seed"}}, RunBudget{10000, 1000, 1000, 1, 3, 20, 1, 2, 2},
                                             "trace-parent", {}};
         parent_invocation.requested_run_id = "parent-1";
         auto parent_handle = co_await host.runtime->start_async(kOwner, host.parent, std::move(parent_invocation));

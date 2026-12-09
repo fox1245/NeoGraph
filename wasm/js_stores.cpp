@@ -13,6 +13,11 @@
 #include "js_stores.h"
 
 #include "js_store_codec.h"
+#include "js_v3_internal.h"
+#include "js_v3_reads.h"
+#include "js_v3_writes.h"
+
+#include "command_publication_head.h"
 
 // Step one of the state machine that every backend of the transition store runs (src/program/transition_validator.h).
 #include "transition_validator.h"
@@ -29,6 +34,7 @@
 #include <asio/use_awaitable.hpp>
 
 #include <cstdlib>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <set>
@@ -38,6 +44,7 @@
 #include <string_view>
 #include <unordered_map>
 #include <utility>
+#include <vector>
 
 namespace neograph::wasm {
 namespace {
@@ -54,6 +61,36 @@ EM_JS(int, ng_js_store_has, (int handle, const char* member, const char* method)
 EM_JS(int, ng_js_store_call, (int handle, const char* member, const char* method, const char* args, int call), {
   if (typeof Module.ngStoreCall !== 'function') return -3;
   return Module.ngStoreCall(handle, UTF8ToString(member), UTF8ToString(method), UTF8ToString(args), call);
+});
+
+EM_JS(int, ng_js_store_meta, (int handle, const char* member), {
+  if (typeof Module.ngStoreMeta !== 'function') return -3;
+  return Module.ngStoreMeta(handle, UTF8ToString(member));
+});
+
+EM_JS(int, ng_js_store_call_binary, (int handle, const char* member, const char* method,
+                                      const std::uint8_t* req, int req_len, int has_arg, int call), {
+  if (typeof Module.ngStoreCallBinary !== 'function') return -3;
+  return Module.ngStoreCallBinary(handle, UTF8ToString(member), UTF8ToString(method),
+                                  req, req_len, has_arg !== 0, call);
+});
+
+EM_JS(int, ng_js_store_binary_reply_len, (), {
+  const reply = Module.ngStoreBinaryReply;
+  if (!(reply instanceof Uint8Array)) return -1;
+  if (reply.byteLength > 0x7fffffff) {
+    Module.ngStoreBinaryReply = null;
+    return -2;
+  }
+  return reply.byteLength | 0;
+});
+
+EM_JS(void, ng_js_store_binary_reply_take, (std::uint8_t* dst, int dst_len), {
+  const reply = Module.ngStoreBinaryReply;
+  Module.ngStoreBinaryReply = null;
+  if (reply instanceof Uint8Array && dst_len > 0) {
+    HEAPU8.set(reply.subarray(0, dst_len), dst >>> 0);
+  }
 });
 
 // The reply, in memory that the module allocated (ng_store_alloc) and take_reply frees.
@@ -74,11 +111,23 @@ std::string take_reply() {
     return text;
 }
 
+std::vector<std::uint8_t> take_binary_reply() {
+    const int len = ng_js_store_binary_reply_len();
+    if (len < 0) {
+        throw std::runtime_error(len == -2 ? "JavaScript binary store reply exceeded 32-bit length"
+                                           : "JavaScript binary store reply is missing");
+    }
+    std::vector<std::uint8_t> out(static_cast<std::size_t>(len));
+    ng_js_store_binary_reply_take(out.empty() ? nullptr : out.data(), len);
+    return out;
+}
+
 // How a call ended in JavaScript.
 struct Outcome {
-    bool        ok = true;
-    std::string text;  // the result's JSON text, or the message of a failure
-    std::string kind;  // a failure's C++ exception class
+    bool                      ok = true;
+    std::string               text;    // the result's JSON text, or the message of a failure
+    std::string               kind;    // a failure's C++ exception class
+    std::vector<std::uint8_t> binary;  // Uint8Array result of a binary call
 };
 
 // One call that returned a Promise. The awaiting coroutine owns the shared pointer; the table holds a weak one.
@@ -191,6 +240,53 @@ asio::awaitable<std::string> exchange(int handle, std::string member, const char
     co_return std::move(outcome.text);
 }
 
+asio::awaitable<std::vector<std::uint8_t>> exchange_binary(int handle, std::string member, std::string method,
+                                                           std::vector<std::uint8_t> request, bool has_arg,
+                                                           std::shared_ptr<const void> lease) {
+    (void)lease;
+    if (request.size() > static_cast<std::size_t>(std::numeric_limits<int>::max())) {
+        throw std::invalid_argument("binary store request exceeds 32-bit length");
+    }
+    auto&     state = bridge();
+    const int call  = ++state.last_call;
+    ++state.stats.calls;
+    ++state.stats.binary_calls;
+    const int status = ng_js_store_call_binary(handle, member.c_str(), method.c_str(), request.data(),
+                                               static_cast<int>(request.size()), has_arg ? 1 : 0, call);
+    if (status == 0) {
+        ++state.stats.immediate;
+        co_return take_binary_reply();
+    }
+    if (status == 1) {
+        ++state.stats.immediate;
+        throw_failure_reply(take_reply());
+    }
+    if (status != 2) {
+        throw std::runtime_error("the JavaScript store bridge is not installed (installStoreBridge): " + member + "." +
+                                 method);
+    }
+
+    ++state.stats.pending;
+    auto pending  = std::make_shared<PendingCall>();
+    pending->home = co_await asio::this_coro::executor;
+    state.calls.emplace(call, pending);
+    struct Registration {
+        int call;
+        ~Registration() { bridge().calls.erase(call); }
+    } registration{call};
+
+    asio::steady_timer wait(pending->home, asio::steady_timer::time_point::max());
+    pending->wait = &wait;
+    asio::error_code ec;
+    co_await wait.async_wait(asio::redirect_error(asio::use_awaitable, ec));
+    pending->wait = nullptr;
+    if (!pending->outcome) throw asio::system_error(ec ? ec : asio::error::operation_aborted);
+    ++bridge().stats.completed;
+    Outcome outcome = std::move(*pending->outcome);
+    if (!outcome.ok) throw_failure(outcome.kind, outcome.text);
+    co_return std::move(outcome.binary);
+}
+
 // Hands the outcome of call `call` to its coroutine, from a task of the executor it runs on.
 void settle(int call, Outcome outcome) {
     auto& state = bridge();
@@ -247,6 +343,9 @@ public:
     }
 
     std::string coordination_key() const { return "neograph-js-stores:" + std::to_string(handle_); }
+    int         handle() const noexcept { return handle_; }
+    const std::string& name() const noexcept { return name_; }
+    const std::shared_ptr<const void>& lease() const noexcept { return lease_; }
 
 private:
     int                            handle_;
@@ -262,25 +361,250 @@ namespace fr = fragment_ops;
 namespace mo = module_ops;
 namespace ck = checkpoint_ops;
 
+template <class T>
+asio::awaitable<std::optional<T>> nullopt_awaitable() {
+    co_return std::nullopt;
+}
+
+template <class T>
+asio::awaitable<T> unsupported_awaitable(const char* message) {
+    throw std::runtime_error(message);
+    co_return T{};
+}
+
+asio::awaitable<void> noop_void_awaitable() { co_return; }
+
+// Mirror ProgramTransitionStore's compatibility fences against the raw v2 JS Member without
+// capturing `this` or re-entering JsTransitionStore -> v3_.
+asio::awaitable<std::optional<program::ProgramRunPublicationHead>> fallback_v2_run_publication_head(
+    Member m, std::string owner_scope, std::string run_id) {
+    for (int retry = 0; retry < 3; ++retry) {
+        auto run = co_await m.call(tr::load, owner_scope, run_id);
+        if (!run) co_return std::nullopt;
+        auto journal = co_await m.call(tr::latest, owner_scope, run_id);
+        const auto after = co_await m.call(tr::load, owner_scope, run_id);
+        if (!after) co_return std::nullopt;
+        if (after->id() != run->id()) continue;
+        if (!journal) co_return std::nullopt;
+        program::detail::validate_run_publication_head(*run, *journal, owner_scope, run_id);
+        co_return program::ProgramRunPublicationHead{std::move(*run), std::move(*journal)};
+    }
+    co_return std::nullopt;
+}
+
+asio::awaitable<std::optional<program::ProgramCommandPublicationHead>> fallback_v2_command_publication_head(
+    Member m, std::string owner_scope, std::string run_id) {
+    const auto run = co_await m.call(tr::load, owner_scope, run_id);
+    if (!run) co_return std::nullopt;
+    const auto journal = co_await m.call(tr::latest, owner_scope, run_id);
+    if (!journal || run->journal_head() != journal->id) co_return std::nullopt;
+    if (!m.has(tr::load_javascript_commands)) {
+        throw std::runtime_error("ProgramTransitionStore does not support durable JavaScript command-history reads");
+    }
+    const auto commands = co_await m.call(tr::load_javascript_commands, owner_scope, run_id, std::uint64_t{0});
+    const auto after = co_await m.call(tr::load, owner_scope, run_id);
+    if (!after || after->id() != run->id()) co_return std::nullopt;
+    program::ProgramCommandPublicationHead head{
+        *run, *journal,
+        commands.empty() ? std::nullopt
+                         : std::optional<program::ProgramJavaScriptCommandJournalEntry>(commands.back())};
+    program::detail::validate_command_publication_head(head, owner_scope, run_id);
+    co_return head;
+}
+
 // ---------------------------------------------------------------------------------------------------------------
 // The adapters. An operation that the interface does not require and the object lacks keeps the interface's default.
 
 class JsTransitionStore final : public program::ProgramTransitionStore {
 public:
-    explicit JsTransitionStore(Member member) : member_(std::move(member)) {}
+    explicit JsTransitionStore(Member member, bool has_v2_data = true, bool enable_v3 = false,
+                               bool has_v3_commit = false, bool has_v3_load_dictionary = false,
+                               JsStoreAdaptOptions options = {})
+        : member_(std::move(member)),
+          contract_version_(enable_v3 ? kJsTransitionContractV3 : kJsTransitionContractV2),
+          has_v2_data_(has_v2_data) {
+        if (enable_v3) {
+            Member     m          = member_;
+            JsBinaryCallFn bin_fn = [handle = m.handle(), name = m.name(), lease = m.lease()](
+                                        std::string_view method, std::span<const std::uint8_t> req,
+                                        bool has_arg) -> asio::awaitable<std::vector<std::uint8_t>> {
+                return exchange_binary(handle, name, std::string(method),
+                                       std::vector<std::uint8_t>(req.begin(), req.end()), has_arg, lease);
+            };
+            JsV2Fallback fallback;
+            fallback.load = [m](std::string_view owner_scope, std::string_view run_id) {
+                if (!m.has(tr::load)) {
+                    return unsupported_awaitable<std::optional<program::ProgramRunRecord>>(
+                        "stores.transitions.load is unavailable");
+                }
+                return m.call(tr::load, owner_scope, run_id);
+            };
+            fallback.latest = [m](std::string_view owner_scope, std::string_view run_id) {
+                if (!m.has(tr::latest)) {
+                    return unsupported_awaitable<std::optional<program::ProgramJournalRecord>>(
+                        "stores.transitions.latest is unavailable");
+                }
+                return m.call(tr::latest, owner_scope, run_id);
+            };
+            fallback.load_run_publication_head = [m](std::string_view owner_scope, std::string_view run_id) {
+                if (m.has(tr::load_run_publication_head)) {
+                    return m.call(tr::load_run_publication_head, owner_scope, run_id);
+                }
+                if (!m.has(tr::load) || !m.has(tr::latest)) {
+                    return unsupported_awaitable<std::optional<program::ProgramRunPublicationHead>>(
+                        "stores.transitions.loadRunPublicationHead is unavailable");
+                }
+                return fallback_v2_run_publication_head(m, std::string(owner_scope), std::string(run_id));
+            };
+            fallback.load_events = [m](std::string_view owner_scope, std::string_view run_id,
+                                       std::uint64_t after_sequence) {
+                if (!m.has(tr::load_events)) {
+                    return unsupported_awaitable<std::vector<program::ProgramEvent>>(
+                        "stores.transitions.loadEvents is unavailable");
+                }
+                return m.call(tr::load_events, owner_scope, run_id, after_sequence);
+            };
+            fallback.load_effects = [m](std::string_view owner_scope, std::string_view run_id,
+                                        std::uint64_t after_sequence) {
+                if (!m.has(tr::load_effects)) {
+                    return unsupported_awaitable<std::vector<program::ProgramEffectOutboxEntry>>(
+                        "stores.transitions.loadEffects is unavailable");
+                }
+                return m.call(tr::load_effects, owner_scope, run_id, after_sequence);
+            };
+            fallback.load_javascript_commands = [m](std::string_view owner_scope, std::string_view run_id,
+                                                    std::uint64_t after_sequence) {
+                if (!m.has(tr::load_javascript_commands)) {
+                    return unsupported_awaitable<std::vector<program::ProgramJavaScriptCommandJournalEntry>>(
+                        "ProgramTransitionStore does not support durable JavaScript command-history reads");
+                }
+                return m.call(tr::load_javascript_commands, owner_scope, run_id, after_sequence);
+            };
+            fallback.load_command_publication_head = [m](std::string_view owner_scope, std::string_view run_id) {
+                if (m.has(tr::load_command_publication_head)) {
+                    return m.call(tr::load_command_publication_head, owner_scope, run_id);
+                }
+                if (!m.has(tr::load) || !m.has(tr::latest)) {
+                    return unsupported_awaitable<std::optional<program::ProgramCommandPublicationHead>>(
+                        "stores.transitions.loadCommandPublicationHead is unavailable");
+                }
+                return fallback_v2_command_publication_head(m, std::string(owner_scope), std::string(run_id));
+            };
+            fallback.load_context_publications = [m](std::string_view owner_scope, std::string_view run_id,
+                                                     std::uint64_t after_sequence) {
+                if (!m.has(tr::load_context_publications)) {
+                    return unsupported_awaitable<std::vector<program::ProgramContextPublication>>(
+                        "ProgramTransitionStore does not support durable context-publication reads");
+                }
+                return m.call(tr::load_context_publications, owner_scope, run_id, after_sequence);
+            };
+            fallback.load_hook_outbox_entries = [m](std::string_view owner_scope, std::string_view run_id) {
+                if (!m.has(tr::load_hook_outbox_entries)) {
+                    return unsupported_awaitable<std::vector<HookOutboxEntry>>(
+                        "ProgramTransitionStore does not support durable hook-outbox reads");
+                }
+                return m.call(tr::load_hook_outbox_entries, owner_scope, run_id);
+            };
+            fallback.verify_stored_history = [](std::string_view, std::string_view) {
+                return noop_void_awaitable();
+            };
+            fallback.load_child_syntheses = [m](std::string_view owner_scope, std::string_view run_id) {
+                if (!m.has(tr::load_child_syntheses)) {
+                    return unsupported_awaitable<std::vector<program::ProgramChildSynthesisRecord>>(
+                        "ProgramTransitionStore does not support durable child synthesis reads");
+                }
+                return m.call(tr::load_child_syntheses, owner_scope, run_id);
+            };
+            fallback.load_migration_plan = [m](std::string_view owner_scope, std::string_view run_id) {
+                if (!m.has(tr::load_migration_plan)) return nullopt_awaitable<program::MigrationPlan>();
+                return m.call(tr::load_migration_plan, owner_scope, run_id);
+            };
+            fallback.load_lineage = [m](std::string_view owner_scope, std::string_view lineage_id) {
+                if (!m.has(tr::load_lineage)) return nullopt_awaitable<program::ProgramRunLineage>();
+                return m.call(tr::load_lineage, owner_scope, lineage_id);
+            };
+            fallback.load_run_lineage = [m](std::string_view owner_scope, std::string_view run_id) {
+                if (!m.has(tr::load_run_lineage)) return nullopt_awaitable<program::ProgramRunLineage>();
+                return m.call(tr::load_run_lineage, owner_scope, run_id);
+            };
+            fallback.load_lineage_head = [m](std::string_view owner_scope, std::string_view lineage_id,
+                                             std::string_view head_id) {
+                if (!m.has(tr::load_lineage_head)) return nullopt_awaitable<program::ProgramRunLineage>();
+                return m.call(tr::load_lineage_head, owner_scope, lineage_id, head_id);
+            };
+            fallback.load_generation = [m](std::string_view owner_scope, std::string_view lineage_id,
+                                           std::uint64_t generation) {
+                if (!m.has(tr::load_generation)) return nullopt_awaitable<program::ProgramRunGeneration>();
+                return m.call(tr::load_generation, owner_scope, lineage_id, generation);
+            };
+            fallback.load_generation_initial_publication = [m](std::string_view owner_scope,
+                                                               std::string_view lineage_id,
+                                                               std::uint64_t generation) {
+                if (!m.has(tr::load_generation_initial_publication)) {
+                    return unsupported_awaitable<std::optional<program::ProgramTransitionPublication>>(
+                        "ProgramTransitionStore does not support generation publication-history reads");
+                }
+                return m.call(tr::load_generation_initial_publication, owner_scope, lineage_id, generation);
+            };
+            fallback.load_graph_migration_capsule = [m](std::string_view owner_scope, std::string_view source_run_id,
+                                                        std::string_view source_lineage_head_id) {
+                if (!m.has(tr::load_graph_migration_capsule)) {
+                    return nullopt_awaitable<program::GraphMigrationCapsule>();
+                }
+                return m.call(tr::load_graph_migration_capsule, owner_scope, source_run_id, source_lineage_head_id);
+            };
+            fallback.load_execution_lease = [m](std::string_view owner_scope, std::string_view run_id) {
+                if (!m.has(tr::load_execution_lease)) return nullopt_awaitable<program::ProgramExecutionLease>();
+                return m.call(tr::load_execution_lease, owner_scope, run_id);
+            };
+            fallback.load_child_relation_head = [m](std::string_view owner_scope, std::string_view parent_run_id) {
+                if (!m.has(tr::load_child_relation_head)) {
+                    return unsupported_awaitable<std::optional<program::ProgramChildRelationHead>>(
+                        "stores.transitions.loadChildRelationHead is unavailable");
+                }
+                return m.call(tr::load_child_relation_head, owner_scope, parent_run_id);
+            };
+            fallback.load_child_relation = [m](std::string_view owner_scope, std::string_view parent_run_id,
+                                               std::string_view child_run_id) {
+                if (!m.has(tr::load_child_relation)) {
+                    return unsupported_awaitable<std::optional<program::ProgramChildRelation>>(
+                        "stores.transitions.loadChildRelation is unavailable");
+                }
+                return m.call(tr::load_child_relation, owner_scope, parent_run_id, child_run_id);
+            };
+            fallback.load_child_relations = [m](std::string_view owner_scope, std::string_view parent_run_id,
+                                                bool open_only) {
+                if (!m.has(tr::load_child_relations)) {
+                    return unsupported_awaitable<std::vector<program::ProgramChildRelation>>(
+                        "stores.transitions.loadChildRelations is unavailable");
+                }
+                return m.call(tr::load_child_relations, owner_scope, parent_run_id, open_only);
+            };
+            auto v3_state = std::make_shared<detail::JsV3State>(
+                std::move(bin_fn), std::move(fallback), has_v2_data, has_v3_commit, has_v3_load_dictionary,
+                std::move(options));
+            v3_ = std::make_shared<JsV3Reads>(v3_state);
+            if (has_v3_commit) {
+                v3_writes_ = std::make_shared<JsV3Writes>(std::move(v3_state), v3_);
+            }
+        }
+    }
 
     std::string process_coordination_key() const override { return member_.coordination_key(); }
 
     asio::awaitable<std::optional<program::ProgramRunRecord>> load(std::string_view owner_scope,
                                                                     std::string_view run_id) const override {
+        if (v3_) return v3_->load(owner_scope, run_id);
         return member_.call(tr::load, owner_scope, run_id);
     }
     asio::awaitable<std::optional<program::ProgramJournalRecord>> latest(std::string_view owner_scope,
                                                                           std::string_view run_id) const override {
+        if (v3_) return v3_->latest(owner_scope, run_id);
         return member_.call(tr::latest, owner_scope, run_id);
     }
     asio::awaitable<std::optional<program::ProgramRunPublicationHead>> load_run_publication_head(
         std::string_view owner_scope, std::string_view run_id) const override {
+        if (v3_) return v3_->load_run_publication_head(owner_scope, run_id);
         if (!member_.has(tr::load_run_publication_head))
             return ProgramTransitionStore::load_run_publication_head(owner_scope, run_id);
         return member_.call(tr::load_run_publication_head, owner_scope, run_id);
@@ -288,79 +612,96 @@ public:
     asio::awaitable<std::vector<program::ProgramEvent>> load_events(std::string_view owner_scope,
                                                                      std::string_view run_id,
                                                                      std::uint64_t after_sequence) const override {
+        if (v3_) return v3_->load_events(owner_scope, run_id, after_sequence);
         return member_.call(tr::load_events, owner_scope, run_id, after_sequence);
     }
     asio::awaitable<std::vector<program::ProgramEffectOutboxEntry>> load_effects(
         std::string_view owner_scope, std::string_view run_id, std::uint64_t after_sequence) const override {
+        if (v3_) return v3_->load_effects(owner_scope, run_id, after_sequence);
         return member_.call(tr::load_effects, owner_scope, run_id, after_sequence);
     }
     asio::awaitable<std::vector<program::ProgramJavaScriptCommandJournalEntry>> load_javascript_commands(
         std::string_view owner_scope, std::string_view run_id, std::uint64_t after_sequence) const override {
+        if (v3_) return v3_->load_javascript_commands(owner_scope, run_id, after_sequence);
         if (!member_.has(tr::load_javascript_commands))
             return ProgramTransitionStore::load_javascript_commands(owner_scope, run_id, after_sequence);
         return member_.call(tr::load_javascript_commands, owner_scope, run_id, after_sequence);
     }
     asio::awaitable<std::optional<program::ProgramCommandPublicationHead>> load_command_publication_head(
         std::string_view owner_scope, std::string_view run_id) const override {
+        if (v3_) return v3_->load_command_publication_head(owner_scope, run_id);
         if (!member_.has(tr::load_command_publication_head))
             return ProgramTransitionStore::load_command_publication_head(owner_scope, run_id);
         return member_.call(tr::load_command_publication_head, owner_scope, run_id);
     }
     asio::awaitable<std::vector<program::ProgramContextPublication>> load_context_publications(
         std::string_view owner_scope, std::string_view run_id, std::uint64_t after_sequence) const override {
+        if (v3_) return v3_->load_context_publications(owner_scope, run_id, after_sequence);
         if (!member_.has(tr::load_context_publications))
             return ProgramTransitionStore::load_context_publications(owner_scope, run_id, after_sequence);
         return member_.call(tr::load_context_publications, owner_scope, run_id, after_sequence);
     }
     asio::awaitable<std::vector<HookOutboxEntry>> load_hook_outbox_entries(std::string_view owner_scope,
                                                                             std::string_view run_id) const override {
+        if (v3_) return v3_->load_hook_outbox_entries(owner_scope, run_id);
         if (!member_.has(tr::load_hook_outbox_entries))
             return ProgramTransitionStore::load_hook_outbox_entries(owner_scope, run_id);
         return member_.call(tr::load_hook_outbox_entries, owner_scope, run_id);
     }
-    // verify_stored_history keeps the ProgramTransitionStore default for JavaScript host stores.
+    asio::awaitable<void> verify_stored_history(std::string_view owner_scope,
+                                                std::string_view run_id) const override {
+        if (v3_) return v3_->verify_stored_history(owner_scope, run_id);
+        return ProgramTransitionStore::verify_stored_history(owner_scope, run_id);
+    }
     asio::awaitable<program::ProgramEffectiveRuntimeState> load_effective_runtime_state(
         std::string_view owner_scope, std::string_view run_id) const override {
-        if (!member_.has(tr::load_effective_runtime_state))
+        if (v3_ || !member_.has(tr::load_effective_runtime_state))
             return ProgramTransitionStore::load_effective_runtime_state(owner_scope, run_id);
         return member_.call(tr::load_effective_runtime_state, owner_scope, run_id);
     }
     asio::awaitable<std::vector<program::ProgramChildSynthesisRecord>> load_child_syntheses(
         std::string_view owner_scope, std::string_view run_id) const override {
+        if (v3_) return v3_->load_child_syntheses(owner_scope, run_id);
         if (!member_.has(tr::load_child_syntheses))
             return ProgramTransitionStore::load_child_syntheses(owner_scope, run_id);
         return member_.call(tr::load_child_syntheses, owner_scope, run_id);
     }
     asio::awaitable<std::optional<program::MigrationPlan>> load_migration_plan(
         std::string_view owner_scope, std::string_view run_id) const override {
+        if (v3_) return v3_->load_migration_plan(owner_scope, run_id);
         if (!member_.has(tr::load_migration_plan))
             return ProgramTransitionStore::load_migration_plan(owner_scope, run_id);
         return member_.call(tr::load_migration_plan, owner_scope, run_id);
     }
     asio::awaitable<std::optional<program::ProgramRunLineage>> load_lineage(
         std::string_view owner_scope, std::string_view lineage_id) const override {
+        if (v3_) return v3_->load_lineage(owner_scope, lineage_id);
         if (!member_.has(tr::load_lineage)) return ProgramTransitionStore::load_lineage(owner_scope, lineage_id);
         return member_.call(tr::load_lineage, owner_scope, lineage_id);
     }
     asio::awaitable<std::optional<program::ProgramRunLineage>> load_run_lineage(
         std::string_view owner_scope, std::string_view run_id) const override {
+        if (v3_) return v3_->load_run_lineage(owner_scope, run_id);
         if (!member_.has(tr::load_run_lineage)) return ProgramTransitionStore::load_run_lineage(owner_scope, run_id);
         return member_.call(tr::load_run_lineage, owner_scope, run_id);
     }
     asio::awaitable<std::optional<program::ProgramRunLineage>> load_lineage_head(
         std::string_view owner_scope, std::string_view lineage_id, std::string_view head_id) const override {
+        if (v3_) return v3_->load_lineage_head(owner_scope, lineage_id, head_id);
         if (!member_.has(tr::load_lineage_head))
             return ProgramTransitionStore::load_lineage_head(owner_scope, lineage_id, head_id);
         return member_.call(tr::load_lineage_head, owner_scope, lineage_id, head_id);
     }
     asio::awaitable<std::optional<program::ProgramRunGeneration>> load_generation(
         std::string_view owner_scope, std::string_view lineage_id, std::uint64_t generation) const override {
+        if (v3_) return v3_->load_generation(owner_scope, lineage_id, generation);
         if (!member_.has(tr::load_generation))
             return ProgramTransitionStore::load_generation(owner_scope, lineage_id, generation);
         return member_.call(tr::load_generation, owner_scope, lineage_id, generation);
     }
     asio::awaitable<std::optional<program::ProgramTransitionPublication>> load_generation_initial_publication(
         std::string_view owner_scope, std::string_view lineage_id, std::uint64_t generation) const override {
+        if (v3_) return v3_->load_generation_initial_publication(owner_scope, lineage_id, generation);
         if (!member_.has(tr::load_generation_initial_publication))
             return ProgramTransitionStore::load_generation_initial_publication(owner_scope, lineage_id, generation);
         return member_.call(tr::load_generation_initial_publication, owner_scope, lineage_id, generation);
@@ -368,6 +709,7 @@ public:
     asio::awaitable<std::optional<program::GraphMigrationCapsule>> load_graph_migration_capsule(
         std::string_view owner_scope, std::string_view source_run_id,
         std::string_view source_lineage_head_id) const override {
+        if (v3_) return v3_->load_graph_migration_capsule(owner_scope, source_run_id, source_lineage_head_id);
         if (!member_.has(tr::load_graph_migration_capsule))
             return ProgramTransitionStore::load_graph_migration_capsule(owner_scope, source_run_id,
                                                                         source_lineage_head_id);
@@ -375,30 +717,48 @@ public:
     }
     asio::awaitable<std::optional<program::ProgramExecutionLease>> load_execution_lease(
         std::string_view owner_scope, std::string_view run_id) const override {
+        if (v3_) return v3_->load_execution_lease(owner_scope, run_id);
         if (!member_.has(tr::load_execution_lease))
             return ProgramTransitionStore::load_execution_lease(owner_scope, run_id);
         return member_.call(tr::load_execution_lease, owner_scope, run_id);
     }
     asio::awaitable<std::optional<program::ProgramChildRelationHead>> load_child_relation_head(
         std::string_view owner_scope, std::string_view parent_run_id) const override {
+        if (v3_) return v3_->load_child_relation_head(owner_scope, parent_run_id);
         return member_.call(tr::load_child_relation_head, owner_scope, parent_run_id);
     }
     asio::awaitable<std::optional<program::ProgramChildRelation>> load_child_relation(
         std::string_view owner_scope, std::string_view parent_run_id, std::string_view child_run_id) const override {
+        if (v3_) return v3_->load_child_relation(owner_scope, parent_run_id, child_run_id);
         return member_.call(tr::load_child_relation, owner_scope, parent_run_id, child_run_id);
     }
     asio::awaitable<std::vector<program::ProgramChildRelation>> load_child_relations(
         std::string_view owner_scope, std::string_view parent_run_id, bool open_only) const override {
+        if (v3_) return v3_->load_child_relations(owner_scope, parent_run_id, open_only);
         return member_.call(tr::load_child_relations, owner_scope, parent_run_id, open_only);
     }
     asio::awaitable<program::ProgramChildRelationOutcome> insert_child_relation(
         std::string_view owner_scope, std::string_view parent_run_id, std::uint64_t expected_parent_fence,
         program::ProgramChildRecord child) override {
+        if (v3_writes_) {
+            return v3_writes_->insert_child_relation(owner_scope, parent_run_id, expected_parent_fence,
+                                                     std::move(child));
+        }
+        if (!has_v2_data_ || !member_.has(tr::insert_child_relation))
+            return readonly_write_awaitable<program::ProgramChildRelationOutcome>(member_.name(),
+                                                                                   tr::insert_child_relation.method);
         return member_.call(tr::insert_child_relation, owner_scope, parent_run_id, expected_parent_fence, child);
     }
     asio::awaitable<program::ProgramChildRelationOutcome> update_child_relation(
         std::string_view owner_scope, std::string_view parent_run_id, std::uint64_t expected_parent_fence,
         std::optional<std::uint64_t> expected_row_version, program::ProgramChildRecord next) override {
+        if (v3_writes_) {
+            return v3_writes_->update_child_relation(owner_scope, parent_run_id, expected_parent_fence,
+                                                     expected_row_version, std::move(next));
+        }
+        if (!has_v2_data_ || !member_.has(tr::update_child_relation))
+            return readonly_write_awaitable<program::ProgramChildRelationOutcome>(member_.name(),
+                                                                                   tr::update_child_relation.method);
         return member_.call(tr::update_child_relation, owner_scope, parent_run_id, expected_parent_fence,
                             expected_row_version, next);
     }
@@ -408,6 +768,13 @@ public:
     asio::awaitable<program::ProgramTransitionPublishResult> compare_publish(
         std::string_view owner_scope, std::string_view expected_journal_head, std::uint64_t expected_fence,
         program::ProgramTransitionPublication publication) override {
+        if (v3_writes_) {
+            return v3_writes_->compare_publish(owner_scope, expected_journal_head, expected_fence,
+                                               std::move(publication));
+        }
+        if (!has_v2_data_ || !member_.has(tr::compare_publish))
+            return readonly_write_awaitable<program::ProgramTransitionPublishResult>(member_.name(),
+                                                                                     tr::compare_publish.method);
         const auto text = program::detail::transition::prepare_transition(
             owner_scope, expected_journal_head, expected_fence, publication, nullptr, nullptr, nullptr, nullptr);
         if (!text) return refused();
@@ -418,6 +785,14 @@ public:
         std::string_view owner_scope, std::string_view expected_journal_head, std::uint64_t expected_fence,
         program::ProgramTransitionPublication publication, std::optional<program::ProgramExecutionLease> expected_lease,
         std::optional<program::ProgramExecutionLease> next_lease) override {
+        if (v3_writes_) {
+            return v3_writes_->compare_publish_execution(owner_scope, expected_journal_head, expected_fence,
+                                                         std::move(publication), std::move(expected_lease),
+                                                         std::move(next_lease));
+        }
+        if (!has_v2_data_)
+            return readonly_write_awaitable<program::ProgramTransitionPublishResult>(
+                member_.name(), tr::compare_publish_execution.method);
         if (!member_.has(tr::compare_publish_execution))
             return ProgramTransitionStore::compare_publish_execution(
                 owner_scope, expected_journal_head, expected_fence, std::move(publication),
@@ -432,6 +807,12 @@ public:
     asio::awaitable<program::ProgramTransitionPublishResult> compare_publish_takeover(
         std::string_view owner_scope, std::string_view run_id, std::string_view expected_journal_head,
         std::uint64_t expected_fence) override {
+        if (v3_writes_) {
+            return v3_writes_->compare_publish_takeover(owner_scope, run_id, expected_journal_head, expected_fence);
+        }
+        if (!has_v2_data_ || !member_.has(tr::compare_publish_takeover))
+            return readonly_write_awaitable<program::ProgramTransitionPublishResult>(
+                member_.name(), tr::compare_publish_takeover.method);
         if (!program::detail::transition::valid_takeover_request(owner_scope, run_id,
                                                                  expected_journal_head, expected_fence))
             return refused();
@@ -441,6 +822,13 @@ public:
     asio::awaitable<program::ProgramTransitionPublishResult> compare_publish_takeover_execution(
         std::string_view owner_scope, std::string_view run_id, std::string_view expected_journal_head,
         std::uint64_t expected_fence, program::ProgramExecutionLease expected_lease) override {
+        if (v3_writes_) {
+            return v3_writes_->compare_publish_takeover_execution(owner_scope, run_id, expected_journal_head,
+                                                                  expected_fence, std::move(expected_lease));
+        }
+        if (!has_v2_data_)
+            return readonly_write_awaitable<program::ProgramTransitionPublishResult>(
+                member_.name(), tr::compare_publish_takeover_execution.method);
         if (!member_.has(tr::compare_publish_takeover_execution))
             return ProgramTransitionStore::compare_publish_takeover_execution(
                 owner_scope, run_id, expected_journal_head, expected_fence, std::move(expected_lease));
@@ -452,12 +840,27 @@ public:
     }
     // compare_publish_graph_safe_point carries evidence that is never serialized: the base class answers Conflict.
 
+    [[nodiscard]] std::optional<JsV3ContextCacheStats> context_cache_stats() const {
+        return v3_writes_ ? v3_writes_->context_cache_stats() : std::nullopt;
+    }
+
 private:
+    template <class R>
+    static asio::awaitable<R> readonly_write_awaitable(std::string member_name, const char* method) {
+        throw std::logic_error("stores." + std::move(member_name) + "." + method +
+                               " is unavailable on read-only v3 transition store");
+        co_return R{};
+    }
+
     static asio::awaitable<program::ProgramTransitionPublishResult> refused() {
         co_return program::ProgramTransitionPublishResult::Conflict;
     }
 
-    Member member_;
+    Member                      member_;
+    int                         contract_version_ = kJsTransitionContractV2;
+    bool                        has_v2_data_      = true;
+    std::shared_ptr<JsV3Reads>  v3_;
+    std::shared_ptr<JsV3Writes> v3_writes_;
 };
 
 class JsProgramStore final : public program::ProgramStore {
@@ -761,12 +1164,86 @@ public:
         co_return token.value;
     }
 
+    bool requires_managed_budget(const std::string&) override { return false; }
+    asio::awaitable<bool> requires_managed_budget_async(std::string) override { co_return false; }
+
+    asio::awaitable<std::shared_ptr<graph::OwnedManagedBudgetLease>> acquire_managed_budget_lease_async(
+        graph::ManagedBudgetLeaseScope, std::string, std::string) override {
+        co_return unsupported_managed_budget_journal<std::shared_ptr<graph::OwnedManagedBudgetLease>>();
+    }
+    asio::awaitable<std::shared_ptr<graph::OwnedManagedBudgetLease>> acquire_managed_budget_lease_async(
+        graph::ManagedBudgetLeaseScope, std::string, std::string, graph::CheckpointWriteFence) override {
+        co_return unsupported_managed_budget_journal<std::shared_ptr<graph::OwnedManagedBudgetLease>>();
+    }
+    asio::awaitable<graph::ManagedBudgetEffectReceipt> begin_managed_budget_effect_async(
+        std::shared_ptr<graph::OwnedManagedBudgetLease>, std::string, std::uint64_t, std::string) override {
+        co_return unsupported_managed_budget_journal<graph::ManagedBudgetEffectReceipt>();
+    }
+    asio::awaitable<graph::ManagedBudgetEffectReceipt> begin_managed_budget_effect_async(
+        std::shared_ptr<graph::OwnedManagedBudgetLease>, std::string, std::uint64_t, std::string,
+        graph::CheckpointWriteFence) override {
+        co_return unsupported_managed_budget_journal<graph::ManagedBudgetEffectReceipt>();
+    }
+    asio::awaitable<void> settle_managed_budget_effect_async(
+        std::shared_ptr<graph::OwnedManagedBudgetLease>, graph::ManagedBudgetEffectReceipt,
+        sp::runtime::Result, UsageAccumulator::AuthoritySnapshot) override {
+        co_return unsupported_managed_budget_journal<void>();
+    }
+    asio::awaitable<void> settle_managed_budget_effect_async(
+        std::shared_ptr<graph::OwnedManagedBudgetLease>, graph::ManagedBudgetEffectReceipt,
+        sp::runtime::Result, UsageAccumulator::AuthoritySnapshot,
+        graph::CheckpointWriteFence) override {
+        co_return unsupported_managed_budget_journal<void>();
+    }
+    asio::awaitable<void> publish_managed_budget_checkpoint_async(
+        std::shared_ptr<graph::OwnedManagedBudgetLease>, graph::Checkpoint) override {
+        co_return unsupported_managed_budget_journal<void>();
+    }
+    asio::awaitable<void> publish_managed_budget_checkpoint_async(
+        std::shared_ptr<graph::OwnedManagedBudgetLease>, graph::Checkpoint,
+        graph::CheckpointWriteFence) override {
+        co_return unsupported_managed_budget_journal<void>();
+    }
+    asio::awaitable<void> release_managed_budget_lease_async(
+        std::shared_ptr<graph::OwnedManagedBudgetLease>) override {
+        co_return unsupported_managed_budget_journal<void>();
+    }
+    asio::awaitable<void> release_managed_budget_lease_async(
+        std::shared_ptr<graph::OwnedManagedBudgetLease>, graph::CheckpointWriteFence) override {
+        co_return unsupported_managed_budget_journal<void>();
+    }
+    asio::awaitable<void> publish_managed_budget_fork_async(graph::Checkpoint, graph::Checkpoint) override {
+        co_return unsupported_managed_budget_journal<void>();
+    }
+    asio::awaitable<void> publish_managed_budget_fork_async(
+        graph::Checkpoint, graph::Checkpoint, graph::CheckpointWriteFence) override {
+        co_return unsupported_managed_budget_journal<void>();
+    }
+
 private:
+    template <typename T>
+    [[noreturn]] static T unsupported_managed_budget_journal() {
+        throw std::logic_error("Checkpoint backend does not support owned managed-bank journals");
+    }
+
     Member member_;
     bool   supports_write_fence_ = false;
 };
 
 // The member `name` of the host's object, or nothing when the object has none.
+void inspect_methods(int handle, const char* name, std::span<const OpInfo> rows, bool enforce_required,
+                     Member::Methods& methods) {
+    for (const auto& row : rows) {
+        const int has = ng_js_store_has(handle, name, row.method);
+        if (has == 1) throw std::invalid_argument(std::string("stores.") + name + "." + row.method + " is not a function");
+        if (has == 2) {
+            methods.emplace(row.method);
+        } else if (enforce_required && row.required) {
+            throw std::invalid_argument(std::string("stores.") + name + "." + row.method + " is required");
+        }
+    }
+}
+
 std::optional<Member> member_of(int handle, const char* name, std::span<const OpInfo> rows,
                                 const std::shared_ptr<const void>& lease) {
     const int present = ng_js_store_has(handle, name, nullptr);
@@ -776,16 +1253,39 @@ std::optional<Member> member_of(int handle, const char* name, std::span<const Op
     if (present == 0) return std::nullopt;
     if (present < 0) throw std::invalid_argument(std::string("stores.") + name + " is not an object");
     auto methods = std::make_shared<Member::Methods>();
-    for (const auto& row : rows) {
-        const int has = ng_js_store_has(handle, name, row.method);
-        if (has == 1) throw std::invalid_argument(std::string("stores.") + name + "." + row.method + " is not a function");
-        if (has == 2) {
-            methods->emplace(row.method);
-        } else if (row.required) {
-            throw std::invalid_argument(std::string("stores.") + name + "." + row.method + " is required");
-        }
-    }
+    inspect_methods(handle, name, rows, true, *methods);
     return Member(handle, name, std::move(methods), lease);
+}
+
+struct TransitionContractMeta {
+    bool present          = false;
+    int  contract_version = kJsTransitionContractV2;
+    bool has_v2_data      = true;
+};
+
+TransitionContractMeta read_transition_contract_meta(int handle) {
+    const int status = ng_js_store_meta(handle, "transitions");
+    if (status == -3)
+        throw std::invalid_argument("the JavaScript store bridge is not installed (installStoreBridge)");
+    if (status == -2) throw std::invalid_argument("no stores are registered under handle " + std::to_string(handle));
+    if (status == 0) return TransitionContractMeta{};
+    if (status < 0) throw std::invalid_argument("stores.transitions is not an object");
+    const auto parsed = json::parse(take_reply());
+    if (parsed.value("invalidContractVersion", false)) {
+        throw std::invalid_argument("stores.transitions.contractVersion must be integer 2 or 3");
+    }
+    if (parsed.value("invalidHasLegacyData", false)) {
+        throw std::invalid_argument("stores.transitions.hasLegacyData must be a boolean");
+    }
+    const int ver = parsed.value("contractVersion", kJsTransitionContractV2);
+    if (ver != kJsTransitionContractV2 && ver != kJsTransitionContractV3) {
+        throw std::invalid_argument("unsupported stores.transitions.contractVersion: " + std::to_string(ver));
+    }
+    TransitionContractMeta meta;
+    meta.present          = true;
+    meta.contract_version = ver;
+    meta.has_v2_data      = parsed.value("hasLegacyData", true);
+    return meta;
 }
 
 program::ProgramSynthesisSemanticDecision decode_semantic_decision(const json& value) {
@@ -860,9 +1360,48 @@ asio::awaitable<program::ProgramSynthesisSemanticDecision> invoke_js_synthesis_v
 }  // namespace
 
 JsStoreSet adapt_js_stores(int handle, std::shared_ptr<const void> lease) {
+    return adapt_js_stores(handle, JsStoreAdaptOptions{}, std::move(lease));
+}
+
+JsStoreSet adapt_js_stores(int handle, JsStoreAdaptOptions options, std::shared_ptr<const void> lease) {
+    if (options.transition_contract_version != kJsTransitionContractV2 &&
+        options.transition_contract_version != kJsTransitionContractV3) {
+        throw std::invalid_argument("unsupported requested transition contract version: " +
+                                    std::to_string(options.transition_contract_version));
+    }
+    if (options.require_v3_contract && options.transition_contract_version != kJsTransitionContractV3) {
+        throw std::invalid_argument("require_v3_contract cannot be combined with transition contract version 2");
+    }
+
     JsStoreSet set;
-    if (auto member = member_of(handle, "transitions", transition_ops::all, lease))
-        set.transitions = std::make_shared<JsTransitionStore>(std::move(*member));
+    const auto meta = read_transition_contract_meta(handle);
+    if (meta.present) {
+        if (meta.contract_version != options.transition_contract_version) {
+            throw std::invalid_argument("stores.transitions declares contractVersion " +
+                                        std::to_string(meta.contract_version) + " but contract version " +
+                                        std::to_string(options.transition_contract_version) + " was requested");
+        }
+        if (options.transition_contract_version == kJsTransitionContractV2) {
+            if (auto member = member_of(handle, "transitions", transition_ops::all, lease)) {
+                set.transitions = std::make_shared<JsTransitionStore>(std::move(*member), true, false);
+            }
+        } else {
+            auto methods = std::make_shared<Member::Methods>();
+            inspect_methods(handle, "transitions", transition_v3_ops::all, true, *methods);
+            const bool has_v3_commit          = methods->find("commitBatch") != methods->end();
+            const bool has_v3_load_dictionary = methods->find("loadDictionary") != methods->end();
+            if (meta.has_v2_data) {
+                inspect_methods(handle, "transitions",
+                                has_v3_commit ? std::span<const OpInfo>(transition_ops::read_all)
+                                              : std::span<const OpInfo>(transition_ops::all),
+                                true, *methods);
+            }
+            Member v3_member(handle, "transitions", std::move(methods), lease);
+            set.transitions = std::make_shared<JsTransitionStore>(
+                std::move(v3_member), meta.has_v2_data, true, has_v3_commit, has_v3_load_dictionary,
+                std::move(options));
+        }
+    }
     if (auto member = member_of(handle, "programs", program_ops::all, lease))
         set.programs = std::make_shared<JsProgramStore>(std::move(*member));
     if (auto member = member_of(handle, "grants", grant_ops::all, lease))
@@ -911,6 +1450,13 @@ JsStoreStats js_store_stats() {
     return stats;
 }
 
+std::optional<JsV3ContextCacheStats> v3_context_cache_stats(const program::ProgramTransitionStore& store) {
+    if (const auto* js = dynamic_cast<const JsTransitionStore*>(&store)) {
+        return js->context_cache_stats();
+    }
+    return std::nullopt;
+}
+
 }  // namespace neograph::wasm
 
 // The bridge calls these from a later task of the host's event loop, with the outcome of a Promise.
@@ -922,7 +1468,23 @@ EMSCRIPTEN_KEEPALIVE void ng_store_free(void* pointer) { ::operator delete(point
 // `text` is the JSON text of the method's result.
 EMSCRIPTEN_KEEPALIVE void ng_store_resolve(int call, const char* text) {
     try {
-        neograph::wasm::settle(call, neograph::wasm::Outcome{true, text ? text : "null", {}});
+        neograph::wasm::settle(call, neograph::wasm::Outcome{true, text ? text : "null", {}, {}});
+    } catch (...) {
+    }
+}
+
+// `data` is the raw Uint8Array bytes returned by a settled binary store Promise.
+EMSCRIPTEN_KEEPALIVE void ng_store_resolve_binary(int call, const std::uint8_t* data, int size) {
+    try {
+        if (size < 0) {
+            neograph::wasm::settle(call,
+                                   neograph::wasm::Outcome{false, "negative binary store reply length",
+                                                           "invalid_argument", {}});
+            return;
+        }
+        std::vector<std::uint8_t> bytes;
+        if (size > 0 && data) bytes.assign(data, data + size);
+        neograph::wasm::settle(call, neograph::wasm::Outcome{true, {}, {}, std::move(bytes)});
     } catch (...) {
     }
 }
@@ -930,7 +1492,7 @@ EMSCRIPTEN_KEEPALIVE void ng_store_resolve(int call, const char* text) {
 // `kind` names the C++ exception class that the failure becomes (empty: std::runtime_error).
 EMSCRIPTEN_KEEPALIVE void ng_store_reject(int call, const char* message, const char* kind) {
     try {
-        neograph::wasm::settle(call, neograph::wasm::Outcome{false, message ? message : "", kind ? kind : ""});
+        neograph::wasm::settle(call, neograph::wasm::Outcome{false, message ? message : "", kind ? kind : "", {}});
     } catch (...) {
     }
 }

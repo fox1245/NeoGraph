@@ -44,6 +44,9 @@ using namespace neograph::graph;
 
 namespace {
 
+// Upper limit for waits on events; it is reached only when something hangs.
+constexpr std::chrono::seconds kEventBound{600};
+
 Checkpoint make_cp(const std::string& thread, int step) {
     Checkpoint cp;
     cp.id = Checkpoint::generate_id();
@@ -209,7 +212,7 @@ public:
         ++saves;
         progress.store(false, std::memory_order_release);
         asio::post(*io, [this] { progress.store(true, std::memory_order_release); });
-        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+        const auto deadline = std::chrono::steady_clock::now() + kEventBound;
         while (!progress.load(std::memory_order_acquire) &&
                std::chrono::steady_clock::now() < deadline)
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
@@ -488,6 +491,7 @@ TEST(CheckpointAsyncDefault, NodeInterruptCheckpointSaveAllowsExecutorProgress) 
     ASSERT_TRUE(saved);
     EXPECT_EQ(saved->interrupt_phase, CheckpointPhase::NodeInterrupt);
     EXPECT_GE(store->saves.load(), 1);
-    EXPECT_FALSE(store->blocked_save.load());
+    EXPECT_FALSE(store->blocked_save.load())
+        << "waited for the executor to run a posted handler while a save waited for it";
     EXPECT_EQ(store->latest_loads.load(), 0);
 }

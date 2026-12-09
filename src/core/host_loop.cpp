@@ -97,8 +97,8 @@ public:
 
     // After close() the core holds nothing the host gave and no continuation: the io_context, with every coroutine and
     // handler in it, and then the host executor and on_error are released here, on the host's thread. The core may
-    // still be destroyed later, on any thread that finishes or discards one of its handoffs (such as a pool thread),
-    // whose reference can be the last. So a member that holds something of
+    // still be destroyed later, on any thread that finishes or discards one of its handoffs (a pool thread, the
+    // draining thread of a store's commit queue), whose reference can be the last. So a member that holds something of
     // the host's, a continuation or an Asio object is released in close(), never only by the destructor.
     void close() noexcept {
         closed_.store(true);
@@ -145,7 +145,8 @@ public:
 
     // ---- Work that a pool thread does for a coroutine of this loop (loop_handoff.h) ---------------------------------
     //
-    // "A pool thread" here is any thread that finishes a handoff: a thread of the process's pools.
+    // "A pool thread" here is any thread that finishes a handoff: a thread of the process's pools, or the draining
+    // thread of a store's commit queue.
     //
     // The gate is `handoff_mutex_`. A pool thread posts the continuation with it held, so the io_context is alive for
     // the whole post, and close() takes the continuations that are still waiting with it held, so a pool thread

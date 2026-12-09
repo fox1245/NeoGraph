@@ -12,13 +12,20 @@
 // the others.
 
 #include "fixtures/coarse_clock_store.h"
+#include "../src/core/checkpoint_delta_internal.h"
 #include "../src/core/managed_budget_journal.h"
 
 #include <gtest/gtest.h>
+#include <neograph/async/run_sync.h>
+#include <neograph/graph/coordinator.h>
 #include <neograph/graph/engine.h>
 #include <neograph/graph/loader.h>
+#include <neograph/graph/node.h>
 #include <neograph/graph/postgres_checkpoint.h>
+#include <neograph/graph/registry.h>
 #include <neograph/graph/state.h>
+#include <neograph/provider_outcome_codec.h>
+#include <codecs/chat.h>
 #include <libpq-fe.h>
 
 #include <asio/co_spawn.hpp>
@@ -28,6 +35,8 @@
 #include <asio/detached.hpp>
 #include <asio/executor_work_guard.hpp>
 #include <asio/io_context.hpp>
+#include <asio/strand.hpp>
+#include <asio/system_error.hpp>
 #include <asio/ip/tcp.hpp>
 #include <asio/post.hpp>
 #include <asio/read.hpp>
@@ -45,6 +54,7 @@
 #include <future>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <string>
 #include <thread>
@@ -94,6 +104,10 @@ public:
         return store.waiter_count_for_test();
     }
 
+    static void set_before_park(PostgresCheckpointStore& store, std::function<void()> hook) {
+        store.set_pool_before_park_for_test(std::move(hook));
+    }
+
     static void set_conn_str(PostgresCheckpointStore& store,
                              std::string conn_str) {
         store.conn_str_ = std::move(conn_str);
@@ -123,6 +137,10 @@ public:
             conn_str);
     }
 
+    static std::uint64_t statements_sent() noexcept {
+        return PostgresCheckpointStore::statements_sent_for_test();
+    }
+
     static Layout layout(const PostgresCheckpointStore& store) {
         auto base = reinterpret_cast<uintptr_t>(&store);
         return {
@@ -130,7 +148,7 @@ public:
             reinterpret_cast<uintptr_t>(&store.pool_) - base,
             reinterpret_cast<uintptr_t>(&store.free_) - base,
             reinterpret_cast<uintptr_t>(&store.pool_mutex_) - base,
-            reinterpret_cast<uintptr_t>(&store.pool_cv_) - base,
+            reinterpret_cast<uintptr_t>(&store.opened_in_) - base,
             reinterpret_cast<uintptr_t>(&store.reconnect_count_) - base,
         };
     }
@@ -472,6 +490,354 @@ TEST(PostgresCheckpointPoolTest, MixedWaitersKeepArrivalOrder) {
     EXPECT_EQ(async_error, nullptr);
     EXPECT_EQ(order, (std::vector<std::string>{"sync", "async"}));
     EXPECT_EQ(PoolTestAccess::free_count(*pool), 1u);
+}
+
+namespace {
+
+/// Unblocks `before_park`, stops `io`, and joins worker threads even on early ASSERT_* failures.
+struct BeforeParkTestGuard final {
+    std::promise<void>&                                         allow_park;
+    bool                                                        park_released = false;
+    asio::executor_work_guard<asio::io_context::executor_type>& work;
+    asio::io_context*                                           io = nullptr;
+    std::vector<std::thread>                                    workers;
+
+    BeforeParkTestGuard(std::promise<void>&                                         park,
+                        asio::executor_work_guard<asio::io_context::executor_type>& work_guard,
+                        asio::io_context*                                           io_ctx,
+                        int                                                         worker_count)
+        : allow_park(park), work(work_guard), io(io_ctx) {
+        workers.reserve(static_cast<std::size_t>(worker_count));
+        for (int i = 0; i < worker_count; ++i) {
+            workers.emplace_back([io_ctx] { io_ctx->run(); });
+        }
+    }
+
+    void release_park() {
+        if (!park_released) {
+            allow_park.set_value();
+            park_released = true;
+        }
+    }
+
+    void stop_and_join() {
+        release_park();
+        work.reset();
+        if (io) io->stop();
+        for (auto& w : workers) {
+            if (w.joinable()) w.join();
+        }
+    }
+
+    ~BeforeParkTestGuard() { stop_and_join(); }
+};
+
+}  // namespace
+
+TEST(PostgresCheckpointPoolTest, GrantBeforeParkIsNotLost) {
+    auto         pool     = PoolTestAccess::make_pool(/*pool_size=*/1);
+    const size_t occupied = PoolTestAccess::acquire(*pool);
+
+    std::promise<void> entered_before_park;
+    std::promise<void> allow_park;
+    auto               allow_park_future = allow_park.get_future().share();
+
+    PoolTestAccess::set_before_park(*pool, [&, allow_park_future]() {
+        entered_before_park.set_value();
+        allow_park_future.wait();
+    });
+
+    asio::io_context     io;
+    auto                 work = asio::make_work_guard(io);
+    std::promise<size_t> acquired_slot;
+    auto                 acquired_future = acquired_slot.get_future();
+    std::promise<void>   wake_ran;
+    BeforeParkTestGuard  guard(allow_park, work, &io, 2);
+
+    asio::co_spawn(
+        io,
+        [&]() -> asio::awaitable<void> {
+            size_t idx = co_await PoolTestAccess::acquire_async(*pool);
+            PoolTestAccess::release(*pool, idx);
+            acquired_slot.set_value(idx);
+        },
+        [&](std::exception_ptr error) {
+            if (error) acquired_slot.set_exception(error);
+        });
+
+    ASSERT_EQ(entered_before_park.get_future().wait_for(std::chrono::seconds(2)), std::future_status::ready);
+    PoolTestAccess::release(*pool, occupied);
+
+    asio::post(io, [&] { wake_ran.set_value(); });
+    ASSERT_EQ(wake_ran.get_future().wait_for(std::chrono::seconds(2)), std::future_status::ready);
+
+    guard.release_park();
+
+    const auto status = acquired_future.wait_for(std::chrono::seconds(2));
+    guard.stop_and_join();
+
+    ASSERT_EQ(status, std::future_status::ready)
+        << "the async pool waiter missed the wake that ran before it parked";
+    EXPECT_EQ(acquired_future.get(), occupied);
+    EXPECT_EQ(PoolTestAccess::free_count(*pool), 1u);
+    EXPECT_EQ(PoolTestAccess::waiter_count(*pool), 0u);
+}
+
+TEST(PostgresCheckpointPoolTest, CancelBeforeParkRemovesWaiterWithoutHanging) {
+    auto         pool     = PoolTestAccess::make_pool(/*pool_size=*/1);
+    const size_t occupied = PoolTestAccess::acquire(*pool);
+
+    std::promise<void> entered_before_park;
+    std::promise<void> allow_park;
+    auto               allow_park_future = allow_park.get_future().share();
+
+    PoolTestAccess::set_before_park(*pool, [&, allow_park_future]() {
+        entered_before_park.set_value();
+        allow_park_future.wait();
+    });
+
+    asio::io_context          io;
+    auto                      work = asio::make_work_guard(io);
+    asio::cancellation_signal cancel;
+    std::promise<void>        waiter_done;
+    auto                      waiter_future = waiter_done.get_future();
+    std::promise<void>        cancel_posted;
+    BeforeParkTestGuard       guard(allow_park, work, &io, 2);
+
+    asio::co_spawn(
+        io,
+        [&]() -> asio::awaitable<void> {
+            (void)co_await PoolTestAccess::acquire_async(*pool);
+        },
+        asio::bind_cancellation_slot(cancel.slot(), [&](std::exception_ptr error) {
+            if (error)
+                waiter_done.set_exception(error);
+            else
+                waiter_done.set_value();
+        }));
+
+    ASSERT_EQ(entered_before_park.get_future().wait_for(std::chrono::seconds(2)), std::future_status::ready);
+
+    asio::post(io, [&] {
+        cancel.emit(asio::cancellation_type::all);
+        cancel_posted.set_value();
+    });
+    ASSERT_EQ(cancel_posted.get_future().wait_for(std::chrono::seconds(2)), std::future_status::ready);
+
+    guard.release_park();
+
+    const auto status = waiter_future.wait_for(std::chrono::seconds(2));
+    guard.stop_and_join();
+
+    ASSERT_EQ(status, std::future_status::ready);
+    try {
+        waiter_future.get();
+        FAIL() << "expected operation_aborted";
+    } catch (const asio::system_error& error) {
+        EXPECT_EQ(error.code(), asio::error::operation_aborted);
+    }
+
+    EXPECT_EQ(PoolTestAccess::waiter_count(*pool), 0u);
+    PoolTestAccess::release(*pool, occupied);
+    EXPECT_EQ(PoolTestAccess::free_count(*pool), 1u);
+}
+
+TEST(PostgresCheckpointPoolTest, GrantAndCancelBeforeParkReturnsSlotToNextWaiter) {
+    auto         pool     = PoolTestAccess::make_pool(/*pool_size=*/1);
+    const size_t occupied = PoolTestAccess::acquire(*pool);
+
+    std::atomic<bool>  first_hook_used{false};
+    std::promise<void> entered_before_park;
+    std::promise<void> allow_park;
+    auto               allow_park_future = allow_park.get_future().share();
+
+    PoolTestAccess::set_before_park(*pool, [&, allow_park_future]() {
+        if (!first_hook_used.exchange(true)) {
+            entered_before_park.set_value();
+            allow_park_future.wait();
+        }
+    });
+
+    asio::io_context          io;
+    auto                      work = asio::make_work_guard(io);
+    asio::cancellation_signal cancel1;
+    std::promise<void>        waiter1_done;
+    auto                      waiter1_future = waiter1_done.get_future();
+    std::promise<size_t>      waiter2_slot;
+    auto                      waiter2_future = waiter2_slot.get_future();
+    std::promise<void>        cancel_posted;
+    BeforeParkTestGuard       guard(allow_park, work, &io, 2);
+
+    asio::co_spawn(
+        io,
+        [&]() -> asio::awaitable<void> {
+            size_t idx = co_await PoolTestAccess::acquire_async(*pool);
+            PoolTestAccess::release(*pool, idx);
+        },
+        asio::bind_cancellation_slot(cancel1.slot(), [&](std::exception_ptr error) {
+            if (error)
+                waiter1_done.set_exception(error);
+            else
+                waiter1_done.set_value();
+        }));
+
+    ASSERT_EQ(entered_before_park.get_future().wait_for(std::chrono::seconds(2)), std::future_status::ready);
+
+    asio::co_spawn(
+        io,
+        [&]() -> asio::awaitable<void> {
+            size_t idx = co_await PoolTestAccess::acquire_async(*pool);
+            PoolTestAccess::release(*pool, idx);
+            waiter2_slot.set_value(idx);
+        },
+        [&](std::exception_ptr error) {
+            if (error) waiter2_slot.set_exception(error);
+        });
+
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (PoolTestAccess::waiter_count(*pool) < 2u && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    ASSERT_EQ(PoolTestAccess::waiter_count(*pool), 2u);
+
+    PoolTestAccess::release(*pool, occupied);
+
+    asio::post(io, [&] {
+        cancel1.emit(asio::cancellation_type::all);
+        cancel_posted.set_value();
+    });
+    ASSERT_EQ(cancel_posted.get_future().wait_for(std::chrono::seconds(2)), std::future_status::ready);
+
+    guard.release_park();
+
+    const auto status1 = waiter1_future.wait_for(std::chrono::seconds(2));
+    const auto status2 = waiter2_future.wait_for(std::chrono::seconds(2));
+    guard.stop_and_join();
+
+    ASSERT_EQ(status1, std::future_status::ready);
+    try {
+        waiter1_future.get();
+        FAIL() << "expected waiter 1 cancellation";
+    } catch (const asio::system_error& error) {
+        EXPECT_EQ(error.code(), asio::error::operation_aborted);
+    }
+
+    ASSERT_EQ(status2, std::future_status::ready);
+    EXPECT_EQ(waiter2_future.get(), occupied);
+    EXPECT_EQ(PoolTestAccess::free_count(*pool), 1u);
+    EXPECT_EQ(PoolTestAccess::waiter_count(*pool), 0u);
+}
+
+TEST(PostgresCheckpointPoolTest, AbandonedGrantedWaiterReturnsSlotOnCoroDestroy) {
+    auto         pool     = PoolTestAccess::make_pool(/*pool_size=*/1);
+    const size_t occupied = PoolTestAccess::acquire(*pool);
+
+    std::promise<void> entered_before_park;
+    std::promise<void> allow_park;
+    auto               allow_park_future = allow_park.get_future().share();
+
+    PoolTestAccess::set_before_park(*pool, [&, allow_park_future]() {
+        entered_before_park.set_value();
+        allow_park_future.wait();
+    });
+
+    std::optional<asio::io_context> io(std::in_place);
+    auto                            work = asio::make_work_guard(*io);
+    BeforeParkTestGuard             guard(allow_park, work, &*io, 1);
+
+    asio::co_spawn(
+        *io,
+        [&]() -> asio::awaitable<void> {
+            size_t idx = co_await PoolTestAccess::acquire_async(*pool);
+            PoolTestAccess::release(*pool, idx);
+        },
+        asio::detached);
+
+    ASSERT_EQ(entered_before_park.get_future().wait_for(std::chrono::seconds(2)), std::future_status::ready);
+    PoolTestAccess::release(*pool, occupied);
+
+    work.reset();
+    io->stop();
+    guard.stop_and_join();
+
+    EXPECT_EQ(PoolTestAccess::free_count(*pool), 0u);
+    EXPECT_EQ(PoolTestAccess::waiter_count(*pool), 0u);
+
+    guard.io = nullptr;
+    io.reset();
+
+    EXPECT_EQ(PoolTestAccess::free_count(*pool), 1u);
+    EXPECT_EQ(PoolTestAccess::waiter_count(*pool), 0u);
+
+    const size_t reacquired = PoolTestAccess::acquire(*pool);
+    EXPECT_EQ(reacquired, occupied);
+    PoolTestAccess::release(*pool, reacquired);
+}
+
+TEST(PostgresCheckpointPoolTest, HighContentionMultiThreadAsyncPoolNeverStalls) {
+    auto                           pool = PoolTestAccess::make_pool(/*pool_size=*/1);
+    asio::io_context               io;
+    auto                           work = asio::make_work_guard(io);
+    std::vector<std::thread>       io_workers;
+    for (int i = 0; i < 4; ++i) io_workers.emplace_back([&] { io.run(); });
+
+    constexpr int      kAsyncCoros   = 32;
+    constexpr int      kAsyncIters   = 25;
+    constexpr int      kSyncThreads  = 2;
+    constexpr int      kSyncIters    = 50;
+    std::atomic<int>   remaining{kAsyncCoros};
+    std::promise<void> all_async_done;
+    auto               async_future = all_async_done.get_future();
+    std::mutex         error_mutex;
+    std::exception_ptr first_error;
+
+    auto record_error = [&](std::exception_ptr error) {
+        if (!error) return;
+        std::lock_guard lock(error_mutex);
+        if (!first_error) first_error = error;
+    };
+
+    for (int c = 0; c < kAsyncCoros; ++c) {
+        asio::co_spawn(
+            io,
+            [&]() -> asio::awaitable<void> {
+                for (int i = 0; i < kAsyncIters; ++i) {
+                    const size_t idx = co_await PoolTestAccess::acquire_async(*pool);
+                    std::this_thread::yield();
+                    PoolTestAccess::release(*pool, idx);
+                }
+            },
+            [&](std::exception_ptr error) {
+                record_error(error);
+                if (remaining.fetch_sub(1) == 1) all_async_done.set_value();
+            });
+    }
+
+    std::vector<std::thread> sync_workers;
+    for (int s = 0; s < kSyncThreads; ++s) {
+        sync_workers.emplace_back([&] {
+            try {
+                for (int i = 0; i < kSyncIters; ++i) {
+                    const size_t idx = PoolTestAccess::acquire(*pool);
+                    std::this_thread::yield();
+                    PoolTestAccess::release(*pool, idx);
+                }
+            } catch (...) {
+                record_error(std::current_exception());
+            }
+        });
+    }
+
+    const auto status = async_future.wait_for(std::chrono::seconds(10));
+    work.reset();
+    io.stop();
+    for (auto& t : io_workers) t.join();
+    for (auto& t : sync_workers) t.join();
+
+    ASSERT_EQ(status, std::future_status::ready) << "pool waiters stalled under contention";
+    EXPECT_EQ(first_error, nullptr);
+    EXPECT_EQ(PoolTestAccess::free_count(*pool), 1u);
+    EXPECT_EQ(PoolTestAccess::waiter_count(*pool), 0u);
 }
 
 TEST(PostgresCheckpointAsyncIoTest, ReconnectPollDoesNotBlockIoContext) {
@@ -2559,4 +2925,542 @@ TEST_F(PostgresCheckpointTest, FenceTableSurvivesDropAndEnsureSchema) {
         reopened.save(make_state_cp("t-pg-survive", 1, {{"v", {1, 1}}}),
                       CheckpointWriteFence{owner, run_id, 1}),
         CheckpointWriteFenceError);
+}
+
+TEST_F(PostgresCheckpointTest, BatchedBlobLoadQueriesManyChannelsAndVariants) {
+    const std::string base_tid = "t-batch-base-" + Checkpoint::generate_id();
+    std::map<std::string, std::pair<json, uint64_t>> base_channels;
+    for (int i = 0; i < 8; ++i) {
+        base_channels["ch" + std::to_string(i)] = {json("base-" + std::to_string(i)), 1};
+    }
+    const auto base_cp = make_state_cp(base_tid, 0, base_channels);
+    store->save(base_cp);
+
+    const auto sync_latest_before = PoolTestAccess::statements_sent();
+    const auto sync_latest        = store->load_latest(base_tid);
+    const auto sync_latest_delta =
+        PoolTestAccess::statements_sent() - sync_latest_before;
+    EXPECT_EQ(sync_latest_delta, 2u);
+    ASSERT_TRUE(sync_latest.has_value());
+    EXPECT_EQ(sync_latest->id, base_cp.id);
+    for (int i = 0; i < 8; ++i) {
+        EXPECT_EQ(channel_val(*sync_latest, "ch" + std::to_string(i)),
+                  json("base-" + std::to_string(i)));
+    }
+
+    const auto sync_by_id_before = PoolTestAccess::statements_sent();
+    const auto sync_by_id        = store->load_by_id(base_cp.id);
+    const auto sync_by_id_delta =
+        PoolTestAccess::statements_sent() - sync_by_id_before;
+    EXPECT_EQ(sync_by_id_delta, 2u);
+    ASSERT_TRUE(sync_by_id.has_value());
+    EXPECT_EQ(channel_val(*sync_by_id, "ch7"), json("base-7"));
+
+    asio::io_context io;
+    std::optional<Checkpoint> async_latest;
+    std::optional<Checkpoint> async_by_id;
+    std::uint64_t             async_latest_delta = 0;
+    std::uint64_t             async_by_id_delta  = 0;
+    asio::co_spawn(
+        io,
+        [&]() -> asio::awaitable<void> {
+            const auto b1 = PoolTestAccess::statements_sent();
+            async_latest  = co_await store->load_latest_async(base_tid);
+            async_latest_delta = PoolTestAccess::statements_sent() - b1;
+
+            const auto b2 = PoolTestAccess::statements_sent();
+            async_by_id   = co_await store->load_by_id_async(base_cp.id);
+            async_by_id_delta = PoolTestAccess::statements_sent() - b2;
+        },
+        asio::detached);
+    io.run();
+    EXPECT_EQ(async_latest_delta, 2u);
+    EXPECT_EQ(async_by_id_delta, 2u);
+    ASSERT_TRUE(async_latest.has_value());
+    ASSERT_TRUE(async_by_id.has_value());
+    EXPECT_EQ(channel_val(*async_latest, "ch0"), json("base-0"));
+    EXPECT_EQ(channel_val(*async_by_id, "ch7"), json("base-7"));
+
+    const std::string var_tid = "t-batch-var-" + Checkpoint::generate_id();
+    const auto        var_cp0 = make_state_cp(var_tid, 0, base_channels);
+    store->save(var_cp0);
+    std::map<std::string, std::pair<json, uint64_t>> mixed_channels = base_channels;
+    for (int i = 0; i < 4; ++i) {
+        mixed_channels["ch" + std::to_string(i)] = {json("variant-" + std::to_string(i)), 1};
+    }
+    const auto var_cp1 = make_state_cp(var_tid, 1, mixed_channels);
+    store->save(var_cp1);
+
+    const auto var_sync_latest_before = PoolTestAccess::statements_sent();
+    const auto var_sync_latest        = store->load_latest(var_tid);
+    const auto var_sync_latest_delta =
+        PoolTestAccess::statements_sent() - var_sync_latest_before;
+    EXPECT_LE(var_sync_latest_delta, 3u);
+    ASSERT_TRUE(var_sync_latest.has_value());
+    EXPECT_EQ(var_sync_latest->id, var_cp1.id);
+    for (int i = 0; i < 4; ++i) {
+        EXPECT_EQ(channel_val(*var_sync_latest, "ch" + std::to_string(i)),
+                  json("variant-" + std::to_string(i)));
+    }
+    for (int i = 4; i < 8; ++i) {
+        EXPECT_EQ(channel_val(*var_sync_latest, "ch" + std::to_string(i)),
+                  json("base-" + std::to_string(i)));
+    }
+
+    const auto var_sync_by_id_before = PoolTestAccess::statements_sent();
+    const auto var_sync_by_id        = store->load_by_id(var_cp1.id);
+    const auto var_sync_by_id_delta =
+        PoolTestAccess::statements_sent() - var_sync_by_id_before;
+    EXPECT_LE(var_sync_by_id_delta, 3u);
+    ASSERT_TRUE(var_sync_by_id.has_value());
+    EXPECT_EQ(channel_val(*var_sync_by_id, "ch0"), json("variant-0"));
+    EXPECT_EQ(channel_val(*var_sync_by_id, "ch4"), json("base-4"));
+
+    const auto orig_var_cp0 = store->load_by_id(var_cp0.id);
+    ASSERT_TRUE(orig_var_cp0.has_value());
+    for (int i = 0; i < 8; ++i) {
+        EXPECT_EQ(channel_val(*orig_var_cp0, "ch" + std::to_string(i)),
+                  json("base-" + std::to_string(i)));
+    }
+
+    io.restart();
+    std::optional<Checkpoint> var_async_latest;
+    std::optional<Checkpoint> var_async_by_id;
+    std::uint64_t             var_async_latest_delta = 0;
+    std::uint64_t             var_async_by_id_delta  = 0;
+    asio::co_spawn(
+        io,
+        [&]() -> asio::awaitable<void> {
+            const auto b1    = PoolTestAccess::statements_sent();
+            var_async_latest = co_await store->load_latest_async(var_tid);
+            var_async_latest_delta = PoolTestAccess::statements_sent() - b1;
+
+            const auto b2   = PoolTestAccess::statements_sent();
+            var_async_by_id = co_await store->load_by_id_async(var_cp1.id);
+            var_async_by_id_delta = PoolTestAccess::statements_sent() - b2;
+        },
+        asio::detached);
+    io.run();
+    EXPECT_LE(var_async_latest_delta, 3u);
+    EXPECT_LE(var_async_by_id_delta, 3u);
+    ASSERT_TRUE(var_async_latest.has_value());
+    ASSERT_TRUE(var_async_by_id.has_value());
+    for (int i = 0; i < 4; ++i) {
+        EXPECT_EQ(channel_val(*var_async_latest, "ch" + std::to_string(i)),
+                  json("variant-" + std::to_string(i)));
+        EXPECT_EQ(channel_val(*var_async_by_id, "ch" + std::to_string(i)),
+                  json("variant-" + std::to_string(i)));
+    }
+    for (int i = 4; i < 8; ++i) {
+        EXPECT_EQ(channel_val(*var_async_latest, "ch" + std::to_string(i)),
+                  json("base-" + std::to_string(i)));
+        EXPECT_EQ(channel_val(*var_async_by_id, "ch" + std::to_string(i)),
+                  json("base-" + std::to_string(i)));
+    }
+}
+
+namespace {
+
+class DeltaPgStepNode final : public GraphNode {
+public:
+    explicit DeltaPgStepNode(std::string name) : name_(std::move(name)) {}
+    asio::awaitable<NodeOutput> run(NodeInput in) override {
+        const int cur = in.state.get("counter").is_number_integer()
+                            ? in.state.get("counter").get<int>()
+                            : 0;
+        NodeOutput out;
+        out.writes.push_back(ChannelWrite{"counter", json(cur + 1)});
+        co_return out;
+    }
+    std::string get_name() const override { return name_; }
+
+private:
+    std::string name_;
+};
+
+void register_delta_pg_node() {
+    static const bool registered = [] {
+        NodeFactory::instance().register_type(
+            "delta_pg_test.inc",
+            [](const std::string& name, const json&, const NodeContext&) {
+                return std::make_unique<DeltaPgStepNode>(name);
+            },
+            json{{"type", "object"}});
+        return true;
+    }();
+    (void)registered;
+}
+
+json make_pg_forty_channel_graph_def() {
+    json channels = json::object();
+    for (int i = 0; i < 40; ++i) {
+        channels["c" + std::to_string(i)] = json{
+            {"reducer", "overwrite"},
+            {"initial", json{{"idx", i}, {"arr", json::array({i, i + 1})}, {"tag", "steady"}}}};
+    }
+    channels["counter"]  = json{{"reducer", "overwrite"}, {"initial", 0}};
+    channels["bump_tag"] = json{{"reducer", "overwrite"}, {"initial", ""}};
+    return json{
+        {"name", "delta_pg_40"},
+        {"channels", std::move(channels)},
+        {"nodes", json{{"bump", json{{"type", "delta_pg_test.inc"}}}}},
+        {"edges", json::array({json{{"from", "__start__"}, {"to", "bump"}},
+                               json{{"from", "bump"}, {"to", "__end__"}}})}};
+}
+
+}  // namespace
+
+TEST_F(PostgresCheckpointTest, FortyUnchangedChannelsContinuingSyncAndAsyncRunsUseDeltaSql) {
+    register_delta_pg_node();
+    auto shared_store = std::shared_ptr<PostgresCheckpointStore>(
+        store.get(), [](PostgresCheckpointStore*) {});
+    EngineConfig config;
+    config.checkpoint_store = shared_store;
+    config.stderr_notices   = false;
+    config.worker_count     = 1;
+    auto engine = GraphEngine::build(make_pg_forty_channel_graph_def(), config);
+
+    const std::string sync_tid = "pg-delta-sync-" + Checkpoint::generate_id();
+    for (int turn = 1; turn <= 3; ++turn) {
+        RunConfig run;
+        run.thread_id        = sync_tid;
+        run.resume_if_exists = true;
+        run.input            = json{{"bump_tag", "sync-" + std::to_string(turn)}};
+        const auto s_before  = PoolTestAccess::statements_sent();
+        ASSERT_EQ(engine->run(run).status(), RunStatus::Completed);
+        const auto s_delta = PoolTestAccess::statements_sent() - s_before;
+        if (turn >= 2) {
+            // Continuing turn executes constant SQL round-trips regardless of N=40 unchanged channels.
+            EXPECT_LE(s_delta, 16u);
+        }
+    }
+    const auto loaded_sync = store->load_latest(sync_tid);
+    ASSERT_TRUE(loaded_sync.has_value());
+    EXPECT_EQ(channel_val(*loaded_sync, "counter").get<int>(), 3);
+    EXPECT_EQ(channel_val(*loaded_sync, "bump_tag"), json("sync-3"));
+    for (int i = 0; i < 40; ++i) {
+        EXPECT_EQ(channel_val(*loaded_sync, "c" + std::to_string(i)),
+                  json({{"idx", i}, {"arr", json::array({i, i + 1})}, {"tag", "steady"}}));
+    }
+
+    const std::string async_tid = "pg-delta-async-" + Checkpoint::generate_id();
+    for (int turn = 1; turn <= 3; ++turn) {
+        RunConfig run;
+        run.thread_id        = async_tid;
+        run.resume_if_exists = true;
+        run.input            = json{{"bump_tag", "async-" + std::to_string(turn)}};
+        const auto s_before  = PoolTestAccess::statements_sent();
+        const auto res       = neograph::async::run_sync(engine->run_async(run));
+        const auto s_delta   = PoolTestAccess::statements_sent() - s_before;
+        ASSERT_EQ(res.status(), RunStatus::Completed);
+        if (turn >= 2) {
+            EXPECT_LE(s_delta, 16u);
+        }
+    }
+    const auto loaded_async = store->load_latest(async_tid);
+    ASSERT_TRUE(loaded_async.has_value());
+    EXPECT_EQ(channel_val(*loaded_async, "counter").get<int>(), 3);
+    EXPECT_EQ(channel_val(*loaded_async, "bump_tag"), json("async-3"));
+    for (int i = 0; i < 40; ++i) {
+        EXPECT_EQ(channel_val(*loaded_async, "c" + std::to_string(i)),
+                  json({{"idx", i}, {"arr", json::array({i, i + 1})}, {"tag", "steady"}}));
+    }
+}
+
+TEST_F(PostgresCheckpointTest, StaleParentSaveSeqTriggersFallbackToFullSave) {
+    auto shared_store = std::shared_ptr<PostgresCheckpointStore>(
+        store.get(), [](PostgresCheckpointStore*) {});
+    const std::string tid = "pg-delta-stale-" + Checkpoint::generate_id();
+    CheckpointCoordinator coord(shared_store, tid);
+    auto overwrite_fn = ReducerRegistry::instance().get("overwrite");
+
+    GraphState state;
+    state.init_channel("c0", ReducerType::OVERWRITE, overwrite_fn, json("orig"));
+    state.init_channel("c1", ReducerType::OVERWRITE, overwrite_fn, json(1));
+    const std::string cp0_id =
+        coord.save_super_step(state, "n0", {"n1"}, CheckpointPhase::Completed, 0, "", {});
+    ASSERT_FALSE(cp0_id.empty());
+
+    // A separate store bumps save_seq on cp0_id and overwrites c0 with a different value at v=0 (#604),
+    // leaving shared_store's cached parent save_seq stale.
+    PostgresCheckpointStore other_conn(pg_url(), 1);
+    auto overwritten = make_state_cp(tid, 0, {{"c0", {json("external-overwrite"), 0}}, {"c1", {json(1), 0}}});
+    overwritten.id = cp0_id;
+    other_conn.save(overwritten);
+
+    state.write("c1", json(2));
+    const std::string cp1_id =
+        coord.save_super_step(state, "n1", {"__end__"}, CheckpointPhase::Completed, 1, cp0_id, {});
+    ASSERT_FALSE(cp1_id.empty());
+
+    const auto loaded1 = store->load_latest(tid);
+    ASSERT_TRUE(loaded1.has_value());
+    EXPECT_EQ(loaded1->id, cp1_id);
+    EXPECT_EQ(channel_val(*loaded1, "c0"), json("orig"));
+    EXPECT_EQ(channel_val(*loaded1, "c1").get<int>(), 2);
+
+    // Subsequent step must have refreshed its lineage token after fallback and succeed.
+    state.write("c1", json(3));
+    const std::string cp2_id =
+        coord.save_super_step(state, "n2", {"__end__"}, CheckpointPhase::Completed, 2, cp1_id, {});
+    ASSERT_FALSE(cp2_id.empty());
+    const auto loaded2 = store->load_latest(tid);
+    ASSERT_TRUE(loaded2.has_value());
+    EXPECT_EQ(channel_val(*loaded2, "c0"), json("orig"));
+    EXPECT_EQ(channel_val(*loaded2, "c1").get<int>(), 3);
+}
+
+TEST_F(PostgresCheckpointTest, DeltaSavePreservesInheritedBlobVariantAcrossContinuingStep) {
+    register_delta_pg_node();
+    auto shared_store = std::shared_ptr<PostgresCheckpointStore>(
+        store.get(), [](PostgresCheckpointStore*) {});
+    const std::string tid = "pg-delta-variant-" + Checkpoint::generate_id();
+
+    store->save(make_state_cp(
+        tid, 0,
+        {{"c_col", {json("alpha"), 1}},
+         {"c_keep", {json("keep-pg"), 1}},
+         {"counter", {json(0), 1}},
+         {"bump_tag", {json("v0"), 1}}}));
+    store->save(make_state_cp(
+        tid, 1,
+        {{"c_col", {json("beta"), 1}},
+         {"c_keep", {json("keep-pg"), 1}},
+         {"counter", {json(1), 2}},
+         {"bump_tag", {json("v1"), 2}}}));
+
+    const json def = json{
+        {"name", "delta_pg_variant_resume"},
+        {"channels",
+         json{{"c_col", json{{"reducer", "overwrite"}, {"initial", "init"}}},
+              {"c_keep", json{{"reducer", "overwrite"}, {"initial", "init"}}},
+              {"counter", json{{"reducer", "overwrite"}, {"initial", 0}}},
+              {"bump_tag", json{{"reducer", "overwrite"}, {"initial", ""}}}}},
+        {"nodes", json{{"bump", json{{"type", "delta_pg_test.inc"}}}}},
+        {"edges", json::array({json{{"from", "__start__"}, {"to", "bump"}},
+                               json{{"from", "bump"}, {"to", "__end__"}}})}};
+    EngineConfig config;
+    config.checkpoint_store = shared_store;
+    config.stderr_notices   = false;
+    config.worker_count     = 1;
+    auto engine = GraphEngine::build(def, config);
+
+    RunConfig run;
+    run.thread_id        = tid;
+    run.resume_if_exists = true;
+    run.input            = json{{"bump_tag", "t2"}};
+    ASSERT_EQ(engine->run(run).status(), RunStatus::Completed);
+
+    const auto loaded = store->load_latest(tid);
+    ASSERT_TRUE(loaded.has_value());
+    EXPECT_EQ(channel_val(*loaded, "c_col"), json("beta"));
+    EXPECT_EQ(channel_val(*loaded, "c_keep"), json("keep-pg"));
+    EXPECT_EQ(channel_val(*loaded, "counter").get<int>(), 2);
+    EXPECT_EQ(channel_val(*loaded, "bump_tag"), json("t2"));
+}
+
+TEST_F(PostgresCheckpointTest, FencedManagedBudgetDeltaRunOnPostgres) {
+    auto shared_store = std::shared_ptr<PostgresCheckpointStore>(
+        store.get(), [](PostgresCheckpointStore*) {});
+    const std::string owner  = "pg-mb-owner-" + Checkpoint::generate_id();
+    const std::string run_id = "pg-mb-run-" + Checkpoint::generate_id();
+    auto fenced = std::make_shared<FencedCheckpointStore>(shared_store, owner, run_id, std::uint64_t{2});
+    auto stale  = std::make_shared<FencedCheckpointStore>(shared_store, owner, run_id, std::uint64_t{1});
+
+    ManagedBudgetLeaseScope mb_scope;
+    mb_scope.owner_scope      = owner;
+    mb_scope.thread_id        = "pg-mb-thread-" + Checkpoint::generate_id();
+    mb_scope.graph_identity   = "pg-mb-graph";
+    mb_scope.original_ceiling = 500;
+    auto lease = fenced->acquire_managed_budget_lease(mb_scope, "", "");
+    ASSERT_NE(lease, nullptr);
+
+    const json owned_head = {
+        {"schema", "neograph.managed-bank-head/v1"},
+        {"scope", {
+            {"owner_scope", mb_scope.owner_scope},
+            {"thread_id", mb_scope.thread_id},
+            {"storage_thread_id", mb_scope.thread_id},
+            {"graph_identity", mb_scope.graph_identity},
+            {"original_ceiling", mb_scope.original_ceiling},
+            {"original_deadline_ticks", nullptr},
+            {"deadline_clock_identity", ""},
+        }},
+        {"bank_generation", lease->bank_generation()},
+        {"head_checkpoint_id", ""},
+        {"head_commitment", ""},
+        {"revision", lease->revision()},
+        {"actor", lease->actor_id()},
+        {"state", "owned"},
+        {"charged", std::uint64_t{0}},
+        {"reserved", std::uint64_t{0}},
+        {"pending_count", std::uint64_t{0}},
+        {"effect_dedup", json::object()},
+        {"provider_effects", json::array()},
+        {"reports", neograph::provider_codec::encode_usage(sp::Usage{})},
+        {"has_report", false},
+        {"report_effects", json::array()},
+        {"source_consumed", false},
+        {"publication_count", std::uint64_t{0}},
+    };
+    detail::ManagedBudgetJournalAccess::bind_cpp_native_retention(lease, owned_head);
+
+    const json authority_data = {
+        {"schema", "neograph.graph-managed-bank/v1"},
+        {"charged", std::uint64_t{0}},
+        {"reserved", std::uint64_t{0}},
+        {"provider_effects", json::array()},
+        {"reports", neograph::provider_codec::encode_usage(sp::Usage{})},
+        {"has_report", false},
+        {"ceiling", mb_scope.original_ceiling},
+        {"owner_scope", mb_scope.owner_scope},
+        {"thread_id", mb_scope.thread_id},
+        {"graph_identity", mb_scope.graph_identity},
+    };
+    std::map<std::string, std::pair<json, uint64_t>> chs;
+    for (int i = 0; i < 20; ++i) {
+        chs["k" + std::to_string(i)] = {json{{"k", i}, {"v", "unchanged"}}, 1};
+    }
+    chs["step_val"] = {json(1), 1};
+    Checkpoint cp0 = make_state_cp(mb_scope.thread_id, 0, chs);
+    cp0.channel_values["provider_managed_budget"] = json{{"data", authority_data}};
+    const auto tok0 = detail::CheckpointDeltaAccess::publish_managed_budget_with_delta(
+        *fenced, lease, cp0, nullptr);
+    ASSERT_NE(tok0, 0u);
+
+    EXPECT_THROW(
+        stale->save(make_state_cp(mb_scope.thread_id, 1, {{"step_val", {json(99), 2}}})),
+        CheckpointWriteFenceError);
+
+    chs["step_val"] = {json(2), 2};
+    Checkpoint cp1 = make_state_cp(mb_scope.thread_id, 1, chs);
+    cp1.parent_id = cp0.id;
+    cp1.channel_values["provider_managed_budget"] = json{{"data", authority_data}};
+    auto delta = std::make_shared<detail::CheckpointSaveDelta>();
+    delta->parent_id    = cp0.id;
+    delta->parent_token = tok0;
+    for (int i = 0; i < 20; ++i) delta->inherited_channels.insert("k" + std::to_string(i));
+
+    const auto s_before = PoolTestAccess::statements_sent();
+    const auto tok1 = neograph::async::run_sync(
+        detail::CheckpointDeltaAccess::publish_managed_budget_with_delta_async(
+            fenced, lease, cp1, delta));
+    const auto s_delta = PoolTestAccess::statements_sent() - s_before;
+    EXPECT_NE(tok1, 0u);
+    EXPECT_LE(s_delta, 14u);
+
+    const auto latest = fenced->load_latest(mb_scope.thread_id);
+    ASSERT_TRUE(latest.has_value());
+    EXPECT_EQ(latest->id, cp1.id);
+    EXPECT_EQ(channel_val(*latest, "step_val").get<int>(), 2);
+    for (int i = 0; i < 20; ++i) {
+        EXPECT_EQ(channel_val(*latest, "k" + std::to_string(i)),
+                  json({{"k", i}, {"v", "unchanged"}}));
+    }
+}
+
+TEST_F(PostgresCheckpointTest, CoalescedAsyncPendingWritesNeverDuplicateUnderMultiThreadContention) {
+    constexpr int kWorkers         = 4;
+    constexpr int kWritesPerRound  = 16;
+    constexpr int kCleanRounds     = 12;
+    constexpr int kCancelledRounds = 8;
+
+    store = std::make_unique<PostgresCheckpointStore>(pg_url(), /*pool_size=*/kWorkers);
+    store->drop_schema();
+
+    auto run_round = [&](const std::string& thread_id, bool cancel_odds) {
+        auto parent = make_state_cp(thread_id, 0, {{"x", {1, 1}}});
+        store->save(parent);
+
+        std::vector<PendingWrite> writes(kWritesPerRound);
+        for (int i = 0; i < kWritesPerRound; ++i) {
+            writes[i].task_id   = "task-" + std::to_string(i);
+            writes[i].task_path = "s1:worker[" + std::to_string(i) + "]";
+            writes[i].node_name = "worker";
+            writes[i].writes    = json::array({{{"channel", "results"}, {"value", i}}});
+            writes[i].command   = nullptr;
+            writes[i].sends     = json::array();
+            writes[i].step      = 1;
+            writes[i].timestamp = 100 + i;
+        }
+
+        asio::io_context io(kWorkers);
+        auto             work = asio::make_work_guard(io);
+        std::vector<asio::strand<asio::io_context::executor_type>> strands;
+        strands.reserve(kWritesPerRound);
+        for (int i = 0; i < kWritesPerRound; ++i) strands.push_back(asio::make_strand(io));
+
+        std::vector<asio::cancellation_signal> cancels(kWritesPerRound);
+        std::vector<std::exception_ptr>        errors(kWritesPerRound);
+        std::atomic<int>                       completed{0};
+
+        std::vector<std::thread> workers;
+        workers.reserve(kWorkers);
+        for (int w = 0; w < kWorkers; ++w) {
+            workers.emplace_back([&] { io.run(); });
+        }
+
+        for (int i = 0; i < kWritesPerRound; ++i) {
+            auto completion = [&, i](std::exception_ptr err) {
+                errors[static_cast<size_t>(i)] = err;
+                completed.fetch_add(1, std::memory_order_release);
+            };
+            asio::co_spawn(
+                strands[static_cast<size_t>(i)],
+                [&, i]() -> asio::awaitable<void> {
+                    co_await store->put_writes_async(
+                        thread_id, parent.id, writes[static_cast<size_t>(i)]);
+                },
+                asio::bind_cancellation_slot(cancels[static_cast<size_t>(i)].slot(), std::move(completion)));
+        }
+        if (cancel_odds) {
+            for (int i = 1; i < kWritesPerRound; i += 2) {
+                asio::post(strands[static_cast<size_t>(i)],
+                           [&, i] { cancels[static_cast<size_t>(i)].emit(asio::cancellation_type::all); });
+            }
+        }
+
+        work.reset();
+        for (auto& w : workers) w.join();
+        ASSERT_EQ(completed.load(std::memory_order_acquire), kWritesPerRound);
+
+        std::set<std::string> succeeded_tasks;
+        for (int i = 0; i < kWritesPerRound; ++i) {
+            const auto& err = errors[static_cast<size_t>(i)];
+            if (!err) {
+                succeeded_tasks.insert(writes[static_cast<size_t>(i)].task_id);
+                continue;
+            }
+            EXPECT_TRUE(cancel_odds && (i % 2 == 1)) << "unexpected failure for task-" << i;
+            try {
+                std::rethrow_exception(err);
+            } catch (const asio::system_error& sys_err) {
+                EXPECT_EQ(sys_err.code(), asio::error::operation_aborted);
+            } catch (...) {
+                FAIL() << "unexpected exception type on cancelled put_writes_async";
+            }
+        }
+
+        const auto            loaded = store->get_writes(thread_id, parent.id);
+        std::set<std::string> loaded_tasks;
+        for (const auto& w : loaded) {
+            EXPECT_TRUE(loaded_tasks.insert(w.task_id).second)
+                << "duplicate checkpoint write persisted for " << w.task_id << " on " << thread_id;
+        }
+        if (!cancel_odds) {
+            EXPECT_EQ(succeeded_tasks.size(), static_cast<size_t>(kWritesPerRound));
+            EXPECT_EQ(loaded.size(), static_cast<size_t>(kWritesPerRound));
+        }
+        for (const auto& task_id : succeeded_tasks) {
+            EXPECT_TRUE(loaded_tasks.count(task_id))
+                << "missing committed write for " << task_id << " on " << thread_id;
+        }
+    };
+
+    for (int round = 0; round < kCleanRounds; ++round) {
+        run_round("t-pw-mt-clean-" + std::to_string(round), /*cancel_odds=*/false);
+    }
+    for (int round = 0; round < kCancelledRounds; ++round) {
+        run_round("t-pw-mt-cancel-" + std::to_string(round), /*cancel_odds=*/true);
+    }
 }

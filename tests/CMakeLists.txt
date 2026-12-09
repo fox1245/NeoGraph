@@ -42,6 +42,7 @@ add_executable(neograph_tests
     test_json_array.cpp
     test_json_document_memory.cpp
     test_json_parse_depth.cpp
+    test_json_guards.cpp
     test_pending_writes.cpp
     test_channel_write_mode.cpp
     test_graph_state_reducer_ownership.cpp
@@ -90,15 +91,8 @@ add_executable(neograph_tests
     test_admin_api_barrier_preservation.cpp
     test_intent_classifier_streaming.cpp
     test_incremental_checkpoint.cpp
-    test_async_conn_pool.cpp
     test_schema_provider_wire_contract.cpp
     test_schema_provider_media.cpp
-    test_async_http_errors.cpp
-    test_async_sse_parser.cpp
-    test_async_ws_codec.cpp
-    test_async_ws_loopback.cpp
-    test_async_http_stream.cpp
-    test_async_http_options.cpp
     test_prepared_provider.cpp
     test_provider_endpoints.cpp
     test_endpoint_nodes.cpp
@@ -115,7 +109,6 @@ add_executable(neograph_tests
     test_provider_format_upgrade.cpp
     test_provider_family_controls.cpp
     test_checkpoint_async_default.cpp
-    test_graph_engine_async_api.cpp
     test_async_tool.cpp
     test_executor_async_retry.cpp
     test_executor_async_parallel.cpp
@@ -127,10 +120,23 @@ add_executable(neograph_tests
     test_engine_pool_owner_thread.cpp
     test_openinference_cpp.cpp
     test_schema_provider_stream_async_outer_io.cpp
-    test_schema_provider_stream_async_nested_thread.cpp
     test_graph_invocation.cpp
     test_graph_safe_point.cpp
 )
+if(NEOGRAPH_BUILD_ASYNC)
+    target_sources(neograph_tests PRIVATE
+        test_async_conn_pool.cpp
+        test_async_http_errors.cpp
+        test_async_sse_parser.cpp
+        test_async_ws_codec.cpp
+        test_async_ws_loopback.cpp
+        test_async_http_stream.cpp
+        test_async_http_options.cpp
+        test_graph_engine_async_api.cpp
+        test_schema_provider_stream_async_nested_thread.cpp
+    )
+    target_compile_definitions(neograph_tests PRIVATE NEOGRAPH_TESTS_HAVE_ASYNC)
+endif()
 if(NEOGRAPH_BUILD_PROGRAM)
     add_executable(neograph_program_tests
         test_program_authoring.cpp
@@ -153,6 +159,7 @@ if(NEOGRAPH_BUILD_PROGRAM)
         test_program_transition_store.cpp
         test_program_record_identity.cpp
         test_program_runtime.cpp
+        test_program_js_join_concurrency.cpp
         test_program_runtime_executor.cpp
         test_program_handle_executor_lifetime.cpp
         test_program_host_pumped_stores.cpp
@@ -265,6 +272,7 @@ if(NEOGRAPH_BUILD_PROGRAM)
         )
         target_link_libraries(neograph_program_tests PRIVATE
             neograph::program_sqlite
+            neograph::sqlite_v3
             SQLite::SQLite3
         )
         if(TARGET neograph_sqlite)
@@ -289,6 +297,11 @@ if(NEOGRAPH_BUILD_PROGRAM)
             target_link_libraries(neograph_program_tests PRIVATE neograph::postgres)
         endif()
     endif()
+    # The Harness's SQLite transition store is one more store of the transition tests that need a runtime's safe point.
+    if(TARGET neograph_mcp_sqlite)
+        target_compile_definitions(neograph_program_tests PRIVATE NEOGRAPH_PROGRAM_TESTS_HAVE_HARNESS_SQLITE)
+        target_link_libraries(neograph_program_tests PRIVATE neograph::mcp_sqlite)
+    endif()
 endif()
 
 if(TARGET neograph_quickjs)
@@ -308,6 +321,81 @@ if(TARGET neograph_quickjs)
         C_STANDARD 11
         C_STANDARD_REQUIRED ON)
     _neograph_attach_quickjs_runtime(neograph_quickjs_c_smoke)
+endif()
+
+if(TARGET neograph_zstd AND TARGET neograph_zstd_dictbuilder)
+    add_executable(neograph_zstd_tests
+        test_zstd.cpp
+    )
+    target_compile_features(neograph_zstd_tests PRIVATE cxx_std_20)
+    target_compile_definitions(neograph_zstd_tests PRIVATE
+        NEOGRAPH_ZSTD_PINNED_VERSION="${NEOGRAPH_ZSTD_PINNED_VERSION}"
+    )
+    target_link_libraries(neograph_zstd_tests PRIVATE
+        neograph_zstd
+        neograph_zstd_dictbuilder
+        GTest::gtest_main
+    )
+
+    if(TARGET neograph::program)
+        add_executable(neograph_record_v3_dictionary_tests
+            test_record_v3_dictionary.cpp
+        )
+        target_include_directories(neograph_record_v3_dictionary_tests PRIVATE
+            ${PROJECT_SOURCE_DIR}/src/program
+            ${PROJECT_SOURCE_DIR}/src/core
+        )
+        target_compile_features(neograph_record_v3_dictionary_tests PRIVATE cxx_std_20)
+        target_link_libraries(neograph_record_v3_dictionary_tests PRIVATE
+            neograph::program
+            neograph_zstd_dictbuilder
+            GTest::gtest_main
+        )
+
+        add_executable(neograph_record_v3_codec_tests
+            test_record_v3_codec.cpp
+        )
+        target_include_directories(neograph_record_v3_codec_tests PRIVATE
+            ${PROJECT_SOURCE_DIR}/src/program
+            ${PROJECT_SOURCE_DIR}/src/core
+        )
+        target_compile_features(neograph_record_v3_codec_tests PRIVATE cxx_std_20)
+        target_link_libraries(neograph_record_v3_codec_tests PRIVATE
+            neograph::program
+            neograph_zstd_dictbuilder
+            GTest::gtest_main
+        )
+
+        add_executable(neograph_record_v3_dictionary_trainer
+            record_v3_dictionary_trainer.cpp
+        )
+        target_include_directories(neograph_record_v3_dictionary_trainer PRIVATE
+            ${PROJECT_SOURCE_DIR}/src/core
+        )
+        target_compile_features(neograph_record_v3_dictionary_trainer PRIVATE cxx_std_20)
+        target_link_libraries(neograph_record_v3_dictionary_trainer PRIVATE
+            neograph::core
+            neograph_zstd_dictbuilder
+        )
+
+        add_executable(neograph_record_v3_dictionary_trainer_tests
+            test_record_v3_dictionary_trainer.cpp
+        )
+        target_include_directories(neograph_record_v3_dictionary_trainer_tests PRIVATE
+            ${PROJECT_SOURCE_DIR}/src/program
+            ${PROJECT_SOURCE_DIR}/src/core
+        )
+        target_compile_features(neograph_record_v3_dictionary_trainer_tests PRIVATE cxx_std_20)
+        target_compile_definitions(neograph_record_v3_dictionary_trainer_tests PRIVATE
+            NEOGRAPH_TRAINER_PATH="$<TARGET_FILE:neograph_record_v3_dictionary_trainer>"
+        )
+        target_link_libraries(neograph_record_v3_dictionary_trainer_tests PRIVATE
+            neograph::program
+            neograph_zstd_dictbuilder
+            GTest::gtest_main
+        )
+        add_dependencies(neograph_record_v3_dictionary_trainer_tests neograph_record_v3_dictionary_trainer)
+    endif()
 endif()
 
 if(NEOGRAPH_BUILD_MCP_CLIENT)
@@ -361,17 +449,28 @@ if(TARGET neograph_mcp_sqlite)
         test_harness_program_store.cpp
         test_harness_tenant_persistence.cpp
     )
+    add_dependencies(neograph_tests neograph_sqlite_v3_schema_codegen)
     target_compile_definitions(neograph_tests PRIVATE NEOGRAPH_TESTING)
     # The legacy-record test writes a stored record of the earlier schema, which needs the content identity of the engine.
-    target_include_directories(neograph_tests PRIVATE ${PROJECT_SOURCE_DIR}/src/program)
+    target_include_directories(neograph_tests PRIVATE
+        ${PROJECT_SOURCE_DIR}/src/program
+        ${PROJECT_SOURCE_DIR}/src/mcp
+        ${PROJECT_BINARY_DIR}/generated
+    )
 
     add_executable(neograph_harness_program_store_tests
         test_harness_program_store.cpp
     )
+    add_dependencies(neograph_harness_program_store_tests neograph_sqlite_v3_schema_codegen)
     target_compile_definitions(neograph_harness_program_store_tests PRIVATE NEOGRAPH_TESTING)
-    target_include_directories(neograph_harness_program_store_tests PRIVATE ${PROJECT_SOURCE_DIR}/src/program)
+    target_include_directories(neograph_harness_program_store_tests PRIVATE
+        ${PROJECT_SOURCE_DIR}/src/program
+        ${PROJECT_SOURCE_DIR}/src/mcp
+        ${PROJECT_BINARY_DIR}/generated
+    )
     target_link_libraries(neograph_harness_program_store_tests PRIVATE
         neograph::mcp_sqlite
+        neograph::sqlite_v3
         SQLite::SQLite3
         GTest::gtest_main
     )
@@ -384,6 +483,50 @@ if(NEOGRAPH_BUILD_MCP_HTTP_SERVER)
     # (bindings/python/tests/interop/mcp) talk to over stdio and HTTP.
     add_executable(neograph_mcp_interop_probe fixtures/mcp_interop_probe_server.cpp)
     target_link_libraries(neograph_mcp_interop_probe PRIVATE neograph::mcp_http_server)
+endif()
+
+if(NEOGRAPH_HAS_NEOMCP)
+    add_executable(neograph_neomcp_wiring_tests
+        test_neomcp_wiring.cpp
+    )
+    target_link_libraries(neograph_neomcp_wiring_tests PRIVATE
+        neograph::core
+        neomcp::core
+        neomcp::profile
+        neomcp::schema
+        GTest::gtest_main
+    )
+    if(NEOGRAPH_BUILD_MCP_CLIENT)
+        target_link_libraries(neograph_neomcp_wiring_tests PRIVATE
+            neograph::mcp
+            neomcp::client
+            neomcp::client_http
+        )
+        target_compile_definitions(neograph_neomcp_wiring_tests PRIVATE
+            NEOGRAPH_TEST_HAS_NEOMCP_CLIENT)
+        if(TARGET neomcp::client_stdio)
+            target_link_libraries(neograph_neomcp_wiring_tests PRIVATE neomcp::client_stdio)
+            target_compile_definitions(neograph_neomcp_wiring_tests PRIVATE
+                NEOGRAPH_TEST_HAS_NEOMCP_CLIENT_STDIO)
+        endif()
+    endif()
+    if(NEOGRAPH_BUILD_MCP_SERVER)
+        target_link_libraries(neograph_neomcp_wiring_tests PRIVATE
+            neograph::mcp_server
+            neomcp::server
+            neomcp::stdio
+        )
+        target_compile_definitions(neograph_neomcp_wiring_tests PRIVATE
+            NEOGRAPH_TEST_HAS_NEOMCP_SERVER)
+    endif()
+    if(NEOGRAPH_BUILD_MCP_HTTP_SERVER)
+        target_link_libraries(neograph_neomcp_wiring_tests PRIVATE
+            neograph::mcp_http_server
+            neomcp::http
+        )
+        target_compile_definitions(neograph_neomcp_wiring_tests PRIVATE
+            NEOGRAPH_TEST_HAS_NEOMCP_HTTP)
+    endif()
 endif()
 
 if(NEOGRAPH_BUILD_MCP_CLIENT AND TARGET neograph_harness)
@@ -578,7 +721,9 @@ endif()
 # Smoke tests for the async::async_get helper added with the A2A client
 # — the GET path was new and build_request gained a method parameter,
 # so these guard the surface against future POST/GET regressions.
-target_sources(neograph_tests PRIVATE test_async_get.cpp)
+if(NEOGRAPH_BUILD_ASYNC)
+    target_sources(neograph_tests PRIVATE test_async_get.cpp)
+endif()
 
 # PostgresCheckpointStore integration tests are gated on NEOGRAPH_BUILD_POSTGRES
 # at the build level (so projects without libpqxx still build the test
@@ -648,6 +793,7 @@ if(TARGET cppdotenv)
 endif()
 if(TARGET OpenSSL::SSL)
     target_link_libraries(neograph_tests PRIVATE OpenSSL::SSL OpenSSL::Crypto)
+    target_compile_definitions(neograph_tests PRIVATE NEOGRAPH_TESTS_HAVE_OPENSSL)
 endif()
 
 if(NEOGRAPH_BUILD_MCP_CLIENT)
@@ -690,7 +836,7 @@ endif()
 if(NEOGRAPH_BUILD_SQLITE)
     target_link_libraries(neograph_tests PRIVATE neograph::sqlite SQLite::SQLite3)
     if(TARGET neograph_mcp_sqlite)
-        target_link_libraries(neograph_tests PRIVATE neograph::mcp_sqlite SQLite::SQLite3)
+        target_link_libraries(neograph_tests PRIVATE neograph::mcp_sqlite neograph::sqlite_v3 SQLite::SQLite3)
     endif()
 endif()
 
@@ -788,8 +934,18 @@ function(neograph_discover_backend_tests target labels)
     endif()
 endfunction()
 
+# A test program that counts allocations or makes them fail links tests/allocation_family.cpp, which replaces the whole
+# family of global allocation and release functions (see that file). Only the programs that call this function get it:
+# a replaced allocation function in every test program would change what the other programs' sanitizer runs see.
+function(neograph_use_allocation_family target)
+    target_sources(${target} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/allocation_family.cpp)
+endfunction()
+
 if(TARGET neograph_mcp_hook_rpc_tests)
     neograph_discover_tests(neograph_mcp_hook_rpc_tests)
+endif()
+if(TARGET neograph_neomcp_wiring_tests)
+    neograph_discover_tests(neograph_neomcp_wiring_tests PROPERTIES LABELS "mcp")
 endif()
 
 # Keep durable runtime-contract verification independent from optional provider
@@ -845,6 +1001,62 @@ target_link_libraries(neograph_context_store_tests PRIVATE
 )
 neograph_discover_tests(neograph_context_store_tests)
 
+# The allocations of a step on the in-memory store, counted through the replaced global allocation functions: the
+# executable replaces them, so it holds no other tests.
+add_executable(neograph_step_hot_path_tests
+    test_step_hot_path.cpp
+)
+target_link_libraries(neograph_step_hot_path_tests PRIVATE
+    neograph::core
+    GTest::gtest_main
+)
+neograph_discover_tests(neograph_step_hot_path_tests PROPERTIES LABELS "core;checkpoint")
+
+# The canonical JSON writer, the owned copy and the strict parsers against a copy of them as they were
+# (canonical_json_oracle.h), over the JSON texts of this folder and seeded generated values. The corpus is read
+# from the source folder named at configure time.
+# The longest of them take about 30 s in a release build; a sanitizer or debug build gets the longest budget
+# this folder states.
+add_executable(neograph_canonical_json_differential_tests
+    test_canonical_json_differential.cpp
+    test_canonical_json_utf8_bounded.cpp
+)
+target_compile_definitions(neograph_canonical_json_differential_tests PRIVATE
+    NEOGRAPH_TEST_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
+target_link_libraries(neograph_canonical_json_differential_tests PRIVATE
+    neograph::core
+    yyjson
+    GTest::gtest_main
+)
+neograph_discover_tests(neograph_canonical_json_differential_tests PROPERTIES LABELS "core;json" TIMEOUT 600)
+
+# The same comparison over every byte sequence of one to three bytes and the four-byte ones of the continuation
+# boundaries, split over 1024 tests of under a minute each in a release build: several CPU hours in all, so it is
+# built only when asked for (the default suite runs a bounded enumeration).
+if(NEOGRAPH_BUILD_UTF8_ENUMERATION_TESTS)
+    add_executable(neograph_canonical_json_utf8_tests
+        test_canonical_json_utf8_enumeration.cpp
+    )
+    target_link_libraries(neograph_canonical_json_utf8_tests PRIVATE
+        neograph::core
+        yyjson
+        GTest::gtest_main
+    )
+    neograph_discover_tests(neograph_canonical_json_utf8_tests
+        PROPERTIES LABELS "core;json;utf8-enumeration" TIMEOUT 600)
+endif()
+
+# The work of the same functions, with allocations counted through the replaced global allocation functions: the
+# executable replaces them, so it holds no other tests.
+add_executable(neograph_canonical_json_work_tests
+    test_canonical_json_work.cpp
+)
+target_link_libraries(neograph_canonical_json_work_tests PRIVATE
+    neograph::core
+    GTest::gtest_main
+)
+neograph_discover_tests(neograph_canonical_json_work_tests PROPERTIES LABELS "core;json")
+
 if(NEOGRAPH_BUILD_SQLITE)
     # Keep runtime-store migration and outcome lifecycle tests independently
     # buildable on Windows; unrelated checkpoint fixtures include POSIX-only
@@ -879,13 +1091,42 @@ if(NEOGRAPH_BUILD_SQLITE AND NOT WIN32)
     )
     if(TARGET neograph_program_sqlite)
         target_compile_definitions(neograph_store_fork_tests PRIVATE NEOGRAPH_STORE_FORK_TESTS_HAVE_PROGRAM_SQLITE)
-        target_link_libraries(neograph_store_fork_tests PRIVATE neograph::program neograph::program_sqlite)
+        target_link_libraries(neograph_store_fork_tests PRIVATE neograph::program neograph::program_sqlite neograph::sqlite_v3)
+        if(TARGET neograph::llm)
+            target_link_libraries(neograph_store_fork_tests PRIVATE neograph::llm)
+        else()
+            # Fixtures construct sp::runtime::Client, whose constructor neograph::llm normally brings in.
+            target_link_libraries(neograph_store_fork_tests PRIVATE SchemaProvider::transport)
+        endif()
     endif()
     if(TARGET neograph_mcp_sqlite)
         target_compile_definitions(neograph_store_fork_tests PRIVATE NEOGRAPH_STORE_FORK_TESTS_HAVE_HARNESS)
         target_link_libraries(neograph_store_fork_tests PRIVATE neograph::mcp_sqlite)
     endif()
-    neograph_discover_tests(neograph_store_fork_tests PROPERTIES TIMEOUT 30 LABELS "sqlite;fork")
+    if(TARGET neograph_program_postgres)
+        target_include_directories(neograph_store_fork_tests PRIVATE
+            ${PROJECT_SOURCE_DIR}/src/program
+            ${CMAKE_BINARY_DIR}/generated)
+        target_compile_definitions(neograph_store_fork_tests PRIVATE
+            NEOGRAPH_STORE_FORK_TESTS_HAVE_PROGRAM_POSTGRES)
+        target_link_libraries(neograph_store_fork_tests PRIVATE
+            neograph::program neograph::program_postgres PostgreSQL::PostgreSQL)
+    endif()
+    if(TARGET neograph_postgres)
+        # The PostgreSQL checkpoint and Program stores' cases drop shared tables: they hold the database's lock.
+        target_compile_definitions(neograph_store_fork_tests PRIVATE NEOGRAPH_STORE_FORK_TESTS_HAVE_POSTGRES)
+        target_link_libraries(neograph_store_fork_tests PRIVATE neograph::postgres)
+    endif()
+    if(TARGET neograph_postgres OR TARGET neograph_program_postgres)
+        set(_neograph_pg_fork_filter
+            "PostgresCheckpointStoreInForkedChild.*:PostgreSQLProgramStoreInForkedChild.*:PostgreSQLProgramTransitionStoreInForkedChild.*")
+        neograph_discover_tests(neograph_store_fork_tests TEST_FILTER "${_neograph_pg_fork_filter}"
+            PROPERTIES TIMEOUT 30 RESOURCE_LOCK postgres_test_db LABELS "postgres;fork")
+        neograph_discover_tests(neograph_store_fork_tests TEST_FILTER "-${_neograph_pg_fork_filter}"
+            PROPERTIES TIMEOUT 30 LABELS "sqlite;fork")
+    else()
+        neograph_discover_tests(neograph_store_fork_tests PROPERTIES TIMEOUT 30 LABELS "sqlite;fork")
+    endif()
 endif()
 
 if(NOT WIN32)
@@ -926,6 +1167,7 @@ if(NEOGRAPH_BUILD_SQLITE)
         target_link_libraries(neograph_released_data_compat_tests PRIVATE
             neograph::program
             neograph::program_sqlite
+            neograph::sqlite_v3
         )
     endif()
     neograph_discover_tests(neograph_released_data_compat_tests PROPERTIES LABELS "released-data;model-free")
@@ -1026,19 +1268,43 @@ add_test(NAME host_timer_guard_selftest
     COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/test_host_timer_guard.py)
 set_tests_properties(host_timer_guard host_timer_guard_selftest PROPERTIES LABELS "hygiene" TIMEOUT 120)
 
-if(NEOGRAPH_BUILD_SQLITE)
+add_test(NAME vendored_zstd_offline
+    COMMAND Python3::Interpreter ${PROJECT_SOURCE_DIR}/cmake/verify_vendored_zstd.py)
+add_test(NAME vendored_zstd_selftest
+    COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/test_verify_vendored_zstd.py)
+set_tests_properties(vendored_zstd_offline vendored_zstd_selftest
+    PROPERTIES LABELS "hygiene;zstd" TIMEOUT 120)
+
+if(NEOGRAPH_BUILD_SQLITE AND NOT NEOGRAPH_WASM_HOST)
     add_test(NAME sqlite_floor_selftest
         COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/test_sqlite_floor.py)
     set_tests_properties(sqlite_floor_selftest
         PROPERTIES LABELS "hygiene;sqlite" TIMEOUT 120)
 endif()
 
+add_test(NAME wasm_size_gate_selftest
+    COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/test_wasm_size_gate.py)
+set_tests_properties(wasm_size_gate_selftest
+    PROPERTIES LABELS "hygiene;wasm" TIMEOUT 120)
+
+if(NOT WIN32)
+    add_test(NAME macos_wheel_openssl_selftest
+        COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/test_macos_wheel_openssl.py)
+    set_tests_properties(macos_wheel_openssl_selftest
+        PROPERTIES LABELS "hygiene;wheel" TIMEOUT 120)
+endif()
+
+add_test(NAME older_binary_compat_selftest
+    COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/test_older_binary_compatibility.py)
+set_tests_properties(older_binary_compat_selftest
+    PROPERTIES LABELS "hygiene" TIMEOUT 120)
+
 if(TARGET neograph_program_tests)
     if(NEOGRAPH_BUILD_POSTGRES)
         # Keep the Program PostgreSQL store integration cases off the shared
         # checkpoint fixture while other test cases remain parallelizable.
         set(NEOGRAPH_PROGRAM_PG_LOCKED_TESTS
-            "ProgramCatalogTest.PostgreSQLProgramStoreReopensActivationAndOwnerVisibility:ProgramTransitionStoreTest.PostgreSQL*:*ProgramChildSynthesisPersistence.*/*PostgreSQL*:*ProgramChildSynthesisCrash.*/*PostgreSQL*:ProgramChildSynthesisPostgreSQL.*:*StoreConformance.*/PostgreSQL*")
+            "ProgramCatalogTest.PostgreSQLProgramStoreReopensActivationAndOwnerVisibility:ProgramTransitionStoreTest.PostgreSQL*:*ProgramChildSynthesisPersistence.*/*PostgreSQL*:*ProgramChildSynthesisCrash.*/*PostgreSQL*:ProgramChildSynthesisPostgreSQL.*:*StoreConformance.*/PostgreSQL*:*ProgramTransitionTextLimits.*/PostgreSQL*:*TaskGraphExpansionPauseRecovery.*/*PostgreSQL*:*ParallelMapPauseRecovery.*/*PostgreSQL*")
         neograph_discover_tests(neograph_program_tests
             TEST_FILTER "${NEOGRAPH_PROGRAM_PG_LOCKED_TESTS}"
             PROPERTIES RESOURCE_LOCK postgres_test_db)
@@ -1079,6 +1345,18 @@ endif()
 if(TARGET neograph_quickjs_c_smoke)
     add_test(NAME QuickJS.CEmbeddingSmoke COMMAND neograph_quickjs_c_smoke)
     set_tests_properties(QuickJS.CEmbeddingSmoke PROPERTIES LABELS "quickjs;abi")
+endif()
+if(TARGET neograph_zstd_tests)
+    neograph_discover_tests(neograph_zstd_tests PROPERTIES LABELS "zstd")
+endif()
+if(TARGET neograph_record_v3_dictionary_tests)
+    neograph_discover_tests(neograph_record_v3_dictionary_tests PROPERTIES LABELS "zstd")
+endif()
+if(TARGET neograph_record_v3_codec_tests)
+    neograph_discover_tests(neograph_record_v3_codec_tests PROPERTIES LABELS "zstd")
+endif()
+if(TARGET neograph_record_v3_dictionary_trainer_tests)
+    neograph_discover_tests(neograph_record_v3_dictionary_trainer_tests PROPERTIES LABELS "zstd")
 endif()
 if(TARGET neograph_mcp_stdio_fd_fallback)
     find_package(Python3 COMPONENTS Interpreter QUIET)
@@ -1188,10 +1466,150 @@ if(NEOGRAPH_BUILD_PROGRAM)
     neograph_discover_tests(neograph_program_join_signal_tests)
 endif()
 
+# Negative-compile checks of the checked store publisher (tests/negative_compile). Each check is a pair of object
+# targets built from one source: the "reject" target holds one offending line and must fail to compile, and its
+# "twin" target holds the line the code should have, and must compile. A reject that failed for any other cause (a
+# typo, a missing include) would be paired with a twin that fails the same way. The targets are left out of the
+# default build; each test builds one of them with the project's own compile options, so one failing compile never
+# stops the others. The builds share one build directory, so the tests hold one resource lock.
+if(TARGET neograph_program_tests)
+    set(_neograph_negative_libs neograph::program)
+    if(TARGET neograph::llm)
+        list(APPEND _neograph_negative_libs neograph::llm)
+    else()
+        list(APPEND _neograph_negative_libs SchemaProvider::transport)
+    endif()
+
+    # neograph_add_negative_compile(<name> <source> <reject definitions> <twin definitions>)
+    function(neograph_add_negative_compile name source reject_definitions twin_definitions)
+        foreach(_role IN ITEMS reject twin)
+            set(_target neograph_negative_compile_${name}_${_role})
+            add_library(${_target} OBJECT EXCLUDE_FROM_ALL ${source})
+            target_include_directories(${_target} PRIVATE ${PROJECT_SOURCE_DIR}/src/program)
+            target_link_libraries(${_target} PRIVATE ${_neograph_negative_libs})
+            target_compile_options(${_target} PRIVATE ${NEOGRAPH_ENUM_SWITCH_ERROR_OPTIONS})
+            if(_role STREQUAL "reject")
+                target_compile_definitions(${_target} PRIVATE ${reject_definitions})
+            else()
+                target_compile_definitions(${_target} PRIVATE ${twin_definitions})
+            endif()
+            add_test(NAME NegativeCompile.${name}.${_role}
+                COMMAND ${CMAKE_COMMAND} --build ${CMAKE_BINARY_DIR} --target ${_target} --config $<CONFIG>)
+            set_tests_properties(NegativeCompile.${name}.${_role} PROPERTIES
+                RESOURCE_LOCK neograph_negative_compile TIMEOUT 600 LABELS "program;negative-compile")
+            if(_role STREQUAL "reject")
+                set_tests_properties(NegativeCompile.${name}.${_role} PROPERTIES WILL_FAIL TRUE)
+            endif()
+        endforeach()
+    endfunction()
+
+    set(_neograph_negative_dir ${CMAKE_CURRENT_SOURCE_DIR}/negative_compile)
+    # A direct call of each publishing operation on the store a RunControl holds, and on the blocking handle.
+    foreach(_case IN ITEMS 1 2 3 4 5)
+        neograph_add_negative_compile(AsyncDirectCall${_case}
+            ${_neograph_negative_dir}/publish_direct_async.cpp
+            "NEOGRAPH_CASE=${_case};NEOGRAPH_DIRECT_CALL" "NEOGRAPH_CASE=${_case}")
+        neograph_add_negative_compile(BlockingDirectCall${_case}
+            ${_neograph_negative_dir}/publish_direct_blocking.cpp
+            "NEOGRAPH_CASE=${_case};NEOGRAPH_DIRECT_CALL" "NEOGRAPH_CASE=${_case}")
+    endforeach()
+    # Comparing two publish results with == and with !=.
+    foreach(_case IN ITEMS 1 2)
+        neograph_add_negative_compile(ResultComparison${_case}
+            ${_neograph_negative_dir}/publish_result_comparison.cpp
+            "NEOGRAPH_CASE=${_case};NEOGRAPH_NEGATIVE" "NEOGRAPH_CASE=${_case}")
+    endforeach()
+    # A switch over the publish result that misses one value.
+    neograph_add_negative_compile(ResultSwitch
+        ${_neograph_negative_dir}/publish_result_switch.cpp
+        "NEOGRAPH_NEGATIVE" "NEOGRAPH_TWIN")
+    # A checked run of visible entries made from entries nobody checked: by its constructor, on the stack, and by placing
+    # the entries in a scope of checked runs.
+    foreach(_case IN ITEMS 1 2 3)
+        neograph_add_negative_compile(CheckedRunForgery${_case}
+            ${_neograph_negative_dir}/checked_run_forgery.cpp
+            "NEOGRAPH_CASE=${_case};NEOGRAPH_NEGATIVE" "NEOGRAPH_CASE=${_case}")
+    endforeach()
+    # Product-mode translation unit without NEOGRAPH_PROGRAM_TESTING exposes no memory_v3 write-plan observer.
+    neograph_add_negative_compile(MemoryV3NoWritePlanObserver
+        ${_neograph_negative_dir}/memory_v3_write_plan_observer.cpp
+        "NEOGRAPH_NEGATIVE" "NEOGRAPH_TWIN")
+    foreach(_role IN ITEMS reject twin)
+        target_compile_options(neograph_negative_compile_MemoryV3NoWritePlanObserver_${_role} PRIVATE
+            $<$<CXX_COMPILER_ID:MSVC>:/UNEOGRAPH_PROGRAM_TESTING>
+            $<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-UNEOGRAPH_PROGRAM_TESTING>)
+    endforeach()
+    # Product-mode translation unit: the codec's memo of typed command journal entries has no switch, no count of typed
+    # builds and no statistics.
+    foreach(_case IN ITEMS 1 2 3 4)
+        neograph_add_negative_compile(DecodeMemoNoTestingSurface${_case}
+            ${_neograph_negative_dir}/decode_memo_testing_surface.cpp
+            "NEOGRAPH_CASE=${_case};NEOGRAPH_NEGATIVE" "NEOGRAPH_CASE=${_case}")
+        foreach(_role IN ITEMS reject twin)
+            target_compile_options(neograph_negative_compile_DecodeMemoNoTestingSurface${_case}_${_role} PRIVATE
+                $<$<CXX_COMPILER_ID:MSVC>:/UNEOGRAPH_PROGRAM_TESTING>
+                $<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-UNEOGRAPH_PROGRAM_TESTING>)
+        endforeach()
+    endforeach()
+    # Product-mode translation unit: the PostgreSQL store's test hooks have no first-batch statement seam.
+    neograph_add_negative_compile(PostgresStoreNoFirstBatchSeam
+        ${_neograph_negative_dir}/postgres_store_test_seam.cpp
+        "NEOGRAPH_NEGATIVE" "NEOGRAPH_TWIN")
+    foreach(_role IN ITEMS reject twin)
+        target_compile_options(neograph_negative_compile_PostgresStoreNoFirstBatchSeam_${_role} PRIVATE
+            $<$<CXX_COMPILER_ID:MSVC>:/UNEOGRAPH_PROGRAM_TESTING>
+            $<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-UNEOGRAPH_PROGRAM_TESTING>)
+    endforeach()
+    # Product-mode translation unit: the PostgreSQL store's test access has no hooks inside its reads; its counters stay.
+    if(NEOGRAPH_BUILD_POSTGRES)
+        neograph_add_negative_compile(PostgresStoreNoReadHooks
+            ${_neograph_negative_dir}/postgres_store_read_hooks.cpp
+            "NEOGRAPH_NEGATIVE" "NEOGRAPH_TWIN")
+        foreach(_role IN ITEMS reject twin)
+            target_compile_options(neograph_negative_compile_PostgresStoreNoReadHooks_${_role} PRIVATE
+                $<$<CXX_COMPILER_ID:MSVC>:/UNEOGRAPH_PROGRAM_TESTING>
+                $<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-UNEOGRAPH_PROGRAM_TESTING>)
+            target_link_libraries(neograph_negative_compile_PostgresStoreNoReadHooks_${_role} PRIVATE PostgreSQL::PostgreSQL)
+        endforeach()
+    endif()
+    # Direct read, replay, and plan calls refuse bare V3LayoutSource references and temporary read scopes.
+    foreach(_case IN ITEMS 1 2 3 4)
+        neograph_add_negative_compile(MemoryV3UnscopedDirectAccess${_case}
+            ${_neograph_negative_dir}/memory_v3_unscoped_direct_access.cpp
+            "NEOGRAPH_CASE=${_case};NEOGRAPH_NEGATIVE" "NEOGRAPH_CASE=${_case}")
+    endforeach()
+    # A vouched canonical text constructed from a string directly rather than through a typed mint function.
+    foreach(_case IN ITEMS 1 2 3)
+        neograph_add_negative_compile(VouchedTextForgery${_case}
+            ${_neograph_negative_dir}/vouched_text_forgery.cpp
+            "NEOGRAPH_CASE=${_case};NEOGRAPH_NEGATIVE" "NEOGRAPH_CASE=${_case}")
+    endforeach()
+    # Exhaustive switch over each corruption-corpus reason enumeration without a default arm.
+    foreach(_case IN ITEMS 1 2 3 4)
+        neograph_add_negative_compile(SqliteV3CorpusEnumSwitch${_case}
+            ${_neograph_negative_dir}/sqlite_v3_corpus_enum_switch.cpp
+            "NEOGRAPH_CASE=${_case};NEOGRAPH_NEGATIVE" "NEOGRAPH_CASE=${_case}")
+    endforeach()
+    # PostgreSQL parameter descriptors constructed only via named factories and never from temporary std::string values.
+    if(NEOGRAPH_BUILD_POSTGRES AND TARGET neograph::program_postgres)
+        foreach(_case IN ITEMS 1 2 3 4 5 6 7 8 9 10 11)
+            neograph_add_negative_compile(PgParamConstruction${_case}
+                ${_neograph_negative_dir}/postgres_param_construction.cpp
+                "NEOGRAPH_CASE=${_case};NEOGRAPH_NEGATIVE" "NEOGRAPH_CASE=${_case}")
+            foreach(_role IN ITEMS reject twin)
+                target_link_libraries(neograph_negative_compile_PgParamConstruction${_case}_${_role} PRIVATE
+                    neograph::program_postgres PostgreSQL::PostgreSQL)
+            endforeach()
+        endforeach()
+    endif()
+endif()
+
 if(TARGET neograph::llm AND TARGET httplib AND TARGET OpenSSL::SSL)
     add_executable(neograph_tool_result_grouping_tests test_tool_result_grouping.cpp)
     target_link_libraries(neograph_tool_result_grouping_tests PRIVATE
         neograph::core neograph::llm httplib OpenSSL::SSL OpenSSL::Crypto GTest::gtest_main)
+    target_compile_definitions(neograph_tool_result_grouping_tests PRIVATE
+        NEOGRAPH_TESTS_HAVE_OPENSSL)
     neograph_discover_tests(neograph_tool_result_grouping_tests)
 endif()
 
@@ -1229,6 +1647,10 @@ if(TARGET neograph_program_sqlite AND TARGET neograph_sqlite AND TARGET neograph
         neograph::program neograph::program_sqlite neograph::sqlite
         neograph::llm SchemaProvider::transport httplib OpenSSL::SSL OpenSSL::Crypto
         SQLite::SQLite3 GTest::gtest_main)
+    if(TARGET OpenSSL::SSL)
+        target_compile_definitions(neograph_program_provider_binding_tests PRIVATE
+            NEOGRAPH_TESTS_HAVE_OPENSSL)
+    endif()
     if(WIN32)
         target_link_libraries(neograph_program_provider_binding_tests PRIVATE advapi32)
     endif()
@@ -1260,7 +1682,7 @@ if(TARGET neograph_program_sqlite AND TARGET neograph_sqlite AND TARGET neograph
     target_include_directories(neograph_program_root_lease_tests PRIVATE
         ${PROJECT_SOURCE_DIR}/src/program)
     target_link_libraries(neograph_program_root_lease_tests PRIVATE
-        neograph::program neograph::program_sqlite neograph::sqlite
+        neograph::program neograph::program_sqlite neograph::sqlite_v3 neograph::sqlite
         neograph::llm SQLite::SQLite3 GTest::gtest_main)
     neograph_discover_tests(neograph_program_root_lease_tests PROPERTIES LABELS "program" TIMEOUT 300)
 endif()
@@ -1268,7 +1690,7 @@ endif()
 if(NEOGRAPH_BUILD_PROGRAM AND TARGET neograph::program AND TARGET neograph::llm)
     # Provider calls made by host-registered custom nodes directly or through
     # RuntimeInterpositionConsumer::invoke_provider under a provider broker or an
-    # enforced model-token ceiling.
+    # enforced model-token ceiling (#86).
     add_executable(neograph_custom_node_provider_accounting_tests
         test_custom_node_provider_accounting.cpp)
     target_include_directories(neograph_custom_node_provider_accounting_tests PRIVATE
@@ -1327,6 +1749,10 @@ if(TARGET neograph::llm)
     target_link_libraries(neograph_schema_provider_interface_tests PRIVATE
         neograph::core neograph::llm SchemaProvider::transport
         httplib OpenSSL::SSL OpenSSL::Crypto GTest::gtest_main)
+    if(TARGET OpenSSL::SSL)
+        target_compile_definitions(neograph_schema_provider_interface_tests PRIVATE
+            NEOGRAPH_TESTS_HAVE_OPENSSL)
+    endif()
     if(WIN32)
         target_link_libraries(neograph_schema_provider_interface_tests PRIVATE advapi32)
     endif()
@@ -1343,6 +1769,10 @@ if(TARGET neograph::llm)
     target_link_libraries(neograph_provider_rejection_accounting_tests PRIVATE
         neograph::core neograph::llm SchemaProvider::transport
         httplib OpenSSL::SSL OpenSSL::Crypto GTest::gtest_main)
+    if(TARGET OpenSSL::SSL)
+        target_compile_definitions(neograph_provider_rejection_accounting_tests PRIVATE
+            NEOGRAPH_TESTS_HAVE_OPENSSL)
+    endif()
     if(WIN32)
         target_link_libraries(neograph_provider_rejection_accounting_tests PRIVATE advapi32)
     endif()
@@ -1457,14 +1887,60 @@ if(NEOGRAPH_BUILD_SQLITE)
     target_link_libraries(neograph_abandoned_pause_tests PRIVATE
         neograph::core neograph::sqlite SQLite::SQLite3 GTest::gtest_main)
     neograph_discover_backend_tests(neograph_abandoned_pause_tests "core;interrupt")
-    # #604: a thread whose history branches. The pending-writes cases run by
-    # default. The cases named Defect are the channel-value half of #604, which
-    # is open: they fail on the current stores and are skipped unless
-    # NEOGRAPH_TEST_LINEAR_HISTORY=1.
+    # #604: a thread whose history branches: the pending writes a resume
+    # replays, and the channel values each checkpoint reads back.
     add_executable(neograph_linear_history_tests test_linear_history.cpp)
     target_link_libraries(neograph_linear_history_tests PRIVATE
         neograph::core neograph::sqlite SQLite::SQLite3 GTest::gtest_main)
     neograph_discover_backend_tests(neograph_linear_history_tests "core;interrupt")
+    # What the checkpoint stores write and read for a thread whose history is one
+    # line, how they read data stored before, and the shape a reader refuses.
+    add_executable(neograph_checkpoint_blob_variants_tests test_checkpoint_blob_variants.cpp)
+    target_link_libraries(neograph_checkpoint_blob_variants_tests PRIVATE
+        neograph::core neograph::sqlite SQLite::SQLite3 GTest::gtest_main)
+    target_compile_definitions(neograph_checkpoint_blob_variants_tests PRIVATE
+        NEOGRAPH_TEST_FIXTURES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/fixtures")
+    if(TARGET neograph_postgres)
+        target_link_libraries(neograph_checkpoint_blob_variants_tests PRIVATE PostgreSQL::PostgreSQL)
+    endif()
+    neograph_use_allocation_family(neograph_checkpoint_blob_variants_tests)
+    neograph_discover_backend_tests(neograph_checkpoint_blob_variants_tests "core;checkpoint")
+
+    add_executable(neograph_step_commit_tests test_step_commit.cpp)
+    target_compile_definitions(neograph_step_commit_tests PRIVATE
+        NEOGRAPH_RELEASED_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/fixtures/released")
+    target_link_libraries(neograph_step_commit_tests PRIVATE
+        neograph::core neograph::sqlite SQLite::SQLite3 GTest::gtest_main)
+    neograph_discover_tests(neograph_step_commit_tests PROPERTIES LABELS "core;checkpoint")
+
+    add_executable(neograph_step_commit_review_tests test_step_commit_review.cpp)
+    target_link_libraries(neograph_step_commit_review_tests PRIVATE
+        neograph::core neograph::sqlite SQLite::SQLite3 GTest::gtest_main)
+    neograph_discover_tests(neograph_step_commit_review_tests PROPERTIES LABELS "core;checkpoint")
+
+    # Concurrent asynchronous writes of the SQLite checkpoint store share one transaction (a store option).
+    add_executable(neograph_sqlite_checkpoint_commit_queue_tests test_sqlite_checkpoint_commit_queue.cpp)
+    target_link_libraries(neograph_sqlite_checkpoint_commit_queue_tests PRIVATE
+        neograph::core neograph::sqlite SQLite::SQLite3 GTest::gtest_main)
+    neograph_use_allocation_family(neograph_sqlite_checkpoint_commit_queue_tests)
+    neograph_discover_tests(neograph_sqlite_checkpoint_commit_queue_tests PROPERTIES LABELS "core;checkpoint")
+
+    # D1 WAL xSync logging & unsynced tail-loss fixture spike.
+    add_executable(neograph_wal_sync_log_tests test_wal_sync_log.cpp)
+    target_link_libraries(neograph_wal_sync_log_tests PRIVATE SQLite::SQLite3 GTest::gtest_main)
+    neograph_discover_tests(neograph_wal_sync_log_tests PROPERTIES LABELS "core;checkpoint")
+
+    # CheckpointDurability (PerStep vs AtBarriers) store, engine, and gate tests.
+    add_executable(neograph_checkpoint_durability_tests test_checkpoint_durability.cpp)
+    target_link_libraries(neograph_checkpoint_durability_tests PRIVATE
+        neograph::core neograph::sqlite SchemaProvider::transport SQLite::SQLite3 GTest::gtest_main)
+    if(NEOGRAPH_BUILD_A2A)
+        target_link_libraries(neograph_checkpoint_durability_tests PRIVATE
+            neograph::a2a httplib OpenSSL::SSL OpenSSL::Crypto)
+        target_compile_definitions(neograph_checkpoint_durability_tests PRIVATE NEOGRAPH_DURABILITY_HAVE_A2A)
+    endif()
+    neograph_use_allocation_family(neograph_checkpoint_durability_tests)
+    neograph_discover_tests(neograph_checkpoint_durability_tests PROPERTIES LABELS "core;checkpoint")
 endif()
 
 if(NEOGRAPH_BUILD_PROGRAM)
@@ -1480,6 +1956,374 @@ if(NEOGRAPH_BUILD_PROGRAM)
             NEOGRAPH_IDENTITY_CORPUS_HAVE_QUICKJS)
     endif()
     neograph_discover_tests(neograph_identity_golden_tests PROPERTIES LABELS "program;identity")
+endif()
+
+if(NEOGRAPH_BUILD_PROGRAM)
+    # Format v3 record schema: the generated tables, the generator's checks, and the stored records of a release.
+    add_executable(neograph_record_v3_schema_tests test_record_v3_schema.cpp)
+    target_include_directories(neograph_record_v3_schema_tests PRIVATE
+        ${PROJECT_SOURCE_DIR}/src/program)
+    target_link_libraries(neograph_record_v3_schema_tests PRIVATE
+        neograph::program GTest::gtest_main)
+    # A second table set for the lookup tests: test data whose codes, ids, stream kinds and omitted spans differ from
+    # the positions of their entries, generated by the same generator under its own function name.
+    set(_ng_record_schema_sparse_dir "${CMAKE_CURRENT_SOURCE_DIR}/fixtures/record_schema/sparse")
+    file(GLOB_RECURSE _ng_record_schema_sparse_inputs CONFIGURE_DEPENDS "${_ng_record_schema_sparse_dir}/*.json")
+    set(_ng_record_schema_sparse_cpp "${CMAKE_CURRENT_BINARY_DIR}/generated/record_v3_schema_sparse_data.cpp")
+    add_custom_command(
+        OUTPUT "${_ng_record_schema_sparse_cpp}"
+        COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/cmake/record_schema.py" generate
+            --schema-dir "${_ng_record_schema_sparse_dir}"
+            --json-schema-dir "${PROJECT_SOURCE_DIR}/schemas"
+            --output "${_ng_record_schema_sparse_cpp}"
+            --accessor sparse_schema_data
+        DEPENDS "${PROJECT_SOURCE_DIR}/cmake/record_schema.py" ${_ng_record_schema_sparse_inputs}
+        COMMENT "Checking the sparse record schema test data and generating its tables"
+        VERBATIM)
+    set_source_files_properties("${_ng_record_schema_sparse_cpp}" PROPERTIES GENERATED TRUE)
+    target_sources(neograph_record_v3_schema_tests PRIVATE "${_ng_record_schema_sparse_cpp}")
+    # The dictionary tests add the sparse set's manifest entry, so they build that set under its own function name too.
+    if(TARGET neograph_record_v3_dictionary_tests)
+        target_sources(neograph_record_v3_dictionary_tests PRIVATE "${_ng_record_schema_sparse_cpp}")
+    endif()
+    neograph_discover_tests(neograph_record_v3_schema_tests PROPERTIES LABELS "program;record-v3")
+    add_test(NAME record_schema_selftest
+        COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/test_record_schema.py)
+    add_test(NAME record_schema_released_records
+        COMMAND Python3::Interpreter ${PROJECT_SOURCE_DIR}/cmake/record_schema.py check-records
+            --schema-dir ${PROJECT_SOURCE_DIR}/src/program/record_schema
+            --columns ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/record_schema/sqlite_v2_columns.json
+            --db ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/released/0.16.0/program/program.db)
+    set_tests_properties(record_schema_selftest PROPERTIES LABELS "program;record-v3" TIMEOUT 300)
+    set_tests_properties(record_schema_released_records PROPERTIES
+        LABELS "program;record-v3" TIMEOUT 120)
+    add_test(NAME RecordV3SchemaGeneratorRefusals
+        COMMAND Python3::Interpreter -m unittest
+            test_record_schema.RecordSchemaTests.test_r4_write_container_version_missing
+            test_record_schema.RecordSchemaTests.test_r4_write_container_version_not_an_integer
+            test_record_schema.RecordSchemaTests.test_r4_write_container_version_not_in_container_versions
+            test_record_schema.RecordSchemaTests.test_write_container_version_is_generated_and_unfrozen
+            test_record_schema.RecordSchemaTests.test_r16_write_container_version_fits_uint32
+            test_record_schema.RecordSchemaTests.test_product_configuration_declares_history_chunk_entries
+            test_record_schema.RecordSchemaTests.test_history_chunk_entries_setting_missing_is_refused_by_r26
+            test_record_schema.RecordSchemaTests.test_r22_history_chunk_entries_default_below_min_is_refused
+            test_record_schema.RecordSchemaTests.test_history_chunk_entries_is_generated
+            test_record_schema.RecordSchemaTests.test_product_configuration_declares_kept_scopes_budget_bytes
+            test_record_schema.RecordSchemaTests.test_kept_scopes_budget_bytes_setting_missing_is_refused_by_r26
+            test_record_schema.RecordSchemaTests.test_r22_kept_scopes_budget_bytes_zero_is_accepted_and_negative_is_refused
+            test_record_schema.RecordSchemaTests.test_kept_scopes_budget_bytes_is_generated
+        WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+    set_tests_properties(RecordV3SchemaGeneratorRefusals PROPERTIES
+        LABELS "program;record-v3" TIMEOUT 120)
+endif()
+if(NEOGRAPH_BUILD_PROGRAM AND NEOGRAPH_BUILD_SQLITE)
+    add_test(NAME SqliteV3SchemaSelftest
+        COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/test_sqlite_v3_schema.py)
+    set_tests_properties(SqliteV3SchemaSelftest PROPERTIES LABELS "program;sqlite-v3")
+
+    add_executable(neograph_sqlite_v3_store_tests test_sqlite_v3_store.cpp)
+    add_dependencies(neograph_sqlite_v3_store_tests neograph_sqlite_v3_schema_codegen)
+    target_include_directories(neograph_sqlite_v3_store_tests PRIVATE
+        ${PROJECT_SOURCE_DIR}/src/program
+        ${PROJECT_SOURCE_DIR}/src/core
+        ${CMAKE_BINARY_DIR}/generated)
+    target_link_libraries(neograph_sqlite_v3_store_tests PRIVATE
+        neograph::sqlite_v3 neograph::program_sqlite neograph::program SQLite::SQLite3 GTest::gtest_main)
+    neograph_discover_tests(neograph_sqlite_v3_store_tests PROPERTIES LABELS "program;sqlite-v3")
+
+    add_executable(neograph_sqlite_v3_layout_tests test_sqlite_v3_layout.cpp)
+    add_dependencies(neograph_sqlite_v3_layout_tests neograph_sqlite_v3_schema_codegen)
+    target_include_directories(neograph_sqlite_v3_layout_tests PRIVATE
+        ${PROJECT_SOURCE_DIR}/src/program
+        ${PROJECT_SOURCE_DIR}/src/core
+        ${CMAKE_BINARY_DIR}/generated)
+    target_link_libraries(neograph_sqlite_v3_layout_tests PRIVATE
+        neograph::sqlite_v3 neograph::program_sqlite neograph::program SQLite::SQLite3 GTest::gtest_main)
+    neograph_discover_tests(neograph_sqlite_v3_layout_tests PROPERTIES LABELS "program;sqlite-v3")
+
+    add_executable(neograph_sqlite_v3_reads_tests test_sqlite_v3_reads.cpp)
+    add_dependencies(neograph_sqlite_v3_reads_tests neograph_sqlite_v3_schema_codegen)
+    target_include_directories(neograph_sqlite_v3_reads_tests PRIVATE
+        ${PROJECT_SOURCE_DIR}/src/program
+        ${PROJECT_SOURCE_DIR}/src/core
+        ${CMAKE_BINARY_DIR}/generated)
+    target_link_libraries(neograph_sqlite_v3_reads_tests PRIVATE
+        neograph::sqlite_v3 neograph::program_sqlite neograph::program SQLite::SQLite3 GTest::gtest_main)
+    neograph_discover_tests(neograph_sqlite_v3_reads_tests PROPERTIES LABELS "program;sqlite-v3")
+
+    add_executable(neograph_sqlite_v3_shared_blob_tests test_sqlite_v3_shared_blob.cpp)
+    add_dependencies(neograph_sqlite_v3_shared_blob_tests neograph_sqlite_v3_schema_codegen)
+    target_include_directories(neograph_sqlite_v3_shared_blob_tests PRIVATE
+        ${PROJECT_SOURCE_DIR}/src/program
+        ${PROJECT_SOURCE_DIR}/src/core
+        ${CMAKE_BINARY_DIR}/generated)
+    target_link_libraries(neograph_sqlite_v3_shared_blob_tests PRIVATE
+        neograph::sqlite_v3 neograph::program_sqlite neograph::program SQLite::SQLite3 GTest::gtest_main)
+    neograph_discover_tests(neograph_sqlite_v3_shared_blob_tests PROPERTIES LABELS "program;sqlite-v3")
+
+    # The codec's memo of typed command journal entries on the SQLite store: a head read the memo answers still checks
+    # the rows its segment is read with.
+    add_executable(neograph_decode_memo_stores_tests test_decode_memo_stores.cpp)
+    target_include_directories(neograph_decode_memo_stores_tests PRIVATE
+        ${PROJECT_SOURCE_DIR}/src/program
+        ${PROJECT_SOURCE_DIR}/src/core)
+    target_link_libraries(neograph_decode_memo_stores_tests PRIVATE
+        neograph::sqlite_v3 neograph::program_sqlite neograph::program SQLite::SQLite3 GTest::gtest_main)
+    neograph_discover_tests(neograph_decode_memo_stores_tests PROPERTIES LABELS "program;sqlite-v3")
+
+    add_executable(neograph_sqlite_v3_mixed_reads_tests test_sqlite_v3_mixed_reads.cpp)
+    add_dependencies(neograph_sqlite_v3_mixed_reads_tests neograph_sqlite_v3_schema_codegen)
+    target_include_directories(neograph_sqlite_v3_mixed_reads_tests PRIVATE
+        ${PROJECT_SOURCE_DIR}/src/program
+        ${PROJECT_SOURCE_DIR}/src/core
+        ${CMAKE_BINARY_DIR}/generated)
+    target_link_libraries(neograph_sqlite_v3_mixed_reads_tests PRIVATE
+        neograph::sqlite_v3 neograph::program_sqlite neograph::program SQLite::SQLite3 GTest::gtest_main)
+    neograph_discover_tests(neograph_sqlite_v3_mixed_reads_tests PROPERTIES LABELS "program;sqlite-v3")
+
+    add_executable(neograph_sqlite_v3_writer_tests test_sqlite_v3_writer.cpp)
+    add_dependencies(neograph_sqlite_v3_writer_tests neograph_sqlite_v3_schema_codegen)
+    target_include_directories(neograph_sqlite_v3_writer_tests PRIVATE
+        ${PROJECT_SOURCE_DIR}/src/program
+        ${PROJECT_SOURCE_DIR}/src/core
+        ${CMAKE_BINARY_DIR}/generated)
+    target_link_libraries(neograph_sqlite_v3_writer_tests PRIVATE
+        neograph::sqlite_v3 neograph::program_sqlite neograph::program SQLite::SQLite3 GTest::gtest_main)
+    neograph_discover_tests(neograph_sqlite_v3_writer_tests PROPERTIES LABELS "program;sqlite-v3")
+
+    add_executable(neograph_sqlite_v3_kept_tests test_sqlite_v3_kept.cpp)
+    add_dependencies(neograph_sqlite_v3_kept_tests neograph_sqlite_v3_schema_codegen)
+    target_include_directories(neograph_sqlite_v3_kept_tests PRIVATE
+        ${PROJECT_SOURCE_DIR}/src/program
+        ${PROJECT_SOURCE_DIR}/src/core
+        ${CMAKE_BINARY_DIR}/generated)
+    target_link_libraries(neograph_sqlite_v3_kept_tests PRIVATE
+        neograph::sqlite_v3 neograph::program_sqlite neograph::program SQLite::SQLite3 GTest::gtest_main)
+    neograph_discover_tests(neograph_sqlite_v3_kept_tests PROPERTIES LABELS "program;sqlite-v3")
+
+    # Several publications in one call (and, on the SQLite store, one transaction).
+    add_executable(neograph_sqlite_v3_batch_tests test_sqlite_v3_batch.cpp)
+    add_dependencies(neograph_sqlite_v3_batch_tests neograph_sqlite_v3_schema_codegen)
+    target_include_directories(neograph_sqlite_v3_batch_tests PRIVATE
+        ${PROJECT_SOURCE_DIR}/src/program
+        ${PROJECT_SOURCE_DIR}/src/core
+        ${CMAKE_BINARY_DIR}/generated)
+    target_link_libraries(neograph_sqlite_v3_batch_tests PRIVATE
+        neograph::sqlite_v3 neograph::program_sqlite neograph::program SQLite::SQLite3 GTest::gtest_main)
+    neograph_discover_tests(neograph_sqlite_v3_batch_tests PROPERTIES LABELS "program;sqlite-v3")
+
+    # The commit queue: concurrent asynchronous publications share one transaction.
+    add_executable(neograph_sqlite_v3_queue_tests test_sqlite_v3_queue.cpp)
+    add_dependencies(neograph_sqlite_v3_queue_tests neograph_sqlite_v3_schema_codegen)
+    target_include_directories(neograph_sqlite_v3_queue_tests PRIVATE
+        ${PROJECT_SOURCE_DIR}/src/program
+        ${PROJECT_SOURCE_DIR}/src/core
+        ${CMAKE_BINARY_DIR}/generated)
+    target_link_libraries(neograph_sqlite_v3_queue_tests PRIVATE
+        neograph::sqlite_v3 neograph::program_sqlite neograph::program SQLite::SQLite3 GTest::gtest_main)
+    neograph_discover_tests(neograph_sqlite_v3_queue_tests PROPERTIES LABELS "program;sqlite-v3")
+
+    add_executable(neograph_sqlite_v3_lower_interfaces_tests test_sqlite_v3_lower_interfaces.cpp)
+    add_dependencies(neograph_sqlite_v3_lower_interfaces_tests neograph_sqlite_v3_schema_codegen)
+    target_include_directories(neograph_sqlite_v3_lower_interfaces_tests PRIVATE
+        ${PROJECT_SOURCE_DIR}/src/program
+        ${PROJECT_SOURCE_DIR}/src/core
+        ${CMAKE_BINARY_DIR}/generated)
+    target_link_libraries(neograph_sqlite_v3_lower_interfaces_tests PRIVATE
+        neograph::sqlite_v3 neograph::program_sqlite neograph::program SQLite::SQLite3 GTest::gtest_main)
+    neograph_discover_tests(neograph_sqlite_v3_lower_interfaces_tests PROPERTIES LABELS "program;sqlite-v3")
+
+    add_executable(neograph_sqlite_v3_corpus_tests test_sqlite_v3_corpus.cpp)
+    add_dependencies(neograph_sqlite_v3_corpus_tests neograph_sqlite_v3_schema_codegen)
+    target_include_directories(neograph_sqlite_v3_corpus_tests PRIVATE
+        ${PROJECT_SOURCE_DIR}/src/program
+        ${PROJECT_SOURCE_DIR}/src/core
+        ${CMAKE_BINARY_DIR}/generated)
+    set_source_files_properties(test_sqlite_v3_corpus.cpp PROPERTIES
+        COMPILE_DEFINITIONS NEOGRAPH_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
+    target_link_libraries(neograph_sqlite_v3_corpus_tests PRIVATE
+        neograph::sqlite_v3 neograph::program_sqlite neograph::program SQLite::SQLite3 GTest::gtest_main)
+    neograph_discover_tests(neograph_sqlite_v3_corpus_tests PROPERTIES LABELS "program;sqlite-v3")
+
+    add_executable(neograph_sqlite_v3_prefix_tests test_sqlite_v3_prefix.cpp)
+    add_dependencies(neograph_sqlite_v3_prefix_tests neograph_sqlite_v3_schema_codegen)
+    target_include_directories(neograph_sqlite_v3_prefix_tests PRIVATE
+        ${PROJECT_SOURCE_DIR}/src/program
+        ${PROJECT_SOURCE_DIR}/src/core
+        ${CMAKE_BINARY_DIR}/generated)
+    target_link_libraries(neograph_sqlite_v3_prefix_tests PRIVATE
+        neograph::sqlite_v3 neograph::program SQLite::SQLite3 GTest::gtest_main)
+    neograph_discover_tests(neograph_sqlite_v3_prefix_tests PROPERTIES LABELS "program;sqlite-v3")
+
+    add_executable(neograph_v3_gc_tests test_v3_gc.cpp)
+    add_dependencies(neograph_v3_gc_tests neograph_sqlite_v3_schema_codegen)
+    target_compile_definitions(neograph_v3_gc_tests PRIVATE NEOGRAPH_TESTING)
+    target_include_directories(neograph_v3_gc_tests PRIVATE
+        ${PROJECT_SOURCE_DIR}/src/program
+        ${PROJECT_SOURCE_DIR}/src/core
+        ${PROJECT_SOURCE_DIR}/src/mcp
+        ${CMAKE_BINARY_DIR}/generated)
+    target_link_libraries(neograph_v3_gc_tests PRIVATE
+        neograph::sqlite_v3 neograph::program_sqlite neograph::program SQLite::SQLite3 GTest::gtest_main)
+    if(TARGET neograph_mcp_sqlite)
+        target_compile_definitions(neograph_v3_gc_tests PRIVATE NEOGRAPH_V3_GC_TESTS_HAVE_HARNESS)
+        target_link_libraries(neograph_v3_gc_tests PRIVATE neograph::mcp_sqlite)
+    endif()
+    neograph_discover_tests(neograph_v3_gc_tests PROPERTIES LABELS "program;sqlite-v3")
+
+    add_executable(neograph_v3_reencode_tests test_v3_reencode.cpp)
+    add_dependencies(neograph_v3_reencode_tests neograph_sqlite_v3_schema_codegen)
+    target_compile_definitions(neograph_v3_reencode_tests PRIVATE NEOGRAPH_TESTING)
+    target_include_directories(neograph_v3_reencode_tests PRIVATE
+        ${PROJECT_SOURCE_DIR}/src/program
+        ${PROJECT_SOURCE_DIR}/src/core
+        ${PROJECT_SOURCE_DIR}/tests
+        ${CMAKE_BINARY_DIR}/generated
+        ${CMAKE_BINARY_DIR}/generated_test)
+    target_link_libraries(neograph_v3_reencode_tests PRIVATE
+        neograph::sqlite_v3 neograph::program_sqlite neograph::program SQLite::SQLite3 GTest::gtest_main)
+    neograph_discover_tests(neograph_v3_reencode_tests PROPERTIES LABELS "program;sqlite-v3")
+endif()
+
+if(NEOGRAPH_BUILD_PROGRAM AND NEOGRAPH_BUILD_POSTGRES)
+    add_test(NAME PostgresV3SchemaSelftest
+        COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/test_postgres_v3_schema.py)
+    set_tests_properties(PostgresV3SchemaSelftest PROPERTIES LABELS "program;postgres-v3-selftest")
+
+    add_executable(neograph_postgres_v3_schema_tests test_postgres_v3_schema.cpp)
+    add_dependencies(neograph_postgres_v3_schema_tests neograph_postgres_v3_schema_codegen)
+    target_include_directories(neograph_postgres_v3_schema_tests PRIVATE
+        ${PROJECT_SOURCE_DIR}/src/program
+        ${PROJECT_SOURCE_DIR}/src/core
+        ${PROJECT_SOURCE_DIR}/tests
+        ${CMAKE_BINARY_DIR}/generated
+        ${CMAKE_BINARY_DIR}/generated_test)
+    target_compile_definitions(neograph_postgres_v3_schema_tests PRIVATE
+        NEOGRAPH_SOURCE_DIR="${PROJECT_SOURCE_DIR}"
+        NEOGRAPH_PROGRAM_TESTS_HAVE_POSTGRES)
+    target_link_libraries(neograph_postgres_v3_schema_tests PRIVATE
+        neograph::program_postgres neograph::program PostgreSQL::PostgreSQL GTest::gtest_main)
+    neograph_discover_tests(neograph_postgres_v3_schema_tests
+        PROPERTIES RESOURCE_LOCK postgres_test_db LABELS "program;postgres-v3")
+
+    add_executable(neograph_postgres_v3_source_tests test_postgres_v3_source.cpp)
+    add_dependencies(neograph_postgres_v3_source_tests neograph_postgres_v3_schema_codegen)
+    target_include_directories(neograph_postgres_v3_source_tests PRIVATE
+        ${PROJECT_SOURCE_DIR}/src/program
+        ${PROJECT_SOURCE_DIR}/src/core
+        ${CMAKE_BINARY_DIR}/generated
+        ${CMAKE_BINARY_DIR}/generated_test)
+    target_link_libraries(neograph_postgres_v3_source_tests PRIVATE
+        neograph::program_postgres neograph::program PostgreSQL::PostgreSQL GTest::gtest_main)
+    neograph_discover_tests(neograph_postgres_v3_source_tests
+        PROPERTIES RESOURCE_LOCK postgres_test_db LABELS "program;postgres-v3")
+
+    add_executable(neograph_postgres_v3_reads_tests test_postgres_v3_reads.cpp)
+    add_dependencies(neograph_postgres_v3_reads_tests neograph_postgres_v3_schema_codegen)
+    target_include_directories(neograph_postgres_v3_reads_tests PRIVATE
+        ${PROJECT_SOURCE_DIR}/src/program
+        ${PROJECT_SOURCE_DIR}/src/core
+        ${PROJECT_SOURCE_DIR}/tests
+        ${CMAKE_BINARY_DIR}/generated
+        ${CMAKE_BINARY_DIR}/generated_test)
+    target_link_libraries(neograph_postgres_v3_reads_tests PRIVATE
+        neograph::program_postgres neograph::program PostgreSQL::PostgreSQL GTest::gtest_main)
+    neograph_discover_tests(neograph_postgres_v3_reads_tests
+        PROPERTIES RESOURCE_LOCK postgres_test_db LABELS "program;postgres-v3")
+
+    # The writer's bytes are compared with the SQLite store's writer on the same transactions.
+    if(NEOGRAPH_BUILD_SQLITE)
+        add_executable(neograph_postgres_v3_writer_tests test_postgres_v3_writer.cpp)
+        add_dependencies(neograph_postgres_v3_writer_tests
+            neograph_postgres_v3_schema_codegen neograph_sqlite_v3_schema_codegen)
+        target_include_directories(neograph_postgres_v3_writer_tests PRIVATE
+            ${PROJECT_SOURCE_DIR}/src/program
+            ${PROJECT_SOURCE_DIR}/src/core
+            ${PROJECT_SOURCE_DIR}/tests
+            ${CMAKE_BINARY_DIR}/generated
+            ${CMAKE_BINARY_DIR}/generated_test)
+        target_link_libraries(neograph_postgres_v3_writer_tests PRIVATE
+            neograph::program_postgres neograph::program_sqlite neograph::sqlite_v3 neograph::program
+            PostgreSQL::PostgreSQL SQLite::SQLite3 GTest::gtest_main)
+        neograph_discover_tests(neograph_postgres_v3_writer_tests
+            PROPERTIES RESOURCE_LOCK postgres_test_db LABELS "program;postgres-v3")
+
+        add_executable(neograph_postgres_v3_store_tests test_postgres_v3_store.cpp)
+        add_dependencies(neograph_postgres_v3_store_tests
+            neograph_postgres_v3_schema_codegen neograph_sqlite_v3_schema_codegen)
+        target_include_directories(neograph_postgres_v3_store_tests PRIVATE
+            ${PROJECT_SOURCE_DIR}/src/program
+            ${PROJECT_SOURCE_DIR}/src/core
+            ${PROJECT_SOURCE_DIR}/tests
+            ${CMAKE_BINARY_DIR}/generated
+            ${CMAKE_BINARY_DIR}/generated_test)
+        target_link_libraries(neograph_postgres_v3_store_tests PRIVATE
+            neograph::program_postgres neograph::program_sqlite neograph::sqlite_v3 neograph::program
+            PostgreSQL::PostgreSQL SQLite::SQLite3 GTest::gtest_main)
+        neograph_discover_tests(neograph_postgres_v3_store_tests
+            PROPERTIES RESOURCE_LOCK postgres_test_db LABELS "program;postgres-v3")
+
+        add_executable(neograph_postgres_v3_gc_tests test_postgres_v3_gc.cpp)
+        add_dependencies(neograph_postgres_v3_gc_tests
+            neograph_postgres_v3_schema_codegen neograph_sqlite_v3_schema_codegen)
+        target_include_directories(neograph_postgres_v3_gc_tests PRIVATE
+            ${PROJECT_SOURCE_DIR}/src/program
+            ${PROJECT_SOURCE_DIR}/src/core
+            ${PROJECT_SOURCE_DIR}/tests
+            ${CMAKE_BINARY_DIR}/generated
+            ${CMAKE_BINARY_DIR}/generated_test)
+        target_link_libraries(neograph_postgres_v3_gc_tests PRIVATE
+            neograph::program_postgres neograph::program_sqlite neograph::sqlite_v3 neograph::program
+            PostgreSQL::PostgreSQL SQLite::SQLite3 GTest::gtest_main)
+        neograph_discover_tests(neograph_postgres_v3_gc_tests
+            PROPERTIES RESOURCE_LOCK postgres_test_db LABELS "program;postgres-v3")
+
+        add_executable(neograph_postgres_v3_reencode_tests test_postgres_v3_reencode.cpp)
+        add_dependencies(neograph_postgres_v3_reencode_tests
+            neograph_postgres_v3_schema_codegen neograph_sqlite_v3_schema_codegen)
+        target_compile_definitions(neograph_postgres_v3_reencode_tests PRIVATE NEOGRAPH_TESTING)
+        target_include_directories(neograph_postgres_v3_reencode_tests PRIVATE
+            ${PROJECT_SOURCE_DIR}/src/program
+            ${PROJECT_SOURCE_DIR}/src/core
+            ${PROJECT_SOURCE_DIR}/tests
+            ${CMAKE_BINARY_DIR}/generated
+            ${CMAKE_BINARY_DIR}/generated_test)
+        target_link_libraries(neograph_postgres_v3_reencode_tests PRIVATE
+            neograph::program_postgres neograph::program_sqlite neograph::sqlite_v3 neograph::program
+            PostgreSQL::PostgreSQL SQLite::SQLite3 GTest::gtest_main)
+        neograph_discover_tests(neograph_postgres_v3_reencode_tests
+            PROPERTIES RESOURCE_LOCK postgres_test_db LABELS "program;postgres-v3")
+
+        add_executable(neograph_postgres_v3_shared_blob_tests test_postgres_v3_shared_blob.cpp)
+        add_dependencies(neograph_postgres_v3_shared_blob_tests
+            neograph_postgres_v3_schema_codegen neograph_sqlite_v3_schema_codegen)
+        target_include_directories(neograph_postgres_v3_shared_blob_tests PRIVATE
+            ${PROJECT_SOURCE_DIR}/src/program
+            ${PROJECT_SOURCE_DIR}/src/core
+            ${PROJECT_SOURCE_DIR}/tests
+            ${CMAKE_BINARY_DIR}/generated
+            ${CMAKE_BINARY_DIR}/generated_test)
+        target_link_libraries(neograph_postgres_v3_shared_blob_tests PRIVATE
+            neograph::program_postgres neograph::program_sqlite neograph::sqlite_v3 neograph::program
+            PostgreSQL::PostgreSQL SQLite::SQLite3 GTest::gtest_main)
+        neograph_discover_tests(neograph_postgres_v3_shared_blob_tests
+            PROPERTIES RESOURCE_LOCK postgres_test_db LABELS "program;postgres-v3")
+        # The codec's memo of typed command journal entries on the PostgreSQL store, whose every head read decodes.
+        add_executable(neograph_decode_memo_postgres_tests test_decode_memo_postgres.cpp)
+        add_dependencies(neograph_decode_memo_postgres_tests
+            neograph_postgres_v3_schema_codegen neograph_sqlite_v3_schema_codegen)
+        target_include_directories(neograph_decode_memo_postgres_tests PRIVATE
+            ${PROJECT_SOURCE_DIR}/src/program
+            ${PROJECT_SOURCE_DIR}/src/core
+            ${PROJECT_SOURCE_DIR}/tests
+            ${CMAKE_BINARY_DIR}/generated
+            ${CMAKE_BINARY_DIR}/generated_test)
+        target_link_libraries(neograph_decode_memo_postgres_tests PRIVATE
+            neograph::program_postgres neograph::program_sqlite neograph::sqlite_v3 neograph::program
+            PostgreSQL::PostgreSQL SQLite::SQLite3 GTest::gtest_main)
+        neograph_discover_tests(neograph_decode_memo_postgres_tests
+            PROPERTIES RESOURCE_LOCK postgres_test_db LABELS "program;postgres-v3")
+    endif()
 endif()
 
 # Bounded-exhaustive join harness: the real Scheduler and GraphEngine against
@@ -1541,6 +2385,196 @@ if(NEOGRAPH_BUILD_PROGRAM)
     neograph_discover_tests(neograph_program_v2_tests PROPERTIES LABELS "program;program-v2")
 endif()
 
+if(NEOGRAPH_BUILD_PROGRAM)
+    # Format v3 segment container: deterministic CBOR, header, codec profiles, entry framing and frame positions.
+    add_executable(neograph_record_v3_segment_tests test_record_v3_segment.cpp)
+    target_include_directories(neograph_record_v3_segment_tests PRIVATE
+        ${PROJECT_SOURCE_DIR}/src/program)
+    target_link_libraries(neograph_record_v3_segment_tests PRIVATE
+        neograph::program GTest::gtest_main)
+    neograph_discover_tests(neograph_record_v3_segment_tests PROPERTIES LABELS "program;record-v3")
+endif()
+
+if(NEOGRAPH_BUILD_PROGRAM)
+    # Format v3 tuple codec: references, the id check and the round trip through today's parsers.
+    add_executable(neograph_record_v3_tuple_tests test_record_v3_tuple.cpp)
+    target_include_directories(neograph_record_v3_tuple_tests PRIVATE
+        ${PROJECT_SOURCE_DIR}/src/program)
+    target_link_libraries(neograph_record_v3_tuple_tests PRIVATE
+        neograph::program GTest::gtest_main)
+    # The codec tests encode, rebuild and identify records of the sparse table set as well, whose envelope fields are
+    # named otherwise than the product's.
+    target_sources(neograph_record_v3_tuple_tests PRIVATE "${_ng_record_schema_sparse_cpp}")
+    neograph_discover_tests(neograph_record_v3_tuple_tests PROPERTIES LABELS "program;record-v3")
+    # Format v3 shared blob sub-value deduplication, write memo, cache, verification, and GC.
+    add_executable(neograph_record_v3_shared_blob_tests test_record_v3_shared_blob.cpp)
+    target_include_directories(neograph_record_v3_shared_blob_tests PRIVATE
+        ${PROJECT_SOURCE_DIR}/src/program
+        ${PROJECT_SOURCE_DIR}/src/core)
+    target_link_libraries(neograph_record_v3_shared_blob_tests PRIVATE
+        neograph::program GTest::gtest_main)
+    neograph_discover_tests(neograph_record_v3_shared_blob_tests PROPERTIES LABELS "program;record-v3")
+    # Format v3 stream readers: scopes, point reads and replays from stored segments.
+    add_executable(neograph_record_v3_stream_tests test_record_v3_stream.cpp)
+    target_include_directories(neograph_record_v3_stream_tests PRIVATE
+        ${PROJECT_SOURCE_DIR}/src/program
+        ${PROJECT_SOURCE_DIR}/src/core)
+    target_link_libraries(neograph_record_v3_stream_tests PRIVATE
+        neograph::program GTest::gtest_main)
+    if(TARGET neograph_zstd AND TARGET neograph_zstd_dictbuilder)
+        # The streamed construction is read and written only in a build that has the compression library.
+        target_link_libraries(neograph_record_v3_stream_tests PRIVATE neograph_zstd_dictbuilder)
+        target_compile_definitions(neograph_record_v3_stream_tests PRIVATE NEOGRAPH_STREAM_TESTS_HAVE_ZSTD=1)
+    endif()
+    neograph_discover_tests(neograph_record_v3_stream_tests PROPERTIES LABELS "program;record-v3")
+    # The in-memory layout of the v3 transition store: ordinal tables, refs, streams, index rows and the staged commit,
+    # and the segment source it gives the stream readers.
+    add_executable(neograph_memory_v3_layout_tests test_memory_v3_layout.cpp)
+    target_include_directories(neograph_memory_v3_layout_tests PRIVATE
+        ${PROJECT_SOURCE_DIR}/src/program
+        ${PROJECT_SOURCE_DIR}/src/core)
+    target_link_libraries(neograph_memory_v3_layout_tests PRIVATE
+        neograph::program GTest::gtest_main)
+    if(TARGET neograph_zstd AND TARGET neograph_zstd_dictbuilder)
+        # The streamed construction is read and written only in a build that has the compression library.
+        target_link_libraries(neograph_memory_v3_layout_tests PRIVATE neograph_zstd_dictbuilder)
+        target_compile_definitions(neograph_memory_v3_layout_tests PRIVATE NEOGRAPH_MEMORY_V3_TESTS_HAVE_ZSTD=1)
+    endif()
+    neograph_discover_tests(neograph_memory_v3_layout_tests PROPERTIES LABELS "program;record-v3")
+    # Shared v3 seam: adapter parity against MemoryV3Layout and Stage.
+    add_executable(neograph_sqlite_v3_seam_tests test_sqlite_v3_seam.cpp)
+    target_include_directories(neograph_sqlite_v3_seam_tests PRIVATE
+        ${PROJECT_SOURCE_DIR}/src/program
+        ${PROJECT_SOURCE_DIR}/src/core)
+    target_link_libraries(neograph_sqlite_v3_seam_tests PRIVATE
+        neograph::program GTest::gtest_main)
+    neograph_discover_tests(neograph_sqlite_v3_seam_tests PROPERTIES LABELS "program;sqlite-v3")
+    # The transaction writer and the stream reader over that layout, for the uncompressed codec. The target defines no
+    # compression macro and links no compression library.
+    add_executable(neograph_memory_v3_codec_tests test_memory_v3_codec.cpp)
+    target_include_directories(neograph_memory_v3_codec_tests PRIVATE
+        ${PROJECT_SOURCE_DIR}/src/program
+        ${PROJECT_SOURCE_DIR}/src/core)
+    target_link_libraries(neograph_memory_v3_codec_tests PRIVATE
+        neograph::program GTest::gtest_main)
+    neograph_discover_tests(neograph_memory_v3_codec_tests PROPERTIES LABELS "program;record-v3")
+    # The validator's reads and the public reads of the memory store over that layout, against today's store. Like the
+    # codec target, it defines no compression macro and links no compression library.
+    add_executable(neograph_memory_v3_reads_tests test_memory_v3_reads.cpp)
+    target_include_directories(neograph_memory_v3_reads_tests PRIVATE
+        ${PROJECT_SOURCE_DIR}/src/program
+        ${PROJECT_SOURCE_DIR}/src/core)
+    target_link_libraries(neograph_memory_v3_reads_tests PRIVATE
+        neograph::program GTest::gtest_main)
+    neograph_discover_tests(neograph_memory_v3_reads_tests PROPERTIES LABELS "program;record-v3")
+    add_executable(neograph_record_v3_vouched_tests test_record_v3_vouched.cpp)
+    target_include_directories(neograph_record_v3_vouched_tests PRIVATE
+        ${PROJECT_SOURCE_DIR}/src/program
+        ${PROJECT_SOURCE_DIR}/src/core)
+    target_link_libraries(neograph_record_v3_vouched_tests PRIVATE
+        neograph::program GTest::gtest_main)
+    if(NEOGRAPH_BUILD_SQLITE)
+        target_link_libraries(neograph_record_v3_vouched_tests PRIVATE neograph::program_sqlite neograph::sqlite_v3)
+        target_compile_definitions(neograph_record_v3_vouched_tests PRIVATE NEOGRAPH_TEST_HAS_SQLITE=1)
+    endif()
+    neograph_discover_tests(neograph_record_v3_vouched_tests PROPERTIES LABELS "program;record-v3")
+    # Planning and reading behaviours of the codec that the codec test does not pin. Built like the codec target: no
+    # compression macro, no compression library.
+    add_executable(neograph_memory_v3_review_claims_tests test_memory_v3_review_claims.cpp)
+    target_include_directories(neograph_memory_v3_review_claims_tests PRIVATE
+        ${PROJECT_SOURCE_DIR}/src/program
+        ${PROJECT_SOURCE_DIR}/src/core)
+    target_link_libraries(neograph_memory_v3_review_claims_tests PRIVATE
+        neograph::program GTest::gtest_main)
+    neograph_discover_tests(neograph_memory_v3_review_claims_tests PROPERTIES LABELS "program;record-v3")
+    # The kept scopes of the store's codec: a live stream keeps the checked scope of its next segment, and a committed
+    # write advances it. Built like the reads test, which supplies the fixtures and the scripts it drives.
+    add_executable(neograph_memory_v3_live_scope_tests test_memory_v3_live_scope.cpp)
+    target_include_directories(neograph_memory_v3_live_scope_tests PRIVATE
+        ${PROJECT_SOURCE_DIR}/src/program
+        ${PROJECT_SOURCE_DIR}/src/core)
+    target_link_libraries(neograph_memory_v3_live_scope_tests PRIVATE
+        neograph::program GTest::gtest_main)
+    neograph_discover_tests(neograph_memory_v3_live_scope_tests PROPERTIES LABELS "program;record-v3")
+    # The codec's memo of typed command journal entries on the reads of the layout: a parent's join is decoded once for
+    # all its children, and the reads differential's scripts read the same with the memo off and on.
+    add_executable(neograph_memory_v3_decode_memo_tests test_memory_v3_decode_memo.cpp)
+    target_include_directories(neograph_memory_v3_decode_memo_tests PRIVATE
+        ${PROJECT_SOURCE_DIR}/src/program
+        ${PROJECT_SOURCE_DIR}/src/core)
+    target_link_libraries(neograph_memory_v3_decode_memo_tests PRIVATE
+        neograph::program GTest::gtest_main)
+    neograph_discover_tests(neograph_memory_v3_decode_memo_tests PROPERTIES LABELS "program;record-v3")
+    add_executable(neograph_record_v3_typed_tests test_record_v3_typed.cpp)
+    target_include_directories(neograph_record_v3_typed_tests PRIVATE
+        ${PROJECT_SOURCE_DIR}/src/program)
+    target_link_libraries(neograph_record_v3_typed_tests PRIVATE
+        neograph::program GTest::gtest_main)
+    neograph_discover_tests(neograph_record_v3_typed_tests PROPERTIES LABELS "program;record-v3")
+    # The typed decode of a command journal entry by its content: what it reads, and the codec's memo of it.
+    add_executable(neograph_record_v3_decode_memo_tests test_record_v3_decode_memo.cpp)
+    target_include_directories(neograph_record_v3_decode_memo_tests PRIVATE
+        ${PROJECT_SOURCE_DIR}/src/program
+        ${PROJECT_SOURCE_DIR}/src/core)
+    target_link_libraries(neograph_record_v3_decode_memo_tests PRIVATE
+        neograph::program GTest::gtest_main)
+    neograph_discover_tests(neograph_record_v3_decode_memo_tests PROPERTIES LABELS "program;record-v3")
+    # The typed decoder against the field tables, slot by slot: a null, a missing, an empty or a misshapen slot is read
+    # as the table says.
+    add_executable(neograph_record_v3_typed_presence_tests test_record_v3_typed_presence.cpp)
+    target_include_directories(neograph_record_v3_typed_presence_tests PRIVATE
+        ${PROJECT_SOURCE_DIR}/src/program)
+    target_link_libraries(neograph_record_v3_typed_presence_tests PRIVATE
+        neograph::program GTest::gtest_main)
+    neograph_discover_tests(neograph_record_v3_typed_presence_tests PROPERTIES LABELS "program;record-v3")
+    # Format v3 parser tables: every parser accepts exactly the members its field table lists, and needs those the
+    # table calls required.
+    add_executable(neograph_record_v3_parser_table_tests test_record_v3_parser_table.cpp)
+    target_include_directories(neograph_record_v3_parser_table_tests PRIVATE
+        ${PROJECT_SOURCE_DIR}/src/program)
+    target_link_libraries(neograph_record_v3_parser_table_tests PRIVATE
+        neograph::program GTest::gtest_main)
+    neograph_discover_tests(neograph_record_v3_parser_table_tests PROPERTIES LABELS "program;record-v3")
+    if(NEOGRAPH_BUILD_SQLITE)
+        add_executable(record_v3_corpus_check record_v3_corpus_check.cpp)
+        target_include_directories(record_v3_corpus_check PRIVATE ${PROJECT_SOURCE_DIR}/src/program)
+        target_link_libraries(record_v3_corpus_check PRIVATE neograph::program SQLite::SQLite3)
+        add_test(NAME record_v3_released_corpus
+            COMMAND record_v3_corpus_check
+                --columns ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/record_schema/sqlite_v2_columns.json
+                --expect-cells ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/record_schema/released_0_16_0_cells.json
+                --max-depth 300
+                --db ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/released/0.16.0/program/program.db)
+        set_tests_properties(record_v3_released_corpus PROPERTIES LABELS "program;record-v3" TIMEOUT 300)
+        add_test(NAME record_v3_released_corpus_typed
+            COMMAND record_v3_corpus_check
+                --typed
+                --columns ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/record_schema/sqlite_v2_columns.json
+                --expect-cells ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/record_schema/released_0_16_0_cells.json
+                --max-depth 300
+                --db ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/released/0.16.0/program/program.db)
+        set_tests_properties(record_v3_released_corpus_typed PROPERTIES LABELS "program;record-v3" TIMEOUT 300)
+        # The released Core store fixture holds a context artifact in its context store.
+        add_test(NAME record_v3_released_runtime_stores_corpus
+            COMMAND record_v3_corpus_check
+                --columns ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/record_schema/sqlite_v2_columns.json
+                --expect-cells ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/record_schema/released_0_16_0_runtime_stores_cells.json
+                --max-depth 300
+                --db ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/released/0.16.0/runtime_stores.sqlite)
+        set_tests_properties(record_v3_released_runtime_stores_corpus PROPERTIES
+            LABELS "program;record-v3" TIMEOUT 300)
+        add_test(NAME record_v3_released_runtime_stores_corpus_typed
+            COMMAND record_v3_corpus_check
+                --typed
+                --columns ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/record_schema/sqlite_v2_columns.json
+                --expect-cells ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/record_schema/released_0_16_0_runtime_stores_cells.json
+                --max-depth 300
+                --db ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/released/0.16.0/runtime_stores.sqlite)
+        set_tests_properties(record_v3_released_runtime_stores_corpus_typed PROPERTIES
+            LABELS "program;record-v3" TIMEOUT 300)
+    endif()
+endif()
+
 # Program pricing from the SchemaProvider model catalogue (#520): parity with
 # the 0.15 price catalog, reservation bounds, refusals and settlement. No
 # network. Built with the LLM component, whose provider types it prices.
@@ -1557,4 +2591,96 @@ if(NEOGRAPH_BUILD_PROGRAM AND TARGET neograph::llm)
         NEOGRAPH_MODEL_PRICES="${PROJECT_SOURCE_DIR}/tests/fixtures/pricing/model_prices.json"
         NEOGRAPH_MONETARY_SOURCE="${PROJECT_SOURCE_DIR}/src/program/monetary.cpp")
     neograph_discover_tests(neograph_pricing_tests PROPERTIES LABELS pricing)
+endif()
+
+# The in-memory Program transition store writes the v3 layout beside its typed one when it is asked to. A test binary that
+# builds such stores gets a gtest environment (fixtures/memory_store_shadow_env.cpp). In an ordinary run it does nothing:
+# the stores are built as the product builds them, typed maps only. A run that declares the check
+# (NEOGRAPH_SHADOW_CHECK_DEPTH=light or full) makes the stores built without the option write the layout and installs a
+# check on them: after each write it compares what the two layouts read (fixtures/memory_store_shadow.h). The check is a
+# runtime seam of the store, so the product code is the same with and without it; the canary tests of the source file fail
+# where the mode is not the declared one.
+function(neograph_enable_memory_shadow_check target)
+    target_sources(${target} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/memory_store_shadow_env.cpp)
+    target_include_directories(${target} PRIVATE
+        ${PROJECT_SOURCE_DIR}/src/program
+        ${PROJECT_SOURCE_DIR}/src/core)
+    target_link_libraries(${target} PRIVATE neograph::program GTest::gtest_main)
+    target_compile_definitions(${target} PRIVATE NEOGRAPH_SHADOW_CANARY_SUITE=MemoryShadowCanary_${target})
+endfunction()
+if(NEOGRAPH_BUILD_PROGRAM)
+    foreach(_shadow_target
+            neograph_program_tests
+            neograph_program_root_lease_tests
+            neograph_program_provider_binding_tests
+            neograph_program_resume_model_tests
+            neograph_program_provider_journal_runtime_tests
+            neograph_harness_program_store_tests
+            neograph_a2a_collaboration_tests
+            neograph_memory_v3_reads_tests
+            neograph_memory_v3_live_scope_tests)
+        if(TARGET ${_shadow_target})
+            neograph_enable_memory_shadow_check(${_shadow_target})
+        endif()
+    endforeach()
+    if(TARGET neograph_harness)
+        neograph_enable_memory_shadow_check(neograph_tests)
+    endif()
+endif()
+
+# The suites that compare what a store's v3 layout reads with another answer also run with the codecs' memo of typed
+# command journal entries off. A test binary of them gets a gtest environment (fixtures/decode_memo_env.cpp) that does
+# nothing in an ordinary run, in which every codec uses its memo as the product's do; a second discovery of the binary,
+# prefixed DecodeMemoOff., runs the comparing suites with NEOGRAPH_TEST_DECODE_MEMO=off, so that every codec made in it
+# reads without the memo. The canary of the source file fails where the state is not the declared one.
+function(neograph_enable_decode_memo_switch target)
+    target_sources(${target} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/decode_memo_env.cpp)
+    target_include_directories(${target} PRIVATE
+        ${PROJECT_SOURCE_DIR}/src/program
+        ${PROJECT_SOURCE_DIR}/src/core)
+    target_compile_definitions(${target} PRIVATE NEOGRAPH_DECODE_MEMO_CANARY_SUITE=MemoryV3DecodeMemoCanary_${target})
+endfunction()
+if(NEOGRAPH_BUILD_PROGRAM)
+    set(_decode_memo_off "NEOGRAPH_TEST_DECODE_MEMO=off")
+    if(TARGET neograph_memory_v3_reads_tests)
+        neograph_enable_decode_memo_switch(neograph_memory_v3_reads_tests)
+        neograph_discover_tests(neograph_memory_v3_reads_tests TEST_PREFIX "DecodeMemoOff."
+            TEST_FILTER "*Differential*:MemoryV3DecodeMemoCanary*"
+            PROPERTIES ENVIRONMENT "${_decode_memo_off}" LABELS "program;record-v3")
+    endif()
+    if(TARGET neograph_sqlite_v3_reads_tests)
+        neograph_enable_decode_memo_switch(neograph_sqlite_v3_reads_tests)
+        neograph_discover_tests(neograph_sqlite_v3_reads_tests TEST_PREFIX "DecodeMemoOff."
+            TEST_FILTER "*Differential*:MemoryV3DecodeMemoCanary*"
+            PROPERTIES ENVIRONMENT "${_decode_memo_off}" LABELS "program;sqlite-v3")
+    endif()
+    if(TARGET neograph_sqlite_v3_corpus_tests)
+        neograph_enable_decode_memo_switch(neograph_sqlite_v3_corpus_tests)
+        neograph_discover_tests(neograph_sqlite_v3_corpus_tests TEST_PREFIX "DecodeMemoOff."
+            PROPERTIES ENVIRONMENT "${_decode_memo_off}" LABELS "program;sqlite-v3")
+    endif()
+    if(TARGET neograph_postgres_v3_reads_tests)
+        neograph_enable_decode_memo_switch(neograph_postgres_v3_reads_tests)
+        neograph_discover_tests(neograph_postgres_v3_reads_tests TEST_PREFIX "DecodeMemoOff."
+            TEST_FILTER "*Differential*:MemoryV3DecodeMemoCanary*"
+            PROPERTIES ENVIRONMENT "${_decode_memo_off}" RESOURCE_LOCK postgres_test_db LABELS "program;postgres-v3")
+    endif()
+    if(TARGET neograph_postgres_v3_store_tests)
+        neograph_enable_decode_memo_switch(neograph_postgres_v3_store_tests)
+        neograph_discover_tests(neograph_postgres_v3_store_tests TEST_PREFIX "DecodeMemoOff."
+            TEST_FILTER "*ReadsDifferential*:MemoryV3DecodeMemoCanary*"
+            PROPERTIES ENVIRONMENT "${_decode_memo_off}" RESOURCE_LOCK postgres_test_db LABELS "program;postgres-v3")
+    endif()
+    # The conformance cases of the SQLite and PostgreSQL stores that write the v3 layout.
+    if(TARGET neograph_program_tests)
+        neograph_enable_decode_memo_switch(neograph_program_tests)
+        neograph_discover_tests(neograph_program_tests TEST_PREFIX "DecodeMemoOff."
+            TEST_FILTER "*StoreConformance.*/SQLiteV3*:MemoryV3DecodeMemoCanary*"
+            PROPERTIES ENVIRONMENT "${_decode_memo_off}" LABELS "program;sqlite-v3")
+        if(NEOGRAPH_BUILD_POSTGRES)
+            neograph_discover_tests(neograph_program_tests TEST_PREFIX "DecodeMemoOff."
+                TEST_FILTER "*StoreConformance.*/PostgreSQLV3:*StoreConformance.*/PostgreSQLV3Awaited"
+                PROPERTIES ENVIRONMENT "${_decode_memo_off}" RESOURCE_LOCK postgres_test_db LABELS "program;postgres-v3")
+        endif()
+    endif()
 endif()

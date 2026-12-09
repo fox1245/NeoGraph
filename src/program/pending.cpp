@@ -1,6 +1,7 @@
 #include <neograph/program/pending.h>
 
 #include "canonical_json.h"
+#include "record_v3_typed.h"
 
 #include <algorithm>
 #include <stdexcept>
@@ -516,6 +517,35 @@ ProgramPendingEffectUpdate effect_update(ProgramPendingDisposition disposition,
     return {disposition, std::move(value), std::move(code), std::move(message)};
 }
 
+ProgramPendingInput parse_pending_input_json(const json& value) {
+    require_object(value, "Stored ProgramPendingInput");
+    detail::reject_unknown_fields(value, "Stored ProgramPendingInput",
+        {"format", "storage_schema_version", "operation_id", "call_id", "kind", "result_schema",
+         "payload", "expires_at_unix_ms", "core_interrupt", "state", "consumed_result"});
+    if (require_string(value, "format") != INPUT_FORMAT)
+        throw std::invalid_argument("Stored ProgramPendingInput has unknown format");
+    const auto input_schema = require_u64(value, "storage_schema_version");
+    if (input_schema < ProgramPendingInput::MIN_STORAGE_SCHEMA_VERSION ||
+        input_schema > ProgramPendingInput::STORAGE_SCHEMA_VERSION)
+        throw std::invalid_argument("Stored ProgramPendingInput schema version is unsupported");
+    return ProgramPendingInput(input_data_from_json(value));
+}
+
+ProgramPendingEffect parse_pending_effect_json(const json& value) {
+    require_object(value, "Stored ProgramPendingEffect");
+    detail::reject_unknown_fields(value, "Stored ProgramPendingEffect",
+        {"format", "storage_schema_version", "operation_id", "call_id", "effect_id", "result_schema",
+         "payload", "expires_at_unix_ms", "effect_mode", "idempotency", "core_interrupt", "state",
+         "reconciliation", "reconciled_result"});
+    if (require_string(value, "format") != EFFECT_FORMAT)
+        throw std::invalid_argument("Stored ProgramPendingEffect has unknown format");
+    const auto effect_schema = require_u64(value, "storage_schema_version");
+    if (effect_schema < ProgramPendingEffect::MIN_STORAGE_SCHEMA_VERSION ||
+        effect_schema > ProgramPendingEffect::STORAGE_SCHEMA_VERSION)
+        throw std::invalid_argument("Stored ProgramPendingEffect schema version is unsupported");
+    return ProgramPendingEffect(effect_data_from_json(value));
+}
+
 }  // namespace
 
 struct ProgramPendingInput::Impl {
@@ -538,16 +568,7 @@ ProgramPendingInput ProgramPendingInput::parse(std::string_view stored_bytes) {
     catch (const std::exception& failure) {
         throw std::invalid_argument(std::string("Invalid stored ProgramPendingInput JSON: ") + failure.what());
     }
-    require_object(value, "Stored ProgramPendingInput");
-    detail::reject_unknown_fields(value, "Stored ProgramPendingInput",
-        {"format", "storage_schema_version", "operation_id", "call_id", "kind", "result_schema",
-         "payload", "expires_at_unix_ms", "core_interrupt", "state", "consumed_result"});
-    if (require_string(value, "format") != INPUT_FORMAT)
-        throw std::invalid_argument("Stored ProgramPendingInput has unknown format");
-    const auto input_schema = require_u64(value, "storage_schema_version");
-    if (input_schema == 0 || input_schema > STORAGE_SCHEMA_VERSION)
-        throw std::invalid_argument("Stored ProgramPendingInput schema version is unsupported");
-    return ProgramPendingInput(input_data_from_json(value));
+    return parse_pending_input_json(value);
 }
 const std::string& ProgramPendingInput::operation_id() const noexcept { return impl_->data.operation_id; }
 const std::string& ProgramPendingInput::call_id() const noexcept { return impl_->data.call_id; }
@@ -624,17 +645,7 @@ ProgramPendingEffect ProgramPendingEffect::parse(std::string_view stored_bytes) 
     catch (const std::exception& failure) {
         throw std::invalid_argument(std::string("Invalid stored ProgramPendingEffect JSON: ") + failure.what());
     }
-    require_object(value, "Stored ProgramPendingEffect");
-    detail::reject_unknown_fields(value, "Stored ProgramPendingEffect",
-        {"format", "storage_schema_version", "operation_id", "call_id", "effect_id", "result_schema",
-         "payload", "expires_at_unix_ms", "effect_mode", "idempotency", "core_interrupt", "state",
-         "reconciliation", "reconciled_result"});
-    if (require_string(value, "format") != EFFECT_FORMAT)
-        throw std::invalid_argument("Stored ProgramPendingEffect has unknown format");
-    const auto effect_schema = require_u64(value, "storage_schema_version");
-    if (effect_schema == 0 || effect_schema > STORAGE_SCHEMA_VERSION)
-        throw std::invalid_argument("Stored ProgramPendingEffect schema version is unsupported");
-    return ProgramPendingEffect(effect_data_from_json(value));
+    return parse_pending_effect_json(value);
 }
 const std::string& ProgramPendingEffect::operation_id() const noexcept { return impl_->data.operation_id; }
 const std::string& ProgramPendingEffect::call_id() const noexcept { return impl_->data.call_id; }
@@ -841,5 +852,52 @@ std::string_view to_string(ProgramPendingDisposition value) noexcept {
     switch (value) { case ProgramPendingDisposition::Applied: return "applied"; case ProgramPendingDisposition::Duplicate: return "duplicate"; case ProgramPendingDisposition::Conflict: return "conflict"; case ProgramPendingDisposition::WrongPendingId: return "wrong_pending_id"; case ProgramPendingDisposition::SchemaMismatch: return "schema_mismatch"; case ProgramPendingDisposition::Expired: return "expired"; case ProgramPendingDisposition::Cancelled: return "cancelled"; case ProgramPendingDisposition::NotAwaiting: return "not_awaiting"; }
     return "unknown";
 }
+
+namespace detail {
+
+ProgramPendingInput ProgramPendingAccess::parse_input_json(const json& value) {
+    return parse_pending_input_json(value);
+}
+
+json ProgramPendingAccess::input_to_json(const ProgramPendingInput& input) {
+    ProgramPendingInputData data;
+    data.operation_id         = input.operation_id();
+    data.call_id              = input.call_id();
+    data.kind                 = input.kind();
+    data.result_schema        = input.result_schema();
+    data.payload              = input.payload();
+    data.expires_at_unix_ms   = input.expires_at_unix_ms();
+    data.core_node            = input.core_node();
+    data.core_interrupt_value = input.core_interrupt_value();
+    data.state                = input.state();
+    data.consumed_result      = input.consumed_result();
+    data.core_interrupt_id    = input.core_interrupt_id();
+    return input_envelope(data);
+}
+
+ProgramPendingEffect ProgramPendingAccess::parse_effect_json(const json& value) {
+    return parse_pending_effect_json(value);
+}
+
+json ProgramPendingAccess::effect_to_json(const ProgramPendingEffect& effect) {
+    ProgramPendingEffectData data;
+    data.operation_id         = effect.operation_id();
+    data.call_id              = effect.call_id();
+    data.effect_id            = effect.effect_id();
+    data.result_schema        = effect.result_schema();
+    data.payload              = effect.payload();
+    data.expires_at_unix_ms   = effect.expires_at_unix_ms();
+    data.effect_mode          = effect.effect_mode();
+    data.idempotency          = effect.idempotency();
+    data.core_node            = effect.core_node();
+    data.core_interrupt_value = effect.core_interrupt_value();
+    data.state                = effect.state();
+    data.reconciliation       = effect.reconciliation();
+    data.reconciled_result    = effect.reconciled_result();
+    data.core_interrupt_id    = effect.core_interrupt_id();
+    return effect_envelope(data);
+}
+
+}  // namespace detail
 
 }  // namespace neograph::program

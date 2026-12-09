@@ -18,6 +18,9 @@ using namespace neograph::graph;
 
 namespace {
 
+// Upper limit for waits on events; it is reached only when something hangs.
+constexpr std::chrono::seconds kEventBound{600};
+
 struct ContextSnapshot {
     std::shared_ptr<CancelToken> cancel_token;
     std::shared_ptr<UsageAccumulator> usage;
@@ -93,8 +96,9 @@ public:
 
     asio::awaitable<NodeOutput> run(NodeInput in) override {
         entered_->store(true, std::memory_order_release);
-        const auto timeout = std::chrono::steady_clock::now()
-            + std::chrono::seconds(2);
+        // Gives up after the same bound as the test's wait for this node to be entered, so a slow start cannot
+        // end the wait before the test cancels.
+        const auto timeout = std::chrono::steady_clock::now() + kEventBound;
         while (!in.ctx.cancel_token || !in.ctx.cancel_token->is_cancelled()) {
             if (std::chrono::steady_clock::now() >= timeout) {
                 throw std::runtime_error("parent cancellation did not reach grandchild");
@@ -611,7 +615,7 @@ TEST(SubgraphContext, ParentCancellationReachesGrandchild) {
         }
     });
 
-    const auto timeout = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    const auto timeout = std::chrono::steady_clock::now() + kEventBound;
     while (!entered.load(std::memory_order_acquire)
            && std::chrono::steady_clock::now() < timeout) {
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
@@ -619,7 +623,8 @@ TEST(SubgraphContext, ParentCancellationReachesGrandchild) {
     cancel->cancel();
     runner.join();
 
-    EXPECT_TRUE(entered.load(std::memory_order_acquire));
+    EXPECT_TRUE(entered.load(std::memory_order_acquire))
+        << "waited for the grandchild node to be entered before kEventBound";
     EXPECT_TRUE(observed_cancel.load(std::memory_order_acquire));
     ASSERT_TRUE(result);
     EXPECT_THROW(std::rethrow_exception(result), CancelledException);

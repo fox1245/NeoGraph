@@ -9,3 +9,9 @@
 # a lost publication). The same compiler without the sanitizer passes it. Under /fsanitize=address the run of the
 # second child does not finish and the test waits out its timeout.
 ProgramRuntimeTest.JavaScriptRejoiningPausedChildDoesNotRecoverUncompletedSecondChildWithoutOptIn
+
+# Peer takeover fencing during an active JavaScript attempt unwinds coroutines holding fence and operation guards
+# via CheckpointWriteFenceError; under MSVC /fsanitize=address, unreleased or corrupted coroutine locals leave the
+# stale runtime unable to retire cleanly when the probe fails.
+ProgramRuntimeTest.JavaScriptReconnectTakesOverARunningRunAndFencesTheStaleRuntime
+ProgramRuntimeTest.JavaScriptRecoverChildrenTakesOverARunningChildAndFencesTheStaleRuntime

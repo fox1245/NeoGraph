@@ -147,6 +147,12 @@ class NEOGRAPH_API Tool {
      * graph event loop or serializes unrelated tool calls. I/O-bound tools
      * (HTTP fetch, MCP RPC) override this with a real coroutine. Dispatchers
      * apply ToolExecutionController policy before calling either path.
+     *
+     * A build without threads (NEOGRAPH_THREADS=OFF, the default on
+     * WebAssembly) has no such pool: there the default throws
+     * SynchronousToolUnavailable before execute() runs or anything is
+     * queued. A tool used there overrides this entry, or derives from
+     * AsyncTool.
      */
     virtual asio::awaitable<std::string> execute_async(const json& arguments);
 };

@@ -19,6 +19,10 @@
 
 namespace neograph::program {
 
+namespace detail {
+class SynthesisAccess;
+}  // namespace detail
+
 struct ProgramSynthesisProposalData {
     std::string owner_scope;
     std::string lineage_id;
@@ -44,6 +48,10 @@ public:
     std::string serialize_canonical() const;
 
 private:
+    friend class detail::SynthesisAccess;
+    /// Reads the stored proposal body of @p value.
+    static ProgramSynthesisProposal parse_json(const json& value);
+
     struct Impl;
     explicit ProgramSynthesisProposal(std::shared_ptr<const Impl> impl);
     std::shared_ptr<const Impl> impl_;
@@ -70,6 +78,10 @@ public:
     std::string serialize_canonical() const;
 
 private:
+    friend class detail::SynthesisAccess;
+    /// Reads the stored reservation body of @p value.
+    static ProgramSynthesisReservation parse_json(const json& value);
+
     struct Impl;
     explicit ProgramSynthesisReservation(std::shared_ptr<const Impl> impl);
     std::shared_ptr<const Impl> impl_;
@@ -247,6 +259,10 @@ public:
     std::string                           serialize_canonical() const;
 
 private:
+    friend class detail::SynthesisAccess;
+    /// Reads the stored grant body of @p value.
+    static ProgramChildSynthesisGrant parse_json(const json& value);
+
     struct Impl;
     explicit ProgramChildSynthesisGrant(std::shared_ptr<const Impl> impl);
     std::shared_ptr<const Impl> impl_;

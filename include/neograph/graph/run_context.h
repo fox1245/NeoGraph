@@ -78,6 +78,7 @@ struct RunContext {
     std::shared_ptr<ProviderLoopHistory> provider_loop_history;
     std::function<void(const sp::Event&)> on_provider_event;
     std::shared_ptr<sp::NativeArchive> native_history_archive;
+    bool portable_provider_history_without_archive = false;
 
     /// Program-supplied token ceiling and terminal signal. Zero/null leave generic Core runs unchanged.
     std::uint64_t                     model_token_budget = 0;

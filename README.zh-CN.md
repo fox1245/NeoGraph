@@ -1,4 +1,4 @@
-<!-- neograph-i18n: source=README.md locale=zh-CN source_sha256=2e603ab47da37f91761cc2888b40c1f72dcceeff6f60aad43f49635ea6edec79 -->
+<!-- neograph-i18n: source=README.md locale=zh-CN source_sha256=369e5d2adda07d5640c7a21bf10589be5a812f18272df7f605497e51da51809a -->
 <div align="center">
 
 <img src="docs/images/logo.svg" alt="NeoGraph" width="160">
@@ -84,7 +84,7 @@ PyPI 上的 wheel 是由 0.16.0 版本构建的。[变更日志](CHANGELOG.md)�
 
 ### C++
 
-需要 C++20 编译器、CMake 3.20 或更高版本、git，以及 libcurl 开发文件（libcurl 7.88 或更高；Debian 和 Ubuntu 上是 `libcurl4-openssl-dev`）。第一次 configure 时会下载固定版本的 SchemaProvider SDK。即使不做模型调用，Core 也需要这个 SDK。离线机器请参阅下面的[构建与运行](#build-and-run)。
+需要 C++20 编译器、CMake 3.20 或更高版本、git，以及 libcurl 开发文件（SchemaProvider 需要 libcurl 7.88 或更高版本；启用 `NEOGRAPH_BUILD_MCP_CLIENT` 时需要 8.5.0 或更高版本；Debian 和 Ubuntu 上是 `libcurl4-openssl-dev`）。第一次 configure 时会下载固定版本的 SchemaProvider SDK。即使不做模型调用，Core 也需要这个 SDK。离线机器请参阅下面的[构建与运行](#build-and-run)。
 
 目前还没有与本文档对应的带标签发布版本，所以下面的项目会拉取 `master` 分支。要让构建可复现，请把 `master` 换成某个提交哈希。
 
@@ -241,7 +241,7 @@ Output channel:  text = "HELLO"
 
 即使 `NEOGRAPH_BUILD_LLM=OFF`，SchemaProvider 也是必需的外部 SDK，因为 Core 会导出它的带类型 provider 契约。下面的命令使用已安装的 [SchemaProvider 运行时包](https://github.com/fox1245/SchemaProvider)：把 `SCHEMAPROVIDER_PREFIX` 设为它的安装前缀。用 `-DNEOGRAPH_SCHEMAPROVIDER_SOURCE_DIR=../SchemaProvider` 指定的检出优先级最高；否则 CMake 优先使用已安装的包，找不到时才下载固定版本的公开 SDK 压缩包。要用已安装的包或指定的检出做离线构建，请设置 `NEOGRAPH_FETCH_SCHEMAPROVIDER=OFF`。CMake 不会去猜测相邻目录里的检出，也不会使用已移除的内置解释器。
 
-前提条件包括 C++20 编译器、CMake 3.20 或更高版本，以及 SDK 的运行时依赖 libcurl 7.88 或更高版本。SDK 的 TLS 来自 libcurl 的后端，所以 SDK 本身不需要 OpenSSL。包含 NeoGraph 各 HTTPS 组件的完整构建需要 OpenSSL 3。默认构建还会启用 SQLite 和 PostgreSQL 集成，所以下面的命令会关闭不需要的 NeoGraph 组件，SDK 的依赖仍然保留。平台和构建方面的限制见[故障排除](docs/troubleshooting.md)。
+前提条件包括 C++20 编译器、CMake 3.20 或更高版本，以及 libcurl 开发文件（SchemaProvider 需要 7.88 及以上，启用 `NEOGRAPH_BUILD_MCP_CLIENT` 时需要 8.5.0 及以上）。SDK 的 TLS 来自 libcurl 的后端，所以 SDK 本身不需要 OpenSSL。包含 NeoGraph 基于 OpenSSL 的 HTTPS 组件的完整构建需要 OpenSSL 3；启用 MCP 时默认会拉取固定版本的 `neomcp`（离线构建可指定 `NEOGRAPH_NEOMCP_SOURCE_DIR` 并关闭 `NEOGRAPH_FETCH_NEOMCP`，或关闭 MCP）。默认构建还会启用 SQLite 和 PostgreSQL 集成，所以下面的命令会关闭不需要的 NeoGraph 组件，SDK 的依赖仍然保留。平台和构建方面的限制见[故障排除](docs/troubleshooting.md)。
 
 ```bash
 git clone https://github.com/fox1245/NeoGraph.git
@@ -351,6 +351,8 @@ NeoGraph 适合状态转换明确、含分支或循环、并行任务、检查�
 |---|---|
 | `NEOGRAPH_SCHEMAPROVIDER_SOURCE_DIR` | 指定的 SDK 检出。优先于已安装包的查找和下载。 |
 | `NEOGRAPH_FETCH_SCHEMAPROVIDER` | 没有已安装的包时，下载固定版本的公开 SDK 压缩包。默认开启；离线构建时请关闭。 |
+| `NEOGRAPH_NEOMCP_SOURCE_DIR` | 启用 MCP 时显式指定的 `neomcp` 检出目录；优先于拉取。 |
+| `NEOGRAPH_FETCH_NEOMCP` | 未提供检出目录时，下载固定版本的 `neomcp` 压缩包。默认开启；离线构建时请关闭。 |
 | `NEOGRAPH_BUILD_PROGRAM` | Program 运行时、目录、谱系和迁移。默认关闭。 |
 | `NEOGRAPH_BUILD_QUICKJS_CONTROL` | 内嵌的 QuickJS Program 编写。默认关闭。 |
 | `NEOGRAPH_BUILD_PYBIND` | Python 扩展。默认关闭。 |

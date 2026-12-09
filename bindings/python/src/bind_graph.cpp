@@ -641,6 +641,11 @@ void init_graph(py::module_& m) {
         .value("NodeInterrupt", CheckpointPhase::NodeInterrupt)
         .value("Updated", CheckpointPhase::Updated);
 
+    py::enum_<CheckpointDurability>(m, "CheckpointDurability",
+        "Declared durability contract for a CheckpointStore.")
+        .value("PerStep", CheckpointDurability::PerStep)
+        .value("AtBarriers", CheckpointDurability::AtBarriers);
+
     py::class_<Checkpoint>(m, "Checkpoint")
         .def(py::init([]() { return Checkpoint{}; }))
         .def_readwrite("id", &Checkpoint::id)
@@ -714,6 +719,11 @@ void init_graph(py::module_& m) {
         .def("requires_managed_budget", &CheckpointStore::requires_managed_budget,
              py::arg("thread_id"),
              "Read persisted managed-bank denial obligations; absent support fails explicitly. This does not grant spending authority.")
+        .def_property_readonly("durability", &CheckpointStore::durability,
+             "Declared durability contract of this CheckpointStore.")
+        .def("sync_barrier", &CheckpointStore::sync_barrier,
+             py::call_guard<py::gil_scoped_release>(),
+             "Flush durability for any prior deferred interior step commits.")
         .def("put_writes",
              py::overload_cast<const std::string&, const std::string&, const PendingWrite&>(
                  &CheckpointStore::put_writes),
@@ -798,11 +808,28 @@ void init_graph(py::module_& m) {
         "server to provision. The constructor opens the file (created "
         "if missing) and materialises the schema, raising RuntimeError "
         "on open or DDL failure rather than at first save().")
-        .def(py::init<const std::string&>(),
-             py::arg("db_path"),
+        .def(py::init([](const std::string& db_path, bool commit_queue,
+                         CheckpointDurability durability) {
+                 SqliteCheckpointStore::Options options;
+                 options.commit_queue = commit_queue
+                                            ? SqliteCheckpointStore::CommitQueueOptions{}
+                                            : SqliteCheckpointStore::CommitQueueOptions::off();
+                 options.durability = durability;
+                 return std::make_shared<SqliteCheckpointStore>(db_path, std::move(options));
+             }),
+             py::arg("db_path"), py::arg("commit_queue") = true,
+             py::arg("durability") = CheckpointDurability::PerStep,
              "db_path is a filesystem path (created if missing) or "
              "':memory:' for an ephemeral per-process store (tests). "
-             "Anything sqlite3_open accepts.")
+             "Anything sqlite3_open accepts. commit_queue=True (the "
+             "default): asynchronous writes that runs issue while an "
+             "earlier write of the store commits share one transaction, "
+             "on a thread the store starts with its first such write. "
+             "commit_queue=False: every write commits alone and the store "
+             "starts no thread. durability defaults to CheckpointDurability.PerStep; "
+             "CheckpointDurability.AtBarriers defers WAL fsyncs on interior "
+             "step commits until durability barriers (run end, interrupts, "
+             "safe points, CheckpointPublished hooks, or external effects).")
         .def_property_readonly("blob_count",
             &SqliteCheckpointStore::blob_count,
             "Number of distinct channel-value blobs currently held. "

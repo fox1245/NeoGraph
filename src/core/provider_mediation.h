@@ -1,7 +1,7 @@
 #pragma once
 
 // Internal provider-mediation boundary shared within NeoGraph's engine and
-// harness adapters. Never installed; keeps the thread-local state in
+// harness adapters (#86). Never installed; keeps the thread-local state in
 // src/core/provider.cpp so every DSO observes one authority.
 
 #include <neograph/api.h>
@@ -30,6 +30,10 @@
 #define NEOGRAPH_CORE_INTERNAL_API
 #endif
 
+namespace neograph::graph::detail {
+struct StepDurabilityBarrier;
+}
+
 namespace neograph::detail {
 
 struct ProviderMediationPolicy {
@@ -43,6 +47,7 @@ struct ProviderMediationPolicy {
     const graph::OwnedManagedBudgetLease*   managed_budget_lease       = nullptr;
     const graph::CheckpointStore*           managed_budget_store       = nullptr;
     bool                                    recorded_replay            = false;
+    std::shared_ptr<graph::detail::StepDurabilityBarrier> durability_barrier;
 
     friend bool operator==(const ProviderMediationPolicy&, const ProviderMediationPolicy&) noexcept = default;
 };

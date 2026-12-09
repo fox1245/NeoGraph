@@ -3,6 +3,7 @@
 #include <neograph/program/program.h>
 
 #include "canonical_json.h"
+#include "javascript.h"
 #include "registry_access.h"
 #include <gtest/gtest.h>
 
@@ -2690,3 +2691,90 @@ TEST(ProgramCompilerTest, ParsedUntrustedBundleCannotBypassRecomputationContract
     EXPECT_NE(parsed_untrusted.core_plan_identities()[0].compiled_plan_identity,
               required_recomputation);
 }
+
+#if defined(NEOGRAPH_PROGRAM_TESTS_HAVE_QUICKJS)
+TEST(ProgramCompilerTest, EvaluatesAndCachesJavaScriptSourcesSafely) {
+    using neograph::program::detail::JavaScriptCompileError;
+    using neograph::program::detail::clear_javascript_source_evaluation_cache_for_testing;
+    using neograph::program::detail::evaluate_javascript_source;
+    using neograph::program::detail::javascript_source_evaluation_cache_misses_for_testing;
+
+    clear_javascript_source_evaluation_cache_for_testing();
+    EXPECT_EQ(javascript_source_evaluation_cache_misses_for_testing(), 0U);
+
+    const std::string script =
+        "export function define() {\n"
+        "  const g = ng.graph(\"main\");\n"
+        "  g.channel(\"value\", {reducer: \"local-reducer\", initial: 0});\n"
+        "  g.node(\"work\", {type: \"local-node\"});\n"
+        "  g.entry(\"work\");\n"
+        "  g.exit(\"work\");\n"
+        "  return g;\n"
+        "}\n";
+    const auto                    source_a = ProgramSource::from_javascript("cache-a.js", script);
+    const auto                    source_b = ProgramSource::from_javascript("cache-b.js", script);
+    const JavaScriptCompileLimits limits;
+
+    const auto eval_a = evaluate_javascript_source(source_a, limits);
+    EXPECT_EQ(javascript_source_evaluation_cache_misses_for_testing(), 1U);
+    ASSERT_FALSE(eval_a.call_sites.empty());
+    for (const auto& entry : eval_a.call_sites) {
+        EXPECT_EQ(entry.authored.source_id, "cache-a.js");
+    }
+
+    auto eval_b = evaluate_javascript_source(source_b, limits);
+    EXPECT_EQ(javascript_source_evaluation_cache_misses_for_testing(), 1U);
+    EXPECT_EQ(eval_b.document, eval_a.document);
+    ASSERT_EQ(eval_b.call_sites.size(), eval_a.call_sites.size());
+    for (const auto& entry : eval_b.call_sites) {
+        EXPECT_EQ(entry.authored.source_id, "cache-b.js");
+    }
+
+    eval_b.document["extra"] = 1;
+    const auto eval_a2       = evaluate_javascript_source(source_a, limits);
+    EXPECT_EQ(javascript_source_evaluation_cache_misses_for_testing(), 1U);
+    EXPECT_FALSE(eval_a2.document.contains("extra"));
+
+    auto different_wall_time = limits;
+    different_wall_time.max_wall_time_ms += 1;
+    (void)evaluate_javascript_source(source_a, different_wall_time);
+    EXPECT_EQ(javascript_source_evaluation_cache_misses_for_testing(), 2U);
+
+    auto invalid_limits             = limits;
+    invalid_limits.max_wall_time_ms = 0;
+    EXPECT_THROW((void)evaluate_javascript_source(source_a, invalid_limits), std::invalid_argument);
+    EXPECT_EQ(javascript_source_evaluation_cache_misses_for_testing(), 2U);
+
+    const auto bad_source = ProgramSource::from_javascript("syntax-err.js", "export function define( {");
+    EXPECT_THROW((void)evaluate_javascript_source(bad_source, limits), JavaScriptCompileError);
+    EXPECT_EQ(javascript_source_evaluation_cache_misses_for_testing(), 3U);
+    EXPECT_THROW((void)evaluate_javascript_source(bad_source, limits), JavaScriptCompileError);
+    EXPECT_EQ(javascript_source_evaluation_cache_misses_for_testing(), 4U);
+
+    clear_javascript_source_evaluation_cache_for_testing();
+    std::vector<ProgramSource> distinct_sources;
+    distinct_sources.reserve(260);
+    for (int i = 0; i < 260; ++i) {
+        distinct_sources.push_back(ProgramSource::from_javascript(
+            "evict-" + std::to_string(i) + ".js",
+            "export function define() {\n"
+            "  const g = ng.graph(\"main\");\n"
+            "  g.channel(\"value\", {reducer: \"local-reducer\", initial: " +
+                std::to_string(i) +
+                "});\n"
+                "  g.node(\"work\", {type: \"local-node\"});\n"
+                "  g.entry(\"work\");\n"
+                "  g.exit(\"work\");\n"
+                "  return g;\n"
+                "}\n"));
+        (void)evaluate_javascript_source(distinct_sources.back(), limits);
+    }
+    EXPECT_EQ(javascript_source_evaluation_cache_misses_for_testing(), 260U);
+
+    // Most recently used entry stays cached; oldest entry was evicted.
+    (void)evaluate_javascript_source(distinct_sources.back(), limits);
+    EXPECT_EQ(javascript_source_evaluation_cache_misses_for_testing(), 260U);
+    (void)evaluate_javascript_source(distinct_sources.front(), limits);
+    EXPECT_EQ(javascript_source_evaluation_cache_misses_for_testing(), 261U);
+}
+#endif  // NEOGRAPH_PROGRAM_TESTS_HAVE_QUICKJS

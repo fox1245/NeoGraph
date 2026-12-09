@@ -4,18 +4,25 @@
 #include <gtest/gtest.h>
 
 #include <neograph/async/endpoint.h>
+#ifdef NEOGRAPH_TESTS_HAVE_ASYNC
 #include <neograph/async/http_client.h>
+#endif
 #include <neograph/async/run_sync.h>
 #include <neograph/graph/cancel.h>
 #include <neograph/mcp/client.h>
 
+#ifdef NEOGRAPH_TESTS_HAVE_OPENSSL
 #define CPPHTTPLIB_OPENSSL_SUPPORT
+#endif
 #include <httplib.h>
 
 #include <asio/awaitable.hpp>
+#include <asio/io_context.hpp>
+#include <asio/ip/tcp.hpp>
+#include <asio/read_until.hpp>
+#include <asio/streambuf.hpp>
 #include <asio/this_coro.hpp>
-
-#include "../src/mcp/http_redirect.h"
+#include <asio/write.hpp>
 
 #include <atomic>
 #include <chrono>
@@ -830,6 +837,7 @@ TEST(MCPClientConformance, ToolListChangedReachesTheHandler) {
 
 // async_request_stream reports the status and headers of any method before
 // its body.
+#ifdef NEOGRAPH_TESTS_HAVE_ASYNC
 namespace {
 struct StreamProbe {
     std::vector<std::string> order;
@@ -894,6 +902,7 @@ TEST(MCPClientConformance, AStreamedRequestReportsItsHeadFirst) {
     EXPECT_EQ(probe.delete_status, 204);
     EXPECT_EQ(probe.deleted, "yes");
 }
+#endif
 
 // The GET event stream may stay open as long as the session does (MCP
 // transports, "Listening for Messages from the Server"). shutdown() and the
@@ -1135,29 +1144,96 @@ TEST(MCPClientConformance, RedirectsToAnotherOriginOrInALoopAreNotFollowed) {
     EXPECT_LE(loops.load(), 10);
 }
 
-// The origin check itself (RFC 6454): scheme, host and effective port. An
-// https endpoint never follows a redirect to http, whatever the host (#449).
+// End-to-end redirect origin rejection on MCPClient: userinfo even on the same
+// host:port, non-http(s) schemes, protocol-relative targets, empty locations,
+// duplicate Location headers, and raw CR control characters in Location must
+// never leave the endpoint or succeed (#449).
 TEST(MCPClientConformance, RedirectTargetsStayOnTheEndpointOrigin) {
-    using mcp::detail::same_origin_redirect_target;
-    const auto https = async::split_async_endpoint("https://mcp.example.com/mcp");
-    const auto http = async::split_async_endpoint("http://127.0.0.1:8000/mcp");
+    std::atomic<int> other_hits{0};
+    httplib::Server other;
+    other.set_pre_routing_handler([&](const httplib::Request&, httplib::Response& res) {
+        other_hits.fetch_add(1);
+        res.status = 500;
+        return httplib::Server::HandlerResponse::Handled;
+    });
+    Guard other_server(other);
 
-    EXPECT_FALSE(same_origin_redirect_target(https, "http://mcp.example.com/mcp/", "/mcp"));
-    EXPECT_FALSE(same_origin_redirect_target(https, "http://mcp.example.com:443/mcp/", "/mcp"));
-    EXPECT_FALSE(same_origin_redirect_target(http, "https://127.0.0.1:8000/mcp/", "/mcp"));
-    EXPECT_FALSE(same_origin_redirect_target(https, "https://other.example.com/mcp/", "/mcp"));
-    EXPECT_FALSE(same_origin_redirect_target(https, "https://mcp.example.com:8443/mcp/", "/mcp"));
-    EXPECT_FALSE(same_origin_redirect_target(https, "//other.example.com/mcp/", "/mcp"));
-    EXPECT_FALSE(same_origin_redirect_target(https, "https://user@mcp.example.com/mcp/", "/mcp"));
-    EXPECT_FALSE(same_origin_redirect_target(https, "ftp://mcp.example.com/mcp/", "/mcp"));
-    EXPECT_FALSE(same_origin_redirect_target(https, "/mcp/\r\nX-Injected: 1", "/mcp"));
-    EXPECT_FALSE(same_origin_redirect_target(https, "", "/mcp"));
+    std::atomic<int> port{0};
+    std::atomic<int> answered{0};
+    std::atomic<int> empty_hits{0};
+    std::atomic<int> dup_hits{0};
+    httplib::Server svr;
+    const auto redirect_to = [&](int status, std::function<std::string()> location) {
+        return [status, location = std::move(location)](const httplib::Request&,
+                                                        httplib::Response& res) {
+            res.status = status;
+            res.set_header("Location", location());
+        };
+    };
+    svr.Post("/ftp-scheme",
+             redirect_to(307, [&] { return "ftp://127.0.0.1:" + std::to_string(port.load()) + "/mcp"; }));
+    svr.Post("/userinfo",
+             redirect_to(307, [&] { return "http://user@127.0.0.1:" + std::to_string(port.load()) + "/mcp"; }));
+    svr.Post("/proto-rel",
+             redirect_to(308, [&] { return "//127.0.0.1:" + std::to_string(other_server.port) + "/mcp"; }));
+    svr.Post("/empty", [&](const httplib::Request&, httplib::Response& res) {
+        empty_hits.fetch_add(1);
+        res.status = 307;
+        res.set_header("Location", "");
+    });
+    svr.Post("/dup-location", [&](const httplib::Request&, httplib::Response& res) {
+        dup_hits.fetch_add(1);
+        res.status = 307;
+        res.headers.emplace("Location", "/mcp");
+        res.headers.emplace("Location", "/mcp");
+    });
+    svr.Post("/mcp", [&](const httplib::Request& req, httplib::Response& res) {
+        answered.fetch_add(1);
+        common(json::parse(req.body), res);
+    });
+    Guard server(svr);
+    port = server.port;
 
-    EXPECT_EQ(same_origin_redirect_target(https, "https://MCP.example.com/mcp/?t=1#f", "/mcp"),
-              "/mcp/?t=1");
-    EXPECT_EQ(same_origin_redirect_target(https, "https://mcp.example.com:443/", "/mcp"), "/");
-    EXPECT_EQ(same_origin_redirect_target(http, "http://127.0.0.1:8000", "/mcp"), "/");
-    EXPECT_EQ(same_origin_redirect_target(http, "/mcp/", "/mcp?t=1"), "/mcp/");
-    EXPECT_EQ(same_origin_redirect_target(http, "next", "/a/b?t=1"), "/a/next");
-    EXPECT_EQ(same_origin_redirect_target(http, "?t=2", "/a/b?t=1"), "/a/b?t=2");
+    for (const std::string& target :
+         {"/ftp-scheme", "/userinfo", "/proto-rel", "/empty", "/dup-location"}) {
+        SCOPED_TRACE(target);
+        mcp::MCPClientConfig config;
+        config.headers.emplace_back("Authorization", "Bearer secret-redirect-check");
+        mcp::MCPClient client(server.url(target), config);
+        EXPECT_THROW(client.initialize("redirect-origin-guard"), mcp::MCPTransportError);
+    }
+
+    // Exercise raw wire Location control byte (\r without \n) via raw TCP since
+    // httplib::Response::set_header strips invalid control characters on output.
+    {
+        asio::io_context io;
+        asio::ip::tcp::acceptor acceptor(io, {asio::ip::make_address("127.0.0.1"), 0});
+        const unsigned short raw_port = acceptor.local_endpoint().port();
+        std::atomic<int> raw_hits{0};
+        std::thread raw_server([&] {
+            asio::error_code ec;
+            asio::ip::tcp::socket sock(io);
+            acceptor.accept(sock, ec);
+            if (ec) return;
+            raw_hits.fetch_add(1);
+            asio::streambuf req_buf;
+            asio::read_until(sock, req_buf, "\r\n\r\n", ec);
+            const std::string raw_reply =
+                "HTTP/1.1 307 Temporary Redirect\r\n"
+                "Location: http://127.0.0.1:" + std::to_string(port.load()) + "/mcp\rX-Injected: 1\r\n"
+                "Content-Length: 0\r\n"
+                "Connection: close\r\n\r\n";
+            asio::write(sock, asio::buffer(raw_reply), ec);
+            sock.shutdown(asio::ip::tcp::socket::shutdown_both, ec);
+        });
+        mcp::MCPClient client("http://127.0.0.1:" + std::to_string(raw_port) + "/raw-crlf");
+        EXPECT_THROW(client.initialize("redirect-raw-crlf"), mcp::MCPTransportError);
+        raw_server.join();
+        EXPECT_EQ(raw_hits.load(), 1);
+    }
+
+    EXPECT_EQ(other_hits.load(), 0);
+    EXPECT_EQ(answered.load(), 0);
+    EXPECT_EQ(empty_hits.load(), 1);
+    EXPECT_EQ(dup_hits.load(), 1);
 }

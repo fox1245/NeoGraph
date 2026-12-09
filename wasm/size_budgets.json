@@ -1,0 +1,43 @@
+{
+  "headroom_ratio": 1.09,
+  "targets": {
+    "smoke": {
+      "description": "Graph smoke executable (single-thread, Release)",
+      "measured_wasm_bytes": 5757741,
+      "measured_gzip_bytes": 1765603,
+      "max_wasm_bytes": 6300000,
+      "max_gzip_bytes": 1950000,
+      "forbidden_symbols": [
+        "ng_programs_create",
+        "InMemoryProgramTransitionStore",
+        "streamed profile requires a dictionary",
+        "Destination buffer is too small",
+        "initialize_sqlite_v3_schema",
+        "program_transition_run_heads_v2",
+        "ng_sqlite_create"
+      ]
+    },
+    "module": {
+      "description": "Default JavaScript module with SQLite and Zstd enabled (NEOGRAPH_BUILD_SQLITE=ON, NEOGRAPH_BUILD_ZSTD=ON)",
+      "measured_wasm_bytes": 20314402,
+      "measured_gzip_bytes": 6020780,
+      "max_wasm_bytes": 22150000,
+      "max_gzip_bytes": 6600000
+    },
+    "module_slim": {
+      "description": "Slim JavaScript module without SQLite, with Zstd enabled (NEOGRAPH_BUILD_SQLITE=OFF, NEOGRAPH_BUILD_ZSTD=ON)",
+      "measured_wasm_bytes": 17892501,
+      "measured_gzip_bytes": 5231193,
+      "max_wasm_bytes": 19550000,
+      "max_gzip_bytes": 5750000,
+      "forbidden_symbols": [
+        "ng_sqlite_create",
+        "ng_sqlite_config",
+        "ng_sqlite_call",
+        "ng_sqlite_release",
+        "program_transition_run_heads_v2",
+        "initialize_sqlite_v3_schema"
+      ]
+    }
+  }
+}

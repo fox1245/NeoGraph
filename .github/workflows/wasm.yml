@@ -49,16 +49,6 @@ jobs:
     runs-on: ubuntu-24.04
     # The job also builds the Program component, QuickJS and the two store test modules.
     timeout-minutes: 45
-    env:
-      # The size gates. Budgets were calibrated near the measured size (-O3 -flto, Release) plus headroom: the graph
-      # smoke is 6.00 MB (6.30 MB cap, +5%) and 1.74 MB gzipped (1.75 MB cap). The JavaScript module adds the LLM component,
-      # the SDK's JavaScript host, the C API, the Program component with the QuickJS control runtime, and the adapters
-      # for the host's stores, with checkpoint write fencing (14.69 MB and 4.30 MB gzipped; the module that runs
-      # graphs only is 6.47 MB and 1.89 MB).
-      MAX_WASM_BYTES: 6300000
-      MAX_GZIP_BYTES: 1750000
-      MAX_MODULE_WASM_BYTES: 16000000
-      MAX_MODULE_GZIP_BYTES: 4700000
     steps:
       - uses: actions/checkout@v4
       - name: Check out the pinned emsdk
@@ -85,7 +75,7 @@ jobs:
             -DNEOGRAPH_BUILD_ASYNC=OFF -DNEOGRAPH_BUILD_LLM=ON -DNEOGRAPH_BUILD_MCP=OFF \
             -DNEOGRAPH_BUILD_MCP_CLIENT=OFF -DNEOGRAPH_BUILD_MCP_SERVER=OFF -DNEOGRAPH_BUILD_MCP_HTTP_SERVER=OFF \
             -DNEOGRAPH_BUILD_A2A=OFF -DNEOGRAPH_BUILD_ACP=OFF -DNEOGRAPH_BUILD_GRPC=OFF \
-            -DNEOGRAPH_BUILD_POSTGRES=OFF -DNEOGRAPH_BUILD_SQLITE=OFF -DNEOGRAPH_BUILD_UTIL=OFF \
+            -DNEOGRAPH_BUILD_POSTGRES=OFF -DNEOGRAPH_BUILD_SQLITE=ON -DNEOGRAPH_BUILD_UTIL=OFF \
             -DNEOGRAPH_BUILD_EXAMPLES=OFF -DNEOGRAPH_BUILD_TESTS=OFF -DNEOGRAPH_BUILD_BENCHMARKS=OFF \
             -DNEOGRAPH_USE_LIBCURL=OFF -DNEOGRAPH_BUILD_WASM_STORE_TESTS=ON
       - name: Check that the configuration is single-thread, curl-free, OpenSSL-free and uses exceptions
@@ -108,6 +98,20 @@ jobs:
           time cmake --build build-wasm --target neograph_wasm_smoke neograph_wasm_checks neograph_js \
             neograph_wasm_store_conformance neograph_wasm_store_checks --parallel
           ls -l build-wasm/wasm
+      - name: Configure and build the slim JavaScript module (NEOGRAPH_BUILD_SQLITE=OFF)
+        run: |
+          source emsdk/emsdk_env.sh
+          emcmake cmake -S . -B build-wasm-slim -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DNEOGRAPH_BUILD_WASM=OFF -DNEOGRAPH_BUILD_WASM_JS=ON -DNEOGRAPH_BUILD_PROGRAM=ON \
+            -DNEOGRAPH_BUILD_QUICKJS_CONTROL=ON \
+            -DNEOGRAPH_BUILD_ASYNC=OFF -DNEOGRAPH_BUILD_LLM=ON -DNEOGRAPH_BUILD_MCP=OFF \
+            -DNEOGRAPH_BUILD_MCP_CLIENT=OFF -DNEOGRAPH_BUILD_MCP_SERVER=OFF -DNEOGRAPH_BUILD_MCP_HTTP_SERVER=OFF \
+            -DNEOGRAPH_BUILD_A2A=OFF -DNEOGRAPH_BUILD_ACP=OFF -DNEOGRAPH_BUILD_GRPC=OFF \
+            -DNEOGRAPH_BUILD_POSTGRES=OFF -DNEOGRAPH_BUILD_SQLITE=OFF -DNEOGRAPH_BUILD_UTIL=OFF \
+            -DNEOGRAPH_BUILD_EXAMPLES=OFF -DNEOGRAPH_BUILD_TESTS=OFF -DNEOGRAPH_BUILD_BENCHMARKS=OFF \
+            -DNEOGRAPH_USE_LIBCURL=OFF -DNEOGRAPH_BUILD_WASM_STORE_TESTS=OFF
+          time cmake --build build-wasm-slim --target neograph_js --parallel
+          ls -l build-wasm-slim/wasm
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
@@ -135,6 +139,23 @@ jobs:
           tail -n 1 conformance.out | grep -q '^all checks passed$'
           node wasm/test/js_stores_test.mjs build-wasm/wasm | tee stores.out
           tail -n 1 stores.out | grep -q '^all checks passed$'
+          for test_file in wasm/test/sqlite_*_test.mjs; do
+            node "$test_file" build-wasm/wasm | tee sqlite.out
+            tail -n 1 sqlite.out | grep -q '^all checks passed$'
+          done
+          [ -d /tmp/pglite-deps/node_modules/@electric-sql/pglite ] || npm install --prefix /tmp/pglite-deps --no-save --no-audit --no-fund @electric-sql/pglite@0.6.0
+          NEOGRAPH_PGLITE_PATH=/tmp/pglite-deps node wasm/test/pglite_stores_test.mjs build-wasm/wasm | tee pglite.out
+          tail -n 1 pglite.out | grep -q '^all checks passed$'
+          node wasm/test/llm_host_test.mjs build-wasm-slim/wasm | tee slim-module.out
+          tail -n 1 slim-module.out | grep -q '^all checks passed$'
+          node wasm/test/workers_test.mjs build-wasm-slim/wasm | tee slim-workers.out
+          tail -n 1 slim-workers.out | grep -q '^all checks passed$'
+          node wasm/test/program_test.mjs build-wasm-slim/wasm | tee slim-program.out
+          tail -n 1 slim-program.out | grep -q '^all checks passed$'
+          node wasm/test/slim_module_test.mjs build-wasm-slim/wasm | tee slim-checks.out
+          tail -n 1 slim-checks.out | grep -q '^all checks passed$'
+          NEOGRAPH_PGLITE_PATH=/tmp/pglite-deps node wasm/test/pglite_stores_test.mjs build-wasm-slim/wasm | tee slim-pglite.out
+          tail -n 1 slim-pglite.out | grep -q '^all checks passed$'
       - uses: actions/setup-node@v4
         with:
           node-version: '24'
@@ -162,14 +183,35 @@ jobs:
           tail -n 1 conformance.out | grep -q '^all checks passed$'
           node wasm/test/js_stores_test.mjs build-wasm/wasm | tee stores.out
           tail -n 1 stores.out | grep -q '^all checks passed$'
+          for test_file in wasm/test/sqlite_*_test.mjs; do
+            node "$test_file" build-wasm/wasm | tee sqlite.out
+            tail -n 1 sqlite.out | grep -q '^all checks passed$'
+          done
+          [ -d /tmp/pglite-deps/node_modules/@electric-sql/pglite ] || npm install --prefix /tmp/pglite-deps --no-save --no-audit --no-fund @electric-sql/pglite@0.6.0
+          NEOGRAPH_PGLITE_PATH=/tmp/pglite-deps node wasm/test/pglite_stores_test.mjs build-wasm/wasm | tee pglite.out
+          tail -n 1 pglite.out | grep -q '^all checks passed$'
+          node wasm/test/llm_host_test.mjs build-wasm-slim/wasm | tee slim-module.out
+          tail -n 1 slim-module.out | grep -q '^all checks passed$'
+          node wasm/test/workers_test.mjs build-wasm-slim/wasm | tee slim-workers.out
+          tail -n 1 slim-workers.out | grep -q '^all checks passed$'
+          node wasm/test/program_test.mjs build-wasm-slim/wasm | tee slim-program.out
+          tail -n 1 slim-program.out | grep -q '^all checks passed$'
+          node wasm/test/slim_module_test.mjs build-wasm-slim/wasm | tee slim-checks.out
+          tail -n 1 slim-checks.out | grep -q '^all checks passed$'
+          NEOGRAPH_PGLITE_PATH=/tmp/pglite-deps node wasm/test/pglite_stores_test.mjs build-wasm-slim/wasm | tee slim-pglite.out
+          tail -n 1 slim-pglite.out | grep -q '^all checks passed$'
       - name: Size gate
         run: |
+          python3 -m unittest tests/test_wasm_size_gate.py -v
           python3 wasm/size_gate.py --label "Graph smoke, single-thread, Emscripten $EMSCRIPTEN_VERSION" \
             --wasm build-wasm/wasm/smoke.wasm --js build-wasm/wasm/smoke.js \
-            --max-wasm "$MAX_WASM_BYTES" --max-gzip "$MAX_GZIP_BYTES"
-          python3 wasm/size_gate.py --label "JavaScript module, single-thread, Emscripten $EMSCRIPTEN_VERSION" \
+            --budgets wasm/size_budgets.json --target smoke
+          python3 wasm/size_gate.py --label "JavaScript module (SQLite ON), single-thread, Emscripten $EMSCRIPTEN_VERSION" \
             --wasm build-wasm/wasm/neograph_module.wasm --js build-wasm/wasm/neograph_module.mjs \
-            --max-wasm "$MAX_MODULE_WASM_BYTES" --max-gzip "$MAX_MODULE_GZIP_BYTES"
+            --budgets wasm/size_budgets.json --target module
+          python3 wasm/size_gate.py --label "Slim JavaScript module (SQLite OFF), single-thread, Emscripten $EMSCRIPTEN_VERSION" \
+            --wasm build-wasm-slim/wasm/neograph_module.wasm --js build-wasm-slim/wasm/neograph_module.mjs \
+            --budgets wasm/size_budgets.json --target module_slim
 
   pthread:
     name: pthread (Node 24)
@@ -195,7 +237,7 @@ jobs:
             -DNEOGRAPH_BUILD_ASYNC=OFF -DNEOGRAPH_BUILD_LLM=OFF -DNEOGRAPH_BUILD_MCP=OFF \
             -DNEOGRAPH_BUILD_MCP_CLIENT=OFF -DNEOGRAPH_BUILD_MCP_SERVER=OFF -DNEOGRAPH_BUILD_MCP_HTTP_SERVER=OFF \
             -DNEOGRAPH_BUILD_A2A=OFF -DNEOGRAPH_BUILD_ACP=OFF -DNEOGRAPH_BUILD_GRPC=OFF \
-            -DNEOGRAPH_BUILD_POSTGRES=OFF -DNEOGRAPH_BUILD_SQLITE=OFF -DNEOGRAPH_BUILD_UTIL=OFF \
+            -DNEOGRAPH_BUILD_POSTGRES=OFF -DNEOGRAPH_BUILD_SQLITE=ON -DNEOGRAPH_BUILD_UTIL=OFF \
             -DNEOGRAPH_BUILD_EXAMPLES=OFF -DNEOGRAPH_BUILD_TESTS=OFF -DNEOGRAPH_BUILD_BENCHMARKS=OFF \
             -DNEOGRAPH_USE_LIBCURL=OFF
       - name: Check that the configuration is threaded

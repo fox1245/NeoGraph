@@ -1,6 +1,7 @@
 #include <neograph/program/activation.h>
 
 #include "canonical_json.h"
+#include "record_v3_typed.h"
 
 #include <neograph/program/diagnostic.h>
 
@@ -53,8 +54,7 @@ ProgramActivation ProgramActivation::create(ProgramActivationData data) {
     return ProgramActivation(std::move(impl));
 }
 
-ProgramActivation ProgramActivation::parse(std::string_view stored_bytes) {
-    const auto value = detail::parse_json_strict(stored_bytes);
+ProgramActivation detail::ProgramActivationAccess::parse_json(const json& value) {
     if (!value.is_object()) throw std::invalid_argument("Program activation must be an object");
     detail::reject_unknown_fields(value, "Program activation",
                                   {"format", "storage_schema_version", "owner_scope",
@@ -63,15 +63,30 @@ ProgramActivation ProgramActivation::parse(std::string_view stored_bytes) {
     if (!value.contains("format") || value["format"] != FORMAT)
         throw std::invalid_argument("Program activation format is unsupported");
     if (!value.contains("storage_schema_version") ||
-        value["storage_schema_version"] != STORAGE_SCHEMA_VERSION)
+        value["storage_schema_version"] != ProgramActivation::STORAGE_SCHEMA_VERSION)
         throw std::invalid_argument("Program activation storage schema version is unsupported");
-    auto result = create(ProgramActivationData{require_string(value, "owner_scope"),
-                                               require_string(value, "active_version_id"),
-                                               require_uint64(value, "generation"),
-                                               require_string(value, "policy_snapshot_hash")});
+    auto result = ProgramActivation::create(
+        ProgramActivationData{require_string(value, "owner_scope"),
+                              require_string(value, "active_version_id"),
+                              require_uint64(value, "generation"),
+                              require_string(value, "policy_snapshot_hash")});
     if (!value.contains("id") || value["id"] != result.id())
         throw std::invalid_argument("Program activation identity does not match its content");
     return result;
+}
+
+json detail::ProgramActivationAccess::to_json(const ProgramActivation& activation) {
+    return json{{"format", std::string(FORMAT)},
+                {"storage_schema_version", ProgramActivation::STORAGE_SCHEMA_VERSION},
+                {"owner_scope", activation.owner_scope()},
+                {"active_version_id", activation.active_version_id()},
+                {"generation", activation.generation()},
+                {"policy_snapshot_hash", activation.policy_snapshot_hash()},
+                {"id", activation.id()}};
+}
+
+ProgramActivation ProgramActivation::parse(std::string_view stored_bytes) {
+    return detail::ProgramActivationAccess::parse_json(detail::parse_json_strict(stored_bytes));
 }
 
 const std::string& ProgramActivation::owner_scope() const noexcept { return impl_->data.owner_scope; }
@@ -85,14 +100,7 @@ const std::string& ProgramActivation::policy_snapshot_hash() const noexcept {
 const std::string& ProgramActivation::id() const noexcept { return impl_->id; }
 
 std::string ProgramActivation::serialize_canonical() const {
-    const json value{{"format", std::string(FORMAT)},
-                     {"storage_schema_version", STORAGE_SCHEMA_VERSION},
-                     {"owner_scope", owner_scope()},
-                     {"active_version_id", active_version_id()},
-                     {"generation", generation()},
-                     {"policy_snapshot_hash", policy_snapshot_hash()},
-                     {"id", id()}};
-    return detail::canonical_json_bytes(value);
+    return detail::canonical_json_bytes(detail::ProgramActivationAccess::to_json(*this));
 }
 
 ProgramActivation::ProgramActivation(std::shared_ptr<const Impl> impl) : impl_(std::move(impl)) {}

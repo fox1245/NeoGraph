@@ -7,6 +7,7 @@
 #include "../core/runtime_clock.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <charconv>
 #include <chrono>
@@ -16,12 +17,14 @@
 #include <cstdlib>
 #include <functional>
 #include <limits>
+#include <list>
 #include <map>
 #include <mutex>
 #include <optional>
 #include <set>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -680,7 +683,7 @@ public:
              JS_AddIntrinsicStringNormalize(context_) || JS_AddIntrinsicRegExp(context_) ||
              JS_AddIntrinsicJSON(context_) || JS_AddIntrinsicProxy(context_) ||
              JS_AddIntrinsicMapSet(context_) || JS_AddIntrinsicTypedArrays(context_) ||
-             JS_AddIntrinsicPromise(context_) || JS_AddIntrinsicWeakRef(context_))) {
+             JS_AddIntrinsicPromise(context_))) {
             JS_FreeContext(context_);
             context_ = nullptr;
         }
@@ -2984,6 +2987,104 @@ json projected_program_document(const json& definition) {
     };
 }
 
+struct JavaScriptEvalCacheKey {
+    std::string   source_hash;
+    std::size_t   memory_limit_bytes           = 0;
+    std::size_t   max_stack_bytes              = 0;
+    std::uint64_t max_interrupt_polls          = 0;
+    std::uint64_t max_wall_time_ms             = 0;
+    std::size_t   max_generated_document_bytes = 0;
+
+    bool operator==(const JavaScriptEvalCacheKey& other) const = default;
+};
+
+struct JavaScriptEvalCacheKeyHash {
+    std::size_t operator()(const JavaScriptEvalCacheKey& key) const noexcept {
+        std::size_t h   = std::hash<std::string>{}(key.source_hash);
+        const auto  mix = [&h](std::size_t v) noexcept {
+            h ^= v + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+        };
+        mix(std::hash<std::size_t>{}(key.memory_limit_bytes));
+        mix(std::hash<std::size_t>{}(key.max_stack_bytes));
+        mix(std::hash<std::uint64_t>{}(key.max_interrupt_polls));
+        mix(std::hash<std::uint64_t>{}(key.max_wall_time_ms));
+        mix(std::hash<std::size_t>{}(key.max_generated_document_bytes));
+        return h;
+    }
+};
+
+struct CachedJavaScriptSourceEvaluation {
+    json                        document;
+    bool                        has_control_generator = false;
+    std::vector<SourceMapEntry> call_sites;
+};
+
+constexpr std::size_t kMaxJavaScriptEvalCacheEntries = 256;
+
+class JavaScriptEvalCache {
+public:
+    std::optional<JavaScriptSourceEvaluation> find(const JavaScriptEvalCacheKey& key,
+                                                   std::string_view              source_id) {
+        std::lock_guard lock(mutex_);
+        const auto      it = index_.find(key);
+        if (it == index_.end()) return std::nullopt;
+        lru_.splice(lru_.begin(), lru_, it->second);
+        const auto&                cached = it->second->second;
+        JavaScriptSourceEvaluation out;
+        out.document              = detail::owned_json_copy(cached.document);
+        out.has_control_generator = cached.has_control_generator;
+        out.call_sites            = cached.call_sites;
+        for (auto& entry : out.call_sites) {
+            entry.authored.source_id = std::string(source_id);
+        }
+        return out;
+    }
+
+    void insert(JavaScriptEvalCacheKey key, const JavaScriptSourceEvaluation& value) {
+        CachedJavaScriptSourceEvaluation cached;
+        cached.document              = detail::owned_json_copy(value.document);
+        cached.has_control_generator = value.has_control_generator;
+        cached.call_sites            = value.call_sites;
+        for (auto& entry : cached.call_sites) {
+            entry.authored.source_id.clear();
+        }
+        std::lock_guard lock(mutex_);
+        if (const auto it = index_.find(key); it != index_.end()) {
+            it->second->second = std::move(cached);
+            lru_.splice(lru_.begin(), lru_, it->second);
+            return;
+        }
+        if (lru_.size() >= kMaxJavaScriptEvalCacheEntries) {
+            const auto& evicted = lru_.back().first;
+            index_.erase(evicted);
+            lru_.pop_back();
+        }
+        lru_.emplace_front(key, std::move(cached));
+        index_.emplace(std::move(key), lru_.begin());
+    }
+
+    void clear() noexcept {
+        std::lock_guard lock(mutex_);
+        index_.clear();
+        lru_.clear();
+    }
+
+private:
+    using Entry = std::pair<JavaScriptEvalCacheKey, CachedJavaScriptSourceEvaluation>;
+    std::mutex       mutex_;
+    std::list<Entry> lru_;
+    std::unordered_map<JavaScriptEvalCacheKey, std::list<Entry>::iterator,
+                       JavaScriptEvalCacheKeyHash>
+        index_;
+};
+
+JavaScriptEvalCache& javascript_eval_cache() noexcept {
+    static auto* const instance = new JavaScriptEvalCache();
+    return *instance;
+}
+
+std::atomic<std::uint64_t> g_javascript_eval_cache_misses{0};
+
 }  // namespace
 #endif
 
@@ -2998,6 +3099,17 @@ JavaScriptSourceEvaluation evaluate_javascript_source(const ProgramSource&      
         "P_JS_UNAVAILABLE", "JavaScript Program sources require NEOGRAPH_BUILD_QUICKJS_CONTROL=ON");
 #else
     validate_limits(limits);
+    const JavaScriptEvalCacheKey cache_key{
+        source.source_hash(),
+        limits.memory_limit_bytes,
+        limits.max_stack_bytes,
+        limits.max_interrupt_polls,
+        limits.max_wall_time_ms,
+        limits.max_generated_document_bytes};
+    if (auto cached = javascript_eval_cache().find(cache_key, source.source_id())) {
+        return std::move(*cached);
+    }
+    g_javascript_eval_cache_misses.fetch_add(1, std::memory_order_relaxed);
     const auto envelope = source.document();
     const auto script   = envelope.at("source").get<std::string>();
     if (source.sealed_modules().empty())
@@ -3152,8 +3264,10 @@ JavaScriptSourceEvaluation evaluate_javascript_source(const ProgramSource&      
                      {"engine", "quickjs"}});
         }
         JS_SetContextOpaque(scope.context(), nullptr);
-        return JavaScriptSourceEvaluation{projected_program_document(definition),
-                                          has_control_generator, std::move(call_sites)};
+        JavaScriptSourceEvaluation evaluated{projected_program_document(definition),
+                                             has_control_generator, std::move(call_sites)};
+        javascript_eval_cache().insert(cache_key, evaluated);
+        return evaluated;
     } catch (...) {
         JS_SetContextOpaque(scope.context(), nullptr);
         throw;
@@ -3161,15 +3275,31 @@ JavaScriptSourceEvaluation evaluate_javascript_source(const ProgramSource&      
 #endif
 }
 
+std::uint64_t javascript_source_evaluation_cache_misses_for_testing() noexcept {
+#if !defined(NEOGRAPH_PROGRAM_HAS_QUICKJS)
+    return 0;
+#else
+    return g_javascript_eval_cache_misses.load(std::memory_order_relaxed);
+#endif
+}
+
+void clear_javascript_source_evaluation_cache_for_testing() noexcept {
+#if defined(NEOGRAPH_PROGRAM_HAS_QUICKJS)
+    javascript_eval_cache().clear();
+    g_javascript_eval_cache_misses.store(0, std::memory_order_relaxed);
+#endif
+}
+
 struct JavaScriptGenerator::Impl {
 #if defined(NEOGRAPH_PROGRAM_HAS_QUICKJS)
     explicit Impl(const JavaScriptCompileLimits&                       limits,
                   ProgramSource                                         source,
+                  std::string                                           source_text_arg,
                   std::function<bool()>                                cancellation_requested,
                   std::optional<std::chrono::steady_clock::time_point> deadline)
         : configured_limits(limits),
           source_envelope(std::move(source)),
-          source_text(source_envelope.document().at("source").get<std::string>()),
+          source_text(std::move(source_text_arg)),
           resolver(source_envelope.sealed_modules()),
           scope(configured_limits) {
         install_sealed_module_resolver(scope, resolver);
@@ -3199,6 +3329,7 @@ struct JavaScriptGenerator::Impl {
 #else
     explicit Impl(const JavaScriptCompileLimits&,
                   ProgramSource,
+                  std::string,
                   std::function<bool()>,
                   std::optional<std::chrono::steady_clock::time_point>) {}
 #endif
@@ -3341,14 +3472,14 @@ std::optional<JavaScriptGenerator> JavaScriptGenerator::open(
         "P_JS_UNAVAILABLE", "JavaScript Program sources require NEOGRAPH_BUILD_QUICKJS_CONTROL=ON");
 #else
     validate_limits(limits);
-    const auto envelope = source.document();
-    const auto script   = envelope.at("source").get<std::string>();
+    auto script = source.document().at("source").get<std::string>();
     if (source.sealed_modules().empty())
         reject_unsealed_module_syntax(script);
     else
         reject_dynamic_module_syntax(script);
 
-    auto impl = std::make_unique<Impl>(limits, source, std::move(cancellation_requested), deadline);
+    auto impl = std::make_unique<Impl>(limits, source, std::move(script),
+                                       std::move(cancellation_requested), deadline);
     auto* context = impl->scope.context();
     JS_SetContextOpaque(context, &impl->capture);
     try {
@@ -3359,7 +3490,8 @@ std::optional<JavaScriptGenerator> JavaScriptGenerator::open(
             throw_control_failure(context, impl->capture, impl->budget, limits,
                                   &impl->scope.accounting(), impl->source_text);
 
-        JSValue compiled = JS_Eval(context, script.data(), script.size(), "<program-control>",
+        JSValue compiled = JS_Eval(context, impl->source_text.data(), impl->source_text.size(),
+                                   "<program-control>",
                                    JS_EVAL_TYPE_MODULE | JS_EVAL_FLAG_COMPILE_ONLY);
         if (JS_IsException(compiled)) {
             throw_control_failure(context, impl->capture, impl->budget, limits,
@@ -3377,12 +3509,12 @@ std::optional<JavaScriptGenerator> JavaScriptGenerator::open(
             throw JavaScriptCompileError(
                 "P_JS_CONTROL_ASYNC",
                 "JavaScript control modules must complete synchronously without top-level await",
-                json{{"engine", "quickjs"}}, source_span_for_token(script, "main"));
+                json{{"engine", "quickjs"}}, source_span_for_token(impl->source_text, "main"));
         }
         if (module_state == JS_PROMISE_REJECTED) {
             JSValue     rejection     = JS_PromiseResult(context, module_result);
             const auto  resource_kind = JS_GetExceptionResourceKind(context, rejection);
-            const auto  details       = exception_details(context, rejection, script);
+            const auto  details       = exception_details(context, rejection, impl->source_text);
             const auto& message       = details.message;
             JS_FreeValue(context, rejection);
             JS_FreeValue(context, module_result);
@@ -3419,7 +3551,7 @@ std::optional<JavaScriptGenerator> JavaScriptGenerator::open(
             JS_FreeValue(context, main);
             throw JavaScriptCompileError(
                 "P_JS_CONTROL_MAIN", "JavaScript control entry main must be a function",
-                json{{"engine", "quickjs"}}, source_span_for_token(script, "main"));
+                json{{"engine", "quickjs"}}, source_span_for_token(impl->source_text, "main"));
         }
 
         JSValue input_value = json_to_js_value(context, input, limits);
@@ -3440,7 +3572,7 @@ std::optional<JavaScriptGenerator> JavaScriptGenerator::open(
             throw JavaScriptCompileError(
                 "P_JS_CONTROL_MAIN",
                 "JavaScript control main(input) must return a synchronous generator",
-                json{{"engine", "quickjs"}}, source_span_for_token(script, "main"));
+                json{{"engine", "quickjs"}}, source_span_for_token(impl->source_text, "main"));
         }
         JSValue next = JS_GetPropertyStr(context, iterator, "next");
         if (JS_IsException(next)) {
@@ -3455,7 +3587,7 @@ std::optional<JavaScriptGenerator> JavaScriptGenerator::open(
             throw JavaScriptCompileError(
                 "P_JS_CONTROL_MAIN",
                 "JavaScript control main(input) must return a synchronous generator",
-                json{{"engine", "quickjs"}}, source_span_for_token(script, "main"));
+                json{{"engine", "quickjs"}}, source_span_for_token(impl->source_text, "main"));
         }
         impl->iterator = iterator;
         JavaScriptGenerator generator(std::move(impl));
