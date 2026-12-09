@@ -74,6 +74,50 @@ def load_schema_expectations(repo_root: Path = REPO_ROOT) -> SchemaExpectations:
     )
 
 
+_KV_PASSWORD_RE = re.compile(r"\bpassword\s*=\s*", re.IGNORECASE)
+
+
+def _redact_kv_passwords(text: str) -> str:
+    """Linear-time replacement for libpq key=value password tokens (no regex backtracking)."""
+    out: list[str] = []
+    pos = 0
+    n = len(text)
+    while pos < n:
+        match = _KV_PASSWORD_RE.search(text, pos)
+        if match is None:
+            out.append(text[pos:])
+            break
+        val_start = match.end()
+        out.append(text[pos:val_start])
+        if val_start >= n:
+            pos = n
+            break
+        if text[val_start] == "'":
+            i = val_start + 1
+            closed = False
+            while i < n:
+                ch = text[i]
+                if ch == "\\":
+                    i += 2
+                    continue
+                if ch == "'":
+                    closed = True
+                    i += 1
+                    break
+                i += 1
+            if closed:
+                out.append("[REDACTED]")
+                pos = i
+                continue
+        j = val_start
+        while j < n and not text[j].isspace():
+            j += 1
+        if j > val_start:
+            out.append("[REDACTED]")
+        pos = j
+    return "".join(out)
+
+
 def redact_conninfo(text: str) -> str:
     """Scrub credentials from PostgreSQL URIs or libpq key=value strings."""
     redacted = re.sub(
@@ -82,13 +126,7 @@ def redact_conninfo(text: str) -> str:
         text,
         flags=re.IGNORECASE,
     )
-    redacted = re.sub(
-        r"(\bpassword\s*=\s*)('(?:\\.|[^'])*'|\S+)",
-        r"\1[REDACTED]",
-        redacted,
-        flags=re.IGNORECASE,
-    )
-    return redacted
+    return _redact_kv_passwords(redacted)
 
 
 def rewrite_postgres_dbname(conninfo: str, db_name: str) -> str:

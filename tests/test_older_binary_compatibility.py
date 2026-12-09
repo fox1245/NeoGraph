@@ -38,6 +38,34 @@ class OlderBinaryCompatHelpersTest(unittest.TestCase):
         self.assertNotIn("empty_user_secret", red_empty)
         self.assertIn("postgresql://:[REDACTED]@127.0.0.1:5432/neograph_test", red_empty)
 
+        escaped_kv = "host=127.0.0.1 password='my \\'secret\\' \\\\pw' dbname=neograph_test"
+        self.assertEqual(
+            compat.redact_conninfo(escaped_kv),
+            "host=127.0.0.1 password=[REDACTED] dbname=neograph_test",
+        )
+        self.assertEqual(
+            compat.redact_conninfo("password='trail\\\\' dbname=neograph_test"),
+            "password=[REDACTED] dbname=neograph_test",
+        )
+        self.assertEqual(
+            compat.redact_conninfo("password='x password=y z' dbname=neograph_test"),
+            "password=[REDACTED] dbname=neograph_test",
+        )
+        self.assertEqual(
+            compat.redact_conninfo("password=plain_secret dbname=neograph_test"),
+            "password=[REDACTED] dbname=neograph_test",
+        )
+        self.assertEqual(compat.redact_conninfo("password="), "password=")
+
+        import time
+
+        unterminated = "password='" + r"\&" * 5000 + " dbname=neograph_test"
+        t0 = time.monotonic()
+        red_unterm = compat.redact_conninfo(unterminated)
+        elapsed = time.monotonic() - t0
+        self.assertLess(elapsed, 1.0)
+        self.assertEqual(red_unterm, "password=[REDACTED] dbname=neograph_test")
+
     def test_rewrite_postgres_dbname_handles_uri_and_keyword_formats(self) -> None:
         uri = "postgresql://ngtest:pw@127.0.0.1:55432/neograph_test?sslmode=disable"
         self.assertEqual(
