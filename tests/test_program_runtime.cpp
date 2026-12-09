@@ -1004,6 +1004,8 @@ public:
         // #397: waits first (cancellably), so that a sibling that pauses at
         // once has paused before this step acts.
         if (action.contains("delay_ms")) {
+            if (input.ctx.cancel_token)
+                input.ctx.cancel_token->throw_if_cancelled("plan step delay");
             auto timer = asio::steady_timer(co_await asio::this_coro::executor);
             timer.expires_after(std::chrono::milliseconds(action.at("delay_ms").get<int>()));
             co_await timer.async_wait(
@@ -40657,7 +40659,11 @@ TEST(ProgramRuntimeTest, JavaScriptStandaloneSpawnRecoversWhenStoppedBeforeChild
     ASSERT_TRUE(stored.has_value());
     const auto relations = children_of(raw_transitions, "tenant:runtime", *stored);
     ASSERT_EQ(relations.size(), 1U);
-    EXPECT_EQ(relations.front().state, ProgramChildState::Completed);
+    // Standalone ng.spawn is not awaited by the parent, so parent completion
+    // (RunControl::complete_async) may cancel the child before it finishes.
+    EXPECT_TRUE(relations.front().state == ProgramChildState::Completed ||
+                relations.front().state == ProgramChildState::Cancelled)
+        << "unexpected standalone child state: " << to_string(relations.front().state);
     EXPECT_EQ(final.output().at("id"), json(relations.front().child_run_id));
 }
 
@@ -43432,6 +43438,21 @@ void enable_parent_interrupt_drop(BlockAfterJavaScriptResultJournal& journal,
     };
 }
 
+class DelayingListCheckpointStore final : public InMemoryCheckpointStore {
+public:
+    std::atomic<bool> delay_list{false};
+
+    asio::awaitable<std::vector<Checkpoint>> list_async(const std::string& thread_id,
+                                                        int limit = 100) override {
+        if (delay_list.load(std::memory_order_acquire)) {
+            auto timer = asio::steady_timer(co_await asio::this_coro::executor);
+            timer.expires_after(std::chrono::milliseconds(150));
+            co_await timer.async_wait(asio::use_awaitable);
+        }
+        co_return InMemoryCheckpointStore::list(thread_id, limit);
+    }
+};
+
 ProgramResult settle_child_and_wait_parent(ProgramRuntime&             runtime,
                                            TransitionStoreHandle       store,
                                            WakePausedParentWatch&      wakes,
@@ -43844,12 +43865,15 @@ TEST(ProgramRuntimeTest, TypedParallelRaceQuorumHoldOnAmbiguousChildAndCancelRac
     // Subcase B: Race winner AmbiguousEffect beside paused Core branch holds and completes on reconcile.
     {
         reset_plan_steps([](std::size_t, const NodeInput&) -> json {
-            return json{{"ask", true}};
+            // Let branch 0 win the race deterministically under CI load; PlanStepNode
+            // cancels the delay timer immediately when branch 0 wins.
+            return json{{"delay_ms", 5000}, {"ask", true}};
         });
-        auto            raw     = std::make_shared<InMemoryProgramTransitionStore>();
-        auto            journal = std::make_shared<BlockAfterJavaScriptResultJournal>(raw);
+        auto            raw         = std::make_shared<InMemoryProgramTransitionStore>();
+        auto            journal     = std::make_shared<BlockAfterJavaScriptResultJournal>(raw);
+        auto            checkpoints = std::make_shared<DelayingListCheckpointStore>();
         enable_parent_interrupt_drop(*journal);
-        AdmittedRuntime fixture(4, {}, journal);
+        AdmittedRuntime fixture(4, checkpoints, journal);
         const auto      linked = admit_typed_parent_with_child(
             fixture,
             json{{"op", "race"},
@@ -43884,8 +43908,12 @@ TEST(ProgramRuntimeTest, TypedParallelRaceQuorumHoldOnAmbiguousChildAndCancelRac
                       .wait()
                       .status(),
                   ProgramTerminalStatus::AmbiguousEffect);
-        ASSERT_EQ(second->reconnect("tenant:runtime", parent_run_id).wait().status(),
-                  ProgramTerminalStatus::AmbiguousEffect);
+        // Let branch 0 (AmbiguousEffect child reconnect) win the race before
+        // branch 1's checkpointless CallCore recovery lookup settles.
+        checkpoints->delay_list.store(true, std::memory_order_release);
+        const auto reconnected = second->reconnect("tenant:runtime", parent_run_id).wait();
+        checkpoints->delay_list.store(false, std::memory_order_release);
+        ASSERT_EQ(reconnected.status(), ProgramTerminalStatus::AmbiguousEffect);
         expect_parent_blocked_on_ambiguous_children(*second, parent_run_id, {child_id});
         WakePausedParentWatch wakes;
         AttemptFinishWatch    finished;

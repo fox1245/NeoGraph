@@ -59,6 +59,8 @@ extern "C" std::size_t __sanitizer_get_current_allocated_bytes(void);
 #endif
 #elif defined(__GLIBC__)
 #include <malloc.h>
+#elif defined(__APPLE__)
+#include <malloc/malloc.h>
 #endif
 
 namespace neograph::program::detail::sqlite_v3 {
@@ -5486,6 +5488,10 @@ std::optional<std::size_t> current_heap_bytes() noexcept {
 #elif defined(__GLIBC__)
     const struct mallinfo2 mi = mallinfo2();
     return mi.uordblks + mi.hblkhd;
+#elif defined(__APPLE__)
+    malloc_statistics_t stats{};
+    malloc_zone_statistics(nullptr, &stats);
+    return stats.size_in_use;
 #else
     return std::nullopt;
 #endif
@@ -8706,12 +8712,12 @@ TEST(SqliteV3KeptBudgetCountsTheEntry, AnEntryIsCountedWithItsHeadIdAndDigestsAn
         // The heap a string holds beyond the object: nothing while it fits the inline buffer.
         const std::size_t inline_capacity = std::string().capacity();
         const auto        heap_of = [&](const std::string& text) -> std::size_t {
-            return text.size() > inline_capacity ? text.size() + 1 : 0;
+            return text.capacity() > inline_capacity ? text.capacity() + 1 : 0;
         };
         std::size_t digest_heap = 0;
         for (const auto& digest : entry.frame_digests) digest_heap += heap_of(digest.digest);
         EXPECT_EQ(entry_bytes, frame_bytes + sizeof(mv3::KeptStream) + heap_of(entry.head_id) +
-                                   entry.frame_digests.size() * sizeof(rv3::FrameSegmentDigest) + digest_heap);
+                                   entry.frame_digests.capacity() * sizeof(rv3::FrameSegmentDigest) + digest_heap);
         EXPECT_GT(entry_bytes, frame_bytes);
         EXPECT_GT(content_bytes, 0U);
         EXPECT_EQ(SqliteStoreShadowAccess::scope_stats(*store).kept_bytes, entry_bytes + content_bytes)

@@ -466,6 +466,12 @@ struct SqliteHarnessRecordStore::Impl {
                 SQLITE_OK) {
                 throw_sqlite_error(db, "cannot configure busy timeout");
             }
+#ifdef SQLITE_DBCONFIG_ENABLE_QPSG
+            // Keep query plans stable across bound parameter values so SQLite
+            // builds with STAT4 or small-int reprepare masks do not recompile
+            // cached statements after sqlite3_clear_bindings() / sqlite3_bind_*().
+            (void)sqlite3_db_config(db, SQLITE_DBCONFIG_ENABLE_QPSG, 1, nullptr);
+#endif
             // Retries a concurrent first open of the same file (see sqlite_wal.h).
             if (neograph::detail::sqlite_enable_wal(db, options.busy_timeout) != SQLITE_OK)
                 throw_sqlite_error(db, "cannot enable WAL journaling");

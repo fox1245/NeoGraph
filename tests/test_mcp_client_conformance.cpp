@@ -1234,6 +1234,10 @@ TEST(MCPClientConformance, RedirectTargetsStayOnTheEndpointOrigin) {
 
     EXPECT_EQ(other_hits.load(), 0);
     EXPECT_EQ(answered.load(), 0);
-    EXPECT_EQ(empty_hits.load(), 1);
+    // libcurl < 8.14 rejects an empty Location reference immediately (1 hit);
+    // libcurl >= 8.14 resolves "" per RFC 3986 to the same-origin /empty URL
+    // until the client's redirect cap (1 + 5 = 6 hits) without leaving origin.
+    EXPECT_GE(empty_hits.load(), 1);
+    EXPECT_LE(empty_hits.load(), 6);
     EXPECT_EQ(dup_hits.load(), 1);
 }

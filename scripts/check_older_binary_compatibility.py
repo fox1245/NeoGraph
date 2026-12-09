@@ -395,7 +395,7 @@ def _render_probe_wrapper_cmakelists(source_dir: Path, *, is_new: bool, has_post
     targets.append("neograph::program")
     targets_block = "\n    ".join(targets)
     probe_cpp = PROBE_SOURCE.as_posix()
-    src_posix = source_dir.as_posix()
+    src_posix = source_dir.resolve().as_posix()
     pg_find = "find_package(PostgreSQL REQUIRED)\n" if has_postgres else ""
     return f"""cmake_minimum_required(VERSION 3.20)
 project(neograph_compat_probe LANGUAGES C CXX)

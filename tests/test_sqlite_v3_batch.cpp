@@ -1552,6 +1552,12 @@ TEST(SqliteV3Batch, RandomBatchesGiveTheAnswersRowsHintsAndChecksOfTheMembersMad
                 members.insert(members.begin() + static_cast<std::ptrdiff_t>(at),
                                std::pair<std::string, Kind>("run-random-fork", Fork));
             }
+            if (calls.empty()) {
+                const std::string fresh = "run-random-new-" + std::to_string(new_runs++);
+                calls.push_back(call_of("", 1, mv3::first_pub(fresh, mv3::solo_budget(), time++)));
+                members.emplace_back(fresh, NewRun);
+                runs.push_back(fresh);
+            }
 
             const auto before = SqliteStoreShadowAccess::batch_hint_counts(stores.batch);
             stores.reset_checks();

@@ -1066,6 +1066,12 @@ SqliteCheckpointStore::SqliteCheckpointStore(const std::string& db_path, Options
             SQLITE_OK) {
             throw_sqlite_error(db_, "cannot configure busy timeout");
         }
+#ifdef SQLITE_DBCONFIG_ENABLE_QPSG
+        // Keep query plans stable across bound parameter values so SQLite
+        // builds with STAT4 or small-int reprepare masks do not recompile
+        // cached statements after sqlite3_clear_bindings() / sqlite3_bind_*().
+        (void)sqlite3_db_config(db_, SQLITE_DBCONFIG_ENABLE_QPSG, 1, nullptr);
+#endif
         // Two stores or processes may open one database at once, as a
         // restarted host does; each step below waits for the other within
         // the busy timeout instead of failing.

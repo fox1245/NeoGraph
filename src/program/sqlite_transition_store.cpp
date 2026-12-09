@@ -3293,6 +3293,12 @@ SQLiteProgramTransitionStore::Impl::create_reader_slot(
                 slot->db, &slot->busy_state, std::chrono::milliseconds(30000)) != SQLITE_OK) {
             throw_sqlite(slot->db, "SQLite configure reader busy timeout");
         }
+#ifdef SQLITE_DBCONFIG_ENABLE_QPSG
+        // Keep query plans stable across bound parameter values so SQLite
+        // builds with STAT4 or small-int reprepare masks do not recompile
+        // cached statements after sqlite3_clear_bindings() / sqlite3_bind_*().
+        (void)sqlite3_db_config(slot->db, SQLITE_DBCONFIG_ENABLE_QPSG, 1, nullptr);
+#endif
         exec(slot->db, "PRAGMA temp_store = MEMORY;");
         apply_and_verify_foreign_keys(slot->db, open_pragma_hook);
         exec(slot->db, "PRAGMA query_only = ON;");
@@ -4004,6 +4010,12 @@ SQLiteProgramTransitionStore::SQLiteProgramTransitionStore(std::string database_
         if (neograph::detail::sqlite_install_subms_busy_handler(
                 impl_->db, &impl_->busy_state, std::chrono::milliseconds(30000)) != SQLITE_OK)
             throw_sqlite(impl_->db, "SQLite configure busy timeout");
+#ifdef SQLITE_DBCONFIG_ENABLE_QPSG
+        // Keep query plans stable across bound parameter values so SQLite
+        // builds with STAT4 or small-int reprepare masks do not recompile
+        // cached statements after sqlite3_clear_bindings() / sqlite3_bind_*().
+        (void)sqlite3_db_config(impl_->db, SQLITE_DBCONFIG_ENABLE_QPSG, 1, nullptr);
+#endif
         exec(impl_->db, "PRAGMA temp_store = MEMORY");
         impl_->open_pragma_hook = take_path_hook(open_pragma_hook_slots(), impl_->path);
         apply_and_verify_foreign_keys(impl_->db, impl_->open_pragma_hook);

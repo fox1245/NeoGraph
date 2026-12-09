@@ -1139,14 +1139,15 @@ TEST(RecordV3Stream, RebuildWithoutTagsGivesTheTextOfAnEntryThatNamesNoPeerAndNo
 // ---------------------------------------------------------------------------------------------------------------------
 
 class RecordV3StreamReplay : public ::testing::TestWithParam<CodecChoice> {};
-INSTANTIATE_TEST_SUITE_P(Codecs, RecordV3StreamReplay, ::testing::ValuesIn([] {
-                             std::vector<CodecChoice> choices;
-                             choices.push_back(CodecChoice{false, 4});
+std::vector<CodecChoice> replay_codec_choices() {
+    std::vector<CodecChoice> choices;
+    choices.push_back(CodecChoice{false, 4});
 #if defined(NEOGRAPH_STREAM_TESTS_HAVE_ZSTD)
-                             choices.push_back(CodecChoice{true, 4});
+    choices.push_back(CodecChoice{true, 4});
 #endif
-                             return choices;
-                         }()),
+    return choices;
+}
+INSTANTIATE_TEST_SUITE_P(Codecs, RecordV3StreamReplay, ::testing::ValuesIn(replay_codec_choices()),
                          [](const ::testing::TestParamInfo<CodecChoice>& info) { return codec_name(info.param); });
 
 TEST_P(RecordV3StreamReplay, TwoFullFramesAndAPartialOneAreFetchedOncePerSegment) {
@@ -1500,14 +1501,7 @@ TEST(RecordV3Stream, AHeadSequenceThatHasNoSuccessorIsRefusedBeforeAnythingIsFet
 // ---------------------------------------------------------------------------------------------------------------------
 
 class RecordV3StreamStored : public ::testing::TestWithParam<CodecChoice> {};
-INSTANTIATE_TEST_SUITE_P(Codecs, RecordV3StreamStored, ::testing::ValuesIn([] {
-                             std::vector<CodecChoice> choices;
-                             choices.push_back(CodecChoice{false, 4});
-#if defined(NEOGRAPH_STREAM_TESTS_HAVE_ZSTD)
-                             choices.push_back(CodecChoice{true, 4});
-#endif
-                             return choices;
-                         }()),
+INSTANTIATE_TEST_SUITE_P(Codecs, RecordV3StreamStored, ::testing::ValuesIn(replay_codec_choices()),
                          [](const ::testing::TestParamInfo<CodecChoice>& info) { return codec_name(info.param); });
 
 TEST_P(RecordV3StreamStored, TheStoredDataThatIsInconsistentIsRefusedWithTheExistingCodes) {
