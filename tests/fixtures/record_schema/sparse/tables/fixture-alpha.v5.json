@@ -1,0 +1,15 @@
+{
+  "format": "fixture-alpha",
+  "storage_schema_version": 5,
+  "hash": {"omit": ["created_at_ms", "label"], "self_id": "empty-string"},
+  "fields": [
+    {"name": "record_format", "type": "format", "presence": "required"},
+    {"name": "alpha_version", "type": "version", "presence": "required"},
+    {"name": "alpha_id", "type": "self", "presence": "required"},
+    {"name": "label", "type": "token", "presence": "required"},
+    {"name": "created_at_ms", "type": {"int": 64}, "presence": "required"},
+    {"name": "previous", "type": {"link": ["fixture-alpha"]}, "presence": "empty-means-none"},
+    {"name": "carried", "type": {"embedded": ["fixture-gamma"]}, "presence": "absent-unless-set"},
+    {"name": "carried_note", "type": "text", "presence": "absent-unless-set", "requires": "carried"}
+  ]
+}

@@ -1,0 +1,593 @@
+{
+  "store_header_defaults": {
+    "row_id": 1,
+    "format_version": 3,
+    "metadata_version": 1
+  },
+  "writer_generation": 1,
+  "writer_generation_function": "neograph_writer_generation",
+  "older_binary_guard_trigger_prefix": "neograph_guard_v2_",
+  "older_binary_guard_error_message": "neograph: database requires a newer NeoGraph binary",
+  "write_formats": {
+    "v2": 2,
+    "v3": 3
+  },
+  "connection_pragmas": {
+    "enable_foreign_keys": "PRAGMA foreign_keys = ON;",
+    "query_foreign_keys": "PRAGMA foreign_keys;",
+    "synchronous_full": "PRAGMA synchronous = FULL;"
+  },
+  "excluded_tables": [
+    "thread",
+    "core_segment",
+    "history_kinds"
+  ],
+  "stream_segments": [
+    {
+      "kind": "Run",
+      "code": 1,
+      "table": "run_segment",
+      "subject_column": "run_ordinal"
+    },
+    {
+      "kind": "Relation",
+      "code": 2,
+      "table": "relation_segment",
+      "subject_column": "parent_run_ordinal"
+    },
+    {
+      "kind": "Lineage",
+      "code": 3,
+      "table": "lineage_segment",
+      "subject_column": "lineage_ordinal"
+    }
+  ],
+  "tables": [
+    {
+      "name": "codec_profile",
+      "strict": true,
+      "without_rowid": false,
+      "columns": [
+        {"name": "profile_id", "type": "INTEGER", "primary_key": true},
+        {"name": "container_version", "type": "INTEGER", "not_null": true},
+        {"name": "field_table_version", "type": "INTEGER", "not_null": true},
+        {"name": "codec_id", "type": "INTEGER", "not_null": true},
+        {"name": "dictionary_id", "type": "INTEGER"},
+        {"name": "window_log", "type": "INTEGER"},
+        {"name": "level", "type": "INTEGER"},
+        {"name": "restart_frame_k", "type": "INTEGER"}
+      ],
+      "primary_key": ["profile_id"],
+      "unique": [],
+      "foreign_keys": [],
+      "table_checks": []
+    },
+    {
+      "name": "store_header",
+      "strict": true,
+      "without_rowid": false,
+      "columns": [
+        {"name": "id", "type": "INTEGER", "primary_key": true, "check": "id = 1"},
+        {"name": "format_version", "type": "INTEGER", "not_null": true},
+        {"name": "write_format", "type": "INTEGER", "not_null": true, "check": "write_format IN (2, 3)"},
+        {"name": "metadata_version", "type": "INTEGER", "not_null": true}
+      ],
+      "primary_key": ["id"],
+      "unique": [],
+      "foreign_keys": [],
+      "table_checks": []
+    },
+    {
+      "name": "owner",
+      "strict": true,
+      "without_rowid": false,
+      "columns": [
+        {"name": "ordinal", "type": "INTEGER", "primary_key": true, "autoincrement": false},
+        {"name": "owner_scope", "type": "TEXT", "not_null": true, "unique": true}
+      ],
+      "primary_key": ["ordinal"],
+      "unique": [],
+      "foreign_keys": [],
+      "table_checks": []
+    },
+    {
+      "name": "lineage",
+      "strict": true,
+      "without_rowid": false,
+      "columns": [
+        {"name": "ordinal", "type": "INTEGER", "primary_key": true, "autoincrement": false},
+        {"name": "owner_ordinal", "type": "INTEGER", "not_null": true},
+        {"name": "lineage_id", "type": "TEXT", "not_null": true}
+      ],
+      "primary_key": ["ordinal"],
+      "unique": [
+        ["owner_ordinal", "lineage_id"],
+        ["owner_ordinal", "ordinal"]
+      ],
+      "foreign_keys": [
+        {"columns": ["owner_ordinal"], "ref_table": "owner", "ref_columns": ["ordinal"]}
+      ],
+      "table_checks": []
+    },
+    {
+      "name": "run",
+      "strict": true,
+      "without_rowid": false,
+      "columns": [
+        {"name": "ordinal", "type": "INTEGER", "primary_key": true, "autoincrement": false},
+        {"name": "owner_ordinal", "type": "INTEGER", "not_null": true},
+        {"name": "run_id", "type": "TEXT", "not_null": true},
+        {"name": "lineage_ordinal", "type": "INTEGER"}
+      ],
+      "primary_key": ["ordinal"],
+      "unique": [
+        ["owner_ordinal", "run_id"],
+        ["owner_ordinal", "ordinal"]
+      ],
+      "foreign_keys": [
+        {"columns": ["owner_ordinal"], "ref_table": "owner", "ref_columns": ["ordinal"]},
+        {"columns": ["owner_ordinal", "lineage_ordinal"], "ref_table": "lineage", "ref_columns": ["owner_ordinal", "ordinal"]}
+      ],
+      "table_checks": []
+    },
+    {
+      "name": "run_segment",
+      "strict": true,
+      "without_rowid": true,
+      "columns": [
+        {"name": "owner_ordinal", "type": "INTEGER", "not_null": true},
+        {"name": "run_ordinal", "type": "INTEGER", "not_null": true},
+        {"name": "sequence", "type": "INTEGER", "not_null": true, "check": "sequence >= 1"},
+        {"name": "header", "type": "BLOB", "not_null": true},
+        {"name": "body", "type": "BLOB", "not_null": true},
+        {"name": "peers", "type": "BLOB"}
+      ],
+      "primary_key": ["owner_ordinal", "run_ordinal", "sequence"],
+      "unique": [],
+      "foreign_keys": [
+        {"columns": ["owner_ordinal", "run_ordinal"], "ref_table": "run", "ref_columns": ["owner_ordinal", "ordinal"]}
+      ],
+      "table_checks": []
+    },
+    {
+      "name": "lineage_segment",
+      "strict": true,
+      "without_rowid": true,
+      "columns": [
+        {"name": "owner_ordinal", "type": "INTEGER", "not_null": true},
+        {"name": "lineage_ordinal", "type": "INTEGER", "not_null": true},
+        {"name": "sequence", "type": "INTEGER", "not_null": true, "check": "sequence >= 1"},
+        {"name": "generation_ordinal", "type": "INTEGER"},
+        {"name": "header", "type": "BLOB", "not_null": true},
+        {"name": "body", "type": "BLOB", "not_null": true},
+        {"name": "peers", "type": "BLOB"}
+      ],
+      "primary_key": ["owner_ordinal", "lineage_ordinal", "sequence"],
+      "unique": [],
+      "foreign_keys": [
+        {"columns": ["owner_ordinal", "lineage_ordinal"], "ref_table": "lineage", "ref_columns": ["owner_ordinal", "ordinal"]}
+      ],
+      "table_checks": []
+    },
+    {
+      "name": "relation_segment",
+      "strict": true,
+      "without_rowid": true,
+      "columns": [
+        {"name": "owner_ordinal", "type": "INTEGER", "not_null": true},
+        {"name": "parent_run_ordinal", "type": "INTEGER", "not_null": true},
+        {"name": "sequence", "type": "INTEGER", "not_null": true, "check": "sequence >= 1"},
+        {"name": "child_run_ordinal", "type": "INTEGER"},
+        {"name": "header", "type": "BLOB", "not_null": true},
+        {"name": "body", "type": "BLOB", "not_null": true},
+        {"name": "peers", "type": "BLOB"}
+      ],
+      "primary_key": ["owner_ordinal", "parent_run_ordinal", "sequence"],
+      "unique": [],
+      "foreign_keys": [
+        {"columns": ["owner_ordinal", "parent_run_ordinal"], "ref_table": "run", "ref_columns": ["owner_ordinal", "ordinal"]},
+        {"columns": ["owner_ordinal", "child_run_ordinal"], "ref_table": "run", "ref_columns": ["owner_ordinal", "ordinal"]}
+      ],
+      "table_checks": []
+    },
+    {
+      "name": "run_ref",
+      "strict": true,
+      "without_rowid": true,
+      "columns": [
+        {"name": "owner_ordinal", "type": "INTEGER", "not_null": true},
+        {"name": "run_ordinal", "type": "INTEGER", "not_null": true},
+        {"name": "sequence", "type": "INTEGER", "not_null": true, "check": "sequence >= 1"},
+        {"name": "fence", "type": "INTEGER", "not_null": true},
+        {"name": "head_id", "type": "TEXT", "not_null": true},
+        {"name": "lease_id", "type": "TEXT"},
+        {"name": "lease_segment_sequence", "type": "INTEGER"},
+        {"name": "latest_command_sequence", "type": "INTEGER"},
+        {"name": "from_v2", "type": "INTEGER", "not_null": true, "default": "0", "check": "from_v2 IN (0, 1)"}
+      ],
+      "primary_key": ["owner_ordinal", "run_ordinal"],
+      "unique": [],
+      "foreign_keys": [
+        {"columns": ["owner_ordinal", "run_ordinal"], "ref_table": "run", "ref_columns": ["owner_ordinal", "ordinal"]},
+        {"columns": ["owner_ordinal", "run_ordinal", "sequence"], "ref_table": "run_segment", "ref_columns": ["owner_ordinal", "run_ordinal", "sequence"]},
+        {"columns": ["owner_ordinal", "run_ordinal", "lease_segment_sequence"], "ref_table": "run_segment", "ref_columns": ["owner_ordinal", "run_ordinal", "sequence"]},
+        {"columns": ["owner_ordinal", "run_ordinal", "latest_command_sequence"], "ref_table": "run_segment", "ref_columns": ["owner_ordinal", "run_ordinal", "sequence"]}
+      ],
+      "table_checks": [
+        "(lease_id IS NULL) = (lease_segment_sequence IS NULL)",
+        "lease_segment_sequence IS NULL OR lease_segment_sequence <= sequence",
+        "latest_command_sequence IS NULL OR latest_command_sequence <= sequence"
+      ]
+    },
+    {
+      "name": "lineage_ref",
+      "strict": true,
+      "without_rowid": true,
+      "columns": [
+        {"name": "owner_ordinal", "type": "INTEGER", "not_null": true},
+        {"name": "lineage_ordinal", "type": "INTEGER", "not_null": true},
+        {"name": "sequence", "type": "INTEGER", "not_null": true, "check": "sequence >= 1"},
+        {"name": "head_id", "type": "TEXT", "not_null": true},
+        {"name": "from_v2", "type": "INTEGER", "not_null": true, "default": "0", "check": "from_v2 IN (0, 1)"}
+      ],
+      "primary_key": ["owner_ordinal", "lineage_ordinal"],
+      "unique": [],
+      "foreign_keys": [
+        {"columns": ["owner_ordinal", "lineage_ordinal"], "ref_table": "lineage", "ref_columns": ["owner_ordinal", "ordinal"]},
+        {"columns": ["owner_ordinal", "lineage_ordinal", "sequence"], "ref_table": "lineage_segment", "ref_columns": ["owner_ordinal", "lineage_ordinal", "sequence"]}
+      ],
+      "table_checks": []
+    },
+    {
+      "name": "relation_ref",
+      "strict": true,
+      "without_rowid": true,
+      "columns": [
+        {"name": "owner_ordinal", "type": "INTEGER", "not_null": true},
+        {"name": "parent_run_ordinal", "type": "INTEGER", "not_null": true},
+        {"name": "sequence", "type": "INTEGER", "not_null": true, "check": "sequence >= 1"},
+        {"name": "head_id", "type": "TEXT", "not_null": true},
+        {"name": "from_v2", "type": "INTEGER", "not_null": true, "default": "0", "check": "from_v2 IN (0, 1)"}
+      ],
+      "primary_key": ["owner_ordinal", "parent_run_ordinal"],
+      "unique": [],
+      "foreign_keys": [
+        {"columns": ["owner_ordinal", "parent_run_ordinal"], "ref_table": "run", "ref_columns": ["owner_ordinal", "ordinal"]},
+        {"columns": ["owner_ordinal", "parent_run_ordinal", "sequence"], "ref_table": "relation_segment", "ref_columns": ["owner_ordinal", "parent_run_ordinal", "sequence"]}
+      ],
+      "table_checks": []
+    },
+    {
+      "name": "effect_id_index",
+      "strict": true,
+      "without_rowid": true,
+      "columns": [
+        {"name": "owner_ordinal", "type": "INTEGER", "not_null": true},
+        {"name": "run_ordinal", "type": "INTEGER", "not_null": true},
+        {"name": "digest", "type": "BLOB", "not_null": true},
+        {"name": "sequence", "type": "INTEGER", "not_null": true}
+      ],
+      "primary_key": ["owner_ordinal", "run_ordinal", "digest"],
+      "unique": [],
+      "foreign_keys": [
+        {"columns": ["owner_ordinal", "run_ordinal", "sequence"], "ref_table": "run_segment", "ref_columns": ["owner_ordinal", "run_ordinal", "sequence"]}
+      ],
+      "table_checks": []
+    },
+    {
+      "name": "capsule_index",
+      "strict": true,
+      "without_rowid": true,
+      "columns": [
+        {"name": "owner_ordinal", "type": "INTEGER", "not_null": true},
+        {"name": "run_ordinal", "type": "INTEGER", "not_null": true},
+        {"name": "digest", "type": "BLOB", "not_null": true},
+        {"name": "sequence", "type": "INTEGER", "not_null": true}
+      ],
+      "primary_key": ["owner_ordinal", "run_ordinal", "digest"],
+      "unique": [],
+      "foreign_keys": [
+        {"columns": ["owner_ordinal", "run_ordinal", "sequence"], "ref_table": "run_segment", "ref_columns": ["owner_ordinal", "run_ordinal", "sequence"]}
+      ],
+      "table_checks": []
+    },
+    {
+      "name": "synthesis_head_index",
+      "strict": true,
+      "without_rowid": true,
+      "columns": [
+        {"name": "owner_ordinal", "type": "INTEGER", "not_null": true},
+        {"name": "run_ordinal", "type": "INTEGER", "not_null": true},
+        {"name": "digest", "type": "BLOB", "not_null": true},
+        {"name": "sequence", "type": "INTEGER", "not_null": true}
+      ],
+      "primary_key": ["owner_ordinal", "run_ordinal", "digest"],
+      "unique": [],
+      "foreign_keys": [
+        {"columns": ["owner_ordinal", "run_ordinal", "sequence"], "ref_table": "run_segment", "ref_columns": ["owner_ordinal", "run_ordinal", "sequence"]}
+      ],
+      "table_checks": []
+    },
+    {
+      "name": "generation_index",
+      "strict": true,
+      "without_rowid": true,
+      "columns": [
+        {"name": "owner_ordinal", "type": "INTEGER", "not_null": true},
+        {"name": "lineage_ordinal", "type": "INTEGER", "not_null": true},
+        {"name": "generation_ordinal", "type": "INTEGER", "not_null": true},
+        {"name": "lineage_segment_sequence", "type": "INTEGER", "not_null": true},
+        {"name": "run_ordinal", "type": "INTEGER", "not_null": true},
+        {"name": "run_segment_sequence", "type": "INTEGER", "not_null": true}
+      ],
+      "primary_key": ["owner_ordinal", "lineage_ordinal", "generation_ordinal"],
+      "unique": [],
+      "foreign_keys": [
+        {"columns": ["owner_ordinal", "lineage_ordinal", "lineage_segment_sequence"], "ref_table": "lineage_segment", "ref_columns": ["owner_ordinal", "lineage_ordinal", "sequence"]},
+        {"columns": ["owner_ordinal", "run_ordinal", "run_segment_sequence"], "ref_table": "run_segment", "ref_columns": ["owner_ordinal", "run_ordinal", "sequence"]}
+      ],
+      "table_checks": []
+    },
+    {
+      "name": "child_index",
+      "strict": true,
+      "without_rowid": true,
+      "columns": [
+        {"name": "owner_ordinal", "type": "INTEGER", "not_null": true},
+        {"name": "parent_run_ordinal", "type": "INTEGER", "not_null": true},
+        {"name": "child_run_ordinal", "type": "INTEGER", "not_null": true},
+        {"name": "sequence", "type": "INTEGER", "not_null": true}
+      ],
+      "primary_key": ["owner_ordinal", "parent_run_ordinal", "child_run_ordinal", "sequence"],
+      "unique": [],
+      "foreign_keys": [
+        {"columns": ["owner_ordinal", "parent_run_ordinal", "sequence"], "ref_table": "relation_segment", "ref_columns": ["owner_ordinal", "parent_run_ordinal", "sequence"]},
+        {"columns": ["owner_ordinal", "child_run_ordinal"], "ref_table": "run", "ref_columns": ["owner_ordinal", "ordinal"]}
+      ],
+      "table_checks": []
+    },
+    {
+      "name": "gc_state",
+      "strict": true,
+      "without_rowid": true,
+      "columns": [
+        {"name": "owner_ordinal", "type": "INTEGER", "not_null": true},
+        {"name": "gc_epoch", "type": "INTEGER", "not_null": true, "default": "0", "check": "gc_epoch >= 0"},
+        {"name": "edges_checked", "type": "INTEGER", "not_null": true, "default": "0", "check": "edges_checked IN (0, 1)"}
+      ],
+      "primary_key": ["owner_ordinal"],
+      "unique": [],
+      "foreign_keys": [
+        {"columns": ["owner_ordinal"], "ref_table": "owner", "ref_columns": ["ordinal"]}
+      ],
+      "table_checks": []
+    },
+    {
+      "name": "segment_edge",
+      "strict": true,
+      "without_rowid": true,
+      "columns": [
+        {"name": "owner_ordinal", "type": "INTEGER", "not_null": true},
+        {"name": "src_stream_kind", "type": "INTEGER", "not_null": true, "check": "src_stream_kind IN (1, 2, 3)"},
+        {"name": "src_subject_ordinal", "type": "INTEGER", "not_null": true},
+        {"name": "src_sequence", "type": "INTEGER", "not_null": true, "check": "src_sequence >= 1"},
+        {"name": "dst_stream_kind", "type": "INTEGER", "not_null": true, "check": "dst_stream_kind IN (1, 2, 3)"},
+        {"name": "dst_subject_ordinal", "type": "INTEGER", "not_null": true},
+        {"name": "dst_sequence", "type": "INTEGER", "not_null": true, "check": "dst_sequence >= 1"},
+        {"name": "edge_kind", "type": "INTEGER", "not_null": true, "check": "edge_kind IN (1, 2, 3)"},
+        {"name": "dst_run_ordinal", "type": "INTEGER"},
+        {"name": "dst_run_sequence", "type": "INTEGER"},
+        {"name": "dst_relation_parent_ordinal", "type": "INTEGER"},
+        {"name": "dst_relation_sequence", "type": "INTEGER"},
+        {"name": "dst_lineage_ordinal", "type": "INTEGER"},
+        {"name": "dst_lineage_sequence", "type": "INTEGER"}
+      ],
+      "primary_key": [
+        "owner_ordinal",
+        "src_stream_kind",
+        "src_subject_ordinal",
+        "src_sequence",
+        "dst_stream_kind",
+        "dst_subject_ordinal",
+        "dst_sequence",
+        "edge_kind"
+      ],
+      "unique": [],
+      "foreign_keys": [
+        {"columns": ["owner_ordinal"], "ref_table": "owner", "ref_columns": ["ordinal"]},
+        {"columns": ["owner_ordinal", "dst_run_ordinal", "dst_run_sequence"], "ref_table": "run_segment", "ref_columns": ["owner_ordinal", "run_ordinal", "sequence"]},
+        {"columns": ["owner_ordinal", "dst_relation_parent_ordinal", "dst_relation_sequence"], "ref_table": "relation_segment", "ref_columns": ["owner_ordinal", "parent_run_ordinal", "sequence"]},
+        {"columns": ["owner_ordinal", "dst_lineage_ordinal", "dst_lineage_sequence"], "ref_table": "lineage_segment", "ref_columns": ["owner_ordinal", "lineage_ordinal", "sequence"]}
+      ],
+      "table_checks": [
+        "(dst_stream_kind = 1) = (dst_run_ordinal IS NOT NULL AND dst_run_sequence IS NOT NULL)",
+        "(dst_stream_kind = 2) = (dst_relation_parent_ordinal IS NOT NULL AND dst_relation_sequence IS NOT NULL)",
+        "(dst_stream_kind = 3) = (dst_lineage_ordinal IS NOT NULL AND dst_lineage_sequence IS NOT NULL)",
+        "(dst_run_ordinal IS NULL) = (dst_run_sequence IS NULL)",
+        "(dst_relation_parent_ordinal IS NULL) = (dst_relation_sequence IS NULL)",
+        "(dst_lineage_ordinal IS NULL) = (dst_lineage_sequence IS NULL)",
+        "dst_run_ordinal IS NULL OR (dst_run_ordinal = dst_subject_ordinal AND dst_run_sequence = dst_sequence)",
+        "dst_relation_parent_ordinal IS NULL OR (dst_relation_parent_ordinal = dst_subject_ordinal AND dst_relation_sequence = dst_sequence)",
+        "dst_lineage_ordinal IS NULL OR (dst_lineage_ordinal = dst_subject_ordinal AND dst_lineage_sequence = dst_sequence)"
+      ]
+    },
+    {
+      "name": "migration_state",
+      "strict": true,
+      "without_rowid": true,
+      "columns": [
+        {"name": "owner_scope", "type": "TEXT", "not_null": true},
+        {"name": "migration_name", "type": "TEXT", "not_null": true},
+        {"name": "status", "type": "INTEGER", "not_null": true, "default": "0", "check": "status IN (0, 1, 2)"},
+        {"name": "pass_count", "type": "INTEGER", "not_null": true, "default": "0", "check": "pass_count >= 0"},
+        {"name": "reencoded_runs", "type": "INTEGER", "not_null": true, "default": "0", "check": "reencoded_runs >= 0"},
+        {"name": "reencoded_lineages", "type": "INTEGER", "not_null": true, "default": "0", "check": "reencoded_lineages >= 0"},
+        {"name": "reencoded_relations", "type": "INTEGER", "not_null": true, "default": "0", "check": "reencoded_relations >= 0"},
+        {"name": "skipped_live", "type": "INTEGER", "not_null": true, "default": "0", "check": "skipped_live >= 0"},
+        {"name": "skipped_seeded", "type": "INTEGER", "not_null": true, "default": "0", "check": "skipped_seeded >= 0"},
+        {"name": "detail", "type": "TEXT", "not_null": true}
+      ],
+      "primary_key": ["owner_scope", "migration_name"],
+      "unique": [],
+      "foreign_keys": [],
+      "table_checks": []
+    },
+    {
+      "name": "reencoded_stream",
+      "strict": true,
+      "without_rowid": true,
+      "columns": [
+        {"name": "owner_ordinal", "type": "INTEGER", "not_null": true},
+        {"name": "stream_kind", "type": "INTEGER", "not_null": true, "check": "stream_kind IN (1, 2)"},
+        {"name": "subject_ordinal", "type": "INTEGER", "not_null": true},
+        {"name": "head_sequence", "type": "INTEGER", "not_null": true, "check": "head_sequence >= 1"},
+        {"name": "initial_sequence", "type": "INTEGER", "check": "initial_sequence IS NULL OR initial_sequence >= 1"}
+      ],
+      "primary_key": ["owner_ordinal", "stream_kind", "subject_ordinal"],
+      "unique": [],
+      "foreign_keys": [
+        {"columns": ["owner_ordinal"], "ref_table": "owner", "ref_columns": ["ordinal"]}
+      ],
+      "table_checks": [
+        "initial_sequence IS NULL OR initial_sequence < head_sequence"
+      ]
+    },
+    {
+      "name": "shared_blob",
+      "strict": true,
+      "without_rowid": false,
+      "columns": [
+        {"name": "owner_ordinal", "type": "INTEGER", "not_null": true, "check": "owner_ordinal >= 1"},
+        {"name": "digest", "type": "BLOB", "not_null": true, "check": "length(digest) = 32"},
+        {"name": "codec", "type": "INTEGER", "not_null": true, "default": "0", "check": "codec = 0"},
+        {"name": "raw_bytes_len", "type": "INTEGER", "not_null": true, "check": "raw_bytes_len > 0"},
+        {"name": "max_rel_depth", "type": "INTEGER", "not_null": true, "check": "max_rel_depth >= 0"},
+        {"name": "body", "type": "BLOB", "not_null": true}
+      ],
+      "primary_key": ["owner_ordinal", "digest"],
+      "unique": [],
+      "foreign_keys": [
+        {"columns": ["owner_ordinal"], "ref_table": "owner", "ref_columns": ["ordinal"]}
+      ],
+      "table_checks": [
+        "length(body) = raw_bytes_len"
+      ]
+    },
+    {
+      "name": "segment_blob_edge",
+      "strict": true,
+      "without_rowid": true,
+      "columns": [
+        {"name": "owner_ordinal", "type": "INTEGER", "not_null": true, "check": "owner_ordinal >= 1"},
+        {"name": "src_stream_kind", "type": "INTEGER", "not_null": true, "check": "src_stream_kind IN (1, 2, 3)"},
+        {"name": "src_subject_ordinal", "type": "INTEGER", "not_null": true, "check": "src_subject_ordinal >= 1"},
+        {"name": "src_sequence", "type": "INTEGER", "not_null": true, "check": "src_sequence >= 1"},
+        {"name": "blob_digest", "type": "BLOB", "not_null": true, "check": "length(blob_digest) = 32"}
+      ],
+      "primary_key": ["owner_ordinal", "src_stream_kind", "src_subject_ordinal", "src_sequence", "blob_digest"],
+      "unique": [],
+      "foreign_keys": [
+        {"columns": ["owner_ordinal"], "ref_table": "owner", "ref_columns": ["ordinal"]},
+        {
+          "name": "segment_blob_edge_blob_fk",
+          "columns": ["owner_ordinal", "blob_digest"],
+          "ref_table": "shared_blob",
+          "ref_columns": ["owner_ordinal", "digest"],
+          "on_delete": "RESTRICT"
+        }
+      ],
+      "table_checks": []
+    }
+  ],
+  "indexes": [
+    {
+      "name": "segment_blob_edge_blob_idx",
+      "table": "segment_blob_edge",
+      "columns": ["owner_ordinal", "blob_digest"]
+    }
+  ],
+  "legacy_v2_tables": [
+    "program_transition_run_heads_v2",
+    "program_transition_event_log_v2",
+    "program_transition_effect_log_v2",
+    "program_transition_javascript_command_log_v2",
+    "program_transition_context_log_v1",
+    "program_transition_synthesis_log_v1",
+    "program_transition_hook_outbox_log_v1",
+    "program_run_lineage_heads_v1",
+    "program_run_generations_v1",
+    "program_run_generation_publications_v1",
+    "program_run_lineage_history_v1",
+    "program_run_lineage_runs_v1",
+    "program_graph_migration_capsules_v1",
+    "program_execution_leases_v1",
+    "program_child_relation_heads_v1",
+    "program_child_relations_v1",
+    "program_child_relation_migration_v1"
+  ],
+  "legacy_v2_guarded_tables": [
+    "program_transition_run_heads_v2",
+    "program_transition_event_log_v2",
+    "program_transition_effect_log_v2",
+    "program_transition_javascript_command_log_v2",
+    "program_transition_context_log_v1",
+    "program_transition_synthesis_log_v1",
+    "program_transition_hook_outbox_log_v1",
+    "program_run_lineage_heads_v1",
+    "program_run_generations_v1",
+    "program_run_generation_publications_v1",
+    "program_run_lineage_history_v1",
+    "program_run_lineage_runs_v1",
+    "program_graph_migration_capsules_v1",
+    "program_execution_leases_v1",
+    "program_child_relation_heads_v1",
+    "program_child_relations_v1"
+  ],
+  "legacy_v2_head_tables": [
+    {
+      "name": "program_transition_run_heads_v2",
+      "without_rowid": false,
+      "strict": false,
+      "columns": [
+        {"name": "owner_scope", "type": "TEXT", "not_null": true},
+        {"name": "run_id", "type": "TEXT", "not_null": true},
+        {"name": "run_record_bytes", "type": "BLOB", "not_null": true},
+        {"name": "journal_record_bytes", "type": "BLOB", "not_null": true},
+        {"name": "migration_plan_bytes", "type": "BLOB", "not_null": false},
+        {"name": "last_publication_bytes", "type": "BLOB", "not_null": true}
+      ],
+      "primary_key": ["owner_scope", "run_id"],
+      "unique": [],
+      "foreign_keys": [],
+      "table_checks": []
+    },
+    {
+      "name": "program_run_lineage_heads_v1",
+      "without_rowid": false,
+      "strict": false,
+      "columns": [
+        {"name": "owner_scope", "type": "TEXT", "not_null": true},
+        {"name": "lineage_id", "type": "TEXT", "not_null": true},
+        {"name": "head_bytes", "type": "BLOB", "not_null": true}
+      ],
+      "primary_key": ["owner_scope", "lineage_id"],
+      "unique": [],
+      "foreign_keys": [],
+      "table_checks": []
+    },
+    {
+      "name": "program_child_relation_heads_v1",
+      "without_rowid": false,
+      "strict": false,
+      "columns": [
+        {"name": "owner_scope", "type": "TEXT", "not_null": true},
+        {"name": "parent_run_id", "type": "TEXT", "not_null": true},
+        {"name": "head_bytes", "type": "BLOB", "not_null": true}
+      ],
+      "primary_key": ["owner_scope", "parent_run_id"],
+      "unique": [],
+      "foreign_keys": [],
+      "table_checks": []
+    }
+  ]
+}

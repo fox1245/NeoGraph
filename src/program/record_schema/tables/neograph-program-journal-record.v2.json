@@ -1,0 +1,20 @@
+{
+  "format": "neograph-program-journal-record",
+  "storage_schema_version": 2,
+  "hash": {"omit": [], "self_id": "absent"},
+  "fields": [
+    {"name": "format", "type": "format", "presence": "required"},
+    {"name": "storage_schema_version", "type": "version", "presence": "required"},
+    {"name": "id", "type": "self", "presence": "required"},
+    {"name": "previous_id", "type": {"link": ["neograph-program-journal-record"]}, "presence": "empty-means-none"},
+    {"name": "run_id", "type": "token", "presence": "required"},
+    {"name": "program_version_id", "type": "digest", "presence": "required"},
+    {"name": "bundle_id", "type": "digest", "presence": "required"},
+    {"name": "sequence", "type": {"uint": 64}, "presence": "required"},
+    {"name": "continuation", "type": {"struct": "ContinuationFenced"}, "presence": "required"},
+    {"name": "remaining_budget", "type": {"struct": "RunBudget"}, "presence": "required"},
+    {"name": "inflight_reservation", "type": {"struct": "RunBudget"}, "presence": "required"},
+    {"name": "core_checkpoint", "type": {"struct": "CoreCheckpointIdentity"}, "presence": "nullable"},
+    {"name": "timestamp_ms", "type": {"int": 64}, "presence": "required"}
+  ]
+}

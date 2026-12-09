@@ -1,0 +1,18 @@
+{
+  "format": "neograph-program-fork-compatibility",
+  "storage_schema_version": 2,
+  "hash": {"omit": [], "self_id": "absent"},
+  "fields": [
+    {"name": "format", "type": "format", "presence": "required"},
+    {"name": "storage_schema_version", "type": "version", "presence": "required"},
+    {"name": "id", "type": "self", "presence": "required"},
+    {"name": "owner_scope", "type": "token", "presence": "required"},
+    {"name": "source_run_id", "type": "token", "presence": "required"},
+    {"name": "source_program_version_id", "type": "digest", "presence": "required"},
+    {"name": "source_checkpoint_id", "type": "token", "presence": "required"},
+    {"name": "target_program_version_id", "type": "digest", "presence": "required"},
+    {"name": "status", "type": "text", "presence": "required"},
+    {"name": "witnesses", "type": {"list": {"struct": "ForkCompatibilityWitness"}}, "presence": "required"},
+    {"name": "initial_resume_binding", "type": {"struct": "ForkInitialResumeBinding"}, "presence": "nullable"}
+  ]
+}

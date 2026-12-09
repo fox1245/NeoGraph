@@ -1,0 +1,561 @@
+{
+  "table_prefix": "neograph_program_v3_",
+  "legacy_table_prefix": "neograph_",
+  "text_collation": "C",
+  "schema_lock_key": "neograph_program_v3_schema",
+  "legacy_relation_migration_lock_key": "neograph_program_child_relation_migration_v1",
+  "cas_guard_table": "neograph_program_transition_cas_guard_v1",
+  "cas_guard_constraint": "neograph_program_transition_cas_miss",
+  "store_header_defaults": {
+    "row_id": 1,
+    "format_version": 3,
+    "metadata_version": 1
+  },
+  "writer_generation": 1,
+  "writer_generation_setting": "neograph.writer_generation",
+  "v2_write_guard_function": "neograph_program_v2_write_guard",
+  "v2_write_guard_trigger": "neograph_guard_01_v2_writer",
+  "v2_v3_stream_guard_function": "neograph_program_v2_v3_stream_guard",
+  "v2_v3_stream_guard_trigger": "neograph_guard_02_v2_v3_stream",
+  "v2_write_guard_lock_key": "neograph_program_v3_guard",
+  "v2_write_targets_v3_constraint": "neograph_v2_write_targets_v3_stream",
+  "older_binary_guard_error_message": "neograph: database requires a newer NeoGraph binary",
+  "write_formats": {
+    "v2": 2,
+    "v3": 3
+  },
+  "digest_bytes": 32,
+  "max_param_bytes": 1073741823,
+  "fetch_batch_keys": 4096,
+  "unique_violation_sqlstate": "23505",
+  "foreign_key_violation_sqlstate": "23503",
+  "serialization_failure_sqlstate": "40001",
+  "excluded_tables": [
+    "thread",
+    "core_segment",
+    "history_kinds"
+  ],
+  "stream_segments": [
+    {
+      "kind": "Run",
+      "code": 1,
+      "table": "run_segment",
+      "subject_column": "run_ordinal"
+    },
+    {
+      "kind": "Relation",
+      "code": 2,
+      "table": "relation_segment",
+      "subject_column": "parent_run_ordinal"
+    },
+    {
+      "kind": "Lineage",
+      "code": 3,
+      "table": "lineage_segment",
+      "subject_column": "lineage_ordinal"
+    }
+  ],
+  "tables": [
+    {
+      "name": "codec_profile",
+      "columns": [
+        {"name": "profile_id", "type": "BIGINT", "primary_key": true, "not_null": true, "check": "profile_id >= 0"},
+        {"name": "container_version", "type": "BIGINT", "not_null": true, "check": "container_version >= 1"},
+        {"name": "field_table_version", "type": "BIGINT", "not_null": true, "check": "field_table_version >= 1"},
+        {"name": "codec_id", "type": "BIGINT", "not_null": true, "check": "codec_id >= 0"},
+        {"name": "dictionary_id", "type": "BIGINT"},
+        {"name": "window_log", "type": "BIGINT"},
+        {"name": "level", "type": "BIGINT"},
+        {"name": "restart_frame_k", "type": "BIGINT", "check": "restart_frame_k IS NULL OR restart_frame_k >= 1"}
+      ],
+      "primary_key": ["profile_id"],
+      "unique": [],
+      "foreign_keys": [],
+      "table_checks": []
+    },
+    {
+      "name": "store_header",
+      "columns": [
+        {"name": "id", "type": "BIGINT", "primary_key": true, "not_null": true, "check": "id = 1"},
+        {"name": "format_version", "type": "BIGINT", "not_null": true, "check": "format_version >= 1"},
+        {"name": "write_format", "type": "BIGINT", "not_null": true, "check": "write_format IN (2, 3)"},
+        {"name": "metadata_version", "type": "BIGINT", "not_null": true, "check": "metadata_version >= 1"}
+      ],
+      "primary_key": ["id"],
+      "unique": [],
+      "foreign_keys": [],
+      "table_checks": []
+    },
+    {
+      "name": "owner",
+      "columns": [
+        {"name": "ordinal", "type": "BIGINT", "primary_key": true, "not_null": true, "identity": true, "check": "ordinal >= 1"},
+        {"name": "owner_scope", "type": "TEXT", "not_null": true, "unique": true}
+      ],
+      "primary_key": ["ordinal"],
+      "unique": [],
+      "foreign_keys": [],
+      "table_checks": []
+    },
+    {
+      "name": "lineage",
+      "columns": [
+        {"name": "ordinal", "type": "BIGINT", "primary_key": true, "not_null": true, "identity": true, "check": "ordinal >= 1"},
+        {"name": "owner_ordinal", "type": "BIGINT", "not_null": true, "check": "owner_ordinal >= 1"},
+        {"name": "lineage_id", "type": "TEXT", "not_null": true}
+      ],
+      "primary_key": ["ordinal"],
+      "unique": [
+        ["owner_ordinal", "lineage_id"],
+        ["owner_ordinal", "ordinal"]
+      ],
+      "foreign_keys": [
+        {"columns": ["owner_ordinal"], "ref_table": "owner", "ref_columns": ["ordinal"]}
+      ],
+      "table_checks": []
+    },
+    {
+      "name": "run",
+      "columns": [
+        {"name": "ordinal", "type": "BIGINT", "primary_key": true, "not_null": true, "identity": true, "check": "ordinal >= 1"},
+        {"name": "owner_ordinal", "type": "BIGINT", "not_null": true, "check": "owner_ordinal >= 1"},
+        {"name": "run_id", "type": "TEXT", "not_null": true},
+        {"name": "lineage_ordinal", "type": "BIGINT", "check": "lineage_ordinal IS NULL OR lineage_ordinal >= 1"}
+      ],
+      "primary_key": ["ordinal"],
+      "unique": [
+        ["owner_ordinal", "run_id"],
+        ["owner_ordinal", "ordinal"]
+      ],
+      "foreign_keys": [
+        {"columns": ["owner_ordinal"], "ref_table": "owner", "ref_columns": ["ordinal"]},
+        {"columns": ["owner_ordinal", "lineage_ordinal"], "ref_table": "lineage", "ref_columns": ["owner_ordinal", "ordinal"]}
+      ],
+      "table_checks": []
+    },
+    {
+      "name": "run_segment",
+      "columns": [
+        {"name": "owner_ordinal", "type": "BIGINT", "not_null": true, "check": "owner_ordinal >= 1"},
+        {"name": "run_ordinal", "type": "BIGINT", "not_null": true, "check": "run_ordinal >= 1"},
+        {"name": "sequence", "type": "BIGINT", "not_null": true, "check": "sequence >= 1"},
+        {"name": "header", "type": "BYTEA", "not_null": true, "check": "octet_length(header) > 0"},
+        {"name": "body", "type": "BYTEA", "not_null": true},
+        {"name": "peers", "type": "BYTEA"}
+      ],
+      "primary_key": ["owner_ordinal", "run_ordinal", "sequence"],
+      "unique": [],
+      "foreign_keys": [
+        {"columns": ["owner_ordinal", "run_ordinal"], "ref_table": "run", "ref_columns": ["owner_ordinal", "ordinal"]}
+      ],
+      "table_checks": []
+    },
+    {
+      "name": "lineage_segment",
+      "columns": [
+        {"name": "owner_ordinal", "type": "BIGINT", "not_null": true, "check": "owner_ordinal >= 1"},
+        {"name": "lineage_ordinal", "type": "BIGINT", "not_null": true, "check": "lineage_ordinal >= 1"},
+        {"name": "sequence", "type": "BIGINT", "not_null": true, "check": "sequence >= 1"},
+        {"name": "generation_ordinal", "type": "BIGINT", "check": "generation_ordinal IS NULL OR generation_ordinal >= 1"},
+        {"name": "header", "type": "BYTEA", "not_null": true, "check": "octet_length(header) > 0"},
+        {"name": "body", "type": "BYTEA", "not_null": true},
+        {"name": "peers", "type": "BYTEA"}
+      ],
+      "primary_key": ["owner_ordinal", "lineage_ordinal", "sequence"],
+      "unique": [],
+      "foreign_keys": [
+        {"columns": ["owner_ordinal", "lineage_ordinal"], "ref_table": "lineage", "ref_columns": ["owner_ordinal", "ordinal"]}
+      ],
+      "table_checks": []
+    },
+    {
+      "name": "relation_segment",
+      "columns": [
+        {"name": "owner_ordinal", "type": "BIGINT", "not_null": true, "check": "owner_ordinal >= 1"},
+        {"name": "parent_run_ordinal", "type": "BIGINT", "not_null": true, "check": "parent_run_ordinal >= 1"},
+        {"name": "sequence", "type": "BIGINT", "not_null": true, "check": "sequence >= 1"},
+        {"name": "child_run_ordinal", "type": "BIGINT", "check": "child_run_ordinal IS NULL OR child_run_ordinal >= 1"},
+        {"name": "header", "type": "BYTEA", "not_null": true, "check": "octet_length(header) > 0"},
+        {"name": "body", "type": "BYTEA", "not_null": true},
+        {"name": "peers", "type": "BYTEA"}
+      ],
+      "primary_key": ["owner_ordinal", "parent_run_ordinal", "sequence"],
+      "unique": [],
+      "foreign_keys": [
+        {"columns": ["owner_ordinal", "parent_run_ordinal"], "ref_table": "run", "ref_columns": ["owner_ordinal", "ordinal"]},
+        {"columns": ["owner_ordinal", "child_run_ordinal"], "ref_table": "run", "ref_columns": ["owner_ordinal", "ordinal"]}
+      ],
+      "table_checks": []
+    },
+    {
+      "name": "run_ref",
+      "columns": [
+        {"name": "owner_ordinal", "type": "BIGINT", "not_null": true, "check": "owner_ordinal >= 1"},
+        {"name": "run_ordinal", "type": "BIGINT", "not_null": true, "check": "run_ordinal >= 1"},
+        {"name": "sequence", "type": "BIGINT", "not_null": true, "check": "sequence >= 1"},
+        {"name": "fence", "type": "BIGINT", "not_null": true, "check": "fence >= 1"},
+        {"name": "head_id", "type": "TEXT", "not_null": true},
+        {"name": "lease_id", "type": "TEXT"},
+        {"name": "lease_segment_sequence", "type": "BIGINT", "check": "lease_segment_sequence IS NULL OR lease_segment_sequence >= 1"},
+        {"name": "latest_command_sequence", "type": "BIGINT", "check": "latest_command_sequence IS NULL OR latest_command_sequence >= 1"},
+        {"name": "from_v2", "type": "BIGINT", "not_null": true, "default": "0", "check": "from_v2 IN (0, 1)"}
+      ],
+      "primary_key": ["owner_ordinal", "run_ordinal"],
+      "unique": [],
+      "foreign_keys": [
+        {"columns": ["owner_ordinal", "run_ordinal"], "ref_table": "run", "ref_columns": ["owner_ordinal", "ordinal"]},
+        {"columns": ["owner_ordinal", "run_ordinal", "sequence"], "ref_table": "run_segment", "ref_columns": ["owner_ordinal", "run_ordinal", "sequence"]},
+        {"columns": ["owner_ordinal", "run_ordinal", "lease_segment_sequence"], "ref_table": "run_segment", "ref_columns": ["owner_ordinal", "run_ordinal", "sequence"]},
+        {"columns": ["owner_ordinal", "run_ordinal", "latest_command_sequence"], "ref_table": "run_segment", "ref_columns": ["owner_ordinal", "run_ordinal", "sequence"]}
+      ],
+      "table_checks": [
+        "(lease_id IS NULL) = (lease_segment_sequence IS NULL)",
+        "lease_segment_sequence IS NULL OR lease_segment_sequence <= sequence",
+        "latest_command_sequence IS NULL OR latest_command_sequence <= sequence"
+      ]
+    },
+    {
+      "name": "lineage_ref",
+      "columns": [
+        {"name": "owner_ordinal", "type": "BIGINT", "not_null": true, "check": "owner_ordinal >= 1"},
+        {"name": "lineage_ordinal", "type": "BIGINT", "not_null": true, "check": "lineage_ordinal >= 1"},
+        {"name": "sequence", "type": "BIGINT", "not_null": true, "check": "sequence >= 1"},
+        {"name": "head_id", "type": "TEXT", "not_null": true},
+        {"name": "from_v2", "type": "BIGINT", "not_null": true, "default": "0", "check": "from_v2 IN (0, 1)"}
+      ],
+      "primary_key": ["owner_ordinal", "lineage_ordinal"],
+      "unique": [],
+      "foreign_keys": [
+        {"columns": ["owner_ordinal", "lineage_ordinal"], "ref_table": "lineage", "ref_columns": ["owner_ordinal", "ordinal"]},
+        {"columns": ["owner_ordinal", "lineage_ordinal", "sequence"], "ref_table": "lineage_segment", "ref_columns": ["owner_ordinal", "lineage_ordinal", "sequence"]}
+      ],
+      "table_checks": []
+    },
+    {
+      "name": "relation_ref",
+      "columns": [
+        {"name": "owner_ordinal", "type": "BIGINT", "not_null": true, "check": "owner_ordinal >= 1"},
+        {"name": "parent_run_ordinal", "type": "BIGINT", "not_null": true, "check": "parent_run_ordinal >= 1"},
+        {"name": "sequence", "type": "BIGINT", "not_null": true, "check": "sequence >= 1"},
+        {"name": "head_id", "type": "TEXT", "not_null": true},
+        {"name": "from_v2", "type": "BIGINT", "not_null": true, "default": "0", "check": "from_v2 IN (0, 1)"}
+      ],
+      "primary_key": ["owner_ordinal", "parent_run_ordinal"],
+      "unique": [],
+      "foreign_keys": [
+        {"columns": ["owner_ordinal", "parent_run_ordinal"], "ref_table": "run", "ref_columns": ["owner_ordinal", "ordinal"]},
+        {"columns": ["owner_ordinal", "parent_run_ordinal", "sequence"], "ref_table": "relation_segment", "ref_columns": ["owner_ordinal", "parent_run_ordinal", "sequence"]}
+      ],
+      "table_checks": []
+    },
+    {
+      "name": "effect_id_index",
+      "columns": [
+        {"name": "owner_ordinal", "type": "BIGINT", "not_null": true, "check": "owner_ordinal >= 1"},
+        {"name": "run_ordinal", "type": "BIGINT", "not_null": true, "check": "run_ordinal >= 1"},
+        {"name": "digest", "type": "BYTEA", "not_null": true, "check": "octet_length(digest) = 32"},
+        {"name": "sequence", "type": "BIGINT", "not_null": true, "check": "sequence >= 1"}
+      ],
+      "primary_key": ["owner_ordinal", "run_ordinal", "digest"],
+      "unique": [],
+      "foreign_keys": [
+        {"columns": ["owner_ordinal", "run_ordinal", "sequence"], "ref_table": "run_segment", "ref_columns": ["owner_ordinal", "run_ordinal", "sequence"]}
+      ],
+      "table_checks": []
+    },
+    {
+      "name": "capsule_index",
+      "columns": [
+        {"name": "owner_ordinal", "type": "BIGINT", "not_null": true, "check": "owner_ordinal >= 1"},
+        {"name": "run_ordinal", "type": "BIGINT", "not_null": true, "check": "run_ordinal >= 1"},
+        {"name": "digest", "type": "BYTEA", "not_null": true, "check": "octet_length(digest) = 32"},
+        {"name": "sequence", "type": "BIGINT", "not_null": true, "check": "sequence >= 1"}
+      ],
+      "primary_key": ["owner_ordinal", "run_ordinal", "digest"],
+      "unique": [],
+      "foreign_keys": [
+        {"columns": ["owner_ordinal", "run_ordinal", "sequence"], "ref_table": "run_segment", "ref_columns": ["owner_ordinal", "run_ordinal", "sequence"]}
+      ],
+      "table_checks": []
+    },
+    {
+      "name": "synthesis_head_index",
+      "columns": [
+        {"name": "owner_ordinal", "type": "BIGINT", "not_null": true, "check": "owner_ordinal >= 1"},
+        {"name": "run_ordinal", "type": "BIGINT", "not_null": true, "check": "run_ordinal >= 1"},
+        {"name": "digest", "type": "BYTEA", "not_null": true, "check": "octet_length(digest) = 32"},
+        {"name": "sequence", "type": "BIGINT", "not_null": true, "check": "sequence >= 1"}
+      ],
+      "primary_key": ["owner_ordinal", "run_ordinal", "digest"],
+      "unique": [],
+      "foreign_keys": [
+        {"columns": ["owner_ordinal", "run_ordinal", "sequence"], "ref_table": "run_segment", "ref_columns": ["owner_ordinal", "run_ordinal", "sequence"]}
+      ],
+      "table_checks": []
+    },
+    {
+      "name": "generation_index",
+      "columns": [
+        {"name": "owner_ordinal", "type": "BIGINT", "not_null": true, "check": "owner_ordinal >= 1"},
+        {"name": "lineage_ordinal", "type": "BIGINT", "not_null": true, "check": "lineage_ordinal >= 1"},
+        {"name": "generation_ordinal", "type": "BIGINT", "not_null": true, "check": "generation_ordinal >= 1"},
+        {"name": "lineage_segment_sequence", "type": "BIGINT", "not_null": true, "check": "lineage_segment_sequence >= 1"},
+        {"name": "run_ordinal", "type": "BIGINT", "not_null": true, "check": "run_ordinal >= 1"},
+        {"name": "run_segment_sequence", "type": "BIGINT", "not_null": true, "check": "run_segment_sequence >= 1"}
+      ],
+      "primary_key": ["owner_ordinal", "lineage_ordinal", "generation_ordinal"],
+      "unique": [],
+      "foreign_keys": [
+        {"columns": ["owner_ordinal", "lineage_ordinal", "lineage_segment_sequence"], "ref_table": "lineage_segment", "ref_columns": ["owner_ordinal", "lineage_ordinal", "sequence"]},
+        {"columns": ["owner_ordinal", "run_ordinal", "run_segment_sequence"], "ref_table": "run_segment", "ref_columns": ["owner_ordinal", "run_ordinal", "sequence"]}
+      ],
+      "table_checks": []
+    },
+    {
+      "name": "child_index",
+      "columns": [
+        {"name": "owner_ordinal", "type": "BIGINT", "not_null": true, "check": "owner_ordinal >= 1"},
+        {"name": "parent_run_ordinal", "type": "BIGINT", "not_null": true, "check": "parent_run_ordinal >= 1"},
+        {"name": "child_run_ordinal", "type": "BIGINT", "not_null": true, "check": "child_run_ordinal >= 1"},
+        {"name": "sequence", "type": "BIGINT", "not_null": true, "check": "sequence >= 1"}
+      ],
+      "primary_key": ["owner_ordinal", "parent_run_ordinal", "child_run_ordinal", "sequence"],
+      "unique": [],
+      "foreign_keys": [
+        {"columns": ["owner_ordinal", "parent_run_ordinal", "sequence"], "ref_table": "relation_segment", "ref_columns": ["owner_ordinal", "parent_run_ordinal", "sequence"]},
+        {"columns": ["owner_ordinal", "child_run_ordinal"], "ref_table": "run", "ref_columns": ["owner_ordinal", "ordinal"]}
+      ],
+      "table_checks": []
+    },
+    {
+      "name": "gc_state",
+      "columns": [
+        {"name": "owner_ordinal", "type": "BIGINT", "not_null": true, "check": "owner_ordinal >= 1"},
+        {"name": "gc_epoch", "type": "BIGINT", "not_null": true, "default": "0", "check": "gc_epoch >= 0"},
+        {"name": "edges_checked", "type": "BIGINT", "not_null": true, "default": "0", "check": "edges_checked IN (0, 1)"}
+      ],
+      "primary_key": ["owner_ordinal"],
+      "unique": [],
+      "foreign_keys": [
+        {"columns": ["owner_ordinal"], "ref_table": "owner", "ref_columns": ["ordinal"]}
+      ],
+      "table_checks": []
+    },
+    {
+      "name": "segment_edge",
+      "columns": [
+        {"name": "owner_ordinal", "type": "BIGINT", "not_null": true, "check": "owner_ordinal >= 1"},
+        {"name": "src_stream_kind", "type": "BIGINT", "not_null": true, "check": "src_stream_kind IN (1, 2, 3)"},
+        {"name": "src_subject_ordinal", "type": "BIGINT", "not_null": true, "check": "src_subject_ordinal >= 1"},
+        {"name": "src_sequence", "type": "BIGINT", "not_null": true, "check": "src_sequence >= 1"},
+        {"name": "dst_stream_kind", "type": "BIGINT", "not_null": true, "check": "dst_stream_kind IN (1, 2, 3)"},
+        {"name": "dst_subject_ordinal", "type": "BIGINT", "not_null": true, "check": "dst_subject_ordinal >= 1"},
+        {"name": "dst_sequence", "type": "BIGINT", "not_null": true, "check": "dst_sequence >= 1"},
+        {"name": "edge_kind", "type": "BIGINT", "not_null": true, "check": "edge_kind IN (1, 2, 3)"},
+        {"name": "dst_run_ordinal", "type": "BIGINT", "check": "dst_run_ordinal IS NULL OR dst_run_ordinal >= 1"},
+        {"name": "dst_run_sequence", "type": "BIGINT", "check": "dst_run_sequence IS NULL OR dst_run_sequence >= 1"},
+        {"name": "dst_relation_parent_ordinal", "type": "BIGINT", "check": "dst_relation_parent_ordinal IS NULL OR dst_relation_parent_ordinal >= 1"},
+        {"name": "dst_relation_sequence", "type": "BIGINT", "check": "dst_relation_sequence IS NULL OR dst_relation_sequence >= 1"},
+        {"name": "dst_lineage_ordinal", "type": "BIGINT", "check": "dst_lineage_ordinal IS NULL OR dst_lineage_ordinal >= 1"},
+        {"name": "dst_lineage_sequence", "type": "BIGINT", "check": "dst_lineage_sequence IS NULL OR dst_lineage_sequence >= 1"}
+      ],
+      "primary_key": [
+        "owner_ordinal",
+        "src_stream_kind",
+        "src_subject_ordinal",
+        "src_sequence",
+        "dst_stream_kind",
+        "dst_subject_ordinal",
+        "dst_sequence",
+        "edge_kind"
+      ],
+      "unique": [],
+      "foreign_keys": [
+        {"columns": ["owner_ordinal"], "ref_table": "owner", "ref_columns": ["ordinal"]},
+        {"columns": ["owner_ordinal", "dst_run_ordinal", "dst_run_sequence"], "ref_table": "run_segment", "ref_columns": ["owner_ordinal", "run_ordinal", "sequence"]},
+        {"columns": ["owner_ordinal", "dst_relation_parent_ordinal", "dst_relation_sequence"], "ref_table": "relation_segment", "ref_columns": ["owner_ordinal", "parent_run_ordinal", "sequence"]},
+        {"columns": ["owner_ordinal", "dst_lineage_ordinal", "dst_lineage_sequence"], "ref_table": "lineage_segment", "ref_columns": ["owner_ordinal", "lineage_ordinal", "sequence"]}
+      ],
+      "table_checks": [
+        "(dst_stream_kind = 1) = (dst_run_ordinal IS NOT NULL AND dst_run_sequence IS NOT NULL)",
+        "(dst_stream_kind = 2) = (dst_relation_parent_ordinal IS NOT NULL AND dst_relation_sequence IS NOT NULL)",
+        "(dst_stream_kind = 3) = (dst_lineage_ordinal IS NOT NULL AND dst_lineage_sequence IS NOT NULL)",
+        "(dst_run_ordinal IS NULL) = (dst_run_sequence IS NULL)",
+        "(dst_relation_parent_ordinal IS NULL) = (dst_relation_sequence IS NULL)",
+        "(dst_lineage_ordinal IS NULL) = (dst_lineage_sequence IS NULL)",
+        "dst_run_ordinal IS NULL OR (dst_run_ordinal = dst_subject_ordinal AND dst_run_sequence = dst_sequence)",
+        "dst_relation_parent_ordinal IS NULL OR (dst_relation_parent_ordinal = dst_subject_ordinal AND dst_relation_sequence = dst_sequence)",
+        "dst_lineage_ordinal IS NULL OR (dst_lineage_ordinal = dst_subject_ordinal AND dst_lineage_sequence = dst_sequence)"
+      ]
+    },
+    {
+      "name": "migration_state",
+      "columns": [
+        {"name": "owner_scope", "type": "TEXT", "not_null": true},
+        {"name": "migration_name", "type": "TEXT", "not_null": true},
+        {"name": "status", "type": "BIGINT", "not_null": true, "default": "0", "check": "status IN (0, 1, 2)"},
+        {"name": "pass_count", "type": "BIGINT", "not_null": true, "default": "0", "check": "pass_count >= 0"},
+        {"name": "reencoded_runs", "type": "BIGINT", "not_null": true, "default": "0", "check": "reencoded_runs >= 0"},
+        {"name": "reencoded_lineages", "type": "BIGINT", "not_null": true, "default": "0", "check": "reencoded_lineages >= 0"},
+        {"name": "reencoded_relations", "type": "BIGINT", "not_null": true, "default": "0", "check": "reencoded_relations >= 0"},
+        {"name": "skipped_live", "type": "BIGINT", "not_null": true, "default": "0", "check": "skipped_live >= 0"},
+        {"name": "skipped_seeded", "type": "BIGINT", "not_null": true, "default": "0", "check": "skipped_seeded >= 0"},
+        {"name": "detail", "type": "TEXT", "not_null": true}
+      ],
+      "primary_key": ["owner_scope", "migration_name"],
+      "unique": [],
+      "foreign_keys": [],
+      "table_checks": []
+    },
+    {
+      "name": "reencoded_stream",
+      "columns": [
+        {"name": "owner_ordinal", "type": "BIGINT", "not_null": true, "check": "owner_ordinal >= 1"},
+        {"name": "stream_kind", "type": "BIGINT", "not_null": true, "check": "stream_kind IN (1, 2)"},
+        {"name": "subject_ordinal", "type": "BIGINT", "not_null": true, "check": "subject_ordinal >= 1"},
+        {"name": "head_sequence", "type": "BIGINT", "not_null": true, "check": "head_sequence >= 1"},
+        {"name": "initial_sequence", "type": "BIGINT", "check": "initial_sequence IS NULL OR initial_sequence >= 1"}
+      ],
+      "primary_key": ["owner_ordinal", "stream_kind", "subject_ordinal"],
+      "unique": [],
+      "foreign_keys": [
+        {"columns": ["owner_ordinal"], "ref_table": "owner", "ref_columns": ["ordinal"]}
+      ],
+      "table_checks": [
+        "initial_sequence IS NULL OR initial_sequence < head_sequence"
+      ]
+    },
+    {
+      "name": "shared_blob",
+      "columns": [
+        {"name": "owner_ordinal", "type": "BIGINT", "not_null": true, "check": "owner_ordinal >= 1"},
+        {"name": "digest", "type": "BYTEA", "not_null": true, "check": "octet_length(digest) = 32"},
+        {"name": "codec", "type": "BIGINT", "not_null": true, "default": "0", "check": "codec = 0"},
+        {"name": "raw_bytes_len", "type": "BIGINT", "not_null": true, "check": "raw_bytes_len > 0"},
+        {"name": "max_rel_depth", "type": "BIGINT", "not_null": true, "check": "max_rel_depth >= 0"},
+        {"name": "body", "type": "BYTEA", "not_null": true}
+      ],
+      "primary_key": ["owner_ordinal", "digest"],
+      "unique": [],
+      "foreign_keys": [
+        {"columns": ["owner_ordinal"], "ref_table": "owner", "ref_columns": ["ordinal"]}
+      ],
+      "table_checks": [
+        "octet_length(body) = raw_bytes_len"
+      ]
+    },
+    {
+      "name": "segment_blob_edge",
+      "columns": [
+        {"name": "owner_ordinal", "type": "BIGINT", "not_null": true, "check": "owner_ordinal >= 1"},
+        {"name": "src_stream_kind", "type": "BIGINT", "not_null": true, "check": "src_stream_kind IN (1, 2, 3)"},
+        {"name": "src_subject_ordinal", "type": "BIGINT", "not_null": true, "check": "src_subject_ordinal >= 1"},
+        {"name": "src_sequence", "type": "BIGINT", "not_null": true, "check": "src_sequence >= 1"},
+        {"name": "blob_digest", "type": "BYTEA", "not_null": true, "check": "octet_length(blob_digest) = 32"}
+      ],
+      "primary_key": ["owner_ordinal", "src_stream_kind", "src_subject_ordinal", "src_sequence", "blob_digest"],
+      "unique": [],
+      "foreign_keys": [
+        {"columns": ["owner_ordinal"], "ref_table": "owner", "ref_columns": ["ordinal"]},
+        {
+          "name": "segment_blob_edge_blob_fk",
+          "columns": ["owner_ordinal", "blob_digest"],
+          "ref_table": "shared_blob",
+          "ref_columns": ["owner_ordinal", "digest"],
+          "on_delete": "RESTRICT"
+        }
+      ],
+      "table_checks": []
+    }
+  ],
+  "indexes": [
+    {
+      "name": "segment_blob_edge_blob_idx",
+      "table": "segment_blob_edge",
+      "columns": ["owner_ordinal", "blob_digest"]
+    }
+  ],
+  "legacy_v2_tables": [
+    "neograph_program_transition_run_heads_v2",
+    "neograph_program_transition_event_log_v2",
+    "neograph_program_transition_effect_log_v2",
+    "neograph_program_transition_javascript_command_log_v2",
+    "neograph_program_transition_context_log_v1",
+    "neograph_program_transition_synthesis_log_v1",
+    "neograph_program_transition_hook_outbox_log_v1",
+    "neograph_program_run_lineage_heads_v1",
+    "neograph_program_run_generations_v1",
+    "neograph_program_run_generation_publications_v1",
+    "neograph_program_run_lineage_history_v1",
+    "neograph_program_run_lineage_runs_v1",
+    "neograph_program_graph_migration_capsules_v1",
+    "neograph_program_execution_leases_v1",
+    "neograph_program_child_relation_heads_v1",
+    "neograph_program_child_relations_v1",
+    "neograph_program_child_relation_migration_v1"
+  ],
+  "legacy_v2_indexes": [
+    "neograph_program_transition_synthesis_run_v1",
+    "neograph_program_transition_hook_outbox_run_v1",
+    "neograph_program_child_relations_open_v1"
+  ],
+  "legacy_v2_guarded_tables": [
+    "neograph_program_transition_run_heads_v2",
+    "neograph_program_transition_event_log_v2",
+    "neograph_program_transition_effect_log_v2",
+    "neograph_program_transition_javascript_command_log_v2",
+    "neograph_program_transition_context_log_v1",
+    "neograph_program_transition_synthesis_log_v1",
+    "neograph_program_transition_hook_outbox_log_v1",
+    "neograph_program_run_lineage_heads_v1",
+    "neograph_program_run_generations_v1",
+    "neograph_program_run_generation_publications_v1",
+    "neograph_program_run_lineage_history_v1",
+    "neograph_program_run_lineage_runs_v1",
+    "neograph_program_graph_migration_capsules_v1",
+    "neograph_program_execution_leases_v1",
+    "neograph_program_child_relation_heads_v1",
+    "neograph_program_child_relations_v1"
+  ],
+  "legacy_v2_head_tables": [
+    {
+      "name": "neograph_program_transition_run_heads_v2",
+      "columns": [
+        {"name": "owner_scope", "type": "TEXT", "not_null": true},
+        {"name": "run_id", "type": "TEXT", "not_null": true},
+        {"name": "run_record_bytes", "type": "TEXT", "not_null": true},
+        {"name": "journal_record_bytes", "type": "TEXT", "not_null": true},
+        {"name": "migration_plan_bytes", "type": "TEXT", "not_null": false},
+        {"name": "last_publication_bytes", "type": "TEXT", "not_null": true}
+      ],
+      "primary_key": ["owner_scope", "run_id"],
+      "unique": [],
+      "foreign_keys": [],
+      "table_checks": []
+    },
+    {
+      "name": "neograph_program_run_lineage_heads_v1",
+      "columns": [
+        {"name": "owner_scope", "type": "TEXT", "not_null": true},
+        {"name": "lineage_id", "type": "TEXT", "not_null": true},
+        {"name": "head_bytes", "type": "TEXT", "not_null": true}
+      ],
+      "primary_key": ["owner_scope", "lineage_id"],
+      "unique": [],
+      "foreign_keys": [],
+      "table_checks": []
+    },
+    {
+      "name": "neograph_program_child_relation_heads_v1",
+      "columns": [
+        {"name": "owner_scope", "type": "TEXT", "not_null": true},
+        {"name": "parent_run_id", "type": "TEXT", "not_null": true},
+        {"name": "head_bytes", "type": "TEXT", "not_null": true}
+      ],
+      "primary_key": ["owner_scope", "parent_run_id"],
+      "unique": [],
+      "foreign_keys": [],
+      "table_checks": []
+    }
+  ]
+}

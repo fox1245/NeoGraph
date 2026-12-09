@@ -1,0 +1,30 @@
+{
+  "format": "neograph-context-assembly-receipt",
+  "storage_schema_version": 2,
+  "hash": {"omit": [], "self_id": "absent", "domain": "context-assembly-receipt/v2"},
+  "fields": [
+    {"name": "format", "type": "format", "presence": "required"},
+    {"name": "storage_schema_version", "type": "version", "presence": "required"},
+    {"name": "id", "type": "self", "presence": "required"},
+    {"name": "context_epoch_id", "type": "digest", "presence": "required"},
+    {"name": "normalized_request_digest", "type": "digest", "presence": "required"},
+    {"name": "message_window_digest", "type": "digest", "presence": "required"},
+    {"name": "artifact_ids", "type": {"list": "digest"}, "presence": "required"},
+    {"name": "required_skill_artifact_ids", "type": {"list": "digest"}, "presence": "required"},
+    {"name": "raw_from_sequence", "type": {"uint": 64}, "presence": "required"},
+    {"name": "raw_through_sequence", "type": {"uint": 64}, "presence": "required"},
+    {"name": "estimated_input_tokens", "type": {"uint": 64}, "presence": "required"},
+    {"name": "mandatory_input_tokens", "type": {"uint": 64}, "presence": "required"},
+    {"name": "assembled_artifact_ids", "type": {"list": "digest"}, "presence": "absent-unless-set"},
+    {"name": "artifact_classes", "type": "json", "presence": "absent-unless-set", "requires": "assembled_artifact_ids"},
+    {"name": "class_sources", "type": "json", "presence": "absent-unless-set", "requires": "assembled_artifact_ids"},
+    {"name": "class_rule_version", "type": {"uint": 32}, "presence": "absent-unless-set", "requires": "assembled_artifact_ids"},
+    {"name": "encoder_family", "type": "token", "presence": "absent-unless-set"},
+    {"name": "stable_boundary", "type": {"struct": "ContextPrefixBoundary"}, "presence": "absent-unless-set"},
+    {"name": "prefix_boundary", "type": {"struct": "ContextPrefixBoundary"}, "presence": "absent-unless-set"},
+    {"name": "prefix_digest", "type": "digest", "presence": "absent-unless-set"},
+    {"name": "tools_digest", "type": "digest", "presence": "absent-unless-set"},
+    {"name": "break_reason", "type": "token", "presence": "absent-unless-set"}
+  ],
+  "json_schema": "context-assembly-receipt-v2.schema.json"
+}

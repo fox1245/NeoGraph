@@ -1,0 +1,21 @@
+{
+  "format": "neograph-program-pending-effect",
+  "storage_schema_version": 2,
+  "hash": {"omit": [], "self_id": "none"},
+  "fields": [
+    {"name": "format", "type": "format", "presence": "required"},
+    {"name": "storage_schema_version", "type": "version", "presence": "required"},
+    {"name": "operation_id", "type": "token", "presence": "required"},
+    {"name": "call_id", "type": "token", "presence": "required"},
+    {"name": "effect_id", "type": "token", "presence": "required"},
+    {"name": "result_schema", "type": "json", "presence": "required"},
+    {"name": "payload", "type": "json", "presence": "required"},
+    {"name": "expires_at_unix_ms", "type": {"uint": 64}, "presence": "nullable"},
+    {"name": "effect_mode", "type": "text", "presence": "required"},
+    {"name": "idempotency", "type": "text", "presence": "required"},
+    {"name": "core_interrupt", "type": "json", "presence": "required"},
+    {"name": "state", "type": "text", "presence": "required"},
+    {"name": "reconciliation", "type": "text", "presence": "required"},
+    {"name": "reconciled_result", "type": "json", "presence": "required"}
+  ]
+}

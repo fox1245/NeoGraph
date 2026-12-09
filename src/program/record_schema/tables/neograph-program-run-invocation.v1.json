@@ -1,0 +1,24 @@
+{
+  "format": "neograph-program-run-invocation",
+  "storage_schema_version": 1,
+  "hash": {"omit": ["format", "storage_schema_version", "idempotency_key"], "self_id": "absent"},
+  "fields": [
+    {"name": "format", "type": "format", "presence": "required"},
+    {"name": "storage_schema_version", "type": "version", "presence": "required"},
+    {"name": "id", "type": "self", "presence": "required"},
+    {"name": "protocol_revision", "type": {"uint": 32}, "presence": "required"},
+    {"name": "owner_scope", "type": "token", "presence": "required"},
+    {"name": "agent_id", "type": "token", "presence": "required"},
+    {"name": "program_version_id", "type": "token", "presence": "required"},
+    {"name": "run_id", "type": "token", "presence": "required"},
+    {"name": "parent_run_id", "type": "token", "presence": "empty-means-none"},
+    {"name": "budget", "type": {"struct": "RunBudget"}, "presence": "required"},
+    {"name": "input", "type": "json", "presence": "required"},
+    {"name": "message_sequence", "type": {"uint": 64}, "presence": "required"},
+    {"name": "idempotency_key", "type": "token", "presence": "required"},
+    {"name": "correlation_id", "type": "token", "presence": "required"},
+    {"name": "artifact", "type": {"struct": "InvocationArtifact"}, "presence": "nullable"},
+    {"name": "selected_activation", "type": "json", "presence": "absent-unless-set"}
+  ],
+  "json_schema": "program-run-invocation-v1.schema.json"
+}

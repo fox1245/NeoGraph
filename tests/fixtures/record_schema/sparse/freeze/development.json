@@ -1,0 +1,116 @@
+{
+  "freeze": "development",
+  "field_table_version": 3,
+  "container_versions": [4, 2],
+  "codecs": [
+    {"id": 5, "name": "fixture-five", "construction": "streamed-zstd"},
+    {"id": 2, "name": "fixture-two", "construction": "none"},
+    {"id": 0, "name": "fixture-zero", "construction": "none"}
+  ],
+  "stream_kinds": [
+    {"code": 9, "name": "core-thread"},
+    {"code": 12, "name": "lineage"},
+    {"code": 30, "name": "relation"},
+    {"code": 5, "name": "run"}
+  ],
+  "formats": [
+    {"code": 40, "format": "fixture-alpha", "preamble": "Fixture identity v1", "domain": "fixture-alpha/v1", "scope": "run", "owning_stream": "lineage", "reference_only": false, "own_id": true, "transaction_root": true},
+    {"code": 7, "format": "fixture-beta", "preamble": null, "domain": null, "scope": "program", "owning_stream": "relation", "reference_only": true, "own_id": false, "transaction_root": false},
+    {"code": 23, "format": "fixture-gamma", "preamble": "Fixture identity v1", "domain": "fixture-gamma/v2", "scope": "run", "owning_stream": "core-thread", "reference_only": false, "own_id": true, "transaction_root": false},
+    {"code": 61, "format": "fixture-delta", "preamble": "Fixture identity v1", "domain": null, "scope": "run", "owning_stream": "run", "reference_only": false, "own_id": true, "transaction_root": false}
+  ],
+  "structs": [
+    {
+      "name": "FixtureWindow",
+      "fields": [
+        {"name": "first", "type": {"uint": 32}, "presence": "required"},
+        {"name": "last", "type": {"int": 64}, "presence": "absent-unless-set"}
+      ]
+    },
+    {
+      "name": "FixtureEntry",
+      "fields": [
+        {"name": "label", "type": "token", "presence": "required"},
+        {"name": "window", "type": {"struct": "FixtureWindow"}, "presence": "nullable"},
+        {"name": "origin", "type": {"link": ["fixture-gamma", "fixture-alpha"]}, "presence": "empty-means-none"}
+      ]
+    }
+  ],
+  "dictionaries": [
+    {
+      "id": 4194304,
+      "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+      "byte_length": 2048,
+      "field_table_versions": [3],
+      "corpus_command": ["neograph-record-schema-corpus", "--set", "sparse"],
+      "trainer": {"capacity": 2048, "level": 3, "d": 8, "f": 20, "steps": 4, "accel": 1, "k": 0}
+    }
+  ],
+  "tables": [
+    {
+      "format": "fixture-gamma",
+      "storage_schema_version": 2,
+      "hash": {"omit": ["note"], "self_id": "absent"},
+      "fields": [
+        {"name": "record_format", "type": "format", "presence": "required"},
+        {"name": "schema_version", "type": "version", "presence": "required"},
+        {"name": "gamma_id", "type": "self", "presence": "required"},
+        {"name": "note", "type": "text", "presence": "required"},
+        {"name": "entries", "type": {"list": {"struct": "FixtureEntry"}}, "presence": "required"}
+      ],
+      "json_schema": ""
+    },
+    {
+      "format": "fixture-alpha",
+      "storage_schema_version": 5,
+      "hash": {"omit": ["created_at_ms", "label"], "self_id": "empty-string"},
+      "fields": [
+        {"name": "record_format", "type": "format", "presence": "required"},
+        {"name": "alpha_version", "type": "version", "presence": "required"},
+        {"name": "alpha_id", "type": "self", "presence": "required"},
+        {"name": "label", "type": "token", "presence": "required"},
+        {"name": "created_at_ms", "type": {"int": 64}, "presence": "required"},
+        {"name": "previous", "type": {"link": ["fixture-alpha"]}, "presence": "empty-means-none"},
+        {"name": "carried", "type": {"embedded": ["fixture-gamma"]}, "presence": "absent-unless-set"},
+        {"name": "carried_note", "type": "text", "presence": "absent-unless-set", "requires": "carried"}
+      ],
+      "json_schema": ""
+    },
+    {
+      "format": "fixture-beta",
+      "storage_schema_version": 1,
+      "hash": {"omit": [], "self_id": "none"},
+      "fields": [
+        {"name": "record_format", "type": "format", "presence": "required"},
+        {"name": "beta_version", "type": "version", "presence": "required"},
+        {"name": "payload", "type": "json", "presence": "required"},
+        {"name": "ok", "type": "bool", "presence": "nullable"}
+      ],
+      "json_schema": ""
+    },
+    {
+      "format": "fixture-delta",
+      "storage_schema_version": 1,
+      "hash": {"omit": [], "self_id": "absent", "domain": "fixture-delta/v1"},
+      "fields": [
+        {"name": "record_format", "type": "format", "presence": "required"},
+        {"name": "delta_version", "type": "version", "presence": "required"},
+        {"name": "delta_id", "type": "self", "presence": "required"},
+        {"name": "note", "type": "text", "presence": "required"}
+      ],
+      "json_schema": ""
+    },
+    {
+      "format": "fixture-delta",
+      "storage_schema_version": 2,
+      "hash": {"omit": [], "self_id": "absent", "domain": "fixture-delta/v2"},
+      "fields": [
+        {"name": "record_format", "type": "format", "presence": "required"},
+        {"name": "delta_version", "type": "version", "presence": "required"},
+        {"name": "delta_id", "type": "self", "presence": "required"},
+        {"name": "note", "type": "text", "presence": "required"}
+      ],
+      "json_schema": ""
+    }
+  ]
+}

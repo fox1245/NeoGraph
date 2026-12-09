@@ -1,0 +1,21 @@
+{
+  "format": "neograph-program-run-generation",
+  "storage_schema_version": 1,
+  "hash": {"omit": [], "self_id": "absent"},
+  "fields": [
+    {"name": "format", "type": "format", "presence": "required"},
+    {"name": "storage_schema_version", "type": "version", "presence": "required"},
+    {"name": "id", "type": "self", "presence": "required"},
+    {"name": "owner_scope", "type": "text", "presence": "required"},
+    {"name": "lineage_id", "type": "digest", "presence": "required"},
+    {"name": "generation", "type": {"uint": 64}, "presence": "required"},
+    {"name": "run_id", "type": "token", "presence": "required"},
+    {"name": "program_version_id", "type": "digest", "presence": "required"},
+    {"name": "bundle_id", "type": "digest", "presence": "required"},
+    {"name": "initial_run_record_id", "type": {"link": ["neograph-program-run-record"]}, "presence": "required"},
+    {"name": "initial_journal_head", "type": {"link": ["neograph-program-journal-record"]}, "presence": "required"},
+    {"name": "predecessor_generation_id", "type": {"link": ["neograph-program-run-generation"]}, "presence": "nullable"},
+    {"name": "created_at_ms", "type": {"int": 64}, "presence": "required"},
+    {"name": "child_depth", "type": {"uint": 32}, "presence": "required"}
+  ]
+}

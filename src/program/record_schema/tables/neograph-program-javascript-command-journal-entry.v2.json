@@ -1,0 +1,17 @@
+{
+  "format": "neograph-program-javascript-command-journal-entry",
+  "storage_schema_version": 2,
+  "hash": {"omit": [], "self_id": "absent"},
+  "fields": [
+    {"name": "format", "type": "format", "presence": "required"},
+    {"name": "storage_schema_version", "type": "version", "presence": "required"},
+    {"name": "id", "type": "self", "presence": "required"},
+    {"name": "sequence", "type": {"uint": 64}, "presence": "required"},
+    {"name": "bundle_id", "type": "digest", "presence": "required"},
+    {"name": "command_ordinal", "type": {"uint": 64}, "presence": "required"},
+    {"name": "command", "type": {"struct": "JavaScriptCommand"}, "presence": "required"},
+    {"name": "effect_identity", "type": "digest", "presence": "nullable"},
+    {"name": "terminal_result", "type": "json", "presence": "nullable"},
+    {"name": "settled_members", "type": "json", "presence": "required"}
+  ]
+}

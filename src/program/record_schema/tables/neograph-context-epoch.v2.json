@@ -1,0 +1,24 @@
+{
+  "format": "neograph-context-epoch",
+  "storage_schema_version": 2,
+  "hash": {"omit": [], "self_id": "absent", "domain": "context-epoch/v2"},
+  "fields": [
+    {"name": "format", "type": "format", "presence": "required"},
+    {"name": "storage_schema_version", "type": "version", "presence": "required"},
+    {"name": "id", "type": "self", "presence": "required"},
+    {"name": "run_id", "type": "token", "presence": "required"},
+    {"name": "sequence", "type": {"uint": 64}, "presence": "required"},
+    {"name": "predecessor_id", "type": "digest", "presence": "absent-unless-set"},
+    {"name": "feed_id", "type": "token", "presence": "empty-means-none"},
+    {"name": "raw_from_sequence", "type": {"uint": 64}, "presence": "required"},
+    {"name": "raw_through_sequence", "type": {"uint": 64}, "presence": "required"},
+    {"name": "raw_window_digest", "type": "digest", "presence": "required"},
+    {"name": "artifact_ids", "type": {"list": "digest"}, "presence": "required"},
+    {"name": "guarantee_profile", "type": "token", "presence": "required"},
+    {"name": "ordered_artifact_ids", "type": {"list": "digest"}, "presence": "absent-unless-set"},
+    {"name": "prefix_claim", "type": "token", "presence": "absent-unless-set"},
+    {"name": "break_reason", "type": "token", "presence": "absent-unless-set"},
+    {"name": "assembly_layout", "type": "token", "presence": "absent-unless-set"}
+  ],
+  "json_schema": "context-epoch-v2.schema.json"
+}

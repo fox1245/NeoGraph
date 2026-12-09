@@ -1,0 +1,14 @@
+{
+  "stream_kinds": [
+    {"code": 9, "name": "core-thread"},
+    {"code": 12, "name": "lineage"},
+    {"code": 30, "name": "relation"},
+    {"code": 5, "name": "run"}
+  ],
+  "formats": [
+    {"code": 40, "format": "fixture-alpha", "preamble": "Fixture identity v1", "domain": "fixture-alpha/v1", "scope": "run", "owning_stream": "lineage", "reference_only": false, "own_id": true, "transaction_root": true},
+    {"code": 7, "format": "fixture-beta", "preamble": null, "domain": null, "scope": "program", "owning_stream": "relation", "reference_only": true, "own_id": false, "transaction_root": false},
+    {"code": 23, "format": "fixture-gamma", "preamble": "Fixture identity v1", "domain": "fixture-gamma/v2", "scope": "run", "owning_stream": "core-thread", "reference_only": false, "own_id": true, "transaction_root": false},
+    {"code": 61, "format": "fixture-delta", "preamble": "Fixture identity v1", "domain": null, "scope": "run", "owning_stream": "run", "reference_only": false, "own_id": true, "transaction_root": false}
+  ]
+}

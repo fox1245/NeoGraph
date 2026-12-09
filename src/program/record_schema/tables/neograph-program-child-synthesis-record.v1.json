@@ -1,0 +1,23 @@
+{
+  "format": "neograph-program-child-synthesis-record",
+  "storage_schema_version": 1,
+  "hash": {"omit": [], "self_id": "absent"},
+  "fields": [
+    {"name": "format", "type": "format", "presence": "required"},
+    {"name": "storage_schema_version", "type": "version", "presence": "required"},
+    {"name": "id", "type": "self", "presence": "required"},
+    {"name": "proposal", "type": "json", "presence": "required"},
+    {"name": "grant", "type": "json", "presence": "required"},
+    {"name": "parent_version", "type": "json", "presence": "required"},
+    {"name": "parent_run", "type": "json", "presence": "required"},
+    {"name": "parent_lineage", "type": "json", "presence": "required"},
+    {"name": "parent_generation", "type": "json", "presence": "required"},
+    {"name": "reservation", "type": "json", "presence": "required"},
+    {"name": "binding_name", "type": "token", "presence": "required"},
+    {"name": "revision", "type": {"uint": 64}, "presence": "required"},
+    {"name": "previous_id", "type": "digest", "presence": "empty-means-none"},
+    {"name": "state", "type": "text", "presence": "required"},
+    {"name": "artifacts", "type": "json", "presence": "required"},
+    {"name": "error_code", "type": "token", "presence": "empty-means-none"}
+  ]
+}

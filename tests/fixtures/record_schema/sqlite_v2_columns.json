@@ -1,0 +1,18 @@
+{
+  "columns": [
+    {"table": "program_transition_run_heads_v2", "column": "run_record_bytes", "format": "neograph-program-run-record"},
+    {"table": "program_transition_run_heads_v2", "column": "journal_record_bytes", "format": "neograph-program-journal-record"},
+    {"table": "program_transition_run_heads_v2", "column": "last_publication_bytes", "format": "neograph-program-transition-publication"},
+    {"table": "program_transition_event_log_v2", "column": "canonical_bytes", "format": "neograph-program-event"},
+    {"table": "program_transition_javascript_command_log_v2", "column": "canonical_bytes", "format": "neograph-program-javascript-command-journal-entry"},
+    {"table": "program_run_lineage_heads_v1", "column": "head_bytes", "format": "neograph-program-run-lineage"},
+    {"table": "program_run_lineage_history_v1", "column": "canonical_bytes", "format": "neograph-program-run-lineage"},
+    {"table": "program_run_generations_v1", "column": "canonical_bytes", "format": "neograph-program-run-generation"},
+    {"table": "program_run_generation_publications_v1", "column": "canonical_bytes", "format": "neograph-program-transition-publication"},
+    {"table": "program_child_relation_heads_v1", "column": "head_bytes", "format": "neograph-program-child-relation-head"},
+    {"table": "program_child_relations_v1", "column": "row_bytes", "format": "neograph-program-child-relation"},
+    {"table": "program_transition_hook_outbox_log_v1", "column": "canonical_bytes", "format": "neograph-hook-outbox-entry"},
+    {"table": "ng_hook_outbox", "column": "canonical", "format": "neograph-hook-outbox-entry"},
+    {"table": "ng_runtime_artifacts", "column": "canonical", "format": "neograph-context-artifact"}
+  ]
+}

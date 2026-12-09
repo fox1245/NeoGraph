@@ -1,0 +1,32 @@
+{
+  "format": "neograph-program-replacement-receipt",
+  "storage_schema_version": 1,
+  "hash": {"omit": [], "self_id": "absent"},
+  "fields": [
+    {"name": "format", "type": "format", "presence": "required"},
+    {"name": "storage_schema_version", "type": "version", "presence": "required"},
+    {"name": "id", "type": "self", "presence": "required"},
+    {"name": "owner_scope", "type": "token", "presence": "required"},
+    {"name": "lineage_id", "type": "digest", "presence": "required"},
+    {"name": "source_generation", "type": {"uint": 64}, "presence": "required"},
+    {"name": "source_generation_id", "type": "digest", "presence": "required"},
+    {"name": "source_lineage_head_id", "type": "digest", "presence": "required"},
+    {"name": "source_run_id", "type": "token", "presence": "required"},
+    {"name": "source_run_record_id", "type": "digest", "presence": "required"},
+    {"name": "source_journal_head", "type": "digest", "presence": "required"},
+    {"name": "source_program_version_id", "type": "digest", "presence": "required"},
+    {"name": "source_bundle_id", "type": "digest", "presence": "required"},
+    {"name": "checkpoint_coordinate_id", "type": "digest", "presence": "required"},
+    {"name": "checkpoint_entry_id", "type": "digest", "presence": "required"},
+    {"name": "handoff_value_identity", "type": "digest", "presence": "required"},
+    {"name": "target_generation", "type": {"uint": 64}, "presence": "required"},
+    {"name": "target_run_id", "type": "token", "presence": "required"},
+    {"name": "target_program_version_id", "type": "digest", "presence": "required"},
+    {"name": "target_bundle_id", "type": "digest", "presence": "required"},
+    {"name": "target_input_identity", "type": "digest", "presence": "required"},
+    {"name": "target_invocation_id", "type": "digest", "presence": "required"},
+    {"name": "target_binding_fingerprint", "type": "digest", "presence": "required"},
+    {"name": "target_initial_run_record_id", "type": "digest", "presence": "required"},
+    {"name": "target_initial_journal_head", "type": "digest", "presence": "required"}
+  ]
+}

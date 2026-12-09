@@ -1,0 +1,11 @@
+{
+  "format": "fixture-delta",
+  "storage_schema_version": 1,
+  "hash": {"omit": [], "self_id": "absent", "domain": "fixture-delta/v1"},
+  "fields": [
+    {"name": "record_format", "type": "format", "presence": "required"},
+    {"name": "delta_version", "type": "version", "presence": "required"},
+    {"name": "delta_id", "type": "self", "presence": "required"},
+    {"name": "note", "type": "text", "presence": "required"}
+  ]
+}

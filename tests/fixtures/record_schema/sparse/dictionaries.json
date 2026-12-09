@@ -1,0 +1,12 @@
+{
+  "dictionaries": [
+    {
+      "id": 4194304,
+      "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+      "byte_length": 2048,
+      "field_table_versions": [3],
+      "corpus_command": ["neograph-record-schema-corpus", "--set", "sparse"],
+      "trainer": {"capacity": 2048, "level": 3, "d": 8, "f": 20, "steps": 4, "accel": 1, "k": 0}
+    }
+  ]
+}

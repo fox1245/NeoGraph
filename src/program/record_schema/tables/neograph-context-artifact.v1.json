@@ -1,0 +1,23 @@
+{
+  "format": "neograph-context-artifact",
+  "storage_schema_version": 1,
+  "hash": {"omit": [], "self_id": "absent", "domain": "context-artifact/v1"},
+  "fields": [
+    {"name": "format", "type": "format", "presence": "required"},
+    {"name": "storage_schema_version", "type": "version", "presence": "required"},
+    {"name": "id", "type": "self", "presence": "required"},
+    {"name": "kind", "type": "token", "presence": "required"},
+    {"name": "producer_id", "type": "token", "presence": "required"},
+    {"name": "source_digest", "type": "digest", "presence": "required"},
+    {"name": "source_feed_id", "type": "token", "presence": "empty-means-none"},
+    {"name": "covers_from_sequence", "type": {"uint": 64}, "presence": "required"},
+    {"name": "covers_through_sequence", "type": {"uint": 64}, "presence": "required"},
+    {"name": "media_type", "type": "token", "presence": "required"},
+    {"name": "placement", "type": "token", "presence": "required"},
+    {"name": "priority", "type": {"int": 32}, "presence": "required"},
+    {"name": "required", "type": "bool", "presence": "required"},
+    {"name": "content", "type": "json", "presence": "required"},
+    {"name": "content_digest", "type": "digest", "presence": "required"}
+  ],
+  "json_schema": "context-artifact-v1.schema.json"
+}

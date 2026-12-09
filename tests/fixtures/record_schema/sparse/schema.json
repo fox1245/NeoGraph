@@ -1,0 +1,12 @@
+{
+  "field_table_version": 3,
+  "formats": "formats.json",
+  "codecs": "codecs.json",
+  "structs": "structs.json",
+  "dictionaries": "dictionaries.json",
+  "configuration": "configuration.json",
+  "tables": ["tables/fixture-gamma.v2.json", "tables/fixture-alpha.v5.json", "tables/fixture-beta.v1.json",
+             "tables/fixture-delta.v1.json", "tables/fixture-delta.v2.json"],
+  "freeze": "freeze/development.json",
+  "released_freezes": []
+}

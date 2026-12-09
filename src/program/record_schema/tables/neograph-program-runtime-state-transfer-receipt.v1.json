@@ -1,0 +1,24 @@
+{
+  "format": "neograph-program-runtime-state-transfer-receipt",
+  "storage_schema_version": 1,
+  "hash": {"omit": [], "self_id": "absent"},
+  "fields": [
+    {"name": "format", "type": "format", "presence": "required"},
+    {"name": "storage_schema_version", "type": "version", "presence": "required"},
+    {"name": "id", "type": "self", "presence": "required"},
+    {"name": "owner_scope", "type": "text", "presence": "required"},
+    {"name": "lineage_id", "type": "digest", "presence": "required"},
+    {"name": "source_generation_id", "type": "digest", "presence": "required"},
+    {"name": "source_lineage_head_id", "type": "digest", "presence": "required"},
+    {"name": "source_run_id", "type": "token", "presence": "required"},
+    {"name": "source_run_record_id", "type": "digest", "presence": "required"},
+    {"name": "source_journal_head", "type": "digest", "presence": "required"},
+    {"name": "target_generation", "type": {"uint": 64}, "presence": "required"},
+    {"name": "target_run_id", "type": "token", "presence": "required"},
+    {"name": "target_initial_run_record_id", "type": "digest", "presence": "required"},
+    {"name": "target_initial_journal_head", "type": "digest", "presence": "required"},
+    {"name": "source_context_epoch_ids", "type": {"list": "digest"}, "presence": "required"},
+    {"name": "target_context_epoch_id", "type": "digest", "presence": "nullable"},
+    {"name": "hook_references", "type": {"list": {"struct": "RuntimeStateTransferHookReference"}}, "presence": "required"}
+  ]
+}

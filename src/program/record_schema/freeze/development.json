@@ -1,0 +1,1649 @@
+{
+  "freeze": "development",
+  "field_table_version": 1,
+  "container_versions": [1, 2],
+  "codecs": [
+    {"id": 0, "name": "none", "construction": "none"},
+    {"id": 1, "name": "streamed-zstd", "construction": "streamed-zstd"}
+  ],
+  "stream_kinds": [
+    {"code": 1, "name": "run"},
+    {"code": 2, "name": "relation"},
+    {"code": 3, "name": "lineage"},
+    {"code": 4, "name": "core-thread"}
+  ],
+  "formats": [
+    {"code": 1, "format": "neograph-program-event", "preamble": "NeoGraph Program identity v1", "domain": "program-event/v1", "scope": "run", "owning_stream": "run", "reference_only": false, "own_id": true, "transaction_root": false},
+    {"code": 2, "format": "neograph-program-journal-record", "preamble": "NeoGraph Program identity v1", "domain": "program-journal-record/v1", "scope": "run", "owning_stream": "run", "reference_only": false, "own_id": true, "transaction_root": false},
+    {"code": 3, "format": "neograph-program-run-record", "preamble": "NeoGraph Program identity v1", "domain": "program-run-record/v1", "scope": "run", "owning_stream": "run", "reference_only": false, "own_id": true, "transaction_root": false},
+    {"code": 4, "format": "neograph-program-run-invocation", "preamble": "NeoGraph Program identity v1", "domain": "program-run-invocation/v1", "content_domain": "program-run-invocation-content/v1", "scope": "run", "owning_stream": "run", "reference_only": true, "own_id": true, "transaction_root": false},
+    {"code": 5, "format": "neograph-program-result", "preamble": "NeoGraph Program identity v1", "domain": "program-result/v2", "scope": "run", "owning_stream": "run", "reference_only": true, "own_id": true, "transaction_root": false},
+    {"code": 6, "format": "neograph-program-run-generation", "preamble": "NeoGraph Program identity v1", "domain": "program-run-generation/v1", "scope": "run", "owning_stream": "lineage", "reference_only": false, "own_id": true, "transaction_root": false},
+    {"code": 7, "format": "neograph-program-run-lineage", "preamble": "NeoGraph Program identity v1", "domain": "program-run-lineage/v1", "scope": "run", "owning_stream": "lineage", "reference_only": false, "own_id": true, "transaction_root": false},
+    {"code": 8, "format": "neograph-program-child-relation", "preamble": "NeoGraph Program identity v1", "domain": "program-child-relation/v1", "scope": "run", "owning_stream": "relation", "reference_only": false, "own_id": true, "transaction_root": false},
+    {"code": 9, "format": "neograph-program-child-relation-head", "preamble": "NeoGraph Program identity v1", "domain": "program-child-relation-head/v1", "scope": "run", "owning_stream": "relation", "reference_only": false, "own_id": true, "transaction_root": false},
+    {"code": 10, "format": "neograph-program-module-link", "preamble": "NeoGraph Program identity v1", "domain": "program-module-link/v1", "scope": "program", "owning_stream": "run", "reference_only": true, "own_id": true, "transaction_root": false},
+    {"code": 11, "format": "neograph-program-javascript-command-journal-entry", "preamble": "NeoGraph Program identity v1", "domain": "program-javascript-command-journal-entry/v1", "scope": "run", "owning_stream": "run", "reference_only": false, "own_id": true, "transaction_root": false},
+    {"code": 12, "format": "neograph-program-transition-publication", "preamble": null, "domain": null, "scope": "run", "owning_stream": "run", "reference_only": false, "own_id": false, "transaction_root": true},
+    {"code": 13, "format": "neograph-program-effect-outbox-entry", "preamble": "NeoGraph Program identity v1", "domain": "program-effect-outbox-entry/v1", "scope": "run", "owning_stream": "run", "reference_only": false, "own_id": true, "transaction_root": false},
+    {"code": 14, "format": "neograph-program-execution-lease", "preamble": "NeoGraph Program identity v1", "domain": "program-execution-lease/v1", "scope": "run", "owning_stream": "run", "reference_only": true, "own_id": true, "transaction_root": false},
+    {"code": 15, "format": "neograph-program-replacement-receipt", "preamble": "NeoGraph Program identity v1", "domain": "program-replacement-receipt/v1", "scope": "run", "owning_stream": "run", "reference_only": true, "own_id": true, "transaction_root": false},
+    {"code": 16, "format": "neograph-program-runtime-state-transfer-receipt", "preamble": "NeoGraph Program identity v1", "domain": "program-runtime-state-transfer-receipt/v1", "scope": "run", "owning_stream": "run", "reference_only": true, "own_id": true, "transaction_root": false},
+    {"code": 17, "format": "neograph-program-graph-migration-receipt", "preamble": "NeoGraph Program identity v1", "domain": "program-graph-migration-receipt/v1", "scope": "run", "owning_stream": "run", "reference_only": true, "own_id": true, "transaction_root": false},
+    {"code": 18, "format": "neograph-graph-migration-capsule", "preamble": "NeoGraph Program identity v1", "domain": "graph-migration-capsule/v1", "scope": "run", "owning_stream": "run", "reference_only": false, "own_id": true, "transaction_root": false},
+    {"code": 19, "format": "neograph-program-fork-compatibility", "preamble": "NeoGraph Program identity v1", "domain": "program-fork-compatibility", "scope": "run", "owning_stream": "run", "reference_only": true, "own_id": true, "transaction_root": false},
+    {"code": 20, "format": "neograph-program-child-synthesis-record", "preamble": "NeoGraph Program identity v1", "domain": "program-child-synthesis-record/v1", "scope": "run", "owning_stream": "run", "reference_only": false, "own_id": true, "transaction_root": false},
+    {"code": 21, "format": "neograph-program-pending-input", "preamble": null, "domain": null, "scope": "run", "owning_stream": "run", "reference_only": false, "own_id": false, "transaction_root": false},
+    {"code": 22, "format": "neograph-program-pending-effect", "preamble": null, "domain": null, "scope": "run", "owning_stream": "run", "reference_only": false, "own_id": false, "transaction_root": false},
+    {"code": 23, "format": "neograph-program-migration-plan", "preamble": "NeoGraph Program identity v1", "domain": "program-migration-plan/v1", "scope": "run", "owning_stream": "run", "reference_only": true, "own_id": true, "transaction_root": false},
+    {"code": 24, "format": "neograph-hook-outbox-entry", "preamble": "NeoGraph Hook outbox v1", "domain": "outbox-entry/v1", "scope": "run", "owning_stream": "run", "reference_only": false, "own_id": true, "transaction_root": false},
+    {"code": 25, "format": "neograph-context-artifact", "preamble": "NeoGraph Runtime identity v1", "domain": null, "scope": "run", "owning_stream": "run", "reference_only": true, "own_id": true, "transaction_root": false},
+    {"code": 26, "format": "neograph-context-epoch", "preamble": "NeoGraph Runtime identity v1", "domain": null, "scope": "run", "owning_stream": "run", "reference_only": false, "own_id": true, "transaction_root": false},
+    {"code": 27, "format": "neograph-context-assembly-receipt", "preamble": "NeoGraph Runtime identity v1", "domain": null, "scope": "run", "owning_stream": "run", "reference_only": false, "own_id": true, "transaction_root": false}
+  ],
+  "structs": [
+    {
+      "name": "RunBudget",
+      "fields": [
+        {"name": "wall_time_ms", "type": {"uint": 64}, "presence": "required"},
+        {"name": "model_tokens", "type": {"uint": 64}, "presence": "required"},
+        {"name": "monetary_microunits", "type": {"uint": 64}, "presence": "required"},
+        {"name": "max_concurrency", "type": {"uint": 32}, "presence": "required"},
+        {"name": "max_program_operations", "type": {"uint": 64}, "presence": "required"},
+        {"name": "max_core_steps", "type": {"uint": 64}, "presence": "required"},
+        {"name": "max_dynamic_compiles", "type": {"uint": 64}, "presence": "required"},
+        {"name": "max_child_depth", "type": {"uint": 32}, "presence": "required"},
+        {"name": "max_total_children", "type": {"uint": 64}, "presence": "required"},
+        {"name": "max_node_retries", "type": {"uint": 64}, "presence": "absent-unless-set"}
+      ]
+    },
+    {
+      "name": "ModuleLinkBudget",
+      "fields": [
+        {"name": "wall_time_ms", "type": {"uint": 64}, "presence": "required"},
+        {"name": "model_tokens", "type": {"uint": 64}, "presence": "required"},
+        {"name": "monetary_microunits", "type": {"uint": 64}, "presence": "required"},
+        {"name": "max_concurrency", "type": {"uint": 32}, "presence": "required"},
+        {"name": "max_program_operations", "type": {"uint": 64}, "presence": "required"},
+        {"name": "max_core_steps", "type": {"uint": 64}, "presence": "required"},
+        {"name": "max_dynamic_compiles", "type": {"uint": 32}, "presence": "required"},
+        {"name": "max_child_depth", "type": {"uint": 32}, "presence": "required"},
+        {"name": "max_total_children", "type": {"uint": 64}, "presence": "required"}
+      ]
+    },
+    {
+      "name": "CoreCheckpointIdentity",
+      "fields": [
+        {"name": "core_name", "type": "token", "presence": "required"},
+        {"name": "core_generation_id", "type": "digest", "presence": "required"},
+        {"name": "core_thread_id", "type": "token", "presence": "required"},
+        {"name": "checkpoint_id", "type": "token", "presence": "required"},
+        {"name": "checkpoint_schema_version", "type": {"uint": 32}, "presence": "required"}
+      ]
+    },
+    {
+      "name": "RunRecordCheckpoint",
+      "fields": [
+        {"name": "core_name", "type": "text", "presence": "required"},
+        {"name": "core_generation_id", "type": "text", "presence": "required"},
+        {"name": "core_thread_id", "type": "text", "presence": "required"},
+        {"name": "checkpoint_id", "type": "text", "presence": "required"},
+        {"name": "checkpoint_schema_version", "type": {"uint": 32}, "presence": "required"}
+      ]
+    },
+    {
+      "name": "ContinuationUnfenced",
+      "fields": [
+        {"name": "operation_id", "type": "token", "presence": "required"},
+        {"name": "state", "type": "text", "presence": "required"},
+        {"name": "attempt", "type": {"uint": 64}, "presence": "required"}
+      ]
+    },
+    {
+      "name": "PersistedInvocation",
+      "fields": [
+        {"name": "input", "type": "json", "presence": "required"},
+        {"name": "granted_budget", "type": {"struct": "RunBudget"}, "presence": "required"},
+        {"name": "trace_id", "type": "text", "presence": "required"},
+        {"name": "parent_run_id", "type": "text", "presence": "absent-unless-set"},
+        {"name": "child_depth", "type": {"uint": 32}, "presence": "absent-unless-set"}
+      ]
+    },
+    {
+      "name": "ChildRecord",
+      "fields": [
+        {"name": "child_run_id", "type": "token", "presence": "required"},
+        {"name": "link_id", "type": {"link": ["neograph-program-module-link"]}, "presence": "required"},
+        {"name": "link_receipt", "type": "text", "presence": "required"},
+        {"name": "invocation", "type": {"struct": "PersistedInvocation"}, "presence": "required"},
+        {"name": "state", "type": "text", "presence": "required"},
+        {"name": "terminal_result", "type": {"embedded": ["neograph-program-result"]}, "presence": "absent-unless-set"},
+        {"name": "terminal_generation", "type": {"uint": 64}, "presence": "absent-unless-set"}
+      ]
+    },
+    {
+      "name": "ResultUsage",
+      "fields": [
+        {"name": "wall_time_ms", "type": {"uint": 64}, "presence": "required"},
+        {"name": "model_tokens", "type": {"uint": 64}, "presence": "required"},
+        {"name": "monetary_microunits", "type": {"uint": 64}, "presence": "required"},
+        {"name": "program_operations", "type": {"uint": 64}, "presence": "required"},
+        {"name": "core_steps", "type": {"uint": 64}, "presence": "required"},
+        {"name": "peak_concurrency", "type": {"uint": 32}, "presence": "required"},
+        {"name": "node_retries", "type": {"uint": 64}, "presence": "absent-unless-set"}
+      ]
+    },
+    {
+      "name": "ResultFailure",
+      "fields": [
+        {"name": "code", "type": "token", "presence": "required"},
+        {"name": "message", "type": "text", "presence": "required"},
+        {"name": "operation_id", "type": "token", "presence": "required"},
+        {"name": "core_node", "type": "text", "presence": "required"},
+        {"name": "attempts", "type": {"uint": 32}, "presence": "required"},
+        {"name": "witness", "type": "json", "presence": "required"}
+      ]
+    },
+    {
+      "name": "ProviderBudgetAuthority",
+      "fields": [
+        {"name": "charged", "type": {"uint": 64}, "presence": "required"},
+        {"name": "reserved", "type": {"uint": 64}, "presence": "required"},
+        {"name": "provider_effects", "type": {"list": "token"}, "presence": "required"},
+        {"name": "reports", "type": "json", "presence": "required"},
+        {"name": "has_report", "type": "bool", "presence": "required"}
+      ]
+    },
+    {
+      "name": "InvocationArtifact",
+      "fields": [
+        {"name": "artifact_identity", "type": "token", "presence": "required"},
+        {"name": "uri", "type": "token", "presence": "required"},
+        {"name": "media_type", "type": "token", "presence": "required"},
+        {"name": "size_bytes", "type": {"uint": 64}, "presence": "required"}
+      ]
+    },
+    {
+      "name": "JavaScriptCommand",
+      "fields": [
+        {"name": "protocol_version", "type": {"uint": 32}, "presence": "required"},
+        {"name": "kind", "type": "text", "presence": "required"},
+        {"name": "import_slot", "type": {"uint": 32}, "presence": "required"},
+        {"name": "source_site", "type": "text", "presence": "required"},
+        {"name": "arguments", "type": "json", "presence": "required"}
+      ]
+    },
+    {
+      "name": "RelationSpawn",
+      "fields": [
+        {"name": "parent_run_id", "type": "text", "presence": "required"},
+        {"name": "parent_fence", "type": {"uint": 64}, "presence": "required"},
+        {"name": "child", "type": {"struct": "ChildRecord"}, "presence": "required"}
+      ]
+    },
+    {
+      "name": "RelationCompletion",
+      "fields": [
+        {"name": "parent_run_id", "type": "text", "presence": "required"},
+        {"name": "child_fence", "type": {"uint": 64}, "presence": "required"},
+        {"name": "child", "type": {"struct": "ChildRecord"}, "presence": "required"},
+        {"name": "expected_row_version", "type": {"uint": 64}, "presence": "absent-unless-set"}
+      ]
+    },
+    {
+      "name": "RelationPart",
+      "fields": [
+        {"name": "expected_epoch", "type": {"uint": 64}, "presence": "absent-unless-set"},
+        {"name": "spawn", "type": {"struct": "RelationSpawn"}, "presence": "absent-unless-set"},
+        {"name": "completion", "type": {"struct": "RelationCompletion"}, "presence": "absent-unless-set"}
+      ]
+    },
+    {
+      "name": "RecordedReplaySource",
+      "fields": [
+        {"name": "run_id", "type": "token", "presence": "required"},
+        {"name": "run_record_id", "type": {"link": ["neograph-program-run-record"]}, "presence": "required"},
+        {"name": "journal_head", "type": {"link": ["neograph-program-journal-record"]}, "presence": "required"},
+        {"name": "lineage_head_id", "type": {"link": ["neograph-program-run-lineage"]}, "presence": "required"}
+      ]
+    },
+    {
+      "name": "ContinuationFenced",
+      "fields": [
+        {"name": "operation_id", "type": "token", "presence": "required"},
+        {"name": "state", "type": "text", "presence": "required"},
+        {"name": "attempt", "type": {"uint": 64}, "presence": "required"},
+        {"name": "fence", "type": {"uint": 64}, "presence": "required"}
+      ]
+    },
+    {
+      "name": "AttemptResume",
+      "fields": [
+        {"name": "checkpoint_id", "type": "text", "presence": "required"},
+        {"name": "value", "type": "json", "presence": "required"}
+      ]
+    },
+    {
+      "name": "RuntimeStateTransferHookReference",
+      "fields": [
+        {"name": "invocation_id", "type": "digest", "presence": "required"},
+        {"name": "head_id", "type": "digest", "presence": "required"},
+        {"name": "event_id", "type": "digest", "presence": "required"}
+      ]
+    },
+    {
+      "name": "ForkCompatibilityWitness",
+      "fields": [
+        {"name": "field", "type": "text", "presence": "required"},
+        {"name": "subject", "type": "token", "presence": "required"},
+        {"name": "source", "type": "json", "presence": "required"},
+        {"name": "target", "type": "json", "presence": "required"}
+      ]
+    },
+    {
+      "name": "ForkInitialResumeBinding",
+      "fields": [
+        {"name": "target_pending_id", "type": "token", "presence": "nullable"},
+        {"name": "resume_value_identity", "type": "digest", "presence": "required"}
+      ]
+    },
+    {
+      "name": "MigrationDiagnostic",
+      "fields": [
+        {"name": "dimension", "type": "text", "presence": "required"},
+        {"name": "code", "type": "token", "presence": "required"},
+        {"name": "message", "type": "text", "presence": "required"},
+        {"name": "source", "type": "json", "presence": "required"},
+        {"name": "target", "type": "json", "presence": "required"}
+      ]
+    },
+    {
+      "name": "MigrationMapping",
+      "fields": [
+        {"name": "dimension", "type": "text", "presence": "required"},
+        {"name": "rule", "type": "token", "presence": "required"},
+        {"name": "source", "type": "json", "presence": "required"},
+        {"name": "target", "type": "json", "presence": "required"}
+      ]
+    },
+    {
+      "name": "HookExternalEffectReceipt",
+      "fields": [
+        {"name": "receipt_id", "type": "text", "presence": "required"},
+        {"name": "outcome_known", "type": "bool", "presence": "required"},
+        {"name": "succeeded", "type": "bool", "presence": "required"},
+        {"name": "detail", "type": "text", "presence": "required"}
+      ]
+    },
+    {
+      "name": "HookExecutionReceipt",
+      "fields": [
+        {"name": "format", "type": "text", "presence": "required"},
+        {"name": "schema_version", "type": {"uint": 32}, "presence": "required"},
+        {"name": "id", "type": "digest", "presence": "required"},
+        {"name": "invocation_id", "type": "digest", "presence": "required"},
+        {"name": "attempt", "type": {"uint": 32}, "presence": "required"},
+        {"name": "state", "type": "token", "presence": "required"},
+        {"name": "external_effect", "type": {"struct": "HookExternalEffectReceipt"}, "presence": "required"},
+        {"name": "error", "type": "text", "presence": "required"}
+      ]
+    },
+    {
+      "name": "ContextPrefixBoundary",
+      "fields": [
+        {"name": "message_index", "type": {"uint": 64}, "presence": "required"},
+        {"name": "part_index", "type": {"uint": 64}, "presence": "required"}
+      ]
+    }
+  ],
+  "dictionaries": [],
+  "tables": [
+    {
+      "format": "neograph-program-event",
+      "storage_schema_version": 2,
+      "hash": {"omit": [], "self_id": "absent"},
+      "fields": [
+        {"name": "format", "type": "format", "presence": "required"},
+        {"name": "storage_schema_version", "type": "version", "presence": "required"},
+        {"name": "id", "type": "self", "presence": "required"},
+        {"name": "sequence", "type": {"uint": 64}, "presence": "required"},
+        {"name": "timestamp_ms", "type": {"int": 64}, "presence": "required"},
+        {"name": "run_id", "type": "token", "presence": "required"},
+        {"name": "program_version_id", "type": "digest", "presence": "required"},
+        {"name": "bundle_id", "type": "digest", "presence": "required"},
+        {"name": "operation_id", "type": "token", "presence": "required"},
+        {"name": "core_generation_id", "type": "digest", "presence": "required"},
+        {"name": "core_run_id", "type": "token", "presence": "required"},
+        {"name": "trace_id", "type": "text", "presence": "required"},
+        {"name": "attempt", "type": {"uint": 64}, "presence": "required"},
+        {"name": "kind", "type": "text", "presence": "required"},
+        {"name": "payload", "type": "json", "presence": "required"}
+      ],
+      "json_schema": ""
+    },
+    {
+      "format": "neograph-program-journal-record",
+      "storage_schema_version": 1,
+      "hash": {"omit": [], "self_id": "absent"},
+      "fields": [
+        {"name": "format", "type": "format", "presence": "required"},
+        {"name": "storage_schema_version", "type": "version", "presence": "required"},
+        {"name": "id", "type": "self", "presence": "required"},
+        {"name": "previous_id", "type": {"link": ["neograph-program-journal-record"]}, "presence": "empty-means-none"},
+        {"name": "run_id", "type": "token", "presence": "required"},
+        {"name": "program_version_id", "type": "digest", "presence": "required"},
+        {"name": "bundle_id", "type": "digest", "presence": "required"},
+        {"name": "sequence", "type": {"uint": 64}, "presence": "required"},
+        {"name": "continuation", "type": {"struct": "ContinuationUnfenced"}, "presence": "required"},
+        {"name": "remaining_budget", "type": {"struct": "RunBudget"}, "presence": "required"},
+        {"name": "inflight_reservation", "type": {"struct": "RunBudget"}, "presence": "required"},
+        {"name": "core_checkpoint", "type": {"struct": "CoreCheckpointIdentity"}, "presence": "nullable"},
+        {"name": "timestamp_ms", "type": {"int": 64}, "presence": "required"}
+      ],
+      "json_schema": ""
+    },
+    {
+      "format": "neograph-program-run-record",
+      "storage_schema_version": 3,
+      "hash": {"omit": [], "self_id": "absent"},
+      "fields": [
+        {"name": "format", "type": "format", "presence": "required"},
+        {"name": "storage_schema_version", "type": "version", "presence": "required"},
+        {"name": "id", "type": "self", "presence": "required"},
+        {"name": "owner_scope", "type": "text", "presence": "required"},
+        {"name": "run_id", "type": "token", "presence": "required"},
+        {"name": "program_version_id", "type": "digest", "presence": "required"},
+        {"name": "bundle_id", "type": "digest", "presence": "required"},
+        {"name": "binding_fingerprint", "type": "digest", "presence": "required"},
+        {"name": "invocation", "type": {"embedded": ["neograph-program-run-invocation"]}, "presence": "required"},
+        {"name": "child_depth", "type": {"uint": 32}, "presence": "required"},
+        {"name": "continuation", "type": {"struct": "ContinuationUnfenced"}, "presence": "required"},
+        {"name": "remaining_budget", "type": {"struct": "RunBudget"}, "presence": "required"},
+        {"name": "exact_checkpoint", "type": {"struct": "RunRecordCheckpoint"}, "presence": "nullable"},
+        {"name": "exact_checkpoint_content_id", "type": "digest", "presence": "nullable"},
+        {"name": "pending_input", "type": "json", "presence": "nullable"},
+        {"name": "pending_effect", "type": "json", "presence": "nullable"},
+        {"name": "terminal_result", "type": {"embedded": ["neograph-program-result"]}, "presence": "nullable"},
+        {"name": "fork_receipt", "type": "json", "presence": "nullable"},
+        {"name": "fork_source_run_id", "type": "token", "presence": "nullable"},
+        {"name": "fork_source_program_version_id", "type": "digest", "presence": "nullable"},
+        {"name": "fork_source_checkpoint_id", "type": "token", "presence": "nullable"},
+        {"name": "recorded_binding_set_fingerprint", "type": "digest", "presence": "nullable"},
+        {"name": "journal_head", "type": {"link": ["neograph-program-journal-record"]}, "presence": "required"},
+        {"name": "event_sequence", "type": {"uint": 64}, "presence": "required"},
+        {"name": "effect_sequence", "type": {"uint": 64}, "presence": "required"},
+        {"name": "created_at_ms", "type": {"int": 64}, "presence": "required"},
+        {"name": "updated_at_ms", "type": {"int": 64}, "presence": "required"},
+        {"name": "children", "type": {"list": {"struct": "ChildRecord"}}, "presence": "absent-unless-set"}
+      ],
+      "json_schema": ""
+    },
+    {
+      "format": "neograph-program-run-invocation",
+      "storage_schema_version": 1,
+      "hash": {"omit": ["format", "storage_schema_version", "idempotency_key"], "self_id": "absent"},
+      "fields": [
+        {"name": "format", "type": "format", "presence": "required"},
+        {"name": "storage_schema_version", "type": "version", "presence": "required"},
+        {"name": "id", "type": "self", "presence": "required"},
+        {"name": "protocol_revision", "type": {"uint": 32}, "presence": "required"},
+        {"name": "owner_scope", "type": "token", "presence": "required"},
+        {"name": "agent_id", "type": "token", "presence": "required"},
+        {"name": "program_version_id", "type": "token", "presence": "required"},
+        {"name": "run_id", "type": "token", "presence": "required"},
+        {"name": "parent_run_id", "type": "token", "presence": "empty-means-none"},
+        {"name": "budget", "type": {"struct": "RunBudget"}, "presence": "required"},
+        {"name": "input", "type": "json", "presence": "required"},
+        {"name": "message_sequence", "type": {"uint": 64}, "presence": "required"},
+        {"name": "idempotency_key", "type": "token", "presence": "required"},
+        {"name": "correlation_id", "type": "token", "presence": "required"},
+        {"name": "artifact", "type": {"struct": "InvocationArtifact"}, "presence": "nullable"},
+        {"name": "selected_activation", "type": "json", "presence": "absent-unless-set"}
+      ],
+      "json_schema": "program-run-invocation-v1.schema.json"
+    },
+    {
+      "format": "neograph-program-result",
+      "storage_schema_version": 2,
+      "hash": {"omit": [], "self_id": "absent"},
+      "fields": [
+        {"name": "format", "type": "format", "presence": "required"},
+        {"name": "storage_schema_version", "type": "version", "presence": "required"},
+        {"name": "id", "type": "self", "presence": "required"},
+        {"name": "status", "type": "text", "presence": "required"},
+        {"name": "run_id", "type": "token", "presence": "required"},
+        {"name": "program_version_id", "type": "digest", "presence": "required"},
+        {"name": "bundle_id", "type": "digest", "presence": "required"},
+        {"name": "operation_id", "type": "token", "presence": "required"},
+        {"name": "attempt", "type": {"uint": 64}, "presence": "required"},
+        {"name": "output", "type": "json", "presence": "required"},
+        {"name": "usage", "type": {"struct": "ResultUsage"}, "presence": "required"},
+        {"name": "remaining_budget", "type": {"struct": "RunBudget"}, "presence": "required"},
+        {"name": "checkpoint", "type": {"struct": "CoreCheckpointIdentity"}, "presence": "nullable"},
+        {"name": "interrupt", "type": "json", "presence": "nullable"},
+        {"name": "failure", "type": {"struct": "ResultFailure"}, "presence": "nullable"},
+        {"name": "execution_trace", "type": {"list": "token"}, "presence": "required"},
+        {"name": "provider_budget_authority", "type": {"struct": "ProviderBudgetAuthority"}, "presence": "nullable"},
+        {"name": "monetary_records", "type": "json", "presence": "absent-unless-set"}
+      ],
+      "json_schema": ""
+    },
+    {
+      "format": "neograph-program-run-generation",
+      "storage_schema_version": 4,
+      "hash": {"omit": [], "self_id": "absent"},
+      "fields": [
+        {"name": "format", "type": "format", "presence": "required"},
+        {"name": "storage_schema_version", "type": "version", "presence": "required"},
+        {"name": "id", "type": "self", "presence": "required"},
+        {"name": "owner_scope", "type": "text", "presence": "required"},
+        {"name": "lineage_id", "type": "digest", "presence": "required"},
+        {"name": "generation", "type": {"uint": 64}, "presence": "required"},
+        {"name": "run_id", "type": "token", "presence": "required"},
+        {"name": "program_version_id", "type": "digest", "presence": "required"},
+        {"name": "bundle_id", "type": "digest", "presence": "required"},
+        {"name": "initial_run_record_id", "type": {"link": ["neograph-program-run-record"]}, "presence": "required"},
+        {"name": "initial_journal_head", "type": {"link": ["neograph-program-journal-record"]}, "presence": "required"},
+        {"name": "predecessor_generation_id", "type": {"link": ["neograph-program-run-generation"]}, "presence": "nullable"},
+        {"name": "created_at_ms", "type": {"int": 64}, "presence": "required"},
+        {"name": "child_depth", "type": {"uint": 32}, "presence": "required"},
+        {"name": "replacement_receipt", "type": "json", "presence": "nullable"},
+        {"name": "graph_migration_receipt", "type": "json", "presence": "nullable"},
+        {"name": "runtime_state_transfer_receipt", "type": "json", "presence": "nullable"}
+      ],
+      "json_schema": ""
+    },
+    {
+      "format": "neograph-program-run-lineage",
+      "storage_schema_version": 1,
+      "hash": {"omit": [], "self_id": "absent"},
+      "fields": [
+        {"name": "format", "type": "format", "presence": "required"},
+        {"name": "storage_schema_version", "type": "version", "presence": "required"},
+        {"name": "id", "type": "self", "presence": "required"},
+        {"name": "owner_scope", "type": "text", "presence": "required"},
+        {"name": "lineage_id", "type": "digest", "presence": "required"},
+        {"name": "root_run_id", "type": "token", "presence": "required"},
+        {"name": "active_generation", "type": {"uint": 64}, "presence": "required"},
+        {"name": "active_generation_id", "type": {"link": ["neograph-program-run-generation"]}, "presence": "required"},
+        {"name": "active_run_record_id", "type": {"link": ["neograph-program-run-record"]}, "presence": "required"},
+        {"name": "active_journal_head", "type": {"link": ["neograph-program-journal-record"]}, "presence": "required"},
+        {"name": "remaining_budget", "type": {"struct": "RunBudget"}, "presence": "required"},
+        {"name": "inflight_reservation", "type": {"struct": "RunBudget"}, "presence": "required"},
+        {"name": "predecessor_head_id", "type": {"link": ["neograph-program-run-lineage"]}, "presence": "nullable"},
+        {"name": "created_at_ms", "type": {"int": 64}, "presence": "required"},
+        {"name": "updated_at_ms", "type": {"int": 64}, "presence": "required"},
+        {"name": "committed_descendant_budget", "type": {"struct": "RunBudget"}, "presence": "required"}
+      ],
+      "json_schema": ""
+    },
+    {
+      "format": "neograph-program-child-relation",
+      "storage_schema_version": 1,
+      "hash": {"omit": [], "self_id": "absent"},
+      "fields": [
+        {"name": "format", "type": "format", "presence": "required"},
+        {"name": "storage_schema_version", "type": "version", "presence": "required"},
+        {"name": "id", "type": "self", "presence": "required"},
+        {"name": "owner_scope", "type": "text", "presence": "required"},
+        {"name": "parent_run_id", "type": "token", "presence": "required"},
+        {"name": "ordinal", "type": {"uint": 64}, "presence": "required"},
+        {"name": "row_version", "type": {"uint": 64}, "presence": "required"},
+        {"name": "child", "type": {"struct": "ChildRecord"}, "presence": "required"}
+      ],
+      "json_schema": ""
+    },
+    {
+      "format": "neograph-program-child-relation-head",
+      "storage_schema_version": 1,
+      "hash": {"omit": [], "self_id": "absent"},
+      "fields": [
+        {"name": "format", "type": "format", "presence": "required"},
+        {"name": "storage_schema_version", "type": "version", "presence": "required"},
+        {"name": "id", "type": "self", "presence": "required"},
+        {"name": "owner_scope", "type": "text", "presence": "required"},
+        {"name": "parent_run_id", "type": "token", "presence": "required"},
+        {"name": "epoch", "type": {"uint": 64}, "presence": "required"},
+        {"name": "count", "type": {"uint": 64}, "presence": "required"},
+        {"name": "open_count", "type": {"uint": 64}, "presence": "required"},
+        {"name": "committed_budget", "type": {"struct": "RunBudget"}, "presence": "required"},
+        {"name": "closed", "type": "bool", "presence": "required"},
+        {"name": "closed_by", "type": "text", "presence": "required"}
+      ],
+      "json_schema": ""
+    },
+    {
+      "format": "neograph-program-module-link",
+      "storage_schema_version": 1,
+      "hash": {"omit": [], "self_id": "empty-string"},
+      "fields": [
+        {"name": "format", "type": "format", "presence": "required"},
+        {"name": "storage_schema_version", "type": "version", "presence": "required"},
+        {"name": "id", "type": "self", "presence": "required"},
+        {"name": "owner_scope", "type": "token", "presence": "required"},
+        {"name": "parent_module_id", "type": "digest", "presence": "required"},
+        {"name": "dependency_merkle_root", "type": "digest", "presence": "required"},
+        {"name": "child_name", "type": "token", "presence": "required"},
+        {"name": "child_program_version_id", "type": "digest", "presence": "required"},
+        {"name": "child_bundle_id", "type": "digest", "presence": "required"},
+        {"name": "child_input_contract_fingerprint", "type": "digest", "presence": "required"},
+        {"name": "child_output_contract_fingerprint", "type": "digest", "presence": "required"},
+        {"name": "granted_capabilities", "type": {"list": "token"}, "presence": "required"},
+        {"name": "granted_effects", "type": {"list": "token"}, "presence": "required"},
+        {"name": "budget", "type": {"struct": "ModuleLinkBudget"}, "presence": "required"},
+        {"name": "minimum_execution_guarantee", "type": "text", "presence": "required"}
+      ],
+      "json_schema": ""
+    },
+    {
+      "format": "neograph-program-javascript-command-journal-entry",
+      "storage_schema_version": 1,
+      "hash": {"omit": [], "self_id": "absent"},
+      "fields": [
+        {"name": "format", "type": "format", "presence": "required"},
+        {"name": "storage_schema_version", "type": "version", "presence": "required"},
+        {"name": "id", "type": "self", "presence": "required"},
+        {"name": "sequence", "type": {"uint": 64}, "presence": "required"},
+        {"name": "bundle_id", "type": "digest", "presence": "required"},
+        {"name": "command_ordinal", "type": {"uint": 64}, "presence": "required"},
+        {"name": "command", "type": {"struct": "JavaScriptCommand"}, "presence": "required"},
+        {"name": "effect_identity", "type": "digest", "presence": "nullable"},
+        {"name": "terminal_result", "type": "json", "presence": "nullable"}
+      ],
+      "json_schema": ""
+    },
+    {
+      "format": "neograph-program-javascript-command-journal-entry",
+      "storage_schema_version": 3,
+      "hash": {"omit": [], "self_id": "absent"},
+      "fields": [
+        {"name": "format", "type": "format", "presence": "required"},
+        {"name": "storage_schema_version", "type": "version", "presence": "required"},
+        {"name": "id", "type": "self", "presence": "required"},
+        {"name": "sequence", "type": {"uint": 64}, "presence": "required"},
+        {"name": "bundle_id", "type": "digest", "presence": "required"},
+        {"name": "command_ordinal", "type": {"uint": 64}, "presence": "required"},
+        {"name": "command", "type": {"struct": "JavaScriptCommand"}, "presence": "required"},
+        {"name": "effect_identity", "type": "digest", "presence": "nullable"},
+        {"name": "terminal_result", "type": "json", "presence": "nullable"},
+        {"name": "settled_members", "type": "json", "presence": "absent-unless-set"},
+        {"name": "await_started_at", "type": "json", "presence": "required"}
+      ],
+      "json_schema": ""
+    },
+    {
+      "format": "neograph-program-transition-publication",
+      "storage_schema_version": 5,
+      "hash": {"omit": [], "self_id": "none"},
+      "fields": [
+        {"name": "format", "type": "format", "presence": "required"},
+        {"name": "storage_schema_version", "type": "version", "presence": "required"},
+        {"name": "run_record", "type": {"embedded": ["neograph-program-run-record"]}, "presence": "required"},
+        {"name": "journal_record", "type": {"embedded": ["neograph-program-journal-record"]}, "presence": "required"},
+        {"name": "events", "type": {"list": {"embedded": ["neograph-program-event"]}}, "presence": "required"},
+        {"name": "effects", "type": {"list": "json"}, "presence": "required"},
+        {
+          "name": "commands",
+          "type": {
+            "list": {"embedded": ["neograph-program-javascript-command-journal-entry"]}
+          },
+          "presence": "required"
+        },
+        {"name": "migration_plan", "type": "json", "presence": "nullable"},
+        {"name": "run_generation", "type": {"embedded": ["neograph-program-run-generation"]}, "presence": "nullable", "requires": "run_lineage"},
+        {"name": "run_lineage", "type": {"embedded": ["neograph-program-run-lineage"]}, "presence": "absent-unless-set"},
+        {"name": "fork_source_lineage", "type": {"embedded": ["neograph-program-run-lineage"]}, "presence": "absent-unless-set"},
+        {"name": "context_publication", "type": "json", "presence": "nullable"},
+        {"name": "hook_outbox_entries", "type": {"list": "json"}, "presence": "required"}
+      ],
+      "json_schema": ""
+    },
+    {
+      "format": "neograph-program-transition-publication",
+      "storage_schema_version": 8,
+      "hash": {"omit": [], "self_id": "none"},
+      "fields": [
+        {"name": "format", "type": "format", "presence": "required"},
+        {"name": "storage_schema_version", "type": "version", "presence": "required"},
+        {"name": "run_record", "type": {"embedded": ["neograph-program-run-record"]}, "presence": "required"},
+        {"name": "journal_record", "type": {"embedded": ["neograph-program-journal-record"]}, "presence": "required"},
+        {"name": "events", "type": {"list": {"embedded": ["neograph-program-event"]}}, "presence": "required"},
+        {"name": "effects", "type": {"list": "json"}, "presence": "required"},
+        {
+          "name": "commands",
+          "type": {
+            "list": {"embedded": ["neograph-program-javascript-command-journal-entry"]}
+          },
+          "presence": "required"
+        },
+        {"name": "migration_plan", "type": "json", "presence": "nullable"},
+        {"name": "run_generation", "type": {"embedded": ["neograph-program-run-generation"]}, "presence": "nullable", "requires": "run_lineage"},
+        {"name": "run_lineage", "type": {"embedded": ["neograph-program-run-lineage"]}, "presence": "absent-unless-set"},
+        {"name": "fork_source_lineage", "type": {"embedded": ["neograph-program-run-lineage"]}, "presence": "absent-unless-set"},
+        {"name": "context_publication", "type": "json", "presence": "nullable"},
+        {"name": "hook_outbox_entries", "type": {"list": "json"}, "presence": "required"},
+        {"name": "child_synthesis_records", "type": {"list": "json"}, "presence": "absent-unless-set"},
+        {"name": "recorded_replay_source", "type": {"struct": "RecordedReplaySource"}, "presence": "absent-unless-set"},
+        {"name": "recorded_replay_source_lineage", "type": {"embedded": ["neograph-program-run-lineage"]}, "presence": "absent-unless-set", "requires": "recorded_replay_source"},
+        {"name": "child_relations", "type": {"struct": "RelationPart"}, "presence": "required"}
+      ],
+      "json_schema": ""
+    },
+    {
+      "format": "neograph-program-journal-record",
+      "storage_schema_version": 2,
+      "hash": {"omit": [], "self_id": "absent"},
+      "fields": [
+        {"name": "format", "type": "format", "presence": "required"},
+        {"name": "storage_schema_version", "type": "version", "presence": "required"},
+        {"name": "id", "type": "self", "presence": "required"},
+        {"name": "previous_id", "type": {"link": ["neograph-program-journal-record"]}, "presence": "empty-means-none"},
+        {"name": "run_id", "type": "token", "presence": "required"},
+        {"name": "program_version_id", "type": "digest", "presence": "required"},
+        {"name": "bundle_id", "type": "digest", "presence": "required"},
+        {"name": "sequence", "type": {"uint": 64}, "presence": "required"},
+        {"name": "continuation", "type": {"struct": "ContinuationFenced"}, "presence": "required"},
+        {"name": "remaining_budget", "type": {"struct": "RunBudget"}, "presence": "required"},
+        {"name": "inflight_reservation", "type": {"struct": "RunBudget"}, "presence": "required"},
+        {"name": "core_checkpoint", "type": {"struct": "CoreCheckpointIdentity"}, "presence": "nullable"},
+        {"name": "timestamp_ms", "type": {"int": 64}, "presence": "required"}
+      ],
+      "json_schema": ""
+    },
+    {
+      "format": "neograph-program-run-record",
+      "storage_schema_version": 2,
+      "hash": {"omit": [], "self_id": "absent"},
+      "fields": [
+        {"name": "format", "type": "format", "presence": "required"},
+        {"name": "storage_schema_version", "type": "version", "presence": "required"},
+        {"name": "id", "type": "self", "presence": "required"},
+        {"name": "owner_scope", "type": "text", "presence": "required"},
+        {"name": "run_id", "type": "token", "presence": "required"},
+        {"name": "program_version_id", "type": "digest", "presence": "required"},
+        {"name": "bundle_id", "type": "digest", "presence": "required"},
+        {"name": "binding_fingerprint", "type": "digest", "presence": "required"},
+        {"name": "invocation", "type": {"embedded": ["neograph-program-run-invocation"]}, "presence": "required"},
+        {"name": "child_depth", "type": {"uint": 32}, "presence": "required"},
+        {"name": "continuation", "type": {"struct": "ContinuationUnfenced"}, "presence": "required"},
+        {"name": "remaining_budget", "type": {"struct": "RunBudget"}, "presence": "required"},
+        {"name": "exact_checkpoint", "type": {"struct": "RunRecordCheckpoint"}, "presence": "nullable"},
+        {"name": "pending_input", "type": "json", "presence": "nullable"},
+        {"name": "pending_effect", "type": "json", "presence": "nullable"},
+        {"name": "terminal_result", "type": {"embedded": ["neograph-program-result"]}, "presence": "nullable"},
+        {"name": "fork_receipt", "type": "json", "presence": "nullable"},
+        {"name": "fork_source_run_id", "type": "token", "presence": "nullable"},
+        {"name": "fork_source_program_version_id", "type": "digest", "presence": "nullable"},
+        {"name": "fork_source_checkpoint_id", "type": "token", "presence": "nullable"},
+        {"name": "recorded_binding_set_fingerprint", "type": "digest", "presence": "nullable"},
+        {"name": "journal_head", "type": {"link": ["neograph-program-journal-record"]}, "presence": "required"},
+        {"name": "event_sequence", "type": {"uint": 64}, "presence": "required"},
+        {"name": "effect_sequence", "type": {"uint": 64}, "presence": "required"},
+        {"name": "created_at_ms", "type": {"int": 64}, "presence": "required"},
+        {"name": "updated_at_ms", "type": {"int": 64}, "presence": "required"},
+        {"name": "children", "type": {"list": {"struct": "ChildRecord"}}, "presence": "absent-unless-set"}
+      ],
+      "json_schema": ""
+    },
+    {
+      "format": "neograph-program-run-record",
+      "storage_schema_version": 4,
+      "hash": {"omit": [], "self_id": "absent"},
+      "fields": [
+        {"name": "format", "type": "format", "presence": "required"},
+        {"name": "storage_schema_version", "type": "version", "presence": "required"},
+        {"name": "id", "type": "self", "presence": "required"},
+        {"name": "owner_scope", "type": "text", "presence": "required"},
+        {"name": "run_id", "type": "token", "presence": "required"},
+        {"name": "program_version_id", "type": "digest", "presence": "required"},
+        {"name": "bundle_id", "type": "digest", "presence": "required"},
+        {"name": "binding_fingerprint", "type": "digest", "presence": "required"},
+        {"name": "invocation", "type": {"embedded": ["neograph-program-run-invocation"]}, "presence": "required"},
+        {"name": "child_depth", "type": {"uint": 32}, "presence": "required"},
+        {"name": "continuation", "type": {"struct": "ContinuationUnfenced"}, "presence": "required"},
+        {"name": "remaining_budget", "type": {"struct": "RunBudget"}, "presence": "required"},
+        {"name": "exact_checkpoint", "type": {"struct": "RunRecordCheckpoint"}, "presence": "nullable"},
+        {"name": "exact_checkpoint_content_id", "type": "digest", "presence": "nullable"},
+        {"name": "pending_input", "type": "json", "presence": "nullable"},
+        {"name": "pending_effect", "type": "json", "presence": "nullable"},
+        {"name": "terminal_result", "type": {"embedded": ["neograph-program-result"]}, "presence": "nullable"},
+        {"name": "fork_receipt", "type": "json", "presence": "nullable"},
+        {"name": "fork_source_run_id", "type": "token", "presence": "nullable"},
+        {"name": "fork_source_program_version_id", "type": "digest", "presence": "nullable"},
+        {"name": "fork_source_checkpoint_id", "type": "token", "presence": "nullable"},
+        {"name": "recorded_binding_set_fingerprint", "type": "digest", "presence": "nullable"},
+        {"name": "journal_head", "type": {"link": ["neograph-program-journal-record"]}, "presence": "required"},
+        {"name": "event_sequence", "type": {"uint": 64}, "presence": "required"},
+        {"name": "effect_sequence", "type": {"uint": 64}, "presence": "required"},
+        {"name": "created_at_ms", "type": {"int": 64}, "presence": "required"},
+        {"name": "updated_at_ms", "type": {"int": 64}, "presence": "required"},
+        {"name": "children", "type": {"list": {"struct": "ChildRecord"}}, "presence": "absent-unless-set"},
+        {"name": "logical_run_id", "type": "token", "presence": "absent-unless-set"}
+      ],
+      "json_schema": ""
+    },
+    {
+      "format": "neograph-program-run-record",
+      "storage_schema_version": 5,
+      "hash": {"omit": [], "self_id": "absent"},
+      "fields": [
+        {"name": "format", "type": "format", "presence": "required"},
+        {"name": "storage_schema_version", "type": "version", "presence": "required"},
+        {"name": "id", "type": "self", "presence": "required"},
+        {"name": "owner_scope", "type": "text", "presence": "required"},
+        {"name": "run_id", "type": "token", "presence": "required"},
+        {"name": "program_version_id", "type": "digest", "presence": "required"},
+        {"name": "bundle_id", "type": "digest", "presence": "required"},
+        {"name": "binding_fingerprint", "type": "digest", "presence": "required"},
+        {"name": "invocation", "type": {"embedded": ["neograph-program-run-invocation"]}, "presence": "required"},
+        {"name": "child_depth", "type": {"uint": 32}, "presence": "required"},
+        {"name": "continuation", "type": {"struct": "ContinuationUnfenced"}, "presence": "required"},
+        {"name": "remaining_budget", "type": {"struct": "RunBudget"}, "presence": "required"},
+        {"name": "exact_checkpoint", "type": {"struct": "RunRecordCheckpoint"}, "presence": "nullable"},
+        {"name": "exact_checkpoint_content_id", "type": "digest", "presence": "nullable"},
+        {"name": "pending_input", "type": "json", "presence": "nullable"},
+        {"name": "pending_effect", "type": "json", "presence": "nullable"},
+        {"name": "terminal_result", "type": {"embedded": ["neograph-program-result"]}, "presence": "nullable"},
+        {"name": "fork_receipt", "type": "json", "presence": "nullable"},
+        {"name": "fork_source_run_id", "type": "token", "presence": "nullable"},
+        {"name": "fork_source_program_version_id", "type": "digest", "presence": "nullable"},
+        {"name": "fork_source_checkpoint_id", "type": "token", "presence": "nullable"},
+        {"name": "recorded_binding_set_fingerprint", "type": "digest", "presence": "nullable"},
+        {"name": "journal_head", "type": {"link": ["neograph-program-journal-record"]}, "presence": "required"},
+        {"name": "event_sequence", "type": {"uint": 64}, "presence": "required"},
+        {"name": "effect_sequence", "type": {"uint": 64}, "presence": "required"},
+        {"name": "created_at_ms", "type": {"int": 64}, "presence": "required"},
+        {"name": "updated_at_ms", "type": {"int": 64}, "presence": "required"},
+        {"name": "children", "type": {"list": {"struct": "ChildRecord"}}, "presence": "absent-unless-set"},
+        {"name": "logical_run_id", "type": "token", "presence": "absent-unless-set"},
+        {"name": "attempt_resume", "type": {"struct": "AttemptResume"}, "presence": "required"}
+      ],
+      "json_schema": ""
+    },
+    {
+      "format": "neograph-program-run-record",
+      "storage_schema_version": 6,
+      "hash": {"omit": [], "self_id": "absent"},
+      "fields": [
+        {"name": "format", "type": "format", "presence": "required"},
+        {"name": "storage_schema_version", "type": "version", "presence": "required"},
+        {"name": "id", "type": "self", "presence": "required"},
+        {"name": "owner_scope", "type": "text", "presence": "required"},
+        {"name": "run_id", "type": "token", "presence": "required"},
+        {"name": "program_version_id", "type": "digest", "presence": "required"},
+        {"name": "bundle_id", "type": "digest", "presence": "required"},
+        {"name": "binding_fingerprint", "type": "digest", "presence": "required"},
+        {"name": "invocation", "type": {"embedded": ["neograph-program-run-invocation"]}, "presence": "required"},
+        {"name": "child_depth", "type": {"uint": 32}, "presence": "required"},
+        {"name": "continuation", "type": {"struct": "ContinuationUnfenced"}, "presence": "required"},
+        {"name": "remaining_budget", "type": {"struct": "RunBudget"}, "presence": "required"},
+        {"name": "exact_checkpoint", "type": {"struct": "RunRecordCheckpoint"}, "presence": "nullable"},
+        {"name": "exact_checkpoint_content_id", "type": "digest", "presence": "nullable"},
+        {"name": "pending_input", "type": "json", "presence": "nullable"},
+        {"name": "pending_effect", "type": "json", "presence": "nullable"},
+        {"name": "terminal_result", "type": {"embedded": ["neograph-program-result"]}, "presence": "nullable"},
+        {"name": "fork_receipt", "type": "json", "presence": "nullable"},
+        {"name": "fork_source_run_id", "type": "token", "presence": "nullable"},
+        {"name": "fork_source_program_version_id", "type": "digest", "presence": "nullable"},
+        {"name": "fork_source_checkpoint_id", "type": "token", "presence": "nullable"},
+        {"name": "recorded_binding_set_fingerprint", "type": "digest", "presence": "nullable"},
+        {"name": "journal_head", "type": {"link": ["neograph-program-journal-record"]}, "presence": "required"},
+        {"name": "event_sequence", "type": {"uint": 64}, "presence": "required"},
+        {"name": "effect_sequence", "type": {"uint": 64}, "presence": "required"},
+        {"name": "created_at_ms", "type": {"int": 64}, "presence": "required"},
+        {"name": "updated_at_ms", "type": {"int": 64}, "presence": "required"},
+        {"name": "children", "type": {"list": {"struct": "ChildRecord"}}, "presence": "absent-unless-set"},
+        {"name": "logical_run_id", "type": "token", "presence": "absent-unless-set"},
+        {"name": "attempt_resume", "type": {"struct": "AttemptResume"}, "presence": "absent-unless-set"},
+        {"name": "settled_branches", "type": "json", "presence": "required"}
+      ],
+      "json_schema": ""
+    },
+    {
+      "format": "neograph-program-run-record",
+      "storage_schema_version": 7,
+      "hash": {"omit": [], "self_id": "absent"},
+      "fields": [
+        {"name": "format", "type": "format", "presence": "required"},
+        {"name": "storage_schema_version", "type": "version", "presence": "required"},
+        {"name": "id", "type": "self", "presence": "required"},
+        {"name": "owner_scope", "type": "text", "presence": "required"},
+        {"name": "run_id", "type": "token", "presence": "required"},
+        {"name": "program_version_id", "type": "digest", "presence": "required"},
+        {"name": "bundle_id", "type": "digest", "presence": "required"},
+        {"name": "binding_fingerprint", "type": "digest", "presence": "required"},
+        {"name": "invocation", "type": {"embedded": ["neograph-program-run-invocation"]}, "presence": "required"},
+        {"name": "child_depth", "type": {"uint": 32}, "presence": "required"},
+        {"name": "continuation", "type": {"struct": "ContinuationFenced"}, "presence": "required"},
+        {"name": "remaining_budget", "type": {"struct": "RunBudget"}, "presence": "required"},
+        {"name": "exact_checkpoint", "type": {"struct": "RunRecordCheckpoint"}, "presence": "nullable"},
+        {"name": "exact_checkpoint_content_id", "type": "digest", "presence": "nullable"},
+        {"name": "pending_input", "type": "json", "presence": "nullable"},
+        {"name": "pending_effect", "type": "json", "presence": "nullable"},
+        {"name": "terminal_result", "type": {"embedded": ["neograph-program-result"]}, "presence": "nullable"},
+        {"name": "fork_receipt", "type": "json", "presence": "nullable"},
+        {"name": "fork_source_run_id", "type": "token", "presence": "nullable"},
+        {"name": "fork_source_program_version_id", "type": "digest", "presence": "nullable"},
+        {"name": "fork_source_checkpoint_id", "type": "token", "presence": "nullable"},
+        {"name": "recorded_binding_set_fingerprint", "type": "digest", "presence": "nullable"},
+        {"name": "journal_head", "type": {"link": ["neograph-program-journal-record"]}, "presence": "required"},
+        {"name": "event_sequence", "type": {"uint": 64}, "presence": "required"},
+        {"name": "effect_sequence", "type": {"uint": 64}, "presence": "required"},
+        {"name": "created_at_ms", "type": {"int": 64}, "presence": "required"},
+        {"name": "updated_at_ms", "type": {"int": 64}, "presence": "required"},
+        {"name": "children", "type": {"list": {"struct": "ChildRecord"}}, "presence": "absent-unless-set"},
+        {"name": "logical_run_id", "type": "token", "presence": "absent-unless-set"},
+        {"name": "attempt_resume", "type": {"struct": "AttemptResume"}, "presence": "absent-unless-set"},
+        {"name": "settled_branches", "type": "json", "presence": "absent-unless-set"}
+      ],
+      "json_schema": ""
+    },
+    {
+      "format": "neograph-program-run-generation",
+      "storage_schema_version": 1,
+      "hash": {"omit": [], "self_id": "absent"},
+      "fields": [
+        {"name": "format", "type": "format", "presence": "required"},
+        {"name": "storage_schema_version", "type": "version", "presence": "required"},
+        {"name": "id", "type": "self", "presence": "required"},
+        {"name": "owner_scope", "type": "text", "presence": "required"},
+        {"name": "lineage_id", "type": "digest", "presence": "required"},
+        {"name": "generation", "type": {"uint": 64}, "presence": "required"},
+        {"name": "run_id", "type": "token", "presence": "required"},
+        {"name": "program_version_id", "type": "digest", "presence": "required"},
+        {"name": "bundle_id", "type": "digest", "presence": "required"},
+        {"name": "initial_run_record_id", "type": {"link": ["neograph-program-run-record"]}, "presence": "required"},
+        {"name": "initial_journal_head", "type": {"link": ["neograph-program-journal-record"]}, "presence": "required"},
+        {"name": "predecessor_generation_id", "type": {"link": ["neograph-program-run-generation"]}, "presence": "nullable"},
+        {"name": "created_at_ms", "type": {"int": 64}, "presence": "required"},
+        {"name": "child_depth", "type": {"uint": 32}, "presence": "required"}
+      ],
+      "json_schema": ""
+    },
+    {
+      "format": "neograph-program-run-generation",
+      "storage_schema_version": 2,
+      "hash": {"omit": [], "self_id": "absent"},
+      "fields": [
+        {"name": "format", "type": "format", "presence": "required"},
+        {"name": "storage_schema_version", "type": "version", "presence": "required"},
+        {"name": "id", "type": "self", "presence": "required"},
+        {"name": "owner_scope", "type": "text", "presence": "required"},
+        {"name": "lineage_id", "type": "digest", "presence": "required"},
+        {"name": "generation", "type": {"uint": 64}, "presence": "required"},
+        {"name": "run_id", "type": "token", "presence": "required"},
+        {"name": "program_version_id", "type": "digest", "presence": "required"},
+        {"name": "bundle_id", "type": "digest", "presence": "required"},
+        {"name": "initial_run_record_id", "type": {"link": ["neograph-program-run-record"]}, "presence": "required"},
+        {"name": "initial_journal_head", "type": {"link": ["neograph-program-journal-record"]}, "presence": "required"},
+        {"name": "predecessor_generation_id", "type": {"link": ["neograph-program-run-generation"]}, "presence": "nullable"},
+        {"name": "created_at_ms", "type": {"int": 64}, "presence": "required"},
+        {"name": "child_depth", "type": {"uint": 32}, "presence": "required"},
+        {"name": "replacement_receipt", "type": "json", "presence": "nullable"}
+      ],
+      "json_schema": ""
+    },
+    {
+      "format": "neograph-program-run-generation",
+      "storage_schema_version": 3,
+      "hash": {"omit": [], "self_id": "absent"},
+      "fields": [
+        {"name": "format", "type": "format", "presence": "required"},
+        {"name": "storage_schema_version", "type": "version", "presence": "required"},
+        {"name": "id", "type": "self", "presence": "required"},
+        {"name": "owner_scope", "type": "text", "presence": "required"},
+        {"name": "lineage_id", "type": "digest", "presence": "required"},
+        {"name": "generation", "type": {"uint": 64}, "presence": "required"},
+        {"name": "run_id", "type": "token", "presence": "required"},
+        {"name": "program_version_id", "type": "digest", "presence": "required"},
+        {"name": "bundle_id", "type": "digest", "presence": "required"},
+        {"name": "initial_run_record_id", "type": {"link": ["neograph-program-run-record"]}, "presence": "required"},
+        {"name": "initial_journal_head", "type": {"link": ["neograph-program-journal-record"]}, "presence": "required"},
+        {"name": "predecessor_generation_id", "type": {"link": ["neograph-program-run-generation"]}, "presence": "nullable"},
+        {"name": "created_at_ms", "type": {"int": 64}, "presence": "required"},
+        {"name": "child_depth", "type": {"uint": 32}, "presence": "required"},
+        {"name": "replacement_receipt", "type": "json", "presence": "nullable"},
+        {"name": "graph_migration_receipt", "type": "json", "presence": "nullable"}
+      ],
+      "json_schema": ""
+    },
+    {
+      "format": "neograph-program-javascript-command-journal-entry",
+      "storage_schema_version": 2,
+      "hash": {"omit": [], "self_id": "absent"},
+      "fields": [
+        {"name": "format", "type": "format", "presence": "required"},
+        {"name": "storage_schema_version", "type": "version", "presence": "required"},
+        {"name": "id", "type": "self", "presence": "required"},
+        {"name": "sequence", "type": {"uint": 64}, "presence": "required"},
+        {"name": "bundle_id", "type": "digest", "presence": "required"},
+        {"name": "command_ordinal", "type": {"uint": 64}, "presence": "required"},
+        {"name": "command", "type": {"struct": "JavaScriptCommand"}, "presence": "required"},
+        {"name": "effect_identity", "type": "digest", "presence": "nullable"},
+        {"name": "terminal_result", "type": "json", "presence": "nullable"},
+        {"name": "settled_members", "type": "json", "presence": "required"}
+      ],
+      "json_schema": ""
+    },
+    {
+      "format": "neograph-program-transition-publication",
+      "storage_schema_version": 1,
+      "hash": {"omit": [], "self_id": "none"},
+      "fields": [
+        {"name": "format", "type": "format", "presence": "required"},
+        {"name": "storage_schema_version", "type": "version", "presence": "required"},
+        {"name": "run_record", "type": {"embedded": ["neograph-program-run-record"]}, "presence": "required"},
+        {"name": "journal_record", "type": {"embedded": ["neograph-program-journal-record"]}, "presence": "required"},
+        {"name": "events", "type": {"list": {"embedded": ["neograph-program-event"]}}, "presence": "required"},
+        {"name": "effects", "type": {"list": "json"}, "presence": "required"},
+        {
+          "name": "commands",
+          "type": {
+            "list": {"embedded": ["neograph-program-javascript-command-journal-entry"]}
+          },
+          "presence": "required"
+        },
+        {"name": "migration_plan", "type": "json", "presence": "nullable"}
+      ],
+      "json_schema": ""
+    },
+    {
+      "format": "neograph-program-transition-publication",
+      "storage_schema_version": 2,
+      "hash": {"omit": [], "self_id": "none"},
+      "fields": [
+        {"name": "format", "type": "format", "presence": "required"},
+        {"name": "storage_schema_version", "type": "version", "presence": "required"},
+        {"name": "run_record", "type": {"embedded": ["neograph-program-run-record"]}, "presence": "required"},
+        {"name": "journal_record", "type": {"embedded": ["neograph-program-journal-record"]}, "presence": "required"},
+        {"name": "events", "type": {"list": {"embedded": ["neograph-program-event"]}}, "presence": "required"},
+        {"name": "effects", "type": {"list": "json"}, "presence": "required"},
+        {
+          "name": "commands",
+          "type": {
+            "list": {"embedded": ["neograph-program-javascript-command-journal-entry"]}
+          },
+          "presence": "required"
+        },
+        {"name": "migration_plan", "type": "json", "presence": "nullable"},
+        {"name": "run_generation", "type": {"embedded": ["neograph-program-run-generation"]}, "presence": "nullable"},
+        {"name": "run_lineage", "type": {"embedded": ["neograph-program-run-lineage"]}, "presence": "required"}
+      ],
+      "json_schema": ""
+    },
+    {
+      "format": "neograph-program-transition-publication",
+      "storage_schema_version": 3,
+      "hash": {"omit": [], "self_id": "none"},
+      "fields": [
+        {"name": "format", "type": "format", "presence": "required"},
+        {"name": "storage_schema_version", "type": "version", "presence": "required"},
+        {"name": "run_record", "type": {"embedded": ["neograph-program-run-record"]}, "presence": "required"},
+        {"name": "journal_record", "type": {"embedded": ["neograph-program-journal-record"]}, "presence": "required"},
+        {"name": "events", "type": {"list": {"embedded": ["neograph-program-event"]}}, "presence": "required"},
+        {"name": "effects", "type": {"list": "json"}, "presence": "required"},
+        {
+          "name": "commands",
+          "type": {
+            "list": {"embedded": ["neograph-program-javascript-command-journal-entry"]}
+          },
+          "presence": "required"
+        },
+        {"name": "migration_plan", "type": "json", "presence": "nullable"},
+        {"name": "run_generation", "type": {"embedded": ["neograph-program-run-generation"]}, "presence": "nullable"},
+        {"name": "run_lineage", "type": {"embedded": ["neograph-program-run-lineage"]}, "presence": "required"},
+        {"name": "fork_source_lineage", "type": {"embedded": ["neograph-program-run-lineage"]}, "presence": "required"}
+      ],
+      "json_schema": ""
+    },
+    {
+      "format": "neograph-program-transition-publication",
+      "storage_schema_version": 4,
+      "hash": {"omit": [], "self_id": "none"},
+      "fields": [
+        {"name": "format", "type": "format", "presence": "required"},
+        {"name": "storage_schema_version", "type": "version", "presence": "required"},
+        {"name": "run_record", "type": {"embedded": ["neograph-program-run-record"]}, "presence": "required"},
+        {"name": "journal_record", "type": {"embedded": ["neograph-program-journal-record"]}, "presence": "required"},
+        {"name": "events", "type": {"list": {"embedded": ["neograph-program-event"]}}, "presence": "required"},
+        {"name": "effects", "type": {"list": "json"}, "presence": "required"},
+        {
+          "name": "commands",
+          "type": {
+            "list": {"embedded": ["neograph-program-javascript-command-journal-entry"]}
+          },
+          "presence": "required"
+        },
+        {"name": "migration_plan", "type": "json", "presence": "nullable"},
+        {"name": "run_generation", "type": {"embedded": ["neograph-program-run-generation"]}, "presence": "nullable", "requires": "run_lineage"},
+        {"name": "run_lineage", "type": {"embedded": ["neograph-program-run-lineage"]}, "presence": "absent-unless-set"},
+        {"name": "fork_source_lineage", "type": {"embedded": ["neograph-program-run-lineage"]}, "presence": "absent-unless-set"},
+        {"name": "context_publication", "type": "json", "presence": "nullable"}
+      ],
+      "json_schema": ""
+    },
+    {
+      "format": "neograph-program-transition-publication",
+      "storage_schema_version": 6,
+      "hash": {"omit": [], "self_id": "none"},
+      "fields": [
+        {"name": "format", "type": "format", "presence": "required"},
+        {"name": "storage_schema_version", "type": "version", "presence": "required"},
+        {"name": "run_record", "type": {"embedded": ["neograph-program-run-record"]}, "presence": "required"},
+        {"name": "journal_record", "type": {"embedded": ["neograph-program-journal-record"]}, "presence": "required"},
+        {"name": "events", "type": {"list": {"embedded": ["neograph-program-event"]}}, "presence": "required"},
+        {"name": "effects", "type": {"list": "json"}, "presence": "required"},
+        {
+          "name": "commands",
+          "type": {
+            "list": {"embedded": ["neograph-program-javascript-command-journal-entry"]}
+          },
+          "presence": "required"
+        },
+        {"name": "migration_plan", "type": "json", "presence": "nullable"},
+        {"name": "run_generation", "type": {"embedded": ["neograph-program-run-generation"]}, "presence": "nullable", "requires": "run_lineage"},
+        {"name": "run_lineage", "type": {"embedded": ["neograph-program-run-lineage"]}, "presence": "absent-unless-set"},
+        {"name": "fork_source_lineage", "type": {"embedded": ["neograph-program-run-lineage"]}, "presence": "absent-unless-set"},
+        {"name": "context_publication", "type": "json", "presence": "nullable"},
+        {"name": "hook_outbox_entries", "type": {"list": "json"}, "presence": "required"},
+        {"name": "child_synthesis_records", "type": {"list": "json"}, "presence": "required"}
+      ],
+      "json_schema": ""
+    },
+    {
+      "format": "neograph-program-transition-publication",
+      "storage_schema_version": 7,
+      "hash": {"omit": [], "self_id": "none"},
+      "fields": [
+        {"name": "format", "type": "format", "presence": "required"},
+        {"name": "storage_schema_version", "type": "version", "presence": "required"},
+        {"name": "run_record", "type": {"embedded": ["neograph-program-run-record"]}, "presence": "required"},
+        {"name": "journal_record", "type": {"embedded": ["neograph-program-journal-record"]}, "presence": "required"},
+        {"name": "events", "type": {"list": {"embedded": ["neograph-program-event"]}}, "presence": "required"},
+        {"name": "effects", "type": {"list": "json"}, "presence": "required"},
+        {
+          "name": "commands",
+          "type": {
+            "list": {"embedded": ["neograph-program-javascript-command-journal-entry"]}
+          },
+          "presence": "required"
+        },
+        {"name": "migration_plan", "type": "json", "presence": "nullable"},
+        {"name": "run_generation", "type": {"embedded": ["neograph-program-run-generation"]}, "presence": "nullable", "requires": "run_lineage"},
+        {"name": "run_lineage", "type": {"embedded": ["neograph-program-run-lineage"]}, "presence": "absent-unless-set"},
+        {"name": "fork_source_lineage", "type": {"embedded": ["neograph-program-run-lineage"]}, "presence": "absent-unless-set"},
+        {"name": "context_publication", "type": "json", "presence": "nullable"},
+        {"name": "hook_outbox_entries", "type": {"list": "json"}, "presence": "required"},
+        {"name": "child_synthesis_records", "type": {"list": "json"}, "presence": "absent-unless-set"},
+        {"name": "recorded_replay_source", "type": {"struct": "RecordedReplaySource"}, "presence": "required"},
+        {"name": "recorded_replay_source_lineage", "type": {"embedded": ["neograph-program-run-lineage"]}, "presence": "required"}
+      ],
+      "json_schema": ""
+    },
+    {
+      "format": "neograph-program-effect-outbox-entry",
+      "storage_schema_version": 1,
+      "hash": {"omit": [], "self_id": "absent"},
+      "fields": [
+        {"name": "format", "type": "format", "presence": "required"},
+        {"name": "storage_schema_version", "type": "version", "presence": "required"},
+        {"name": "id", "type": "self", "presence": "required"},
+        {"name": "sequence", "type": {"uint": 64}, "presence": "required"},
+        {"name": "effect", "type": "json", "presence": "required"}
+      ],
+      "json_schema": ""
+    },
+    {
+      "format": "neograph-program-execution-lease",
+      "storage_schema_version": 1,
+      "hash": {"omit": [], "self_id": "absent"},
+      "fields": [
+        {"name": "format", "type": "format", "presence": "required"},
+        {"name": "storage_schema_version", "type": "version", "presence": "required"},
+        {"name": "id", "type": "self", "presence": "required"},
+        {"name": "owner_scope", "type": "token", "presence": "required"},
+        {"name": "run_id", "type": "token", "presence": "required"},
+        {"name": "attempt", "type": {"uint": 64}, "presence": "required"},
+        {"name": "program_version_id", "type": "digest", "presence": "required"},
+        {"name": "bundle_id", "type": "digest", "presence": "required"},
+        {"name": "core_name", "type": "token", "presence": "required"},
+        {"name": "core_generation_id", "type": "digest", "presence": "required"},
+        {"name": "core_thread_id", "type": "digest", "presence": "required"},
+        {"name": "holder_id", "type": "token", "presence": "required"},
+        {"name": "acquired_at_ms", "type": {"int": 64}, "presence": "required"},
+        {"name": "expires_at_ms", "type": {"int": 64}, "presence": "required"}
+      ],
+      "json_schema": ""
+    },
+    {
+      "format": "neograph-program-replacement-receipt",
+      "storage_schema_version": 1,
+      "hash": {"omit": [], "self_id": "absent"},
+      "fields": [
+        {"name": "format", "type": "format", "presence": "required"},
+        {"name": "storage_schema_version", "type": "version", "presence": "required"},
+        {"name": "id", "type": "self", "presence": "required"},
+        {"name": "owner_scope", "type": "token", "presence": "required"},
+        {"name": "lineage_id", "type": "digest", "presence": "required"},
+        {"name": "source_generation", "type": {"uint": 64}, "presence": "required"},
+        {"name": "source_generation_id", "type": "digest", "presence": "required"},
+        {"name": "source_lineage_head_id", "type": "digest", "presence": "required"},
+        {"name": "source_run_id", "type": "token", "presence": "required"},
+        {"name": "source_run_record_id", "type": "digest", "presence": "required"},
+        {"name": "source_journal_head", "type": "digest", "presence": "required"},
+        {"name": "source_program_version_id", "type": "digest", "presence": "required"},
+        {"name": "source_bundle_id", "type": "digest", "presence": "required"},
+        {"name": "checkpoint_coordinate_id", "type": "digest", "presence": "required"},
+        {"name": "checkpoint_entry_id", "type": "digest", "presence": "required"},
+        {"name": "handoff_value_identity", "type": "digest", "presence": "required"},
+        {"name": "target_generation", "type": {"uint": 64}, "presence": "required"},
+        {"name": "target_run_id", "type": "token", "presence": "required"},
+        {"name": "target_program_version_id", "type": "digest", "presence": "required"},
+        {"name": "target_bundle_id", "type": "digest", "presence": "required"},
+        {"name": "target_input_identity", "type": "digest", "presence": "required"},
+        {"name": "target_invocation_id", "type": "digest", "presence": "required"},
+        {"name": "target_binding_fingerprint", "type": "digest", "presence": "required"},
+        {"name": "target_initial_run_record_id", "type": "digest", "presence": "required"},
+        {"name": "target_initial_journal_head", "type": "digest", "presence": "required"}
+      ],
+      "json_schema": ""
+    },
+    {
+      "format": "neograph-program-runtime-state-transfer-receipt",
+      "storage_schema_version": 1,
+      "hash": {"omit": [], "self_id": "absent"},
+      "fields": [
+        {"name": "format", "type": "format", "presence": "required"},
+        {"name": "storage_schema_version", "type": "version", "presence": "required"},
+        {"name": "id", "type": "self", "presence": "required"},
+        {"name": "owner_scope", "type": "text", "presence": "required"},
+        {"name": "lineage_id", "type": "digest", "presence": "required"},
+        {"name": "source_generation_id", "type": "digest", "presence": "required"},
+        {"name": "source_lineage_head_id", "type": "digest", "presence": "required"},
+        {"name": "source_run_id", "type": "token", "presence": "required"},
+        {"name": "source_run_record_id", "type": "digest", "presence": "required"},
+        {"name": "source_journal_head", "type": "digest", "presence": "required"},
+        {"name": "target_generation", "type": {"uint": 64}, "presence": "required"},
+        {"name": "target_run_id", "type": "token", "presence": "required"},
+        {"name": "target_initial_run_record_id", "type": "digest", "presence": "required"},
+        {"name": "target_initial_journal_head", "type": "digest", "presence": "required"},
+        {"name": "source_context_epoch_ids", "type": {"list": "digest"}, "presence": "required"},
+        {"name": "target_context_epoch_id", "type": "digest", "presence": "nullable"},
+        {"name": "hook_references", "type": {"list": {"struct": "RuntimeStateTransferHookReference"}}, "presence": "required"}
+      ],
+      "json_schema": ""
+    },
+    {
+      "format": "neograph-program-graph-migration-receipt",
+      "storage_schema_version": 1,
+      "hash": {"omit": [], "self_id": "absent"},
+      "fields": [
+        {"name": "format", "type": "format", "presence": "required"},
+        {"name": "storage_schema_version", "type": "version", "presence": "required"},
+        {"name": "id", "type": "self", "presence": "required"},
+        {"name": "capsule", "type": "json", "presence": "required"},
+        {"name": "source_bundle", "type": "json", "presence": "required"},
+        {"name": "source_version", "type": "json", "presence": "required"},
+        {"name": "target_bundle", "type": "json", "presence": "required"},
+        {"name": "target_version", "type": "json", "presence": "required"},
+        {"name": "migration_plan_id", "type": "digest", "presence": "required"},
+        {"name": "target_generation", "type": {"uint": 64}, "presence": "required"},
+        {"name": "target_run_id", "type": "token", "presence": "required"},
+        {"name": "target_program_version_id", "type": "digest", "presence": "required"},
+        {"name": "target_bundle_id", "type": "digest", "presence": "required"},
+        {"name": "target_invocation_id", "type": "digest", "presence": "required"},
+        {"name": "target_binding_fingerprint", "type": "digest", "presence": "required"},
+        {"name": "target_initial_run_record_id", "type": "digest", "presence": "required"},
+        {"name": "target_initial_journal_head", "type": "digest", "presence": "required"},
+        {"name": "target_core_checkpoint", "type": {"struct": "CoreCheckpointIdentity"}, "presence": "required"},
+        {"name": "target_checkpoint", "type": "json", "presence": "required"}
+      ],
+      "json_schema": ""
+    },
+    {
+      "format": "neograph-program-graph-migration-receipt",
+      "storage_schema_version": 2,
+      "hash": {"omit": [], "self_id": "absent"},
+      "fields": [
+        {"name": "format", "type": "format", "presence": "required"},
+        {"name": "storage_schema_version", "type": "version", "presence": "required"},
+        {"name": "id", "type": "self", "presence": "required"},
+        {"name": "capsule", "type": "json", "presence": "required"},
+        {"name": "source_bundle", "type": "json", "presence": "required"},
+        {"name": "source_version", "type": "json", "presence": "required"},
+        {"name": "target_bundle", "type": "json", "presence": "required"},
+        {"name": "target_version", "type": "json", "presence": "required"},
+        {"name": "migration_plan_id", "type": "digest", "presence": "required"},
+        {"name": "target_generation", "type": {"uint": 64}, "presence": "required"},
+        {"name": "target_run_id", "type": "token", "presence": "required"},
+        {"name": "target_program_version_id", "type": "digest", "presence": "required"},
+        {"name": "target_bundle_id", "type": "digest", "presence": "required"},
+        {"name": "target_invocation_id", "type": "digest", "presence": "required"},
+        {"name": "target_binding_fingerprint", "type": "digest", "presence": "required"},
+        {"name": "target_initial_run_record_id", "type": "digest", "presence": "required"},
+        {"name": "target_initial_journal_head", "type": "digest", "presence": "required"},
+        {"name": "target_core_checkpoint", "type": {"struct": "CoreCheckpointIdentity"}, "presence": "required"},
+        {"name": "target_checkpoint", "type": "json", "presence": "required"},
+        {"name": "semantic_adapter", "type": "json", "presence": "nullable"}
+      ],
+      "json_schema": ""
+    },
+    {
+      "format": "neograph-graph-migration-capsule",
+      "storage_schema_version": 1,
+      "hash": {"omit": [], "self_id": "absent"},
+      "fields": [
+        {"name": "format", "type": "format", "presence": "required"},
+        {"name": "storage_schema_version", "type": "version", "presence": "required"},
+        {"name": "id", "type": "self", "presence": "required"},
+        {"name": "owner_scope", "type": "token", "presence": "required"},
+        {"name": "lineage_id", "type": "digest", "presence": "required"},
+        {"name": "source_generation", "type": {"uint": 64}, "presence": "required"},
+        {"name": "source_generation_id", "type": "digest", "presence": "required"},
+        {"name": "source_lineage_head_id", "type": "digest", "presence": "required"},
+        {"name": "source_run_id", "type": "token", "presence": "required"},
+        {"name": "source_program_version_id", "type": "digest", "presence": "required"},
+        {"name": "source_bundle_id", "type": "digest", "presence": "required"},
+        {"name": "core_checkpoint", "type": {"struct": "CoreCheckpointIdentity"}, "presence": "required"},
+        {"name": "checkpoint", "type": "json", "presence": "required"}
+      ],
+      "json_schema": ""
+    },
+    {
+      "format": "neograph-program-fork-compatibility",
+      "storage_schema_version": 1,
+      "hash": {"omit": [], "self_id": "absent"},
+      "fields": [
+        {"name": "format", "type": "format", "presence": "required"},
+        {"name": "storage_schema_version", "type": "version", "presence": "required"},
+        {"name": "id", "type": "self", "presence": "required"},
+        {"name": "owner_scope", "type": "token", "presence": "required"},
+        {"name": "source_run_id", "type": "token", "presence": "required"},
+        {"name": "source_program_version_id", "type": "digest", "presence": "required"},
+        {"name": "source_checkpoint_id", "type": "token", "presence": "required"},
+        {"name": "target_program_version_id", "type": "digest", "presence": "required"},
+        {"name": "status", "type": "text", "presence": "required"},
+        {"name": "witnesses", "type": {"list": {"struct": "ForkCompatibilityWitness"}}, "presence": "required"}
+      ],
+      "json_schema": ""
+    },
+    {
+      "format": "neograph-program-fork-compatibility",
+      "storage_schema_version": 2,
+      "hash": {"omit": [], "self_id": "absent"},
+      "fields": [
+        {"name": "format", "type": "format", "presence": "required"},
+        {"name": "storage_schema_version", "type": "version", "presence": "required"},
+        {"name": "id", "type": "self", "presence": "required"},
+        {"name": "owner_scope", "type": "token", "presence": "required"},
+        {"name": "source_run_id", "type": "token", "presence": "required"},
+        {"name": "source_program_version_id", "type": "digest", "presence": "required"},
+        {"name": "source_checkpoint_id", "type": "token", "presence": "required"},
+        {"name": "target_program_version_id", "type": "digest", "presence": "required"},
+        {"name": "status", "type": "text", "presence": "required"},
+        {"name": "witnesses", "type": {"list": {"struct": "ForkCompatibilityWitness"}}, "presence": "required"},
+        {"name": "initial_resume_binding", "type": {"struct": "ForkInitialResumeBinding"}, "presence": "nullable"}
+      ],
+      "json_schema": ""
+    },
+    {
+      "format": "neograph-program-child-synthesis-record",
+      "storage_schema_version": 1,
+      "hash": {"omit": [], "self_id": "absent"},
+      "fields": [
+        {"name": "format", "type": "format", "presence": "required"},
+        {"name": "storage_schema_version", "type": "version", "presence": "required"},
+        {"name": "id", "type": "self", "presence": "required"},
+        {"name": "proposal", "type": "json", "presence": "required"},
+        {"name": "grant", "type": "json", "presence": "required"},
+        {"name": "parent_version", "type": "json", "presence": "required"},
+        {"name": "parent_run", "type": "json", "presence": "required"},
+        {"name": "parent_lineage", "type": "json", "presence": "required"},
+        {"name": "parent_generation", "type": "json", "presence": "required"},
+        {"name": "reservation", "type": "json", "presence": "required"},
+        {"name": "binding_name", "type": "token", "presence": "required"},
+        {"name": "revision", "type": {"uint": 64}, "presence": "required"},
+        {"name": "previous_id", "type": "digest", "presence": "empty-means-none"},
+        {"name": "state", "type": "text", "presence": "required"},
+        {"name": "artifacts", "type": "json", "presence": "required"},
+        {"name": "error_code", "type": "token", "presence": "empty-means-none"}
+      ],
+      "json_schema": ""
+    },
+    {
+      "format": "neograph-program-pending-input",
+      "storage_schema_version": 1,
+      "hash": {"omit": [], "self_id": "none"},
+      "fields": [
+        {"name": "format", "type": "format", "presence": "required"},
+        {"name": "storage_schema_version", "type": "version", "presence": "required"},
+        {"name": "operation_id", "type": "token", "presence": "required"},
+        {"name": "call_id", "type": "token", "presence": "required"},
+        {"name": "kind", "type": "text", "presence": "required"},
+        {"name": "result_schema", "type": "json", "presence": "required"},
+        {"name": "payload", "type": "json", "presence": "required"},
+        {"name": "expires_at_unix_ms", "type": {"uint": 64}, "presence": "nullable"},
+        {"name": "core_interrupt", "type": "json", "presence": "required"},
+        {"name": "state", "type": "text", "presence": "required"},
+        {"name": "consumed_result", "type": "json", "presence": "required"}
+      ],
+      "json_schema": ""
+    },
+    {
+      "format": "neograph-program-pending-input",
+      "storage_schema_version": 2,
+      "hash": {"omit": [], "self_id": "none"},
+      "fields": [
+        {"name": "format", "type": "format", "presence": "required"},
+        {"name": "storage_schema_version", "type": "version", "presence": "required"},
+        {"name": "operation_id", "type": "token", "presence": "required"},
+        {"name": "call_id", "type": "token", "presence": "required"},
+        {"name": "kind", "type": "text", "presence": "required"},
+        {"name": "result_schema", "type": "json", "presence": "required"},
+        {"name": "payload", "type": "json", "presence": "required"},
+        {"name": "expires_at_unix_ms", "type": {"uint": 64}, "presence": "nullable"},
+        {"name": "core_interrupt", "type": "json", "presence": "required"},
+        {"name": "state", "type": "text", "presence": "required"},
+        {"name": "consumed_result", "type": "json", "presence": "required"}
+      ],
+      "json_schema": ""
+    },
+    {
+      "format": "neograph-program-pending-effect",
+      "storage_schema_version": 1,
+      "hash": {"omit": [], "self_id": "none"},
+      "fields": [
+        {"name": "format", "type": "format", "presence": "required"},
+        {"name": "storage_schema_version", "type": "version", "presence": "required"},
+        {"name": "operation_id", "type": "token", "presence": "required"},
+        {"name": "call_id", "type": "token", "presence": "required"},
+        {"name": "effect_id", "type": "token", "presence": "required"},
+        {"name": "result_schema", "type": "json", "presence": "required"},
+        {"name": "payload", "type": "json", "presence": "required"},
+        {"name": "expires_at_unix_ms", "type": {"uint": 64}, "presence": "nullable"},
+        {"name": "effect_mode", "type": "text", "presence": "required"},
+        {"name": "idempotency", "type": "text", "presence": "required"},
+        {"name": "core_interrupt", "type": "json", "presence": "required"},
+        {"name": "state", "type": "text", "presence": "required"},
+        {"name": "reconciliation", "type": "text", "presence": "required"},
+        {"name": "reconciled_result", "type": "json", "presence": "required"}
+      ],
+      "json_schema": ""
+    },
+    {
+      "format": "neograph-program-pending-effect",
+      "storage_schema_version": 2,
+      "hash": {"omit": [], "self_id": "none"},
+      "fields": [
+        {"name": "format", "type": "format", "presence": "required"},
+        {"name": "storage_schema_version", "type": "version", "presence": "required"},
+        {"name": "operation_id", "type": "token", "presence": "required"},
+        {"name": "call_id", "type": "token", "presence": "required"},
+        {"name": "effect_id", "type": "token", "presence": "required"},
+        {"name": "result_schema", "type": "json", "presence": "required"},
+        {"name": "payload", "type": "json", "presence": "required"},
+        {"name": "expires_at_unix_ms", "type": {"uint": 64}, "presence": "nullable"},
+        {"name": "effect_mode", "type": "text", "presence": "required"},
+        {"name": "idempotency", "type": "text", "presence": "required"},
+        {"name": "core_interrupt", "type": "json", "presence": "required"},
+        {"name": "state", "type": "text", "presence": "required"},
+        {"name": "reconciliation", "type": "text", "presence": "required"},
+        {"name": "reconciled_result", "type": "json", "presence": "required"}
+      ],
+      "json_schema": ""
+    },
+    {
+      "format": "neograph-program-migration-plan",
+      "storage_schema_version": 1,
+      "hash": {"omit": [], "self_id": "absent"},
+      "fields": [
+        {"name": "format", "type": "format", "presence": "required"},
+        {"name": "storage_schema_version", "type": "version", "presence": "required"},
+        {"name": "id", "type": "self", "presence": "required"},
+        {"name": "source_version_id", "type": "digest", "presence": "required"},
+        {"name": "target_version_id", "type": "digest", "presence": "required"},
+        {"name": "owner_scope", "type": "token", "presence": "required"},
+        {"name": "compatibility", "type": "text", "presence": "required"},
+        {"name": "blockers", "type": {"list": "token"}, "presence": "required"},
+        {"name": "diagnostics", "type": {"list": {"struct": "MigrationDiagnostic"}}, "presence": "required"},
+        {"name": "mappings", "type": {"list": {"struct": "MigrationMapping"}}, "presence": "required"}
+      ],
+      "json_schema": ""
+    },
+    {
+      "format": "neograph-program-migration-plan",
+      "storage_schema_version": 2,
+      "hash": {"omit": [], "self_id": "absent"},
+      "fields": [
+        {"name": "format", "type": "format", "presence": "required"},
+        {"name": "storage_schema_version", "type": "version", "presence": "required"},
+        {"name": "id", "type": "self", "presence": "required"},
+        {"name": "source_version_id", "type": "digest", "presence": "required"},
+        {"name": "target_version_id", "type": "digest", "presence": "required"},
+        {"name": "owner_scope", "type": "token", "presence": "required"},
+        {"name": "compatibility", "type": "text", "presence": "required"},
+        {"name": "blockers", "type": {"list": "token"}, "presence": "required"},
+        {"name": "diagnostics", "type": {"list": {"struct": "MigrationDiagnostic"}}, "presence": "required"},
+        {"name": "mappings", "type": {"list": {"struct": "MigrationMapping"}}, "presence": "required"}
+      ],
+      "json_schema": ""
+    },
+    {
+      "format": "neograph-hook-outbox-entry",
+      "storage_schema_version": 1,
+      "hash": {"omit": ["format"], "self_id": "absent"},
+      "fields": [
+        {"name": "format", "type": "format", "presence": "required"},
+        {"name": "schema_version", "type": "version", "presence": "required"},
+        {"name": "id", "type": "self", "presence": "required"},
+        {"name": "invocation", "type": "text", "presence": "required"},
+        {"name": "event", "type": "text", "presence": "required"},
+        {"name": "state", "type": "token", "presence": "required"},
+        {"name": "attempt_count", "type": {"uint": 32}, "presence": "required"},
+        {"name": "max_attempts", "type": {"uint": 32}, "presence": "required"},
+        {"name": "deadline_ms", "type": {"int": 64}, "presence": "required"},
+        {"name": "fencing_token", "type": {"uint": 64}, "presence": "required"},
+        {"name": "lease_expires_at_ms", "type": {"int": 64}, "presence": "required"},
+        {"name": "receipt", "type": {"struct": "HookExecutionReceipt"}, "presence": "nullable"}
+      ],
+      "json_schema": "hook-outbox-entry-v1.schema.json"
+    },
+    {
+      "format": "neograph-context-artifact",
+      "storage_schema_version": 1,
+      "hash": {"omit": [], "self_id": "absent", "domain": "context-artifact/v1"},
+      "fields": [
+        {"name": "format", "type": "format", "presence": "required"},
+        {"name": "storage_schema_version", "type": "version", "presence": "required"},
+        {"name": "id", "type": "self", "presence": "required"},
+        {"name": "kind", "type": "token", "presence": "required"},
+        {"name": "producer_id", "type": "token", "presence": "required"},
+        {"name": "source_digest", "type": "digest", "presence": "required"},
+        {"name": "source_feed_id", "type": "token", "presence": "empty-means-none"},
+        {"name": "covers_from_sequence", "type": {"uint": 64}, "presence": "required"},
+        {"name": "covers_through_sequence", "type": {"uint": 64}, "presence": "required"},
+        {"name": "media_type", "type": "token", "presence": "required"},
+        {"name": "placement", "type": "token", "presence": "required"},
+        {"name": "priority", "type": {"int": 32}, "presence": "required"},
+        {"name": "required", "type": "bool", "presence": "required"},
+        {"name": "content", "type": "json", "presence": "required"},
+        {"name": "content_digest", "type": "digest", "presence": "required"}
+      ],
+      "json_schema": "context-artifact-v1.schema.json"
+    },
+    {
+      "format": "neograph-context-artifact",
+      "storage_schema_version": 2,
+      "hash": {"omit": [], "self_id": "absent", "domain": "context-artifact/v2"},
+      "fields": [
+        {"name": "format", "type": "format", "presence": "required"},
+        {"name": "storage_schema_version", "type": "version", "presence": "required"},
+        {"name": "id", "type": "self", "presence": "required"},
+        {"name": "kind", "type": "token", "presence": "required"},
+        {"name": "producer_id", "type": "token", "presence": "required"},
+        {"name": "source_digest", "type": "digest", "presence": "required"},
+        {"name": "source_feed_id", "type": "token", "presence": "empty-means-none"},
+        {"name": "covers_from_sequence", "type": {"uint": 64}, "presence": "required"},
+        {"name": "covers_through_sequence", "type": {"uint": 64}, "presence": "required"},
+        {"name": "media_type", "type": "token", "presence": "required"},
+        {"name": "placement", "type": "token", "presence": "required"},
+        {"name": "priority", "type": {"int": 32}, "presence": "required"},
+        {"name": "required", "type": "bool", "presence": "required"},
+        {"name": "content", "type": "json", "presence": "required"},
+        {"name": "content_digest", "type": "digest", "presence": "required"},
+        {"name": "stability_class", "type": "token", "presence": "absent-unless-set"},
+        {"name": "anchor_mode", "type": "token", "presence": "absent-unless-set"}
+      ],
+      "json_schema": "context-artifact-v2.schema.json"
+    },
+    {
+      "format": "neograph-context-epoch",
+      "storage_schema_version": 1,
+      "hash": {"omit": [], "self_id": "absent", "domain": "context-epoch/v1"},
+      "fields": [
+        {"name": "format", "type": "format", "presence": "required"},
+        {"name": "storage_schema_version", "type": "version", "presence": "required"},
+        {"name": "id", "type": "self", "presence": "required"},
+        {"name": "run_id", "type": "token", "presence": "required"},
+        {"name": "sequence", "type": {"uint": 64}, "presence": "required"},
+        {"name": "predecessor_id", "type": "digest", "presence": "absent-unless-set"},
+        {"name": "feed_id", "type": "token", "presence": "empty-means-none"},
+        {"name": "raw_from_sequence", "type": {"uint": 64}, "presence": "required"},
+        {"name": "raw_through_sequence", "type": {"uint": 64}, "presence": "required"},
+        {"name": "raw_window_digest", "type": "digest", "presence": "required"},
+        {"name": "artifact_ids", "type": {"list": "digest"}, "presence": "required"},
+        {"name": "guarantee_profile", "type": "token", "presence": "required"}
+      ],
+      "json_schema": "context-epoch-v1.schema.json"
+    },
+    {
+      "format": "neograph-context-epoch",
+      "storage_schema_version": 2,
+      "hash": {"omit": [], "self_id": "absent", "domain": "context-epoch/v2"},
+      "fields": [
+        {"name": "format", "type": "format", "presence": "required"},
+        {"name": "storage_schema_version", "type": "version", "presence": "required"},
+        {"name": "id", "type": "self", "presence": "required"},
+        {"name": "run_id", "type": "token", "presence": "required"},
+        {"name": "sequence", "type": {"uint": 64}, "presence": "required"},
+        {"name": "predecessor_id", "type": "digest", "presence": "absent-unless-set"},
+        {"name": "feed_id", "type": "token", "presence": "empty-means-none"},
+        {"name": "raw_from_sequence", "type": {"uint": 64}, "presence": "required"},
+        {"name": "raw_through_sequence", "type": {"uint": 64}, "presence": "required"},
+        {"name": "raw_window_digest", "type": "digest", "presence": "required"},
+        {"name": "artifact_ids", "type": {"list": "digest"}, "presence": "required"},
+        {"name": "guarantee_profile", "type": "token", "presence": "required"},
+        {"name": "ordered_artifact_ids", "type": {"list": "digest"}, "presence": "absent-unless-set"},
+        {"name": "prefix_claim", "type": "token", "presence": "absent-unless-set"},
+        {"name": "break_reason", "type": "token", "presence": "absent-unless-set"},
+        {"name": "assembly_layout", "type": "token", "presence": "absent-unless-set"}
+      ],
+      "json_schema": "context-epoch-v2.schema.json"
+    },
+    {
+      "format": "neograph-context-assembly-receipt",
+      "storage_schema_version": 1,
+      "hash": {"omit": [], "self_id": "absent", "domain": "context-assembly-receipt/v1"},
+      "fields": [
+        {"name": "format", "type": "format", "presence": "required"},
+        {"name": "storage_schema_version", "type": "version", "presence": "required"},
+        {"name": "id", "type": "self", "presence": "required"},
+        {"name": "context_epoch_id", "type": "digest", "presence": "required"},
+        {"name": "normalized_request_digest", "type": "digest", "presence": "required"},
+        {"name": "message_window_digest", "type": "digest", "presence": "required"},
+        {"name": "artifact_ids", "type": {"list": "digest"}, "presence": "required"},
+        {"name": "required_skill_artifact_ids", "type": {"list": "digest"}, "presence": "required"},
+        {"name": "raw_from_sequence", "type": {"uint": 64}, "presence": "required"},
+        {"name": "raw_through_sequence", "type": {"uint": 64}, "presence": "required"},
+        {"name": "estimated_input_tokens", "type": {"uint": 64}, "presence": "required"},
+        {"name": "mandatory_input_tokens", "type": {"uint": 64}, "presence": "required"}
+      ],
+      "json_schema": "context-assembly-receipt-v1.schema.json"
+    },
+    {
+      "format": "neograph-context-assembly-receipt",
+      "storage_schema_version": 2,
+      "hash": {"omit": [], "self_id": "absent", "domain": "context-assembly-receipt/v2"},
+      "fields": [
+        {"name": "format", "type": "format", "presence": "required"},
+        {"name": "storage_schema_version", "type": "version", "presence": "required"},
+        {"name": "id", "type": "self", "presence": "required"},
+        {"name": "context_epoch_id", "type": "digest", "presence": "required"},
+        {"name": "normalized_request_digest", "type": "digest", "presence": "required"},
+        {"name": "message_window_digest", "type": "digest", "presence": "required"},
+        {"name": "artifact_ids", "type": {"list": "digest"}, "presence": "required"},
+        {"name": "required_skill_artifact_ids", "type": {"list": "digest"}, "presence": "required"},
+        {"name": "raw_from_sequence", "type": {"uint": 64}, "presence": "required"},
+        {"name": "raw_through_sequence", "type": {"uint": 64}, "presence": "required"},
+        {"name": "estimated_input_tokens", "type": {"uint": 64}, "presence": "required"},
+        {"name": "mandatory_input_tokens", "type": {"uint": 64}, "presence": "required"},
+        {"name": "assembled_artifact_ids", "type": {"list": "digest"}, "presence": "absent-unless-set"},
+        {"name": "artifact_classes", "type": "json", "presence": "absent-unless-set", "requires": "assembled_artifact_ids"},
+        {"name": "class_sources", "type": "json", "presence": "absent-unless-set", "requires": "assembled_artifact_ids"},
+        {"name": "class_rule_version", "type": {"uint": 32}, "presence": "absent-unless-set", "requires": "assembled_artifact_ids"},
+        {"name": "encoder_family", "type": "token", "presence": "absent-unless-set"},
+        {"name": "stable_boundary", "type": {"struct": "ContextPrefixBoundary"}, "presence": "absent-unless-set"},
+        {"name": "prefix_boundary", "type": {"struct": "ContextPrefixBoundary"}, "presence": "absent-unless-set"},
+        {"name": "prefix_digest", "type": "digest", "presence": "absent-unless-set"},
+        {"name": "tools_digest", "type": "digest", "presence": "absent-unless-set"},
+        {"name": "break_reason", "type": "token", "presence": "absent-unless-set"}
+      ],
+      "json_schema": "context-assembly-receipt-v2.schema.json"
+    },
+    {
+      "format": "neograph-program-run-record",
+      "storage_schema_version": 8,
+      "hash": {"omit": [], "self_id": "absent", "rule": "shallow", "domain": "program-run-record/v2"},
+      "fields": [
+        {"name": "format", "type": "format", "presence": "required"},
+        {"name": "storage_schema_version", "type": "version", "presence": "required"},
+        {"name": "id", "type": "self", "presence": "required"},
+        {"name": "owner_scope", "type": "text", "presence": "required"},
+        {"name": "run_id", "type": "token", "presence": "required"},
+        {"name": "program_version_id", "type": "digest", "presence": "required"},
+        {"name": "bundle_id", "type": "digest", "presence": "required"},
+        {"name": "binding_fingerprint", "type": "digest", "presence": "required"},
+        {"name": "invocation", "type": {"embedded": ["neograph-program-run-invocation"]}, "presence": "required"},
+        {"name": "child_depth", "type": {"uint": 32}, "presence": "required"},
+        {"name": "continuation", "type": {"struct": "ContinuationFenced"}, "presence": "required"},
+        {"name": "remaining_budget", "type": {"struct": "RunBudget"}, "presence": "required"},
+        {"name": "exact_checkpoint", "type": {"struct": "RunRecordCheckpoint"}, "presence": "nullable"},
+        {"name": "exact_checkpoint_content_id", "type": "digest", "presence": "nullable"},
+        {"name": "pending_input", "type": "json", "presence": "nullable"},
+        {"name": "pending_effect", "type": "json", "presence": "nullable"},
+        {"name": "terminal_result", "type": {"embedded": ["neograph-program-result"]}, "presence": "nullable"},
+        {"name": "fork_receipt", "type": "json", "presence": "nullable"},
+        {"name": "fork_source_run_id", "type": "token", "presence": "nullable"},
+        {"name": "fork_source_program_version_id", "type": "digest", "presence": "nullable"},
+        {"name": "fork_source_checkpoint_id", "type": "token", "presence": "nullable"},
+        {"name": "recorded_binding_set_fingerprint", "type": "digest", "presence": "nullable"},
+        {"name": "journal_head", "type": {"link": ["neograph-program-journal-record"]}, "presence": "required"},
+        {"name": "event_sequence", "type": {"uint": 64}, "presence": "required"},
+        {"name": "effect_sequence", "type": {"uint": 64}, "presence": "required"},
+        {"name": "created_at_ms", "type": {"int": 64}, "presence": "required"},
+        {"name": "updated_at_ms", "type": {"int": 64}, "presence": "required"},
+        {"name": "children", "type": {"list": {"struct": "ChildRecord"}}, "presence": "absent-unless-set"},
+        {"name": "logical_run_id", "type": "token", "presence": "absent-unless-set"},
+        {"name": "attempt_resume", "type": {"struct": "AttemptResume"}, "presence": "absent-unless-set"},
+        {"name": "settled_branches", "type": "json", "presence": "absent-unless-set"}
+      ],
+      "json_schema": ""
+    },
+    {
+      "format": "neograph-program-child-relation",
+      "storage_schema_version": 2,
+      "hash": {"omit": [], "self_id": "absent", "rule": "shallow", "domain": "program-child-relation/v2"},
+      "fields": [
+        {"name": "format", "type": "format", "presence": "required"},
+        {"name": "storage_schema_version", "type": "version", "presence": "required"},
+        {"name": "id", "type": "self", "presence": "required"},
+        {"name": "owner_scope", "type": "text", "presence": "required"},
+        {"name": "parent_run_id", "type": "token", "presence": "required"},
+        {"name": "ordinal", "type": {"uint": 64}, "presence": "required"},
+        {"name": "row_version", "type": {"uint": 64}, "presence": "required"},
+        {"name": "child", "type": {"struct": "ChildRecord"}, "presence": "required"}
+      ],
+      "json_schema": ""
+    }
+  ]
+}
