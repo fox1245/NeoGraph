@@ -3,7 +3,7 @@ set -euo pipefail
 
 # Build a shared libsqlite3 from the pinned upstream amalgamation declared in
 # cmake/sqlite-amalgamation.json so manylinux_2_34 wheels meet NeoGraph's
-# SQLite >= 3.35.0 floor (AlmaLinux 9 ships 3.34.1).
+# SQLite >= 3.35.0 floor (AlmaLinux 9 ships 3.34.1, which lacks RETURNING).
 
 script_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 prefix="/opt/neograph-wheel-deps"
