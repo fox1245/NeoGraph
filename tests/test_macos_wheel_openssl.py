@@ -7,6 +7,7 @@ import pathlib
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from contextlib import redirect_stdout
 from unittest import mock
@@ -246,6 +247,26 @@ class MacOSWheelOpenSSLTest(unittest.TestCase):
         with mock.patch("subprocess.run", side_effect=subprocess.CalledProcessError(1, ["otool", "-L"])):
             with self.assertRaises(subprocess.CalledProcessError):
                 mwo._run_otool(pathlib.Path("/tmp/missing.dylib"))
+
+    def test_extract_install_name_linear_and_rejects_dotdot_segments(self) -> None:
+        self.assertEqual(
+            mwo._extract_install_name(
+                "\t/opt/homebrew/My Libs (compatibility versions)/libssl.4.dylib "
+                "(compatibility version 4.0.0, current version 4.1.0)"
+            ),
+            "/opt/homebrew/My Libs (compatibility versions)/libssl.4.dylib",
+        )
+        start = time.monotonic()
+        self.assertEqual(mwo._extract_install_name("a" + " " * 20000 + "b"), "a" + " " * 20000 + "b")
+        self.assertLess(time.monotonic() - start, 0.5)
+
+        otool_dotdot = (
+            "/tmp/libpq.dylib:\n"
+            "\t/opt/homebrew/opt/openssl/../evil/lib/libssl.4.dylib "
+            "(compatibility version 4.0.0, current version 4.1.0)\n"
+        )
+        with self.assertRaisesRegex(RuntimeError, r"\.\."):
+            mwo.derive_openssl_prefix_from_libpq(otool_dotdot, path_resolver=lambda p: p)
 
 
 if __name__ == "__main__":

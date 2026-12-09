@@ -68,7 +68,9 @@ target_include_directories(neograph_sqlite3 PUBLIC
 target_compile_definitions(neograph_sqlite3 PRIVATE
     ${_neograph_sqlite_defs}
 )
-target_compile_options(neograph_sqlite3 PRIVATE
-    ${_neograph_wasm_codegen}
-)
+if(_neograph_wasm_codegen)
+    target_compile_options(neograph_sqlite3 PRIVATE
+        ${_neograph_wasm_codegen}
+    )
+endif()
 add_library(SQLite::SQLite3 ALIAS neograph_sqlite3)

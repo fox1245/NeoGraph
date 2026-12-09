@@ -21,12 +21,28 @@ _WHEEL_SSL_RE = re.compile(r"^libssl(?:\.(\d{1,4}(?:\.\d{1,4})*))?(?:\.[0-9a-fA-
 _WHEEL_CRYPTO_RE = re.compile(r"^libcrypto(?:\.(\d{1,4}(?:\.\d{1,4})*))?(?:\.[0-9a-fA-F]{6,})?\.dylib$")
 
 
+_COMPAT_MARKER = "(compatibility version"
+
+
 def _extract_install_name(line: str) -> str | None:
     stripped = line.strip()
     if not stripped or stripped.endswith(":"):
         return None
     # Strip otool's trailing metadata while preserving spaces in prefix directories.
-    return re.split(r"\s+\(compatibility version\b", stripped, maxsplit=1)[0].strip()
+    search_from = 0
+    while True:
+        idx = stripped.find(_COMPAT_MARKER, search_from)
+        if idx < 0:
+            return stripped
+        after_idx = idx + len(_COMPAT_MARKER)
+        has_leading_ws = idx > 0 and stripped[idx - 1].isspace()
+        has_word_boundary = (
+            after_idx == len(stripped)
+            or not (stripped[after_idx].isalnum() or stripped[after_idx] == "_")
+        )
+        if has_leading_ws and has_word_boundary:
+            return stripped[:idx].strip()
+        search_from = idx + len(_COMPAT_MARKER)
 
 
 def _validate_homebrew_dylib_path(
@@ -35,6 +51,8 @@ def _validate_homebrew_dylib_path(
     if dylib_path.startswith(_DISALLOWED_PREFIXES) or not dylib_path.startswith("/"):
         raise RuntimeError(f"{label} must use an absolute non-system install name, got {dylib_path!r}")
     parsed = PurePosixPath(dylib_path)
+    if ".." in parsed.parts:
+        raise RuntimeError(f"{label} must not contain '..' segments: {dylib_path!r}")
     match = pattern.match(parsed.name)
     if match is None:
         raise RuntimeError(f"{label} must name a versioned dylib, got {dylib_path!r}")

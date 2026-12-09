@@ -75,6 +75,10 @@ libpq_dylib="$(brew --prefix libpq)/lib/libpq.dylib"
 openssl_prefix="$(python3 "$script_dir/macos_wheel_openssl.py" resolve-libpq "$libpq_dylib")"
 echo "Derived OpenSSL prefix from libpq ($libpq_dylib): $openssl_prefix"
 mkdir -p "$prefix"
+if [ -e "$prefix/openssl" ] && [ ! -L "$prefix/openssl" ]; then
+    echo "ERROR: $prefix/openssl exists and is not a symlink" >&2
+    exit 1
+fi
 ln -sfn "$openssl_prefix" "$prefix/openssl"
 curl_work=$(mktemp -d)
 trap 'rm -rf "$work" "$curl_work"' EXIT
