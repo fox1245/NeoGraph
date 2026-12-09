@@ -1,4 +1,4 @@
-<!-- neograph-i18n: source=docs/troubleshooting.md locale=ja source_sha256=e29e21c545a3bf220804746412eb2c2c578a1aff2eaa7128b928af66b38ba78f -->
+<!-- neograph-i18n: source=docs/troubleshooting.md locale=ja source_sha256=69e9a589660b76ec181833ecd8e7097fe8248ef2126bc17500e7d61cc6b997bd -->
 # トラブルシューティング
 
 **Languages:** [English](troubleshooting.md) | [한국어](troubleshooting.ko.md) | [日本語](troubleshooting.ja.md) | [简体中文](troubleshooting.zh-CN.md)
@@ -7,13 +7,13 @@
 
 `neograph_engine.__version__`、Pythonのバージョン、OSとアーキテクチャ、インストール方法、最初に出たエラーを控えておきます。ソースのチェックアウトと古いwheelが同じAPIを公開しているとは思い込まず、そのリリースで入手できるwheelのファイルを確認してください。型付きインターフェースへの切り替え（typed cutover）で、旧来のプロバイダー名は削除されました。古いwheelでimportできても、新しいバインディングを試したことにはなりません。
 
-NeoGraphが公開しているプラットフォームのメタデータには、Linux、macOS、Windowsが含まれます。互換性のあるwheelタグやコンパイラーがあるだけでは、ランタイムの統合が動くことの証明にはなりません。WASMでのプロバイダーランタイムのサポートは、確立されていません。
+NeoGraphが公開しているプラットフォームのメタデータには、Linux、macOS、Windowsが含まれます。互換性のあるwheelタグやコンパイラーがあるだけでは、ランタイムの統合が動くことの証明にはなりません。Emscripten WebAssemblyビルドは `neograph::graph` とJSホストの `Program` アダプター（`SQLite NODEFS`、`PGlite`、ホスト `fetch` ブリッジ）をカバーしますが、単独のネイティブWASMでのプロバイダーランタイムのサポートは確立されていません。
 
 GLIBCのシンボルが見つからないというエラーが出た場合は、wheelのmanylinuxタグとホストのglibcを比べます。`manylinux_2_34` のwheelには、glibc 2.34以降が必要です。WindowsでDLLのエラーが出た場合は、Pythonがx64であることを確認し、見つからない依存DLLを調べます。原因がアーキテクチャだけとは限りません。同梱されているライブラリを、1つだけ差し替えてはいけません。
 
 ## ソースビルドの設定と、見つからない依存ライブラリ
 
-Coreは、`NEOGRAPH_BUILD_LLM=OFF` にしても、`SchemaProvider::runtime` を必要とします。NeoGraphの構成にはCMake 3.20以降が必要です。SchemaProviderの解決順は、明示した `NEOGRAPH_SCHEMAPROVIDER_SOURCE_DIR`、インストール済みのパッケージ、リビジョンを固定した公開archiveの既定のフォールバック、の順です。オフラインで構成するには、対応するSDKをインストールし、`CMAKE_PREFIX_PATH` でそのプレフィックスを指定して、`NEOGRAPH_FETCH_SCHEMAPROVIDER=OFF` を設定します。SDKをソースからビルドするには、C++20、Python、スタンドアロンのAsio、yyjson、libcurl 7.88以降、OpenSSL Cryptoが必要です。NeoGraphは、リポジトリに含めているAsioとyyjsonを、取得したSDKやソースのSDKとの統合に提供します。
+Coreは、`NEOGRAPH_BUILD_LLM=OFF` にしても、`SchemaProvider::runtime` と `neojson`（`v0.1.0`）を必要とします。NeoGraphの構成にはCMake 3.20以降が必要です。SchemaProviderの解決順は、明示した `NEOGRAPH_SCHEMAPROVIDER_SOURCE_DIR`、インストール済みのパッケージ、リビジョンを固定した公開archiveの既定のフォールバック、の順です。同様に、`neojson` は `NEOGRAPH_NEOJSON_SOURCE_DIR` を優先し、`NEOGRAPH_FETCH_NEOJSON=ON` の場合は固定コミットを取得します。オフラインで構成するには、対応するSDKをインストールし、`CMAKE_PREFIX_PATH` でそのプレフィックスを指定して `NEOGRAPH_FETCH_SCHEMAPROVIDER=OFF` を設定し、あわせて `NEOGRAPH_NEOJSON_SOURCE_DIR` と `NEOGRAPH_FETCH_NEOJSON=OFF` を指定します。SDKをソースからビルドするには、C++20、Python、スタンドアロンのAsio、yyjson、libcurl 7.88以降、OpenSSL Cryptoが必要です。NeoGraphは、リポジトリに含めているAsioとyyjsonを、取得したSDKやソースのSDKとの統合に提供します。
 
 SDK単体は、OpenSSL Cryptoの最低バージョンを宣言していません。NeoGraphのHTTPSをフルに有効にした構成と、wheelやsdistのビルドでは、非同期／A2A／ACPのHTTPS依存を通じてOpenSSL 3が必要です（MCPターゲットはOpenSSLも `NEOGRAPH_BUILD_ASYNC` も要求しません）。Cryptoのヘッダーだけをインストールしても、これらのビルドには足りません。`NEOGRAPH_BUILD_MCP_CLIENT` を有効にするには、libcurl 8.5.0以降と固定された `neomcp` が必要です（オフラインでは `NEOGRAPH_NEOMCP_SOURCE_DIR` と `NEOGRAPH_FETCH_NEOMCP=OFF` を指定するか、MCPを無効にしてください）。
 

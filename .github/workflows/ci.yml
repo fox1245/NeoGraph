@@ -11,17 +11,53 @@ on:
     paths-ignore:
       - '**/*.md'
       - 'docs/**'
+      - 'Doxyfile'
       - 'LICENSE'
       - 'THIRD_PARTY_LICENSES'
+      - 'THIRD_PARTY_LICENSES.*'
+      - '**/*.svg'
+      - '**/*.png'
+      - '**/*.gif'
+      - '**/*.tex'
+      - '.gitignore'
+      - '.gitattributes'
+      - '.editorconfig'
+      - '.clang-format'
+      - '.github/workflows/cache-prune.yml'
+      - '.github/workflows/ci-extended.yml'
       - '.github/workflows/docs.yml'
+      - '.github/workflows/live-e2e.yml'
+      - '.github/workflows/mcp-interop.yml'
+      - '.github/workflows/protocol-interop.yml'
+      - '.github/workflows/wasm.yml'
+      - '.github/workflows/wheels.yml'
+      - '.github/workflows/windows-asan.yml'
   pull_request:
     branches: [master]
     paths-ignore:
       - '**/*.md'
       - 'docs/**'
+      - 'Doxyfile'
       - 'LICENSE'
       - 'THIRD_PARTY_LICENSES'
+      - 'THIRD_PARTY_LICENSES.*'
+      - '**/*.svg'
+      - '**/*.png'
+      - '**/*.gif'
+      - '**/*.tex'
+      - '.gitignore'
+      - '.gitattributes'
+      - '.editorconfig'
+      - '.clang-format'
+      - '.github/workflows/cache-prune.yml'
+      - '.github/workflows/ci-extended.yml'
       - '.github/workflows/docs.yml'
+      - '.github/workflows/live-e2e.yml'
+      - '.github/workflows/mcp-interop.yml'
+      - '.github/workflows/protocol-interop.yml'
+      - '.github/workflows/wasm.yml'
+      - '.github/workflows/wheels.yml'
+      - '.github/workflows/windows-asan.yml'
   workflow_dispatch:
 
 
@@ -35,7 +71,35 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  changes:
+    name: Classify CI relevance
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      run_native: ${{ steps.classify.outputs.run_native }}
+      reason: ${{ steps.classify.outputs.reason }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Check whether native CI is needed
+        id: classify
+        run: |
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            python scripts/check_ci_relevance.py --base HEAD^1 --head HEAD --github-output "$GITHUB_OUTPUT"
+          elif [ "${{ github.event_name }}" = "push" ] && [ "${{ startsWith(github.ref, 'refs/tags/') }}" != "true" ] && [ -n "${{ github.event.before }}" ] && [ "${{ github.event.before }}" != "0000000000000000000000000000000000000000" ]; then
+            python scripts/check_ci_relevance.py --base "${{ github.event.before }}" --head HEAD --github-output "$GITHUB_OUTPUT"
+          else
+            echo "run_native=true" >> "$GITHUB_OUTPUT"
+            echo "reason=event:${{ github.event_name }}" >> "$GITHUB_OUTPUT"
+          fi
+
   build-and-test:
+    needs: changes
+    if: needs.changes.outputs.run_native == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     services:
@@ -94,6 +158,8 @@ jobs:
           if-no-files-found: ignore
 
   build-macos:
+    needs: changes
+    if: needs.changes.outputs.run_native == 'true'
     runs-on: macos-26
     timeout-minutes: 120
     steps:
@@ -134,6 +200,8 @@ jobs:
           if-no-files-found: ignore
 
   build-windows:
+    needs: changes
+    if: needs.changes.outputs.run_native == 'true'
     runs-on: windows-2022
     timeout-minutes: 120
     steps:
@@ -159,6 +227,8 @@ jobs:
   # A shared and a static consumer of the lightest installed packages. The other variants
   # (Program, QuickJS, macOS, Windows) run in ci-extended.yml.
   install-consumable:
+    needs: changes
+    if: needs.changes.outputs.run_native == 'true'
     uses: ./.github/workflows/install-consumable.yml
     with:
       matrix: >-

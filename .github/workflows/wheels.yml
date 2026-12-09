@@ -29,6 +29,7 @@ on:
       - 'bindings/python/**'
       - 'scripts/verify_ci.py'
       - 'scripts/check_install_consumer.py'
+      - 'scripts/check_ci_relevance.py'
       - '.github/workflows/wheels.yml'
   pull_request:
     paths:
@@ -38,6 +39,7 @@ on:
       - 'bindings/python/**'
       - 'scripts/verify_ci.py'
       - 'scripts/check_install_consumer.py'
+      - 'scripts/check_ci_relevance.py'
       - '.github/workflows/wheels.yml'
 
 permissions:
@@ -52,11 +54,25 @@ jobs:
     name: Source distribution
     runs-on: ubuntu-24.04
     timeout-minutes: 20
+    outputs:
+      run_wheels: ${{ steps.classify.outputs.run_wheels }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+      - name: Check whether wheel and archive suites are needed
+        id: classify
+        run: |
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            python scripts/check_ci_relevance.py --base HEAD^1 --head HEAD --github-output "$GITHUB_OUTPUT"
+          elif [ "${{ github.event_name }}" = "push" ] && [ "${{ startsWith(github.ref, 'refs/tags/') }}" != "true" ] && [ -n "${{ github.event.before }}" ] && [ "${{ github.event.before }}" != "0000000000000000000000000000000000000000" ]; then
+            python scripts/check_ci_relevance.py --base "${{ github.event.before }}" --head HEAD --github-output "$GITHUB_OUTPUT"
+          else
+            echo "run_wheels=true" >> "$GITHUB_OUTPUT"
+          fi
       - name: Provision source packaging tools
         run: python -m pip install build twine "scikit-build-core>=1.0" pybind11==3.1.0 "ninja>=1.10"
       - name: Build, enforce release version and check sdist
@@ -80,6 +96,7 @@ jobs:
   build_wheels:
     name: ${{ matrix.platform.os }} / ${{ matrix.platform.arch }} / ${{ matrix.python }}
     needs: build_sdist
+    if: needs.build_sdist.outputs.run_wheels == 'true'
     runs-on: ${{ matrix.platform.os }}
     timeout-minutes: 120
     strategy:
@@ -186,6 +203,7 @@ jobs:
   runtime_portability:
     name: Native archive / ${{ matrix.os }}
     needs: build_sdist
+    if: needs.build_sdist.outputs.run_wheels == 'true'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     strategy:

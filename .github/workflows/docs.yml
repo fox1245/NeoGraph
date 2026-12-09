@@ -6,6 +6,7 @@ on:
     paths:
       - 'include/**'
       - 'docs/**.md'
+      - 'docs/images/**'
       - 'examples/**'
       - 'Doxyfile'
       - 'pyproject.toml'
@@ -16,6 +17,7 @@ on:
     paths:
       - 'include/**'
       - 'docs/**.md'
+      - 'docs/images/**'
       - 'examples/**'
       - 'Doxyfile'
       - 'pyproject.toml'
@@ -52,6 +54,22 @@ jobs:
           PY
           doxygen Doxyfile
           test -s docs/api/html/index.html
+          python - <<'PY'
+          import re
+          from pathlib import Path
+
+          html_dir = Path('docs/api/html')
+          assert (html_dir / 'logo.svg').is_file() and (html_dir / 'logo.svg').stat().st_size > 0, 'Missing docs/api/html/logo.svg'
+          index_html = (html_dir / 'index.html').read_text(encoding='utf-8')
+          for diagram in ('architecture-map-1.svg', 'architecture-map-2.svg'):
+              assert diagram in index_html, f'{diagram} not referenced in index.html'
+              matches = re.findall(rf'(?:src|data)=["\']([^"\']*{re.escape(diagram)})["\']', index_html)
+              assert matches, f'No src/data attribute for {diagram} in index.html'
+              for ref in matches:
+                  resolved = (html_dir / ref.split('#', 1)[0].split('?', 1)[0]).resolve()
+                  assert resolved.is_file() and resolved.stat().st_size > 0, f'Broken diagram reference {ref} -> {resolved}'
+          print('Doxygen HTML asset check OK')
+          PY
       - name: Upload Pages artifact
         uses: actions/upload-pages-artifact@v3
         with:
