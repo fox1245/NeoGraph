@@ -2,6 +2,8 @@
 // json::max_parse_depth. Copying and comparing a value recurse once per level,
 // so a value parsed from a few hundred KiB of text could otherwise exhaust
 // the stack.
+#include "../src/core/canonical_json.h"
+
 #include <gtest/gtest.h>
 #include <neograph/json.h>
 
@@ -107,6 +109,22 @@ TEST(JsonParseDepth, ValuesAtTheLimitFitASmallThreadStack) {
         });
         EXPECT_TRUE(same);
     }
+    // Constructed BorrowedImm chains at kMax (255 enclosing containers + scalar = depth 256)
+    // also canonicalize and copy within a 512 KiB stack.
+    json constructed = 1;
+    for (std::size_t depth = 2; depth < kMax; ++depth) {
+        constructed = json{{"k", std::move(constructed)}};
+    }
+    const std::string inner_canon    = neograph::detail::canonical_json_bytes(constructed);
+    const std::string expected_wrap  = R"({"n":1,"wrap":)" + inner_canon + "}";
+    bool              constructed_ok = false;
+    run_on_stack(512 * 1024, [&] {
+        const json        wrapped_input = json{{"wrap", constructed}, {"n", 1}};
+        const json        copied        = neograph::detail::owned_json_copy(wrapped_input);
+        constructed_ok = neograph::detail::canonical_json_bytes(wrapped_input) == expected_wrap &&
+                         neograph::detail::canonical_json_bytes(copied) == expected_wrap;
+    });
+    EXPECT_TRUE(constructed_ok);
 }
 
 TEST(JsonParseDepth, TakesALimitFromTheCaller) {

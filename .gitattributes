@@ -12,3 +12,7 @@ tests/fixtures/released/*.py text eol=lf
 # A database file written before a checkpoint could hold a second value at one
 # (thread, channel, version): binary, opened byte for byte as well.
 tests/fixtures/checkpoint_blob_variants/*.sqlite binary
+
+# Vendored zstd sources are SHA-256 verified byte for byte against the upstream
+# release archive, so line-ending conversion must never modify them.
+deps/zstd/** -text

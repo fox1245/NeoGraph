@@ -3318,22 +3318,23 @@ struct PostgreSQLProgramTransitionStore::Impl {
     /// names it; a stream of the binary layout is answered by `read`, and nothing is answered for one of the older layout
     /// or none, which the caller reads from the older tables. A stream held in both is refused (DualStreamLayout) unless
     /// it carries an immutable `from_v2` seeding flag (`V3Seeded`).
-    template <class Presence, class Read>
-    auto read_routed(PoolSlot& slot, Presence&& presence, Read&& read,
+    template <class Presence, class Read, class V2Fallback>
+    auto read_routed(PoolSlot& slot, Presence&& presence, Read&& read, V2Fallback&& v2_fallback,
                      bool absent_in_both_is_absent = false) const
-        -> std::optional<decltype(invoke_v3_read(read, std::declval<const detail::memory_v3::V3Reader&>(), false))> {
+        -> decltype(invoke_v3_read(read, std::declval<const detail::memory_v3::V3Reader&>(), false)) {
         using Result = decltype(invoke_v3_read(read, std::declval<const detail::memory_v3::V3Reader&>(), false));
-        if (!slot.v3_codec) return std::nullopt;
+        if (!slot.v3_codec) return v2_fallback();
         const std::uint64_t read_epoch = gc_invalidation_epoch.load(std::memory_order_acquire);
         auto                scope      = slot.v3_layout->open_read_scope();
         const auto          layout     = detail::postgres_v3::route_stream(presence(slot.connection));
         if (layout == detail::postgres_v3::PostgresStreamLayout::Absent && absent_in_both_is_absent) {
             if (scope) scope->finish();
-            return std::optional<Result>(std::in_place);
+            return Result{};
         }
         if (!detail::postgres_v3::is_v3_layout(layout)) {
+            auto result = v2_fallback();
             if (scope) scope->finish();
-            return std::nullopt;
+            return result;
         }
         auto result = read_v3(slot, read, layout == detail::postgres_v3::PostgresStreamLayout::V3Seeded, read_epoch);
         if (scope) scope->finish();
@@ -3383,16 +3384,17 @@ struct PostgreSQLProgramTransitionStore::Impl {
     std::vector<detail::postgres_v3::PostgresSeedLog>         v3_write_seed_log;
 #endif
 
-    template <class Presence, class Read>
+    template <class Presence, class Read, class V2Fallback>
     auto read_seeded(PoolSlot& slot, std::string_view owner_scope, const detail::postgres_v3::PostgresReadRequest& request,
-                     detail::record_v3::StreamKind kind, std::string_view id, Presence&& presence, Read&& read) const
-        -> std::optional<decltype(invoke_v3_read(read, std::declval<const detail::memory_v3::V3Reader&>(), false))> {
+                     detail::record_v3::StreamKind kind, std::string_view id, Presence&& presence, Read&& read,
+                     V2Fallback&& v2_fallback) const
+        -> decltype(invoke_v3_read(read, std::declval<const detail::memory_v3::V3Reader&>(), false)) {
         using detail::postgres_v3::PostgresReadForm;
         using Result = decltype(invoke_v3_read(read, std::declval<const detail::memory_v3::V3Reader&>(), false));
-        if (!slot.v3_codec) return std::nullopt;
+        if (!slot.v3_codec) return v2_fallback();
         if (!is_clean_idle_connection(slot.connection)) {
             return read_routed(slot, std::forward<Presence>(presence), std::forward<Read>(read),
-                               request.absent_in_both_is_absent);
+                               std::forward<V2Fallback>(v2_fallback), request.absent_in_both_is_absent);
         }
 #if defined(NEOGRAPH_PROGRAM_TESTING)
         auto read_hooks = snapshot_read_hooks(true);
@@ -3443,11 +3445,18 @@ struct PostgreSQLProgramTransitionStore::Impl {
             const auto layout = detail::postgres_v3::route_stream(seed.presence(kind, id));
             if (layout == detail::postgres_v3::PostgresStreamLayout::Absent && request.absent_in_both_is_absent) {
                 transaction.finish();
-                return std::optional<Result>(std::in_place);
+                return Result{};
             }
             if (!detail::postgres_v3::is_v3_layout(layout)) {
+                if (form == PostgresReadForm::Closed) {
+                    transaction.finish();
+                    form = PostgresReadForm::Open;
+                    v3_read_retries.fetch_add(1, std::memory_order_relaxed);
+                    continue;
+                }
+                auto result = v2_fallback();
                 transaction.finish();
-                return std::nullopt;
+                return result;
             }
             seed.validate_loaded_presences();
             constexpr bool takes_seeded = std::is_invocable_v<Read&, const detail::memory_v3::V3Reader&, bool>;
@@ -3706,31 +3715,32 @@ PostgreSQLProgramTransitionStore::load_run_publication_head_sync(std::string_vie
     auto                lease      = impl_->acquire_read_slot();
     auto&               slot       = lease.slot();
     const std::uint64_t read_epoch = impl_->gc_invalidation_epoch.load(std::memory_order_acquire);
-    if (auto v3 = impl_->read_seeded(slot, owner, absent_in_both_is_absent(run_read(run_id)), detail::record_v3::StreamKind::Run, run_id,
-            run_presence(owner, run_id), [&](const detail::memory_v3::V3Reader& r) {
-            return r.run_publication_head(owner, run_id);
-        })) {
-        if (!*v3) {
-            impl_->run_record_cache.erase(owner, run_id);
-        } else {
-            (*v3)->run_record = impl_->cache_intern_run_record(owner, run_id, std::move((*v3)->run_record), read_epoch);
-        }
-        return std::move(*v3);
-    }
-    auto rows = exec_params(slot.connection,
-        "SELECT run_record_bytes, journal_record_bytes FROM neograph_program_transition_run_heads_v2 "
-        "WHERE owner_scope = $1 AND run_id = $2", {std::string(owner), std::string(run_id)});
-    if (PQntuples(rows.get()) == 0) {
-        impl_->run_record_cache.erase(owner, run_id);
-        return std::nullopt;
-    }
-    if (PQntuples(rows.get()) != 1 || PQnfields(rows.get()) != 2)
-        throw std::invalid_argument("Stored PostgreSQL run publication head shape is invalid");
-    ProgramRunPublicationHead head{
-        impl_->cache_parse_run_record(owner, run_id, row_text(rows, 0, 0), read_epoch),
-        ProgramJournalRecord::parse(row_text(rows, 0, 1))};
-    detail::validate_run_publication_head(head.run_record, head.journal_record, owner, run_id);
-    return head;
+    auto                result     = impl_->read_seeded(
+        slot, owner, absent_in_both_is_absent(run_read(run_id)), detail::record_v3::StreamKind::Run, run_id,
+        run_presence(owner, run_id),
+        [&](const detail::memory_v3::V3Reader& r) {
+            auto head = r.run_publication_head(owner, run_id);
+            if (head) {
+                head->run_record =
+                    impl_->cache_intern_run_record(owner, run_id, std::move(head->run_record), read_epoch);
+            }
+            return head;
+        },
+        [&]() -> std::optional<ProgramRunPublicationHead> {
+            auto rows = exec_params(slot.connection,
+                "SELECT run_record_bytes, journal_record_bytes FROM neograph_program_transition_run_heads_v2 "
+                "WHERE owner_scope = $1 AND run_id = $2", {std::string(owner), std::string(run_id)});
+            if (PQntuples(rows.get()) == 0) return std::nullopt;
+            if (PQntuples(rows.get()) != 1 || PQnfields(rows.get()) != 2)
+                throw std::invalid_argument("Stored PostgreSQL run publication head shape is invalid");
+            ProgramRunPublicationHead head{
+                impl_->cache_parse_run_record(owner, run_id, row_text(rows, 0, 0), read_epoch),
+                ProgramJournalRecord::parse(row_text(rows, 0, 1))};
+            detail::validate_run_publication_head(head.run_record, head.journal_record, owner, run_id);
+            return head;
+        });
+    if (!result) impl_->run_record_cache.erase(owner, run_id);
+    return result;
 }
 
 std::optional<ProgramCommandPublicationHead>
@@ -3741,51 +3751,50 @@ PostgreSQLProgramTransitionStore::load_command_publication_head_sync(std::string
     auto                lease      = impl_->acquire_read_slot();
     auto&               slot       = lease.slot();
     const std::uint64_t read_epoch = impl_->gc_invalidation_epoch.load(std::memory_order_acquire);
-    if (auto v3 = impl_->read_seeded(
-            slot, owner, absent_in_both_is_absent(run_read(run_id)), detail::record_v3::StreamKind::Run, run_id,
-            run_presence(owner, run_id), [&](const detail::memory_v3::V3Reader& r, bool is_seeded) {
-                auto head = r.command_publication_head(owner, run_id);
-                if (is_seeded && head && !head->latest_command) {
-                    if (auto cmd = load_latest_javascript_command(slot.connection, owner, run_id)) {
-                        head->latest_command = std::move(cmd);
-                        detail::validate_command_publication_head(*head, owner, run_id);
-                    }
+    auto                result     = impl_->read_seeded(
+        slot, owner, absent_in_both_is_absent(run_read(run_id)), detail::record_v3::StreamKind::Run, run_id,
+        run_presence(owner, run_id),
+        [&](const detail::memory_v3::V3Reader& r, bool is_seeded) {
+            auto head = r.command_publication_head(owner, run_id);
+            if (is_seeded && head && !head->latest_command) {
+                if (auto cmd = load_latest_javascript_command(slot.connection, owner, run_id)) {
+                    head->latest_command = std::move(cmd);
+                    detail::validate_command_publication_head(*head, owner, run_id);
                 }
-                return head;
-            })) {
-        if (!*v3) {
-            impl_->run_record_cache.erase(owner, run_id);
-        } else {
-            (*v3)->run_record = impl_->cache_intern_run_record(owner, run_id, std::move((*v3)->run_record), read_epoch);
-        }
-        return std::move(*v3);
-    }
-    auto rows = exec_params(slot.connection,
-        "SELECT h.run_record_bytes, h.journal_record_bytes, c.sequence, c.coordinate_id, "
-        "c.canonical_bytes FROM neograph_program_transition_run_heads_v2 h "
-        "LEFT JOIN neograph_program_transition_javascript_command_log_v2 c "
-        "ON c.owner_scope = h.owner_scope AND c.run_id = h.run_id AND c.sequence = "
-        "(SELECT MAX(t.sequence) FROM neograph_program_transition_javascript_command_log_v2 t "
-        "WHERE t.owner_scope = h.owner_scope AND t.run_id = h.run_id) "
-        "WHERE h.owner_scope = $1 AND h.run_id = $2", {std::string(owner), std::string(run_id)});
-    if (PQntuples(rows.get()) == 0) {
-        impl_->run_record_cache.erase(owner, run_id);
-        return std::nullopt;
-    }
-    if (PQntuples(rows.get()) != 1 || PQnfields(rows.get()) != 5)
-        throw std::invalid_argument("Stored PostgreSQL command publication head shape is invalid");
-    ProgramCommandPublicationHead head{
-        impl_->cache_parse_run_record(owner, run_id, row_text(rows, 0, 0), read_epoch),
-        ProgramJournalRecord::parse(row_text(rows, 0, 1)), std::nullopt};
-    if (!PQgetisnull(rows.get(), 0, 2)) {
-        head.latest_command = ProgramJavaScriptCommandJournalEntry::parse(row_text(rows, 0, 4));
-        if (head.latest_command->sequence() != parse_u64(row_text(rows, 0, 2), "command sequence") ||
-            head.latest_command->coordinate_id() != row_text(rows, 0, 3)) {
-            throw std::invalid_argument("Stored PostgreSQL command publication head is corrupt");
-        }
-    }
-    detail::validate_command_publication_head(head, owner, run_id);
-    return head;
+            }
+            if (head) {
+                head->run_record =
+                    impl_->cache_intern_run_record(owner, run_id, std::move(head->run_record), read_epoch);
+            }
+            return head;
+        },
+        [&]() -> std::optional<ProgramCommandPublicationHead> {
+            auto rows = exec_params(slot.connection,
+                "SELECT h.run_record_bytes, h.journal_record_bytes, c.sequence, c.coordinate_id, "
+                "c.canonical_bytes FROM neograph_program_transition_run_heads_v2 h "
+                "LEFT JOIN neograph_program_transition_javascript_command_log_v2 c "
+                "ON c.owner_scope = h.owner_scope AND c.run_id = h.run_id AND c.sequence = "
+                "(SELECT MAX(t.sequence) FROM neograph_program_transition_javascript_command_log_v2 t "
+                "WHERE t.owner_scope = h.owner_scope AND t.run_id = h.run_id) "
+                "WHERE h.owner_scope = $1 AND h.run_id = $2", {std::string(owner), std::string(run_id)});
+            if (PQntuples(rows.get()) == 0) return std::nullopt;
+            if (PQntuples(rows.get()) != 1 || PQnfields(rows.get()) != 5)
+                throw std::invalid_argument("Stored PostgreSQL command publication head shape is invalid");
+            ProgramCommandPublicationHead head{
+                impl_->cache_parse_run_record(owner, run_id, row_text(rows, 0, 0), read_epoch),
+                ProgramJournalRecord::parse(row_text(rows, 0, 1)), std::nullopt};
+            if (!PQgetisnull(rows.get(), 0, 2)) {
+                head.latest_command = ProgramJavaScriptCommandJournalEntry::parse(row_text(rows, 0, 4));
+                if (head.latest_command->sequence() != parse_u64(row_text(rows, 0, 2), "command sequence") ||
+                    head.latest_command->coordinate_id() != row_text(rows, 0, 3)) {
+                    throw std::invalid_argument("Stored PostgreSQL command publication head is corrupt");
+                }
+            }
+            detail::validate_command_publication_head(head, owner, run_id);
+            return head;
+        });
+    if (!result) impl_->run_record_cache.erase(owner, run_id);
+    return result;
 }
 
 std::optional<ProgramRunRecord> PostgreSQLProgramTransitionStore::load_sync(
@@ -3795,19 +3804,20 @@ std::optional<ProgramRunRecord> PostgreSQLProgramTransitionStore::load_sync(
     auto                lease      = impl_->acquire_read_slot();
     auto&               slot       = lease.slot();
     const std::uint64_t read_epoch = impl_->gc_invalidation_epoch.load(std::memory_order_acquire);
-    if (auto v3 = impl_->read_seeded(slot, owner_scope, absent_in_both_is_absent(run_read(run_id)), detail::record_v3::StreamKind::Run, run_id,
-            run_presence(owner_scope, run_id), [&](const detail::memory_v3::V3Reader& r) {
-            return r.run(owner_scope, run_id);
-        })) {
-        if (!*v3) {
-            impl_->run_record_cache.erase(owner_scope, run_id);
-        } else {
-            **v3 = impl_->cache_intern_run_record(owner_scope, run_id, std::move(**v3), read_epoch);
-        }
-        return std::move(*v3);
-    }
-    return load_head_run_record(slot.connection, owner_scope, run_id, &impl_->run_record_cache,
-                                impl_->cache_fence(read_epoch));
+    auto                result     = impl_->read_seeded(
+        slot, owner_scope, absent_in_both_is_absent(run_read(run_id)), detail::record_v3::StreamKind::Run, run_id,
+        run_presence(owner_scope, run_id),
+        [&](const detail::memory_v3::V3Reader& r) {
+            auto run = r.run(owner_scope, run_id);
+            if (run) *run = impl_->cache_intern_run_record(owner_scope, run_id, std::move(*run), read_epoch);
+            return run;
+        },
+        [&]() {
+            return load_head_run_record(slot.connection, owner_scope, run_id, &impl_->run_record_cache,
+                                        impl_->cache_fence(read_epoch));
+        });
+    if (!result) impl_->run_record_cache.erase(owner_scope, run_id);
+    return result;
 }
 
 std::optional<ProgramJournalRecord> PostgreSQLProgramTransitionStore::latest_sync(
@@ -3817,14 +3827,14 @@ std::optional<ProgramJournalRecord> PostgreSQLProgramTransitionStore::latest_syn
     auto                lease      = impl_->acquire_read_slot();
     auto&               slot       = lease.slot();
     const std::uint64_t read_epoch = impl_->gc_invalidation_epoch.load(std::memory_order_acquire);
-    if (auto v3 = impl_->read_seeded(slot, owner_scope, absent_in_both_is_absent(run_read(run_id)), detail::record_v3::StreamKind::Run, run_id,
-            run_presence(owner_scope, run_id), [&](const detail::memory_v3::V3Reader& r) {
-            return r.latest(owner_scope, run_id);
-        })) {
-        return std::move(*v3);
-    }
-    return load_head_journal_record(slot.connection, owner_scope, run_id, &impl_->run_record_cache,
-                                    impl_->cache_fence(read_epoch));
+    return impl_->read_seeded(
+        slot, owner_scope, absent_in_both_is_absent(run_read(run_id)), detail::record_v3::StreamKind::Run, run_id,
+        run_presence(owner_scope, run_id),
+        [&](const detail::memory_v3::V3Reader& r) { return r.latest(owner_scope, run_id); },
+        [&]() {
+            return load_head_journal_record(slot.connection, owner_scope, run_id, &impl_->run_record_cache,
+                                            impl_->cache_fence(read_epoch));
+        });
 }
 
 std::vector<ProgramEvent> PostgreSQLProgramTransitionStore::load_events_sync(
@@ -3834,24 +3844,23 @@ std::vector<ProgramEvent> PostgreSQLProgramTransitionStore::load_events_sync(
     auto                lease      = impl_->acquire_read_slot();
     auto&               slot       = lease.slot();
     const std::uint64_t read_epoch = impl_->gc_invalidation_epoch.load(std::memory_order_acquire);
-    if (auto v3 = impl_->read_seeded(
-            slot, owner_scope, run_read(run_id, true), detail::record_v3::StreamKind::Run, run_id,
-            run_presence(owner_scope, run_id), [&](const detail::memory_v3::V3Reader& r, bool is_seeded) {
-                if (!is_seeded) return r.events(owner_scope, run_id, after_sequence);
-                return splice_pg_seeded_counted_tail<ProgramEvent>(
-                    after_sequence, detail::memory_v3::HistoryReason::EventSequence, "event",
-                    [&] { return r.events_with_boundary(owner_scope, run_id, after_sequence); },
-                    [&] {
-                        return load_head_run_record(slot.connection, owner_scope, run_id,
-                                                    &impl_->run_record_cache, impl_->cache_fence(read_epoch));
-                    },
-                    [](const ProgramRunRecord& rec) { return rec.event_sequence(); },
-                    [&] { return load_v2_events_after(slot.connection, owner_scope, run_id, after_sequence); },
-                    [](const ProgramEvent& ev) { return ev.sequence; });
-            })) {
-        return std::move(*v3);
-    }
-    return load_v2_events_after(slot.connection, owner_scope, run_id, after_sequence);
+    return impl_->read_seeded(
+        slot, owner_scope, run_read(run_id, true), detail::record_v3::StreamKind::Run, run_id,
+        run_presence(owner_scope, run_id),
+        [&](const detail::memory_v3::V3Reader& r, bool is_seeded) {
+            if (!is_seeded) return r.events(owner_scope, run_id, after_sequence);
+            return splice_pg_seeded_counted_tail<ProgramEvent>(
+                after_sequence, detail::memory_v3::HistoryReason::EventSequence, "event",
+                [&] { return r.events_with_boundary(owner_scope, run_id, after_sequence); },
+                [&] {
+                    return load_head_run_record(slot.connection, owner_scope, run_id,
+                                                &impl_->run_record_cache, impl_->cache_fence(read_epoch));
+                },
+                [](const ProgramRunRecord& rec) { return rec.event_sequence(); },
+                [&] { return load_v2_events_after(slot.connection, owner_scope, run_id, after_sequence); },
+                [](const ProgramEvent& ev) { return ev.sequence; });
+        },
+        [&]() { return load_v2_events_after(slot.connection, owner_scope, run_id, after_sequence); });
 }
 
 std::vector<ProgramEffectOutboxEntry> PostgreSQLProgramTransitionStore::load_effects_sync(
@@ -3861,24 +3870,23 @@ std::vector<ProgramEffectOutboxEntry> PostgreSQLProgramTransitionStore::load_eff
     auto                lease      = impl_->acquire_read_slot();
     auto&               slot       = lease.slot();
     const std::uint64_t read_epoch = impl_->gc_invalidation_epoch.load(std::memory_order_acquire);
-    if (auto v3 = impl_->read_seeded(
-            slot, owner_scope, run_read(run_id, true), detail::record_v3::StreamKind::Run, run_id,
-            run_presence(owner_scope, run_id), [&](const detail::memory_v3::V3Reader& r, bool is_seeded) {
-                if (!is_seeded) return r.effects(owner_scope, run_id, after_sequence);
-                return splice_pg_seeded_counted_tail<ProgramEffectOutboxEntry>(
-                    after_sequence, detail::memory_v3::HistoryReason::EffectSequence, "effect",
-                    [&] { return r.effects_with_boundary(owner_scope, run_id, after_sequence); },
-                    [&] {
-                        return load_head_run_record(slot.connection, owner_scope, run_id,
-                                                    &impl_->run_record_cache, impl_->cache_fence(read_epoch));
-                    },
-                    [](const ProgramRunRecord& rec) { return rec.effect_sequence(); },
-                    [&] { return load_v2_effects_after(slot.connection, owner_scope, run_id, after_sequence); },
-                    [](const ProgramEffectOutboxEntry& eff) { return eff.sequence(); });
-            })) {
-        return std::move(*v3);
-    }
-    return load_v2_effects_after(slot.connection, owner_scope, run_id, after_sequence);
+    return impl_->read_seeded(
+        slot, owner_scope, run_read(run_id, true), detail::record_v3::StreamKind::Run, run_id,
+        run_presence(owner_scope, run_id),
+        [&](const detail::memory_v3::V3Reader& r, bool is_seeded) {
+            if (!is_seeded) return r.effects(owner_scope, run_id, after_sequence);
+            return splice_pg_seeded_counted_tail<ProgramEffectOutboxEntry>(
+                after_sequence, detail::memory_v3::HistoryReason::EffectSequence, "effect",
+                [&] { return r.effects_with_boundary(owner_scope, run_id, after_sequence); },
+                [&] {
+                    return load_head_run_record(slot.connection, owner_scope, run_id,
+                                                &impl_->run_record_cache, impl_->cache_fence(read_epoch));
+                },
+                [](const ProgramRunRecord& rec) { return rec.effect_sequence(); },
+                [&] { return load_v2_effects_after(slot.connection, owner_scope, run_id, after_sequence); },
+                [](const ProgramEffectOutboxEntry& eff) { return eff.sequence(); });
+        },
+        [&]() { return load_v2_effects_after(slot.connection, owner_scope, run_id, after_sequence); });
 }
 
 std::vector<ProgramJavaScriptCommandJournalEntry>
@@ -3889,37 +3897,38 @@ PostgreSQLProgramTransitionStore::load_javascript_commands_sync(
     auto                lease      = impl_->acquire_read_slot();
     auto&               slot       = lease.slot();
     const std::uint64_t read_epoch = impl_->gc_invalidation_epoch.load(std::memory_order_acquire);
-    if (auto v3 = impl_->read_seeded(
-            slot, owner_scope, run_read(run_id), detail::record_v3::StreamKind::Run, run_id,
-            run_presence(owner_scope, run_id), [&](const detail::memory_v3::V3Reader& r, bool is_seeded) {
-                if (!is_seeded) return r.javascript_commands(owner_scope, run_id, after_sequence);
-                auto v3_tail = r.javascript_commands_with_boundary(owner_scope, run_id, after_sequence);
-                if (!v3_tail.reached_first_v3) return std::move(v3_tail.commands);
-                auto v2_all = load_all_javascript_commands(
-                    slot.connection, owner_scope, run_id, &impl_->run_record_cache, impl_->cache_fence(read_epoch));
-                const std::uint64_t expected_next = v2_all.empty() ? 1 : v2_all.back().sequence() + 1;
-                if (v3_tail.earliest_sequence && *v3_tail.earliest_sequence != expected_next) {
-                    throw detail::memory_v3::HistoryCorrupt(
-                        detail::memory_v3::HistoryReason::CommandSequence,
-                        "v3 seeded commands do not follow the v2 command sequence");
-                }
-                std::vector<ProgramJavaScriptCommandJournalEntry> out;
-                for (auto& cmd : v2_all) {
-                    if (cmd.sequence() > after_sequence) out.push_back(std::move(cmd));
-                }
-                out.insert(out.end(), std::make_move_iterator(v3_tail.commands.begin()),
-                           std::make_move_iterator(v3_tail.commands.end()));
-                return out;
-            })) {
-        return std::move(*v3);
-    }
-    const auto all = load_all_javascript_commands(
-        slot.connection, owner_scope, run_id, &impl_->run_record_cache, impl_->cache_fence(read_epoch));
-    std::vector<ProgramJavaScriptCommandJournalEntry> result;
-    for (const auto& entry : all) {
-        if (entry.sequence() > after_sequence) result.push_back(entry);
-    }
-    return result;
+    return impl_->read_seeded(
+        slot, owner_scope, run_read(run_id), detail::record_v3::StreamKind::Run, run_id,
+        run_presence(owner_scope, run_id),
+        [&](const detail::memory_v3::V3Reader& r, bool is_seeded) {
+            if (!is_seeded) return r.javascript_commands(owner_scope, run_id, after_sequence);
+            auto v3_tail = r.javascript_commands_with_boundary(owner_scope, run_id, after_sequence);
+            if (!v3_tail.reached_first_v3) return std::move(v3_tail.commands);
+            auto v2_all = load_all_javascript_commands(
+                slot.connection, owner_scope, run_id, &impl_->run_record_cache, impl_->cache_fence(read_epoch));
+            const std::uint64_t expected_next = v2_all.empty() ? 1 : v2_all.back().sequence() + 1;
+            if (v3_tail.earliest_sequence && *v3_tail.earliest_sequence != expected_next) {
+                throw detail::memory_v3::HistoryCorrupt(
+                    detail::memory_v3::HistoryReason::CommandSequence,
+                    "v3 seeded commands do not follow the v2 command sequence");
+            }
+            std::vector<ProgramJavaScriptCommandJournalEntry> out;
+            for (auto& cmd : v2_all) {
+                if (cmd.sequence() > after_sequence) out.push_back(std::move(cmd));
+            }
+            out.insert(out.end(), std::make_move_iterator(v3_tail.commands.begin()),
+                       std::make_move_iterator(v3_tail.commands.end()));
+            return out;
+        },
+        [&]() {
+            const auto all = load_all_javascript_commands(
+                slot.connection, owner_scope, run_id, &impl_->run_record_cache, impl_->cache_fence(read_epoch));
+            std::vector<ProgramJavaScriptCommandJournalEntry> result;
+            for (const auto& entry : all) {
+                if (entry.sequence() > after_sequence) result.push_back(entry);
+            }
+            return result;
+        });
 }
 
 std::vector<ProgramContextPublication>
@@ -3931,33 +3940,34 @@ PostgreSQLProgramTransitionStore::load_context_publications_sync(
     auto                lease      = impl_->acquire_read_slot();
     auto&               slot       = lease.slot();
     const std::uint64_t read_epoch = impl_->gc_invalidation_epoch.load(std::memory_order_acquire);
-    if (auto v3 = impl_->read_seeded(
-            slot, owner_scope, run_read(run_id, true), detail::record_v3::StreamKind::Run, run_id,
-            run_presence(owner_scope, run_id), [&](const detail::memory_v3::V3Reader& r, bool is_seeded) {
-                if (!is_seeded) return r.context_publications(owner_scope, run_id, after_sequence);
-                auto histories = load_pg_seeded_histories(
-                    r, slot.connection, owner_scope, run_id, &impl_->run_record_cache, false,
-                    impl_->cache_fence(read_epoch));
-                if (!detail::transition::context_chain_is_intact(histories.contexts)) {
-                    throw std::invalid_argument("Stored PostgreSQL context history is not contiguous");
-                }
-                std::vector<ProgramContextPublication> out;
-                for (auto& ctx : histories.contexts) {
-                    if (ctx.epoch.sequence() > after_sequence) out.push_back(std::move(ctx));
-                }
-                return out;
-            })) {
-        return std::move(*v3);
-    }
-    const auto all = load_context_publication_history(
-        slot.connection, owner_scope, run_id, &impl_->run_record_cache, impl_->cache_fence(read_epoch));
-    if (!detail::transition::context_chain_is_intact(all))
-        throw std::invalid_argument("Stored PostgreSQL context history is not contiguous");
-    std::vector<ProgramContextPublication> result;
-    for (const auto& context : all) {
-        if (context.epoch.sequence() > after_sequence) result.push_back(context);
-    }
-    return result;
+    return impl_->read_seeded(
+        slot, owner_scope, run_read(run_id, true), detail::record_v3::StreamKind::Run, run_id,
+        run_presence(owner_scope, run_id),
+        [&](const detail::memory_v3::V3Reader& r, bool is_seeded) {
+            if (!is_seeded) return r.context_publications(owner_scope, run_id, after_sequence);
+            auto histories = load_pg_seeded_histories(
+                r, slot.connection, owner_scope, run_id, &impl_->run_record_cache, false,
+                impl_->cache_fence(read_epoch));
+            if (!detail::transition::context_chain_is_intact(histories.contexts)) {
+                throw std::invalid_argument("Stored PostgreSQL context history is not contiguous");
+            }
+            std::vector<ProgramContextPublication> out;
+            for (auto& ctx : histories.contexts) {
+                if (ctx.epoch.sequence() > after_sequence) out.push_back(std::move(ctx));
+            }
+            return out;
+        },
+        [&]() {
+            const auto all = load_context_publication_history(
+                slot.connection, owner_scope, run_id, &impl_->run_record_cache, impl_->cache_fence(read_epoch));
+            if (!detail::transition::context_chain_is_intact(all))
+                throw std::invalid_argument("Stored PostgreSQL context history is not contiguous");
+            std::vector<ProgramContextPublication> result;
+            for (const auto& context : all) {
+                if (context.epoch.sequence() > after_sequence) result.push_back(context);
+            }
+            return result;
+        });
 }
 
 std::vector<ProgramChildSynthesisRecord> PostgreSQLProgramTransitionStore::load_child_syntheses_sync(
@@ -3967,18 +3977,17 @@ std::vector<ProgramChildSynthesisRecord> PostgreSQLProgramTransitionStore::load_
     auto                lease      = impl_->acquire_read_slot();
     auto&               slot       = lease.slot();
     const std::uint64_t read_epoch = impl_->gc_invalidation_epoch.load(std::memory_order_acquire);
-    if (auto v3 = impl_->read_seeded(
-            slot, owner_scope, run_read(run_id, true), detail::record_v3::StreamKind::Run, run_id,
-            run_presence(owner_scope, run_id), [&](const detail::memory_v3::V3Reader& r, bool is_seeded) {
-                if (!is_seeded) return r.child_syntheses(owner_scope, run_id);
-                return load_pg_seeded_histories(
-                           r, slot.connection, owner_scope, run_id, &impl_->run_record_cache, false,
-                           impl_->cache_fence(read_epoch))
-                    .syntheses;
-            })) {
-        return std::move(*v3);
-    }
-    return load_synthesis_heads_of_stored_run(slot.connection, owner_scope, run_id);
+    return impl_->read_seeded(
+        slot, owner_scope, run_read(run_id, true), detail::record_v3::StreamKind::Run, run_id,
+        run_presence(owner_scope, run_id),
+        [&](const detail::memory_v3::V3Reader& r, bool is_seeded) {
+            if (!is_seeded) return r.child_syntheses(owner_scope, run_id);
+            return load_pg_seeded_histories(
+                       r, slot.connection, owner_scope, run_id, &impl_->run_record_cache, false,
+                       impl_->cache_fence(read_epoch))
+                .syntheses;
+        },
+        [&]() { return load_synthesis_heads_of_stored_run(slot.connection, owner_scope, run_id); });
 }
 
 std::vector<HookOutboxEntry> PostgreSQLProgramTransitionStore::load_hook_outbox_entries_sync(
@@ -3989,28 +3998,29 @@ std::vector<HookOutboxEntry> PostgreSQLProgramTransitionStore::load_hook_outbox_
     auto                lease      = impl_->acquire_read_slot();
     auto&               slot       = lease.slot();
     const std::uint64_t read_epoch = impl_->gc_invalidation_epoch.load(std::memory_order_acquire);
-    if (auto v3 = impl_->read_seeded(
-            slot, owner_scope, run_read(run_id, true), detail::record_v3::StreamKind::Run, run_id,
-            run_presence(owner_scope, run_id), [&](const detail::memory_v3::V3Reader& r, bool is_seeded) {
-                if (!is_seeded) return r.hook_outbox_entries(owner_scope, run_id);
-                auto histories = load_pg_seeded_histories(
-                    r, slot.connection, owner_scope, run_id, &impl_->run_record_cache, false,
-                    impl_->cache_fence(read_epoch));
-                if (!histories.run_record ||
-                    !is_valid_program_hook_history_append({}, histories.hooks, *histories.run_record)) {
-                    throw std::invalid_argument("Stored PostgreSQL hook history is corrupt");
-                }
-                return std::move(histories.hooks);
-            })) {
-        return std::move(*v3);
-    }
-    const auto run = load_head_run_record(
-        slot.connection, owner_scope, run_id, &impl_->run_record_cache, impl_->cache_fence(read_epoch));
-    if (!run) return {};
-    auto result = load_hook_outbox_heads(slot.connection, owner_scope, run_id, *run);
-    if (!is_valid_program_hook_history_append({}, result, *run))
-        throw std::invalid_argument("Stored PostgreSQL hook history is corrupt");
-    return result;
+    return impl_->read_seeded(
+        slot, owner_scope, run_read(run_id, true), detail::record_v3::StreamKind::Run, run_id,
+        run_presence(owner_scope, run_id),
+        [&](const detail::memory_v3::V3Reader& r, bool is_seeded) {
+            if (!is_seeded) return r.hook_outbox_entries(owner_scope, run_id);
+            auto histories = load_pg_seeded_histories(
+                r, slot.connection, owner_scope, run_id, &impl_->run_record_cache, false,
+                impl_->cache_fence(read_epoch));
+            if (!histories.run_record ||
+                !is_valid_program_hook_history_append({}, histories.hooks, *histories.run_record)) {
+                throw std::invalid_argument("Stored PostgreSQL hook history is corrupt");
+            }
+            return std::move(histories.hooks);
+        },
+        [&]() -> std::vector<HookOutboxEntry> {
+            const auto run = load_head_run_record(
+                slot.connection, owner_scope, run_id, &impl_->run_record_cache, impl_->cache_fence(read_epoch));
+            if (!run) return {};
+            auto result = load_hook_outbox_heads(slot.connection, owner_scope, run_id, *run);
+            if (!is_valid_program_hook_history_append({}, result, *run))
+                throw std::invalid_argument("Stored PostgreSQL hook history is corrupt");
+            return result;
+        });
 }
 
 void PostgreSQLProgramTransitionStore::verify_stored_history_sync(std::string_view owner_scope,
@@ -4021,65 +4031,67 @@ void PostgreSQLProgramTransitionStore::verify_stored_history_sync(std::string_vi
     auto                lease      = impl_->acquire_read_slot();
     auto&               slot       = lease.slot();
     const std::uint64_t read_epoch = impl_->gc_invalidation_epoch.load(std::memory_order_acquire);
-    if (impl_->read_seeded(
-            slot, owner_scope, run_read(run_id, true), detail::record_v3::StreamKind::Run, run_id,
-            run_presence(owner_scope, run_id), [&](const detail::memory_v3::V3Reader& r, bool is_seeded) {
-                if (is_seeded) {
-                    (void)splice_pg_seeded_counted_tail<ProgramEvent>(
-                        0, detail::memory_v3::HistoryReason::EventSequence, "event",
-                        [&] { return r.events_with_boundary(owner_scope, run_id, 0); },
-                        [&] {
-                            return load_head_run_record(slot.connection, owner_scope, run_id,
-                                                        &impl_->run_record_cache, impl_->cache_fence(read_epoch));
-                        },
-                        [](const ProgramRunRecord& rec) { return rec.event_sequence(); },
-                        [&] { return load_v2_events_after(slot.connection, owner_scope, run_id, 0); },
-                        [](const ProgramEvent& ev) { return ev.sequence; });
-                    (void)splice_pg_seeded_counted_tail<ProgramEffectOutboxEntry>(
-                        0, detail::memory_v3::HistoryReason::EffectSequence, "effect",
-                        [&] { return r.effects_with_boundary(owner_scope, run_id, 0); },
-                        [&] {
-                            return load_head_run_record(slot.connection, owner_scope, run_id,
-                                                        &impl_->run_record_cache, impl_->cache_fence(read_epoch));
-                        },
-                        [](const ProgramRunRecord& rec) { return rec.effect_sequence(); },
-                        [&] { return load_v2_effects_after(slot.connection, owner_scope, run_id, 0); },
-                        [](const ProgramEffectOutboxEntry& eff) { return eff.sequence(); });
-                    const auto histories = load_pg_seeded_histories(
-                        r, slot.connection, owner_scope, run_id, &impl_->run_record_cache, true,
-                        impl_->cache_fence(read_epoch));
-                    if (!detail::transition::context_chain_is_intact(histories.contexts))
-                        throw std::invalid_argument("Stored PostgreSQL context history is not contiguous");
-                    if (!histories.run_record || !histories.invalid_hook_invocations.empty() ||
-                        !is_valid_program_hook_history_append({}, histories.hooks, *histories.run_record))
-                        throw std::invalid_argument("Stored PostgreSQL hook history is corrupt");
-                    detail::memory_v3::verify_v3_run_shared_blobs(
-                        slot.v3_codec->read_env(false), *slot.v3_layout, owner_scope, run_id,
-                        histories.run_record ? &*histories.run_record : nullptr);
-                    return true;
-                }
-                if (const auto history = r.histories_with_head(owner_scope, run_id)) {
-                    if (!detail::transition::context_chain_is_intact(history->contexts))
-                        throw std::invalid_argument("Stored PostgreSQL context history is not contiguous");
-                    if (!is_valid_program_hook_history_append({}, history->hooks, history->run_record))
-                        throw std::invalid_argument("Stored PostgreSQL hook history is corrupt");
-                    detail::memory_v3::verify_v3_run_shared_blobs(
-                        slot.v3_codec->read_env(false), *slot.v3_layout, owner_scope, run_id, &history->run_record);
-                }
+    (void)impl_->read_seeded(
+        slot, owner_scope, run_read(run_id, true), detail::record_v3::StreamKind::Run, run_id,
+        run_presence(owner_scope, run_id),
+        [&](const detail::memory_v3::V3Reader& r, bool is_seeded) {
+            if (is_seeded) {
+                (void)splice_pg_seeded_counted_tail<ProgramEvent>(
+                    0, detail::memory_v3::HistoryReason::EventSequence, "event",
+                    [&] { return r.events_with_boundary(owner_scope, run_id, 0); },
+                    [&] {
+                        return load_head_run_record(slot.connection, owner_scope, run_id,
+                                                    &impl_->run_record_cache, impl_->cache_fence(read_epoch));
+                    },
+                    [](const ProgramRunRecord& rec) { return rec.event_sequence(); },
+                    [&] { return load_v2_events_after(slot.connection, owner_scope, run_id, 0); },
+                    [](const ProgramEvent& ev) { return ev.sequence; });
+                (void)splice_pg_seeded_counted_tail<ProgramEffectOutboxEntry>(
+                    0, detail::memory_v3::HistoryReason::EffectSequence, "effect",
+                    [&] { return r.effects_with_boundary(owner_scope, run_id, 0); },
+                    [&] {
+                        return load_head_run_record(slot.connection, owner_scope, run_id,
+                                                    &impl_->run_record_cache, impl_->cache_fence(read_epoch));
+                    },
+                    [](const ProgramRunRecord& rec) { return rec.effect_sequence(); },
+                    [&] { return load_v2_effects_after(slot.connection, owner_scope, run_id, 0); },
+                    [](const ProgramEffectOutboxEntry& eff) { return eff.sequence(); });
+                const auto histories = load_pg_seeded_histories(
+                    r, slot.connection, owner_scope, run_id, &impl_->run_record_cache, true,
+                    impl_->cache_fence(read_epoch));
+                if (!detail::transition::context_chain_is_intact(histories.contexts))
+                    throw std::invalid_argument("Stored PostgreSQL context history is not contiguous");
+                if (!histories.run_record || !histories.invalid_hook_invocations.empty() ||
+                    !is_valid_program_hook_history_append({}, histories.hooks, *histories.run_record))
+                    throw std::invalid_argument("Stored PostgreSQL hook history is corrupt");
+                detail::memory_v3::verify_v3_run_shared_blobs(
+                    slot.v3_codec->read_env(false), *slot.v3_layout, owner_scope, run_id,
+                    histories.run_record ? &*histories.run_record : nullptr);
                 return true;
-            })) {
-        return;
-    }
-    const auto all = load_context_publication_history(
-        slot.connection, owner_scope, run_id, &impl_->run_record_cache, impl_->cache_fence(read_epoch));
-    if (!detail::transition::context_chain_is_intact(all))
-        throw std::invalid_argument("Stored PostgreSQL context history is not contiguous");
-    const auto run = load_head_run_record(
-        slot.connection, owner_scope, run_id, &impl_->run_record_cache, impl_->cache_fence(read_epoch));
-    if (!run) return;
-    const auto result = load_hook_outbox_heads(slot.connection, owner_scope, run_id, *run);
-    if (!is_valid_program_hook_history_append({}, result, *run))
-        throw std::invalid_argument("Stored PostgreSQL hook history is corrupt");
+            }
+            if (const auto history = r.histories_with_head(owner_scope, run_id)) {
+                if (!detail::transition::context_chain_is_intact(history->contexts))
+                    throw std::invalid_argument("Stored PostgreSQL context history is not contiguous");
+                if (!is_valid_program_hook_history_append({}, history->hooks, history->run_record))
+                    throw std::invalid_argument("Stored PostgreSQL hook history is corrupt");
+                detail::memory_v3::verify_v3_run_shared_blobs(
+                    slot.v3_codec->read_env(false), *slot.v3_layout, owner_scope, run_id, &history->run_record);
+            }
+            return true;
+        },
+        [&]() {
+            const auto all = load_context_publication_history(
+                slot.connection, owner_scope, run_id, &impl_->run_record_cache, impl_->cache_fence(read_epoch));
+            if (!detail::transition::context_chain_is_intact(all))
+                throw std::invalid_argument("Stored PostgreSQL context history is not contiguous");
+            const auto run = load_head_run_record(
+                slot.connection, owner_scope, run_id, &impl_->run_record_cache, impl_->cache_fence(read_epoch));
+            if (!run) return true;
+            const auto result = load_hook_outbox_heads(slot.connection, owner_scope, run_id, *run);
+            if (!is_valid_program_hook_history_append({}, result, *run))
+                throw std::invalid_argument("Stored PostgreSQL hook history is corrupt");
+            return true;
+        });
 }
 
 std::optional<MigrationPlan> PostgreSQLProgramTransitionStore::load_migration_plan_sync(
@@ -4089,19 +4101,20 @@ std::optional<MigrationPlan> PostgreSQLProgramTransitionStore::load_migration_pl
     auto                lease      = impl_->acquire_read_slot();
     auto&               slot       = lease.slot();
     const std::uint64_t read_epoch = impl_->gc_invalidation_epoch.load(std::memory_order_acquire);
-    if (auto v3 = impl_->read_seeded(
-            slot, owner_scope, absent_in_both_is_absent(run_read(run_id)), detail::record_v3::StreamKind::Run, run_id,
-            run_presence(owner_scope, run_id), [&](const detail::memory_v3::V3Reader& r, bool is_seeded) {
-                if (is_seeded) {
-                    return load_head_migration_plan(
-                        slot.connection, owner_scope, run_id, &impl_->run_record_cache, impl_->cache_fence(read_epoch));
-                }
-                return r.migration_plan(owner_scope, run_id);
-            })) {
-        return std::move(*v3);
-    }
-    return load_head_migration_plan(
-        slot.connection, owner_scope, run_id, &impl_->run_record_cache, impl_->cache_fence(read_epoch));
+    return impl_->read_seeded(
+        slot, owner_scope, absent_in_both_is_absent(run_read(run_id)), detail::record_v3::StreamKind::Run, run_id,
+        run_presence(owner_scope, run_id),
+        [&](const detail::memory_v3::V3Reader& r, bool is_seeded) {
+            if (is_seeded) {
+                return load_head_migration_plan(
+                    slot.connection, owner_scope, run_id, &impl_->run_record_cache, impl_->cache_fence(read_epoch));
+            }
+            return r.migration_plan(owner_scope, run_id);
+        },
+        [&]() {
+            return load_head_migration_plan(
+                slot.connection, owner_scope, run_id, &impl_->run_record_cache, impl_->cache_fence(read_epoch));
+        });
 }
 
 std::optional<ProgramRunLineage> PostgreSQLProgramTransitionStore::load_lineage_sync(
@@ -4111,13 +4124,11 @@ std::optional<ProgramRunLineage> PostgreSQLProgramTransitionStore::load_lineage_
     if (owner_scope.empty() || lineage_id.empty()) return std::nullopt;
     auto  lease = impl_->acquire_read_slot();
     auto& slot  = lease.slot();
-    if (auto v3 = impl_->read_seeded(slot, owner_scope, absent_in_both_is_absent(lineage_read(lineage_id)), detail::record_v3::StreamKind::Lineage, lineage_id,
-            lineage_presence(owner_scope, lineage_id), [&](const detail::memory_v3::V3Reader& r) {
-            return r.lineage(owner_scope, lineage_id);
-        })) {
-        return std::move(*v3);
-    }
-    return load_current_lineage_head(slot.connection, owner_scope, lineage_id);
+    return impl_->read_seeded(
+        slot, owner_scope, absent_in_both_is_absent(lineage_read(lineage_id)), detail::record_v3::StreamKind::Lineage,
+        lineage_id, lineage_presence(owner_scope, lineage_id),
+        [&](const detail::memory_v3::V3Reader& r) { return r.lineage(owner_scope, lineage_id); },
+        [&]() { return load_current_lineage_head(slot.connection, owner_scope, lineage_id); });
 }
 
 std::optional<ProgramRunLineage> PostgreSQLProgramTransitionStore::load_run_lineage_sync(
@@ -4125,52 +4136,41 @@ std::optional<ProgramRunLineage> PostgreSQLProgramTransitionStore::load_run_line
     impl_->check_process();
     detail::note_store_method(detail::StoreMethod::LoadRunLineage);
     if (owner_scope.empty() || run_id.empty()) return std::nullopt;
-    auto  lease = impl_->acquire_read_slot();
-    auto& slot  = lease.slot();
-    if (auto v3 = impl_->read_seeded(
-            slot, owner_scope, run_lineage_read(run_id), detail::record_v3::StreamKind::Run, run_id,
-            run_presence(owner_scope, run_id),
-            [&](const detail::memory_v3::V3Reader& r, bool is_seeded) -> std::optional<ProgramRunLineage> {
-                if (!is_seeded) return r.run_lineage(owner_scope, run_id);
-                if (auto lin = r.run_lineage(owner_scope, run_id)) {
-                    (void)detail::postgres_v3::route_stream(
-                        detail::postgres_v3::lineage_stream_presence(slot.connection, owner_scope, lin->lineage_id()));
-                    return lin;
-                }
-                auto v2_read = load_run_lineage_and_head(slot.connection, owner_scope, run_id, false);
-                if (!v2_read.id) return std::nullopt;
+    auto                lease      = impl_->acquire_read_slot();
+    auto&               slot       = lease.slot();
+    const std::uint64_t read_epoch = impl_->gc_invalidation_epoch.load(std::memory_order_acquire);
+    return impl_->read_seeded(
+        slot, owner_scope, run_lineage_read(run_id), detail::record_v3::StreamKind::Run, run_id,
+        run_presence(owner_scope, run_id),
+        [&](const detail::memory_v3::V3Reader& r, bool is_seeded) -> std::optional<ProgramRunLineage> {
+            if (!is_seeded) return r.run_lineage(owner_scope, run_id);
+            if (auto lin = r.run_lineage(owner_scope, run_id)) {
+                (void)detail::postgres_v3::route_stream(
+                    detail::postgres_v3::lineage_stream_presence(slot.connection, owner_scope, lin->lineage_id()));
+                return lin;
+            }
+            auto v2_read = load_run_lineage_and_head(slot.connection, owner_scope, run_id, false);
+            if (!v2_read.id) return std::nullopt;
+            const auto lin_layout = detail::postgres_v3::route_stream(
+                detail::postgres_v3::lineage_stream_presence(slot.connection, owner_scope, *v2_read.id));
+            if (detail::postgres_v3::is_v3_layout(lin_layout)) return r.lineage(owner_scope, *v2_read.id);
+            if (!v2_read.head) throw std::invalid_argument("Stored PostgreSQL run-lineage binding is corrupt");
+            return std::move(v2_read.head);
+        },
+        [&]() -> std::optional<ProgramRunLineage> {
+            auto v2_read = load_run_lineage_and_head(slot.connection, owner_scope, run_id, false);
+            if (!v2_read.id) return std::nullopt;
+            if (slot.v3_codec) {
                 const auto lin_layout = detail::postgres_v3::route_stream(
                     detail::postgres_v3::lineage_stream_presence(slot.connection, owner_scope, *v2_read.id));
-                if (detail::postgres_v3::is_v3_layout(lin_layout)) return r.lineage(owner_scope, *v2_read.id);
-                if (!v2_read.head) throw std::invalid_argument("Stored PostgreSQL run-lineage binding is corrupt");
-                return std::move(v2_read.head);
-            })) {
-        return std::move(*v3);
-    }
-    if (slot.v3_codec) {
-        const std::uint64_t read_epoch = impl_->gc_invalidation_epoch.load(std::memory_order_acquire);
-        auto scope   = slot.v3_layout->open_read_scope();
-        auto v2_read = load_run_lineage_and_head(slot.connection, owner_scope, run_id, false);
-        if (!v2_read.id) {
-            if (scope) scope->finish();
-            return std::nullopt;
-        }
-        const auto lin_layout = detail::postgres_v3::route_stream(
-            detail::postgres_v3::lineage_stream_presence(slot.connection, owner_scope, *v2_read.id));
-        if (detail::postgres_v3::is_v3_layout(lin_layout)) {
-            auto read = [&](const detail::memory_v3::V3Reader& r) { return r.lineage(owner_scope, *v2_read.id); };
-            auto lin  = impl_->read_v3(slot, read, false, read_epoch);
-            if (scope) scope->finish();
-            return lin;
-        }
-        if (scope) scope->finish();
-        if (!v2_read.head) throw std::invalid_argument("Stored PostgreSQL run-lineage binding is corrupt");
-        return std::move(v2_read.head);
-    }
-    auto read = load_run_lineage_and_head(slot.connection, owner_scope, run_id, false);
-    if (!read.id) return std::nullopt;
-    if (!read.head) throw std::invalid_argument("Stored PostgreSQL run-lineage binding is corrupt");
-    return std::move(read.head);
+                if (detail::postgres_v3::is_v3_layout(lin_layout)) {
+                    auto read = [&](const detail::memory_v3::V3Reader& r) { return r.lineage(owner_scope, *v2_read.id); };
+                    return impl_->read_v3(slot, read, false, read_epoch);
+                }
+            }
+            if (!v2_read.head) throw std::invalid_argument("Stored PostgreSQL run-lineage binding is corrupt");
+            return std::move(v2_read.head);
+        });
 }
 
 std::optional<ProgramRunLineage> PostgreSQLProgramTransitionStore::load_lineage_head_sync(
@@ -4180,16 +4180,15 @@ std::optional<ProgramRunLineage> PostgreSQLProgramTransitionStore::load_lineage_
     if (owner_scope.empty() || lineage_id.empty() || head_id.empty()) return std::nullopt;
     auto  lease = impl_->acquire_read_slot();
     auto& slot  = lease.slot();
-    if (auto v3 = impl_->read_seeded(
-            slot, owner_scope, lineage_read(lineage_id, true), detail::record_v3::StreamKind::Lineage, lineage_id,
-            lineage_presence(owner_scope, lineage_id), [&](const detail::memory_v3::V3Reader& r, bool is_seeded) {
-                if (auto found = r.lineage_head(owner_scope, lineage_id, head_id)) return found;
-                return is_seeded ? load_historical_lineage_head(slot.connection, owner_scope, lineage_id, head_id)
-                                 : std::optional<ProgramRunLineage>{};
-            })) {
-        return std::move(*v3);
-    }
-    return load_historical_lineage_head(slot.connection, owner_scope, lineage_id, head_id);
+    return impl_->read_seeded(
+        slot, owner_scope, lineage_read(lineage_id, true), detail::record_v3::StreamKind::Lineage, lineage_id,
+        lineage_presence(owner_scope, lineage_id),
+        [&](const detail::memory_v3::V3Reader& r, bool is_seeded) {
+            if (auto found = r.lineage_head(owner_scope, lineage_id, head_id)) return found;
+            return is_seeded ? load_historical_lineage_head(slot.connection, owner_scope, lineage_id, head_id)
+                             : std::optional<ProgramRunLineage>{};
+        },
+        [&]() { return load_historical_lineage_head(slot.connection, owner_scope, lineage_id, head_id); });
 }
 
 std::optional<ProgramRunGeneration> PostgreSQLProgramTransitionStore::load_generation_sync(
@@ -4203,22 +4202,21 @@ std::optional<ProgramRunGeneration> PostgreSQLProgramTransitionStore::load_gener
     auto                lease      = impl_->acquire_read_slot();
     auto&               slot       = lease.slot();
     const std::uint64_t read_epoch = impl_->gc_invalidation_epoch.load(std::memory_order_acquire);
-    if (auto v3 = impl_->read_seeded(
-            slot, owner_scope, absent_in_both_is_absent(generation_read(lineage_id, generation)),
-            detail::record_v3::StreamKind::Lineage, lineage_id, lineage_presence(owner_scope, lineage_id),
-            [&](const detail::memory_v3::V3Reader& r, bool is_seeded) {
-                if (auto found = r.generation(owner_scope, lineage_id, generation)) return found;
-                return is_seeded ? load_generation_record(slot.connection, owner_scope, lineage_id, generation,
-                                                          &impl_->generations, impl_->cache_fence(read_epoch))
-                                 : std::optional<ProgramRunGeneration>{};
-            })) {
-        if (!*v3) {
-            impl_->generations.erase(owner_scope, lineage_id, generation);
-        }
-        return std::move(*v3);
-    }
-    return load_generation_record(slot.connection, owner_scope, lineage_id, generation,
-                                  &impl_->generations, impl_->cache_fence(read_epoch));
+    auto                result     = impl_->read_seeded(
+        slot, owner_scope, absent_in_both_is_absent(generation_read(lineage_id, generation)),
+        detail::record_v3::StreamKind::Lineage, lineage_id, lineage_presence(owner_scope, lineage_id),
+        [&](const detail::memory_v3::V3Reader& r, bool is_seeded) {
+            if (auto found = r.generation(owner_scope, lineage_id, generation)) return found;
+            return is_seeded ? load_generation_record(slot.connection, owner_scope, lineage_id, generation,
+                                                      &impl_->generations, impl_->cache_fence(read_epoch))
+                             : std::optional<ProgramRunGeneration>{};
+        },
+        [&]() {
+            return load_generation_record(slot.connection, owner_scope, lineage_id, generation,
+                                          &impl_->generations, impl_->cache_fence(read_epoch));
+        });
+    if (!result) impl_->generations.erase(owner_scope, lineage_id, generation);
+    return result;
 }
 
 std::optional<ProgramTransitionPublication>
@@ -4232,19 +4230,19 @@ PostgreSQLProgramTransitionStore::load_generation_initial_publication_sync(
     }
     auto  lease = impl_->acquire_read_slot();
     auto& slot  = lease.slot();
-    if (auto v3 = impl_->read_seeded(
-            slot, owner_scope, absent_in_both_is_absent(generation_read(lineage_id, generation, true)),
-            detail::record_v3::StreamKind::Lineage, lineage_id, lineage_presence(owner_scope, lineage_id),
-            [&](const detail::memory_v3::V3Reader& r, bool is_seeded) {
-                if (auto found = r.generation_initial_publication(owner_scope, lineage_id, generation)) return found;
-                return is_seeded ? load_generation_initial_publication_record(slot.connection, owner_scope,
-                                                                              lineage_id, generation)
-                                 : std::optional<ProgramTransitionPublication>{};
-            })) {
-        return std::move(*v3);
-    }
-    return load_generation_initial_publication_record(
-        slot.connection, owner_scope, lineage_id, generation);
+    return impl_->read_seeded(
+        slot, owner_scope, absent_in_both_is_absent(generation_read(lineage_id, generation, true)),
+        detail::record_v3::StreamKind::Lineage, lineage_id, lineage_presence(owner_scope, lineage_id),
+        [&](const detail::memory_v3::V3Reader& r, bool is_seeded) {
+            if (auto found = r.generation_initial_publication(owner_scope, lineage_id, generation)) return found;
+            return is_seeded ? load_generation_initial_publication_record(slot.connection, owner_scope,
+                                                                          lineage_id, generation)
+                             : std::optional<ProgramTransitionPublication>{};
+        },
+        [&]() {
+            return load_generation_initial_publication_record(
+                slot.connection, owner_scope, lineage_id, generation);
+        });
 }
 
 std::optional<GraphMigrationCapsule>
@@ -4257,20 +4255,21 @@ PostgreSQLProgramTransitionStore::load_graph_migration_capsule_sync(
         return std::nullopt;
     auto  lease = impl_->acquire_read_slot();
     auto& slot  = lease.slot();
-    if (auto v3 = impl_->read_seeded(
-            slot, owner_scope, run_read(source_run_id, true), detail::record_v3::StreamKind::Run, source_run_id,
-            run_presence(owner_scope, source_run_id), [&](const detail::memory_v3::V3Reader& r, bool is_seeded) {
-                if (auto found = r.graph_migration_capsule(owner_scope, source_run_id, source_lineage_head_id)) {
-                    return found;
-                }
-                return is_seeded ? load_graph_migration_capsule_record(slot.connection, owner_scope, source_run_id,
-                                                                       source_lineage_head_id)
-                                 : std::optional<GraphMigrationCapsule>{};
-            })) {
-        return std::move(*v3);
-    }
-    return load_graph_migration_capsule_record(
-        slot.connection, owner_scope, source_run_id, source_lineage_head_id);
+    return impl_->read_seeded(
+        slot, owner_scope, run_read(source_run_id, true), detail::record_v3::StreamKind::Run, source_run_id,
+        run_presence(owner_scope, source_run_id),
+        [&](const detail::memory_v3::V3Reader& r, bool is_seeded) {
+            if (auto found = r.graph_migration_capsule(owner_scope, source_run_id, source_lineage_head_id)) {
+                return found;
+            }
+            return is_seeded ? load_graph_migration_capsule_record(slot.connection, owner_scope, source_run_id,
+                                                                   source_lineage_head_id)
+                             : std::optional<GraphMigrationCapsule>{};
+        },
+        [&]() {
+            return load_graph_migration_capsule_record(
+                slot.connection, owner_scope, source_run_id, source_lineage_head_id);
+        });
 }
 
 std::optional<ProgramExecutionLease> PostgreSQLProgramTransitionStore::load_execution_lease_sync(
@@ -4280,13 +4279,11 @@ std::optional<ProgramExecutionLease> PostgreSQLProgramTransitionStore::load_exec
     if (owner_scope.empty() || run_id.empty()) return std::nullopt;
     auto  lease = impl_->acquire_read_slot();
     auto& slot  = lease.slot();
-    if (auto v3 = impl_->read_seeded(slot, owner_scope, run_read(run_id), detail::record_v3::StreamKind::Run, run_id,
-            run_presence(owner_scope, run_id), [&](const detail::memory_v3::V3Reader& r) {
-            return r.execution_lease(owner_scope, run_id);
-        })) {
-        return std::move(*v3);
-    }
-    return load_execution_lease_record(slot.connection, owner_scope, run_id);
+    return impl_->read_seeded(
+        slot, owner_scope, run_read(run_id), detail::record_v3::StreamKind::Run, run_id,
+        run_presence(owner_scope, run_id),
+        [&](const detail::memory_v3::V3Reader& r) { return r.execution_lease(owner_scope, run_id); },
+        [&]() { return load_execution_lease_record(slot.connection, owner_scope, run_id); });
 }
 
 std::optional<ProgramChildRelationHead> PostgreSQLProgramTransitionStore::load_child_relation_head_sync(
@@ -4296,13 +4293,11 @@ std::optional<ProgramChildRelationHead> PostgreSQLProgramTransitionStore::load_c
     if (owner_scope.empty() || parent_run_id.empty()) return std::nullopt;
     auto  lease = impl_->acquire_read_slot();
     auto& slot  = lease.slot();
-    if (auto v3 = impl_->read_seeded(slot, owner_scope, absent_in_both_is_absent(relation_head_read(parent_run_id)), detail::record_v3::StreamKind::Relation, parent_run_id,
-            relation_presence(owner_scope, parent_run_id), [&](const detail::memory_v3::V3Reader& r) {
-            return r.child_relation_head(owner_scope, parent_run_id);
-        })) {
-        return std::move(*v3);
-    }
-    return load_relation_head_record(slot.connection, owner_scope, parent_run_id);
+    return impl_->read_seeded(
+        slot, owner_scope, absent_in_both_is_absent(relation_head_read(parent_run_id)),
+        detail::record_v3::StreamKind::Relation, parent_run_id, relation_presence(owner_scope, parent_run_id),
+        [&](const detail::memory_v3::V3Reader& r) { return r.child_relation_head(owner_scope, parent_run_id); },
+        [&]() { return load_relation_head_record(slot.connection, owner_scope, parent_run_id); });
 }
 
 std::optional<ProgramChildRelation> PostgreSQLProgramTransitionStore::load_child_relation_sync(
@@ -4312,17 +4307,15 @@ std::optional<ProgramChildRelation> PostgreSQLProgramTransitionStore::load_child
     if (owner_scope.empty() || parent_run_id.empty() || child_run_id.empty()) return std::nullopt;
     auto  lease = impl_->acquire_read_slot();
     auto& slot  = lease.slot();
-    if (auto v3 = impl_->read_seeded(
-            slot, owner_scope, absent_in_both_is_absent(relation_row_read(parent_run_id, child_run_id)),
-            detail::record_v3::StreamKind::Relation, parent_run_id, relation_presence(owner_scope, parent_run_id),
-            [&](const detail::memory_v3::V3Reader& r, bool is_seeded) {
-                if (auto found = r.child_relation(owner_scope, parent_run_id, child_run_id)) return found;
-                return is_seeded ? load_relation_row_record(slot.connection, owner_scope, parent_run_id, child_run_id)
-                                 : std::optional<ProgramChildRelation>{};
-            })) {
-        return std::move(*v3);
-    }
-    return load_relation_row_record(slot.connection, owner_scope, parent_run_id, child_run_id);
+    return impl_->read_seeded(
+        slot, owner_scope, absent_in_both_is_absent(relation_row_read(parent_run_id, child_run_id)),
+        detail::record_v3::StreamKind::Relation, parent_run_id, relation_presence(owner_scope, parent_run_id),
+        [&](const detail::memory_v3::V3Reader& r, bool is_seeded) {
+            if (auto found = r.child_relation(owner_scope, parent_run_id, child_run_id)) return found;
+            return is_seeded ? load_relation_row_record(slot.connection, owner_scope, parent_run_id, child_run_id)
+                             : std::optional<ProgramChildRelation>{};
+        },
+        [&]() { return load_relation_row_record(slot.connection, owner_scope, parent_run_id, child_run_id); });
 }
 
 std::vector<ProgramChildRelation> PostgreSQLProgramTransitionStore::load_child_relations_sync(
@@ -4352,7 +4345,9 @@ std::vector<ProgramChildRelation> PostgreSQLProgramTransitionStore::load_child_r
             return detail::postgres_v3::merge_child_relations(std::move(older), std::move(binary), open_only,
                                                               presence.v3_from_v2);
         }
+        auto older = load_relation_rows(slot.connection, owner_scope, parent_run_id, open_only);
         if (scope) scope->finish();
+        return older;
     }
     return load_relation_rows(slot.connection, owner_scope, parent_run_id, open_only);
 }

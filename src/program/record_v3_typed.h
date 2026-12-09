@@ -58,8 +58,8 @@ public:
 
 class ProgramVersionAccess {
 public:
-    static ProgramVersion   parse_json(const json& value);
-    static std::string_view canonical_bytes(const ProgramVersion& value) noexcept;
+    static ProgramVersion                        parse_json(const json& value);
+    static NEOGRAPH_PROGRAM_API std::string_view canonical_bytes(const ProgramVersion& value) noexcept;
 };
 
 class ReplacementReceiptAccess {
@@ -69,8 +69,8 @@ public:
 
 class GraphMigrationAccess {
 public:
-    static std::string_view canonical_bytes(const GraphMigrationCapsule& value) noexcept;
-    static std::string_view canonical_bytes(const ProgramGraphMigrationReceipt& value) noexcept;
+    static NEOGRAPH_PROGRAM_API std::string_view canonical_bytes(const GraphMigrationCapsule& value) noexcept;
+    static NEOGRAPH_PROGRAM_API std::string_view canonical_bytes(const ProgramGraphMigrationReceipt& value) noexcept;
     static GraphMigrationCapsule         parse_capsule_json(const json& value);
     static GraphSemanticMigrationAdapter parse_semantic_adapter_json(const json& value);
     static ProgramGraphMigrationReceipt  parse_receipt_json(const json& value);
@@ -89,7 +89,7 @@ public:
 
 class ModuleLinkReceiptAccess {
 public:
-    static std::string_view canonical_bytes(const ModuleLinkReceipt& receipt) noexcept;
+    static NEOGRAPH_PROGRAM_API std::string_view canonical_bytes(const ModuleLinkReceipt& receipt) noexcept;
     static ModuleLinkReceipt seal_parsed(
         std::uint32_t         storage_schema_version,
         std::string_view      stored_id,
@@ -99,7 +99,7 @@ public:
 
 class ChildRelationHeadAccess {
 public:
-    static std::string_view canonical_bytes(const ProgramChildRelationHead& head) noexcept;
+    static NEOGRAPH_PROGRAM_API std::string_view canonical_bytes(const ProgramChildRelationHead& head) noexcept;
     static ProgramChildRelationHead seal_parsed(
         std::uint32_t                   storage_schema_version,
         ProgramChildRelationHeadData    data,
@@ -109,7 +109,7 @@ public:
 
 class RunLineageAccess {
 public:
-    static std::string_view canonical_bytes(const ProgramRunLineage& value) noexcept;
+    static NEOGRAPH_PROGRAM_API std::string_view canonical_bytes(const ProgramRunLineage& value) noexcept;
     static ProgramRunLineage parse_json(const json& value);
     static ProgramRunLineage seal_parsed(
         std::uint32_t                   storage_schema_version,
@@ -120,7 +120,7 @@ public:
 
 class RunGenerationAccess {
 public:
-    static std::string_view canonical_bytes(const ProgramRunGeneration& value) noexcept;
+    static NEOGRAPH_PROGRAM_API std::string_view canonical_bytes(const ProgramRunGeneration& value) noexcept;
     static ProgramRunGeneration parse_json(const json& value);
     static ProgramRunGeneration seal_parsed(
         std::uint32_t                   storage_schema_version,
@@ -194,7 +194,7 @@ struct ParsedResultFields {
 
 class ProgramResultAccess {
 public:
-    static std::string_view canonical_bytes(const ProgramResult& result);
+    static NEOGRAPH_PROGRAM_API std::string_view canonical_bytes(const ProgramResult& result);
     static ProgramResult parse_json(const json& value);
     static ProgramResult seal_parsed(
         ParsedResultFields         raw,
@@ -209,7 +209,7 @@ public:
 
 class CommandJournalEntryAccess {
 public:
-    static std::string_view canonical_bytes(const ProgramJavaScriptCommandJournalEntry& entry) noexcept;
+    static NEOGRAPH_PROGRAM_API std::string_view canonical_bytes(const ProgramJavaScriptCommandJournalEntry& entry) noexcept;
     static ProgramJavaScriptCommandJournalEntry seal_parsed(
         std::uint32_t                            storage_schema_version,
         ProgramJavaScriptCommandJournalEntryData data,
@@ -235,8 +235,8 @@ public:
     /// its memoized canonical texts, its source site heap, and any nested typed child commands.
     static std::size_t held_bytes(const JavaScriptCommand& command) noexcept;
     static const json&                         arguments_ref(const JavaScriptCommand& command) noexcept;
-    static std::string_view                    canonical_bytes(const JavaScriptCommand& command) noexcept;
-    static std::string_view                    arguments_canonical_bytes(const JavaScriptCommand& command) noexcept;
+    static NEOGRAPH_PROGRAM_API std::string_view canonical_bytes(const JavaScriptCommand& command) noexcept;
+    static NEOGRAPH_PROGRAM_API std::string_view arguments_canonical_bytes(const JavaScriptCommand& command) noexcept;
     static const JavaScriptCommand*            await_child(const JavaScriptCommand& command) noexcept;
     static const std::vector<JavaScriptCommand>& join_members(const JavaScriptCommand& command) noexcept;
     static std::size_t                         tree_size(const JavaScriptCommand& command) noexcept;
@@ -253,7 +253,7 @@ public:
 
 class ChildRelationAccess {
 public:
-    static std::string_view canonical_bytes(const ProgramChildRelation& relation);
+    static NEOGRAPH_PROGRAM_API std::string_view canonical_bytes(const ProgramChildRelation& relation);
     static ProgramChildRelation seal_parsed(std::uint32_t                   storage_schema_version,
                                             ProgramChildRelationData        data,
                                             std::optional<std::string_view> stored_id,
@@ -272,9 +272,9 @@ public:
     static ProgramRunRecord create_with(ProgramRunRecordData data, IdentityRule rule, bool measured);
     /// Follow-up ProgramRunRecord creation sharing the immutable CachedRunInvocation from `previous` when the run
     /// identity and invocation match.
-    static ProgramRunRecord create_derived(const ProgramRunRecord& previous,
-                                           ProgramRunRecordData    data,
-                                           IdentityRule            rule = IdentityRule::Text);
+    static NEOGRAPH_PROGRAM_API ProgramRunRecord create_derived(const ProgramRunRecord& previous,
+                                                                ProgramRunRecordData    data,
+                                                                IdentityRule            rule = IdentityRule::Text);
     static ProgramRunRecord create_impl(ProgramRunRecordData    data,
                                         IdentityRule            rule,
                                         bool                    measured,
@@ -306,13 +306,13 @@ public:
                                         std::vector<ProgramChildRecord> legacy_children,
                                         std::optional<std::string_view> stored_id,
                                         std::string                     canonical_bytes);
-    static std::string_view canonical_bytes(const ProgramRunRecord& record);
+    static NEOGRAPH_PROGRAM_API std::string_view canonical_bytes(const ProgramRunRecord& record);
 };
 
 class ProgramEffectOutboxEntryAccess {
 public:
-    static ProgramEffectOutboxEntry parse_json(const json& value);
-    static std::string_view         canonical_bytes(const ProgramEffectOutboxEntry& entry);
+    static ProgramEffectOutboxEntry                  parse_json(const json& value);
+    static NEOGRAPH_PROGRAM_API std::string_view     canonical_bytes(const ProgramEffectOutboxEntry& entry);
 };
 
 class MigrationPlanAccess {
@@ -322,18 +322,18 @@ public:
 
 class SynthesisAccess {
 public:
-    static ProgramSynthesisProposal      parse_proposal_json(const json& value);
-    static ProgramChildSynthesisGrant    parse_grant_json(const json& value);
-    static ProgramSynthesisReservation   parse_reservation_json(const json& value);
-    static std::string_view              canonical_bytes(const ProgramSynthesisProposal& value) noexcept;
-    static std::string_view              canonical_bytes(const ProgramChildSynthesisGrant& value) noexcept;
-    static std::string_view              canonical_bytes(const ProgramSynthesisReservation& value) noexcept;
+    static ProgramSynthesisProposal              parse_proposal_json(const json& value);
+    static ProgramChildSynthesisGrant            parse_grant_json(const json& value);
+    static ProgramSynthesisReservation           parse_reservation_json(const json& value);
+    static NEOGRAPH_PROGRAM_API std::string_view canonical_bytes(const ProgramSynthesisProposal& value) noexcept;
+    static NEOGRAPH_PROGRAM_API std::string_view canonical_bytes(const ProgramChildSynthesisGrant& value) noexcept;
+    static NEOGRAPH_PROGRAM_API std::string_view canonical_bytes(const ProgramSynthesisReservation& value) noexcept;
 };
 
 class ProgramChildSynthesisRecordAccess {
 public:
-    static ProgramChildSynthesisRecord parse_json(const json& value);
-    static std::string_view            canonical_bytes(const ProgramChildSynthesisRecord& value) noexcept;
+    static ProgramChildSynthesisRecord           parse_json(const json& value);
+    static NEOGRAPH_PROGRAM_API std::string_view canonical_bytes(const ProgramChildSynthesisRecord& value) noexcept;
 };
 
 class TransitionPublicationAccess {

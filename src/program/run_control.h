@@ -723,6 +723,15 @@ public:
     std::vector<ProgramNotice> notices;
     void                       add_notice(ProgramNotice notice);
     std::vector<ProgramNotice> notices_snapshot() const;
+    void                       add_external_handle() noexcept {
+        external_handle_count_.fetch_add(1, std::memory_order_relaxed);
+    }
+    void release_external_handle() noexcept {
+        external_handle_count_.fetch_sub(1, std::memory_order_release);
+    }
+    [[nodiscard]] bool has_external_handle() const noexcept {
+        return external_handle_count_.load(std::memory_order_acquire) != 0;
+    }
 
     /// Cancels the run. Where the run is interrupted this publishes its Cancelled state, which is a store write: a
     /// coroutine awaits cancel_async; the synchronous cancel is for a thread that may wait, and schedules the write as a
@@ -1117,6 +1126,7 @@ private:
     std::atomic<bool>                       fresh_initial_no_commands_{false};
     std::atomic<bool>                       fresh_in_process_{false};
     std::atomic<bool>                       generated_run_id_{false};
+    std::atomic<std::uint32_t>              external_handle_count_{0};
     std::unordered_set<std::string>         claimed_fresh_core_threads_;
     std::atomic<bool>                       publishing_interrupted_or_terminal_{false};
     std::optional<ProgramChildRecord>       known_child_relation_record_;

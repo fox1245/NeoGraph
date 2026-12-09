@@ -152,6 +152,9 @@ RunResult run_trainer(const std::vector<std::string>& arguments) {
     }
     command += " > " + shell_quote(stdout_path.string()) + " 2> " + shell_quote(stderr_path.string());
 
+#if defined(_WIN32)
+    command = "\"" + command + "\"";
+#endif
     const int status = std::system(command.c_str());
     RunResult result;
     result.exit_code    = process_exit_code(status);

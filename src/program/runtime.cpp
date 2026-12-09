@@ -9919,8 +9919,29 @@ void ProgramHandoff::consume() noexcept {
 }
 
 ProgramHandle::ProgramHandle(std::shared_ptr<detail::RunControl> control)
-    : control_(std::move(control)) {}
-ProgramHandle::~ProgramHandle() = default;
+    : control_(std::move(control)) {
+    if (control_) control_->add_external_handle();
+}
+ProgramHandle::ProgramHandle(const ProgramHandle& other) noexcept : control_(other.control_) {
+    if (control_) control_->add_external_handle();
+}
+ProgramHandle& ProgramHandle::operator=(const ProgramHandle& other) noexcept {
+    if (this == &other || control_ == other.control_) return *this;
+    if (control_) control_->release_external_handle();
+    control_ = other.control_;
+    if (control_) control_->add_external_handle();
+    return *this;
+}
+ProgramHandle::ProgramHandle(ProgramHandle&& other) noexcept = default;
+ProgramHandle& ProgramHandle::operator=(ProgramHandle&& other) noexcept {
+    if (this == &other) return *this;
+    if (control_) control_->release_external_handle();
+    control_ = std::move(other.control_);
+    return *this;
+}
+ProgramHandle::~ProgramHandle() {
+    if (control_) control_->release_external_handle();
+}
 const std::string& ProgramHandle::run_id() const noexcept {
     return control_->run_id;
 }
@@ -11879,7 +11900,8 @@ struct ProgramRuntime::Impl : std::enable_shared_from_this<ProgramRuntime::Impl>
                     owner, parent, control_weak_expired)) {
                 for (const auto& weak : *bucket) {
                     const auto control = weak.lock();
-                    if (control && (!latest || control->attempt > latest->attempt))
+                    if (control && control->has_external_handle() &&
+                        (!latest || control->attempt > latest->attempt))
                         latest = control;
                 }
             }

@@ -40654,6 +40654,11 @@ TEST(ProgramRuntimeTest, JavaScriptStandaloneSpawnRecoversWhenStoppedBeforeChild
     auto       recover_runtime = make_child_binding_runtime(fixture, raw_transitions, true);
     const auto final           = recover_runtime->reconnect("tenant:runtime", root_run_id).wait();
     ASSERT_EQ(final.status(), ProgramTerminalStatus::Completed) << failure_detail(final);
+    const auto child_id    = final.output().at("id").get<std::string>();
+    const auto child_final = recover_runtime->reconnect("tenant:runtime", child_id).wait();
+    EXPECT_TRUE(child_final.status() == ProgramTerminalStatus::Completed ||
+                child_final.status() == ProgramTerminalStatus::Cancelled)
+        << failure_detail(child_final);
     EXPECT_TRUE(raw_transitions->load_effects("tenant:runtime", root_run_id, 0).empty());
     const auto stored = raw_transitions->load("tenant:runtime", root_run_id);
     ASSERT_TRUE(stored.has_value());

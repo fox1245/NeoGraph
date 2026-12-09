@@ -566,6 +566,20 @@ struct Stage::Impl {
         std::vector<std::pair<LineageRef*, LineageRef>>     lineage_updates;
         std::map<std::uint64_t, LineageRef, KeyLess>        lineage_inserts;
         std::map<std::uint64_t, GcState, KeyLess>           owner_gc_inserts;
+
+        void clear() noexcept {
+            version = 0;
+            lineage_sets.clear();
+            stream_updates.clear();
+            stream_inserts.clear();
+            run_updates.clear();
+            run_inserts.clear();
+            relation_updates.clear();
+            relation_inserts.clear();
+            lineage_updates.clear();
+            lineage_inserts.clear();
+            owner_gc_inserts.clear();
+        }
     };
 
     MemoryV3Layout&        layout;
@@ -579,7 +593,7 @@ struct Stage::Impl {
 
     void invalidate() noexcept {
         checked = false;
-        prepared = Prepared{};
+        prepared.clear();
     }
     // A committed stage is closed: its staging calls and check() are caller errors.
     void require_open() const {

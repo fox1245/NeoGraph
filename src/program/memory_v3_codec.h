@@ -337,8 +337,8 @@ struct RunSegmentContent {
     std::vector<GraphMigrationCapsule>                archived_capsules;
     std::optional<MigrationPlan>                      archived_migration_plan;
 
-    [[nodiscard]] const ProgramJournalRecord& journal() const;
-    [[nodiscard]] const ProgramRunRecord&     run() const;
+    [[nodiscard]] NEOGRAPH_PROGRAM_API const ProgramJournalRecord& journal() const;
+    [[nodiscard]] NEOGRAPH_PROGRAM_API const ProgramRunRecord&     run() const;
 };
 
 struct LineageSegmentContent {

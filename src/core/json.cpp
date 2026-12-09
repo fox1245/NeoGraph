@@ -4709,9 +4709,214 @@ CanonSizes canon_string_sizes(std::string_view value, std::size_t max_bytes,
 template <bool kAllNative, bool kHasRaw, bool kWritten>
 CanonSizes canon_measure_node(const neojson::json& v, const JsonMutBox* box, std::size_t depth,
                               std::size_t max_depth, std::size_t max_bytes, const void* watch_part,
+                              CanonicalMeasureResult& out, CanonicalJsonWorkCounts* counts);
+
+template <bool kAllNative, bool kHasRaw, bool kWritten>
+NEOGRAPH_NOINLINE CanonSizes canon_measure_node_scalar_or_empty(
+    const neojson::json& v, const JsonMutBox* box, std::size_t depth, std::size_t max_depth,
+    std::size_t max_bytes, const void* watch_part, CanonicalMeasureResult& out,
+    CanonicalJsonWorkCounts* counts) {
+    if (depth > max_depth) {
+        throw JsonLimitExceeded(JsonLimit::Depth, "Program JSON exceeds the maximum nesting depth");
+    }
+    CanonSizes sizes;
+    using vt = neojson::json::value_t;
+    switch (v.type()) {
+        case vt::null:
+            sizes = {4, 4};
+            break;
+        case vt::boolean: {
+            const std::size_t len = (*v.get_ptr<const bool*>()) ? 4 : 5;
+            sizes                 = {len, len};
+            break;
+        }
+        case vt::number_unsigned:
+            if constexpr (kWritten) {
+                sizes = {kCanonMaterializedNumberBytes,
+                         canon_decimal_digits(*v.get_ptr<const std::uint64_t*>())};
+            } else {
+                sizes = {kCanonMaterializedNumberBytes, 0};
+            }
+            break;
+        case vt::number_integer:
+            if constexpr (kWritten) {
+                const std::int64_t  n   = *v.get_ptr<const std::int64_t*>();
+                const std::uint64_t mag = n < 0 ? 0ULL - static_cast<std::uint64_t>(n)
+                                                : static_cast<std::uint64_t>(n);
+                sizes = {kCanonMaterializedNumberBytes, (n < 0 ? 1u : 0u) + canon_decimal_digits(mag)};
+            } else {
+                sizes = {kCanonMaterializedNumberBytes, 0};
+            }
+            break;
+        case vt::number_float:
+            sizes = {kCanonMaterializedNumberBytes, kWritten ? kCanonMaterializedNumberBytes : 0};
+            break;
+        case vt::string: {
+            if constexpr (kHasRaw) {
+                std::string_view raw_sv;
+                if (try_decode_raw(&v, box, raw_sv)) {
+                    throw std::invalid_argument("Program JSON contains an unsupported value");
+                }
+            }
+            sizes = canon_string_sizes<kWritten>(*v.get_ptr<const std::string*>(), max_bytes, counts);
+            break;
+        }
+        case vt::array:
+        case vt::object:
+            sizes = {2, 2};
+            break;
+        default:
+            throw std::invalid_argument("Program JSON contains an unsupported value");
+    }
+    if (depth > out.deepest) out.deepest = depth;
+    if (watch_part && static_cast<const void*>(&v) == watch_part) {
+        out.has_part    = true;
+        out.part_charge = sizes.charged;
+    }
+    return sizes;
+}
+
+template <bool kAllNative, bool kHasRaw, bool kWritten>
+NEOGRAPH_NOINLINE CanonSizes canon_measure_node_iterative(
+    const neojson::json& root, const JsonMutBox* box, std::size_t root_depth, std::size_t max_depth,
+    std::size_t max_bytes, const void* watch_part, CanonicalMeasureResult& out,
+    CanonicalJsonWorkCounts* counts) {
+    if (root_depth > max_depth) {
+        throw JsonLimitExceeded(JsonLimit::Depth, "Program JSON exceeds the maximum nesting depth");
+    }
+    if (!is_nonempty_container(root)) {
+        return canon_measure_node_scalar_or_empty<kAllNative, kHasRaw, kWritten>(
+            root, box, root_depth, max_depth, max_bytes, watch_part, out, counts);
+    }
+    struct Frame {
+        const neojson::json*                    v         = nullptr;
+        std::size_t                             depth     = 0;
+        CanonSizes                              sizes{2, 2};
+        bool                                    first     = true;
+        bool                                    is_object = false;
+        neojson::json::object_t::const_iterator obj_it{};
+        neojson::json::object_t::const_iterator obj_end{};
+        neojson::json::array_t::const_iterator  arr_it{};
+        neojson::json::array_t::const_iterator  arr_end{};
+        neojson::json::const_iterator           gen_it{};
+        neojson::json::const_iterator           gen_end{};
+    };
+    const auto make_frame = [](const neojson::json& container, std::size_t d) {
+        Frame f;
+        f.v         = &container;
+        f.depth     = d;
+        f.is_object = container.is_object();
+        if constexpr (kAllNative) {
+            if (f.is_object) {
+                const auto* obj = container.get_ptr<const neojson::json::object_t*>();
+                f.obj_it        = obj->cbegin();
+                f.obj_end       = obj->cend();
+            } else {
+                const auto* arr = container.get_ptr<const neojson::json::array_t*>();
+                f.arr_it        = arr->cbegin();
+                f.arr_end       = arr->cend();
+            }
+        } else {
+            f.gen_it  = container.cbegin();
+            f.gen_end = container.cend();
+        }
+        return f;
+    };
+
+    std::vector<Frame> stack;
+    stack.push_back(make_frame(root, root_depth));
+    CanonSizes completed{};
+    bool       has_completed = false;
+
+    while (!stack.empty()) {
+        Frame& top = stack.back();
+        if (has_completed) {
+            top.sizes.charged = canon_checked_size(top.sizes.charged, completed.charged, max_bytes);
+            if constexpr (kWritten) top.sizes.written += completed.written;
+            has_completed = false;
+        }
+        const neojson::json* next_child = nullptr;
+        if (top.is_object) {
+            std::string_view key;
+            if constexpr (kAllNative) {
+                if (top.obj_it != top.obj_end) {
+                    key        = top.obj_it->first;
+                    next_child = &top.obj_it->second;
+                    ++top.obj_it;
+                }
+            } else {
+                if (top.gen_it != top.gen_end) {
+                    key        = top.gen_it.key();
+                    next_child = &top.gen_it.value();
+                    ++top.gen_it;
+                }
+            }
+            if (next_child) {
+                const std::size_t sep = top.first ? 1u : 2u;
+                top.first             = false;
+                top.sizes.charged     = canon_checked_size(top.sizes.charged, sep, max_bytes);
+                if constexpr (kWritten) top.sizes.written += sep;
+                const CanonSizes ks = canon_string_sizes<kWritten>(key, max_bytes, counts);
+                top.sizes.charged   = canon_checked_size(top.sizes.charged, ks.charged, max_bytes);
+                if constexpr (kWritten) top.sizes.written += ks.written;
+            }
+        } else {
+            if constexpr (kAllNative) {
+                if (top.arr_it != top.arr_end) {
+                    next_child = &(*top.arr_it);
+                    ++top.arr_it;
+                }
+            } else {
+                if (top.gen_it != top.gen_end) {
+                    next_child = &(*top.gen_it);
+                    ++top.gen_it;
+                }
+            }
+            if (next_child) {
+                if (!top.first) {
+                    top.sizes.charged = canon_checked_size(top.sizes.charged, 1, max_bytes);
+                    if constexpr (kWritten) top.sizes.written += 1;
+                }
+                top.first = false;
+            }
+        }
+        if (!next_child) {
+            if (top.depth > out.deepest) out.deepest = top.depth;
+            if (watch_part && static_cast<const void*>(top.v) == watch_part) {
+                out.has_part    = true;
+                out.part_charge = top.sizes.charged;
+            }
+            completed     = top.sizes;
+            has_completed = true;
+            stack.pop_back();
+            continue;
+        }
+        const std::size_t child_depth = top.depth + 1;
+        if (child_depth > max_depth) {
+            throw JsonLimitExceeded(JsonLimit::Depth, "Program JSON exceeds the maximum nesting depth");
+        }
+        if (is_nonempty_container(*next_child)) {
+            stack.push_back(make_frame(*next_child, child_depth));
+        } else {
+            const CanonSizes part = canon_measure_node_scalar_or_empty<kAllNative, kHasRaw, kWritten>(
+                *next_child, box, child_depth, max_depth, max_bytes, watch_part, out, counts);
+            top.sizes.charged = canon_checked_size(top.sizes.charged, part.charged, max_bytes);
+            if constexpr (kWritten) top.sizes.written += part.written;
+        }
+    }
+    return completed;
+}
+
+template <bool kAllNative, bool kHasRaw, bool kWritten>
+CanonSizes canon_measure_node(const neojson::json& v, const JsonMutBox* box, std::size_t depth,
+                              std::size_t max_depth, std::size_t max_bytes, const void* watch_part,
                               CanonicalMeasureResult& out, CanonicalJsonWorkCounts* counts) {
     if (depth > max_depth) {
         throw JsonLimitExceeded(JsonLimit::Depth, "Program JSON exceeds the maximum nesting depth");
+    }
+    if (depth >= 32 && is_nonempty_container(v)) {
+        return canon_measure_node_iterative<kAllNative, kHasRaw, kWritten>(
+            v, box, depth, max_depth, max_bytes, watch_part, out, counts);
     }
     CanonSizes sizes;
     using vt = neojson::json::value_t;
@@ -4899,7 +5104,7 @@ constexpr std::array<char, 256> make_canon_short_esc_lut() noexcept {
 
 constexpr std::array<char, 256> kCanonShortEsc = make_canon_short_esc_lut();
 
-inline void append_bytes_no_4k_alias(std::string& out, const char* src, std::size_t len) {
+NEOGRAPH_NOINLINE void append_bytes_no_4k_alias(std::string& out, const char* src, std::size_t len) {
 #if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
     if (len >= 1024 && out.capacity() - out.size() >= len) {
         const std::uintptr_t src_addr = reinterpret_cast<std::uintptr_t>(src);
@@ -4971,11 +5176,7 @@ struct CanonOut {
         std::memcpy(alloc_small(n), src, n);
     }
 
-    void write_bytes(const char* src, std::size_t n) {
-        if (n <= 64) {
-            write_small(src, n);
-            return;
-        }
+    NEOGRAPH_NOINLINE void write_bytes_slow(const char* src, std::size_t n) {
         if (n <= kBufSize - len) {
             std::memcpy(buf + len, src, n);
             len += n;
@@ -4987,6 +5188,14 @@ struct CanonOut {
         } else {
             out.append(src, n);
         }
+    }
+
+    NEOGRAPH_FORCE_INLINE void write_bytes(const char* src, std::size_t n) {
+        if (n <= 64) {
+            write_small(src, n);
+            return;
+        }
+        write_bytes_slow(src, n);
     }
 };
 
@@ -5167,7 +5376,244 @@ bool canon_members_in_order(const neojson::json& obj_val) {
 
 template <bool kAllNative, bool kHasRaw>
 void append_canonical_value(CanonOut& w, const neojson::json& v, const JsonMutBox* box,
-                            CanonicalJsonWorkCounts* counts) {
+                            CanonicalJsonWorkCounts* counts, std::size_t depth = 0);
+
+template <bool kAllNative, bool kHasRaw>
+NEOGRAPH_NOINLINE void append_canonical_scalar_or_empty(CanonOut& w, const neojson::json& v,
+                                                        const JsonMutBox* box,
+                                                        CanonicalJsonWorkCounts* counts) {
+    using vt = neojson::json::value_t;
+    switch (v.type()) {
+        case vt::null: w.write_small("null", 4); return;
+        case vt::boolean: {
+            const bool b = *v.get_ptr<const bool*>();
+            w.write_small(b ? "true" : "false", b ? 4 : 5);
+            return;
+        }
+        case vt::number_unsigned: {
+            w.ensure(24);
+            char* const start = w.buf + w.len;
+            const auto  res   = std::to_chars(start, start + 24, *v.get_ptr<const std::uint64_t*>());
+            w.len += static_cast<std::size_t>(res.ptr - start);
+            return;
+        }
+        case vt::number_integer: {
+            w.ensure(24);
+            char* const start = w.buf + w.len;
+            const auto  res   = std::to_chars(start, start + 24, *v.get_ptr<const std::int64_t*>());
+            w.len += static_cast<std::size_t>(res.ptr - start);
+            return;
+        }
+        case vt::number_float: append_canonical_float(w, *v.get_ptr<const double*>()); return;
+        case vt::string: {
+            if constexpr (kHasRaw) {
+                std::string_view raw_sv;
+                if (try_decode_raw(&v, box, raw_sv)) {
+                    throw std::invalid_argument("Program canonical JSON encountered unsupported value");
+                }
+            }
+            append_canonical_escaped(w, *v.get_ptr<const std::string*>(), counts);
+            return;
+        }
+        case vt::array: w.write_small("[]", 2); return;
+        case vt::object: w.write_small("{}", 2); return;
+        default:
+            throw std::invalid_argument("Program canonical JSON encountered unsupported value");
+    }
+}
+
+template <bool kAllNative, bool kHasRaw>
+NEOGRAPH_NOINLINE void append_canonical_value_iterative(CanonOut& w, const neojson::json& root,
+                                                        const JsonMutBox* box,
+                                                        CanonicalJsonWorkCounts* counts) {
+    if (!is_nonempty_container(root)) {
+        append_canonical_scalar_or_empty<kAllNative, kHasRaw>(w, root, box, counts);
+        return;
+    }
+    using FieldPair = std::pair<std::string_view, const neojson::json*>;
+    struct WriteFrame {
+        bool                                    is_object = false;
+        bool                                    sorted    = false;
+        bool                                    first     = true;
+        neojson::json::object_t::const_iterator obj_it{};
+        neojson::json::object_t::const_iterator obj_end{};
+        neojson::json::array_t::const_iterator  arr_it{};
+        neojson::json::array_t::const_iterator  arr_end{};
+        neojson::json::const_iterator           gen_it{};
+        neojson::json::const_iterator           gen_end{};
+        std::vector<FieldPair>                  fields;
+        std::size_t                             field_idx = 0;
+    };
+    const auto start_frame = [&](const neojson::json& container) {
+        WriteFrame f;
+        f.is_object = container.is_object();
+        if (f.is_object) {
+            w.put('{');
+            const bool in_order = kAllNative
+                                      ? (container.get_ptr<const neojson::json::object_t*>()->size() <= 1 ||
+                                         canon_members_in_order<true>(container))
+                                      : canon_members_in_order<false>(container);
+            if (in_order) {
+                if constexpr (kAllNative) {
+                    const auto* obj = container.get_ptr<const neojson::json::object_t*>();
+                    f.obj_it        = obj->cbegin();
+                    f.obj_end       = obj->cend();
+                } else {
+                    f.gen_it  = container.cbegin();
+                    f.gen_end = container.cend();
+                }
+            } else {
+                f.sorted = true;
+                if constexpr (kAllNative) {
+                    const auto* obj = container.get_ptr<const neojson::json::object_t*>();
+                    f.fields.reserve(obj->size());
+                    for (const auto& kv : *obj) f.fields.emplace_back(kv.first, &kv.second);
+                } else {
+                    f.fields.reserve(container.size());
+                    for (auto it = container.cbegin(), end = container.cend(); it != end; ++it) {
+                        f.fields.emplace_back(it.key(), &it.value());
+                    }
+                }
+                if (counts) ++counts->object_sorts;
+                std::sort(f.fields.begin(), f.fields.end(),
+                          [](const auto& lhs, const auto& rhs) { return lhs.first < rhs.first; });
+                if (std::adjacent_find(f.fields.begin(), f.fields.end(), [](const auto& lhs, const auto& rhs) {
+                        return lhs.first == rhs.first;
+                    }) != f.fields.end()) {
+                    throw std::invalid_argument(
+                        "Program canonical JSON rejects duplicate object member names");
+                }
+            }
+        } else {
+            w.put('[');
+            if constexpr (kAllNative) {
+                const auto* arr = container.get_ptr<const neojson::json::array_t*>();
+                f.arr_it        = arr->cbegin();
+                f.arr_end       = arr->cend();
+            } else {
+                f.gen_it  = container.cbegin();
+                f.gen_end = container.cend();
+            }
+        }
+        return f;
+    };
+
+    std::vector<WriteFrame> stack;
+    stack.push_back(start_frame(root));
+    while (!stack.empty()) {
+        WriteFrame& top = stack.back();
+        const neojson::json* next_child = nullptr;
+        std::string_view     key;
+        if (top.is_object) {
+            if (top.sorted) {
+                if (top.field_idx < top.fields.size()) {
+                    key        = top.fields[top.field_idx].first;
+                    next_child = top.fields[top.field_idx].second;
+                    ++top.field_idx;
+                }
+            } else if constexpr (kAllNative) {
+                if (top.obj_it != top.obj_end) {
+                    key        = top.obj_it->first;
+                    next_child = &top.obj_it->second;
+                    ++top.obj_it;
+                }
+            } else {
+                if (top.gen_it != top.gen_end) {
+                    key        = top.gen_it.key();
+                    next_child = &top.gen_it.value();
+                    ++top.gen_it;
+                }
+            }
+            if (!next_child) {
+                w.put('}');
+                stack.pop_back();
+                continue;
+            }
+            const char open_ch = top.first ? 0 : ',';
+            top.first          = false;
+            if (open_ch != 0) w.put(',');
+            append_canonical_escaped(w, key, counts);
+            w.put(':');
+        } else {
+            if constexpr (kAllNative) {
+                if (top.arr_it != top.arr_end) {
+                    next_child = &(*top.arr_it);
+                    ++top.arr_it;
+                }
+            } else {
+                if (top.gen_it != top.gen_end) {
+                    next_child = &(*top.gen_it);
+                    ++top.gen_it;
+                }
+            }
+            if (!next_child) {
+                w.put(']');
+                stack.pop_back();
+                continue;
+            }
+            if (!top.first) w.put(',');
+            top.first = false;
+        }
+        if (is_nonempty_container(*next_child)) {
+            stack.push_back(start_frame(*next_child));
+        } else {
+            append_canonical_scalar_or_empty<kAllNative, kHasRaw>(w, *next_child, box, counts);
+        }
+    }
+}
+
+template <bool kAllNative, bool kHasRaw>
+NEOGRAPH_NOINLINE void append_canonical_object_unsorted(CanonOut& w, const neojson::json& v,
+                                                        const JsonMutBox* box,
+                                                        CanonicalJsonWorkCounts* counts,
+                                                        std::size_t depth) {
+    std::vector<std::pair<std::string_view, const neojson::json*>> fields;
+    if constexpr (kAllNative) {
+        const auto* obj = v.get_ptr<const neojson::json::object_t*>();
+        fields.reserve(obj->size());
+        for (const auto& kv : *obj) fields.emplace_back(kv.first, &kv.second);
+    } else {
+        fields.reserve(v.size());
+        for (auto it = v.cbegin(), end = v.cend(); it != end; ++it) {
+            fields.emplace_back(it.key(), &it.value());
+        }
+    }
+    if (counts) ++counts->object_sorts;
+    if (fields.size() <= 16) {
+        for (std::size_t i = 1; i < fields.size(); ++i) {
+            const auto  key_val = fields[i];
+            std::size_t j       = i;
+            while (j > 0 && key_val.first < fields[j - 1].first) {
+                fields[j] = fields[j - 1];
+                --j;
+            }
+            fields[j] = key_val;
+        }
+    } else {
+        std::sort(fields.begin(), fields.end(),
+                  [](const auto& lhs, const auto& rhs) { return lhs.first < rhs.first; });
+    }
+    if (std::adjacent_find(fields.begin(), fields.end(), [](const auto& lhs, const auto& rhs) {
+            return lhs.first == rhs.first;
+        }) != fields.end()) {
+        throw std::invalid_argument("Program canonical JSON rejects duplicate object member names");
+    }
+    char open_ch = '{';
+    for (const auto& [key, child] : fields) {
+        append_canonical_member_prefix(w, open_ch, key, counts);
+        open_ch = ',';
+        append_canonical_value<kAllNative, kHasRaw>(w, *child, box, counts, depth + 1);
+    }
+    w.put('}');
+}
+
+template <bool kAllNative, bool kHasRaw>
+void append_canonical_value(CanonOut& w, const neojson::json& v, const JsonMutBox* box,
+                            CanonicalJsonWorkCounts* counts, std::size_t depth) {
+    if (depth >= 32 && is_nonempty_container(v)) {
+        append_canonical_value_iterative<kAllNative, kHasRaw>(w, v, box, counts);
+        return;
+    }
     using vt = neojson::json::value_t;
     switch (v.type()) {
         case vt::null: w.write_small("null", 4); return;
@@ -5213,7 +5659,7 @@ void append_canonical_value(CanonOut& w, const neojson::json& v, const JsonMutBo
                 for (const auto& child : *arr) {
                     if (!first) w.put(',');
                     first = false;
-                    append_canonical_value<kAllNative, kHasRaw>(w, child, box, counts);
+                    append_canonical_value<kAllNative, kHasRaw>(w, child, box, counts, depth + 1);
                 }
             } else {
                 if (v.empty()) {
@@ -5225,7 +5671,7 @@ void append_canonical_value(CanonOut& w, const neojson::json& v, const JsonMutBo
                 for (auto it = v.cbegin(), end = v.cend(); it != end; ++it) {
                     if (!first) w.put(',');
                     first = false;
-                    append_canonical_value<kAllNative, kHasRaw>(w, *it, box, counts);
+                    append_canonical_value<kAllNative, kHasRaw>(w, *it, box, counts, depth + 1);
                 }
             }
             w.put(']');
@@ -5249,57 +5695,24 @@ void append_canonical_value(CanonOut& w, const neojson::json& v, const JsonMutBo
             } else {
                 in_order = canon_members_in_order<false>(v);
             }
+            if (!in_order) {
+                append_canonical_object_unsorted<kAllNative, kHasRaw>(w, v, box, counts, depth);
+                return;
+            }
             char       open_ch       = '{';
             const auto append_member = [&](std::string_view key, const neojson::json& child) {
                 append_canonical_member_prefix(w, open_ch, key, counts);
                 open_ch = ',';
-                append_canonical_value<kAllNative, kHasRaw>(w, child, box, counts);
+                append_canonical_value<kAllNative, kHasRaw>(w, child, box, counts, depth + 1);
             };
-            if (in_order) {
-                if constexpr (kAllNative) {
-                    const auto* obj = v.get_ptr<const neojson::json::object_t*>();
-                    for (const auto& kv : *obj) append_member(kv.first, kv.second);
-                } else {
-                    for (auto it = v.cbegin(), end = v.cend(); it != end; ++it) {
-                        append_member(it.key(), it.value());
-                    }
-                }
-                w.put('}');
-                return;
-            }
-            std::vector<std::pair<std::string_view, const neojson::json*>> fields;
             if constexpr (kAllNative) {
                 const auto* obj = v.get_ptr<const neojson::json::object_t*>();
-                fields.reserve(obj->size());
-                for (const auto& kv : *obj) fields.emplace_back(kv.first, &kv.second);
+                for (const auto& kv : *obj) append_member(kv.first, kv.second);
             } else {
-                fields.reserve(v.size());
                 for (auto it = v.cbegin(), end = v.cend(); it != end; ++it) {
-                    fields.emplace_back(it.key(), &it.value());
+                    append_member(it.key(), it.value());
                 }
             }
-            if (counts) ++counts->object_sorts;
-            if (fields.size() <= 16) {
-                for (std::size_t i = 1; i < fields.size(); ++i) {
-                    const auto  key_val = fields[i];
-                    std::size_t j       = i;
-                    while (j > 0 && key_val.first < fields[j - 1].first) {
-                        fields[j] = fields[j - 1];
-                        --j;
-                    }
-                    fields[j] = key_val;
-                }
-            } else {
-                std::sort(fields.begin(), fields.end(),
-                          [](const auto& lhs, const auto& rhs) { return lhs.first < rhs.first; });
-            }
-            if (std::adjacent_find(fields.begin(), fields.end(), [](const auto& lhs, const auto& rhs) {
-                    return lhs.first == rhs.first;
-                }) != fields.end()) {
-                throw std::invalid_argument(
-                    "Program canonical JSON rejects duplicate object member names");
-            }
-            for (const auto& [key, child] : fields) append_member(key, *child);
             w.put('}');
             return;
         }
@@ -5332,7 +5745,111 @@ bool canon_names_strictly_increasing(const neojson::json& obj_val) noexcept {
 }
 
 template <bool kAllNative>
-void canon_validate_strict_unique(const neojson::json& v, CanonicalJsonWorkCounts* counts) {
+void canon_validate_strict_unique(const neojson::json& v, CanonicalJsonWorkCounts* counts,
+                                  std::size_t depth = 0);
+
+template <bool kAllNative>
+NEOGRAPH_NOINLINE void canon_validate_strict_unique_iterative(const neojson::json& root,
+                                                              CanonicalJsonWorkCounts* counts) {
+    struct ValFrame {
+        const neojson::json*                    v         = nullptr;
+        bool                                    is_object = false;
+        neojson::json::object_t::const_iterator obj_it{};
+        neojson::json::object_t::const_iterator obj_end{};
+        neojson::json::array_t::const_iterator  arr_it{};
+        neojson::json::array_t::const_iterator  arr_end{};
+        neojson::json::const_iterator           gen_it{};
+        neojson::json::const_iterator           gen_end{};
+    };
+    const auto make_frame = [counts](const neojson::json& container) {
+        ValFrame f;
+        f.v         = &container;
+        f.is_object = container.is_object();
+        if (f.is_object && !canon_names_strictly_increasing<kAllNative>(container)) {
+            if (counts) ++counts->member_name_sets;
+            std::set<std::string_view> fields;
+            if constexpr (kAllNative) {
+                const auto* obj = container.get_ptr<const neojson::json::object_t*>();
+                for (const auto& kv : *obj) {
+                    const std::string_view field(kv.first);
+                    if (!fields.insert(field).second) {
+                        throw std::invalid_argument("Program JSON contains duplicate object field '" +
+                                                    std::string(field) + "'");
+                    }
+                }
+            } else {
+                for (auto it = container.cbegin(), end = container.cend(); it != end; ++it) {
+                    const std::string_view field(it.key());
+                    if (!fields.insert(field).second) {
+                        throw std::invalid_argument("Program JSON contains duplicate object field '" +
+                                                    std::string(field) + "'");
+                    }
+                }
+            }
+        }
+        if constexpr (kAllNative) {
+            if (f.is_object) {
+                const auto* obj = container.get_ptr<const neojson::json::object_t*>();
+                f.obj_it        = obj->cbegin();
+                f.obj_end       = obj->cend();
+            } else {
+                const auto* arr = container.get_ptr<const neojson::json::array_t*>();
+                f.arr_it        = arr->cbegin();
+                f.arr_end       = arr->cend();
+            }
+        } else {
+            f.gen_it  = container.cbegin();
+            f.gen_end = container.cend();
+        }
+        return f;
+    };
+
+    std::vector<ValFrame> stack;
+    if (is_nonempty_container(root)) stack.push_back(make_frame(root));
+    while (!stack.empty()) {
+        ValFrame&            top        = stack.back();
+        const neojson::json* next_child = nullptr;
+        if (top.is_object) {
+            if constexpr (kAllNative) {
+                if (top.obj_it != top.obj_end) {
+                    next_child = &top.obj_it->second;
+                    ++top.obj_it;
+                }
+            } else {
+                if (top.gen_it != top.gen_end) {
+                    next_child = &top.gen_it.value();
+                    ++top.gen_it;
+                }
+            }
+        } else {
+            if constexpr (kAllNative) {
+                if (top.arr_it != top.arr_end) {
+                    next_child = &(*top.arr_it);
+                    ++top.arr_it;
+                }
+            } else {
+                if (top.gen_it != top.gen_end) {
+                    next_child = &(*top.gen_it);
+                    ++top.gen_it;
+                }
+            }
+        }
+        if (!next_child) {
+            stack.pop_back();
+            continue;
+        }
+        if (is_nonempty_container(*next_child)) {
+            stack.push_back(make_frame(*next_child));
+        }
+    }
+}
+
+template <bool kAllNative>
+void canon_validate_strict_unique(const neojson::json& v, CanonicalJsonWorkCounts* counts, std::size_t depth) {
+    if (depth >= 32 && is_nonempty_container(v)) {
+        canon_validate_strict_unique_iterative<kAllNative>(v, counts);
+        return;
+    }
     using vt = neojson::json::value_t;
     const vt t = v.type();
     if (t == vt::object) {
@@ -5340,10 +5857,10 @@ void canon_validate_strict_unique(const neojson::json& v, CanonicalJsonWorkCount
         if (canon_names_strictly_increasing<kAllNative>(v)) {
             if constexpr (kAllNative) {
                 const auto* obj = v.get_ptr<const neojson::json::object_t*>();
-                for (const auto& kv : *obj) canon_validate_strict_unique<kAllNative>(kv.second, counts);
+                for (const auto& kv : *obj) canon_validate_strict_unique<kAllNative>(kv.second, counts, depth + 1);
             } else {
                 for (auto it = v.cbegin(), end = v.cend(); it != end; ++it) {
-                    canon_validate_strict_unique<kAllNative>(it.value(), counts);
+                    canon_validate_strict_unique<kAllNative>(it.value(), counts, depth + 1);
                 }
             }
         } else {
@@ -5357,7 +5874,7 @@ void canon_validate_strict_unique(const neojson::json& v, CanonicalJsonWorkCount
                         throw std::invalid_argument("Program JSON contains duplicate object field '" +
                                                     std::string(field) + "'");
                     }
-                    canon_validate_strict_unique<kAllNative>(kv.second, counts);
+                    canon_validate_strict_unique<kAllNative>(kv.second, counts, depth + 1);
                 }
             } else {
                 for (auto it = v.cbegin(), end = v.cend(); it != end; ++it) {
@@ -5366,26 +5883,48 @@ void canon_validate_strict_unique(const neojson::json& v, CanonicalJsonWorkCount
                         throw std::invalid_argument("Program JSON contains duplicate object field '" +
                                                     std::string(field) + "'");
                     }
-                    canon_validate_strict_unique<kAllNative>(it.value(), counts);
+                    canon_validate_strict_unique<kAllNative>(it.value(), counts, depth + 1);
                 }
             }
         }
     } else if (t == vt::array && !v.empty()) {
         if constexpr (kAllNative) {
             const auto* arr = v.get_ptr<const neojson::json::array_t*>();
-            for (const auto& child : *arr) canon_validate_strict_unique<kAllNative>(child, counts);
+            for (const auto& child : *arr) canon_validate_strict_unique<kAllNative>(child, counts, depth + 1);
         } else {
             for (auto it = v.cbegin(), end = v.cend(); it != end; ++it) {
-                canon_validate_strict_unique<kAllNative>(*it, counts);
+                canon_validate_strict_unique<kAllNative>(*it, counts, depth + 1);
             }
         }
     }
 }
 
+inline const JsonBuilderNode* unwrap_canon_builder_node(const JsonBuilderNode* node, const void* watch_part,
+                                                        bool& watch_matched) noexcept {
+    while (node && node->kind == JsonBuilderNode::Kind::BorrowedImm) {
+        if (watch_part && tag_builder_node(node) == watch_part) watch_matched = true;
+        if (node->borrowed.bnode) {
+            node = node->borrowed.bnode;
+            continue;
+        }
+        return node;
+    }
+    return node;
+}
+
+inline bool is_nonempty_builder_container(const JsonBuilderNode* node) noexcept {
+    if (!node) return false;
+    using K = JsonBuilderNode::Kind;
+    return (node->kind == K::Array && node->arr.count > 0) ||
+           (node->kind == K::Object && node->obj.count > 0);
+}
+
 template <bool kWritten>
-CanonSizes canon_measure_builder_node(const JsonBuilderNode* node, std::size_t depth, std::size_t max_depth,
-                                      std::size_t max_bytes, const void* watch_part,
-                                      CanonicalMeasureResult& out, CanonicalJsonWorkCounts* counts) {
+NEOGRAPH_NOINLINE CanonSizes canon_measure_builder_leaf(
+    const JsonBuilderNode* node, bool wrapper_watch_matched, std::size_t depth, std::size_t max_depth,
+    std::size_t max_bytes, const void* watch_part, CanonicalMeasureResult& out,
+    CanonicalJsonWorkCounts* counts) {
+    bool watch_hit = wrapper_watch_matched || (watch_part && node && tag_builder_node(node) == watch_part);
     if (!node) {
         if (depth > max_depth) {
             throw JsonLimitExceeded(JsonLimit::Depth, "Program JSON exceeds the maximum nesting depth");
@@ -5393,12 +5932,10 @@ CanonSizes canon_measure_builder_node(const JsonBuilderNode* node, std::size_t d
         if (depth > out.deepest) out.deepest = depth;
         return {4, kWritten ? 4u : 0u};
     }
-    if (node->kind == JsonBuilderNode::Kind::BorrowedImm) {
+    using K = JsonBuilderNode::Kind;
+    if (node->kind == K::BorrowedImm) {
         CanonSizes sizes;
-        if (node->borrowed.bnode) {
-            sizes = canon_measure_builder_node<kWritten>(node->borrowed.bnode, depth, max_depth, max_bytes,
-                                                         watch_part, out, counts);
-        } else if (node->borrowed.jptr) {
+        if (node->borrowed.jptr) {
             sizes = node->borrowed.all_native
                         ? canon_measure_node<true, false, kWritten>(*node->borrowed.jptr, nullptr, depth,
                                                                     max_depth, max_bytes, watch_part, out,
@@ -5413,16 +5950,16 @@ CanonSizes canon_measure_builder_node(const JsonBuilderNode* node, std::size_t d
             if (depth > out.deepest) out.deepest = depth;
             sizes = {4, kWritten ? 4u : 0u};
         }
-        if (watch_part && tag_builder_node(node) == watch_part) {
+        if (watch_hit) {
             out.has_part    = true;
             out.part_charge = sizes.charged;
         }
         return sizes;
     }
-    if (node->kind == JsonBuilderNode::Kind::OwnedJson) {
+    if (node->kind == K::OwnedJson) {
         const CanonSizes sizes = canon_measure_node<false, false, kWritten>(
             node->owned, nullptr, depth, max_depth, max_bytes, watch_part, out, counts);
-        if (watch_part && tag_builder_node(node) == watch_part) {
+        if (watch_hit) {
             out.has_part    = true;
             out.part_charge = sizes.charged;
         }
@@ -5432,7 +5969,6 @@ CanonSizes canon_measure_builder_node(const JsonBuilderNode* node, std::size_t d
         throw JsonLimitExceeded(JsonLimit::Depth, "Program JSON exceeds the maximum nesting depth");
     }
     CanonSizes sizes;
-    using K = JsonBuilderNode::Kind;
     switch (node->kind) {
         case K::Null: sizes = {4, 4}; break;
         case K::Bool: {
@@ -5458,6 +5994,141 @@ CanonSizes canon_measure_builder_node(const JsonBuilderNode* node, std::size_t d
         case K::String:
             sizes = canon_string_sizes<kWritten>(node->sv, max_bytes, counts);
             break;
+        case K::Array:
+        case K::Object:
+            sizes = {2, 2};
+            break;
+        default:
+            throw std::invalid_argument("Program JSON contains an unsupported value");
+    }
+    if (depth > out.deepest) out.deepest = depth;
+    if (watch_hit) {
+        out.has_part    = true;
+        out.part_charge = sizes.charged;
+    }
+    return sizes;
+}
+
+template <bool kWritten>
+NEOGRAPH_NOINLINE CanonSizes canon_measure_builder_node_iterative(
+    const JsonBuilderNode* root, bool root_watch_matched, std::size_t root_depth, std::size_t max_depth,
+    std::size_t max_bytes, const void* watch_part, CanonicalMeasureResult& out,
+    CanonicalJsonWorkCounts* counts) {
+    if (root_depth > max_depth) {
+        throw JsonLimitExceeded(JsonLimit::Depth, "Program JSON exceeds the maximum nesting depth");
+    }
+    struct BuilderMeasureFrame {
+        const JsonBuilderNode*         node          = nullptr;
+        std::size_t                    depth         = 0;
+        CanonSizes                     sizes{2, 2};
+        bool                           first         = true;
+        bool                           is_object     = false;
+        bool                           watch_matched = false;
+        const JsonBuilderNode::Item*   arr_cur       = nullptr;
+        const JsonBuilderNode::Member* obj_cur       = nullptr;
+    };
+    const auto make_frame = [watch_part](const JsonBuilderNode* n, bool wrapped_watch, std::size_t d) {
+        BuilderMeasureFrame f;
+        f.node          = n;
+        f.depth         = d;
+        f.watch_matched = wrapped_watch || (watch_part && tag_builder_node(n) == watch_part);
+        if (n->kind == JsonBuilderNode::Kind::Object) {
+            f.is_object = true;
+            f.obj_cur   = n->obj.head;
+        } else {
+            f.arr_cur = n->arr.head;
+        }
+        return f;
+    };
+
+    std::vector<BuilderMeasureFrame> stack;
+    stack.push_back(make_frame(root, root_watch_matched, root_depth));
+    CanonSizes completed{};
+    bool       has_completed = false;
+
+    while (!stack.empty()) {
+        BuilderMeasureFrame& top = stack.back();
+        if (has_completed) {
+            top.sizes.charged = canon_checked_size(top.sizes.charged, completed.charged, max_bytes);
+            if constexpr (kWritten) top.sizes.written += completed.written;
+            has_completed = false;
+        }
+        bool                   had_item = false;
+        const JsonBuilderNode* next_raw = nullptr;
+        if (top.is_object) {
+            if (top.obj_cur) {
+                had_item              = true;
+                const std::size_t sep = top.first ? 1u : 2u;
+                top.first             = false;
+                top.sizes.charged     = canon_checked_size(top.sizes.charged, sep, max_bytes);
+                if constexpr (kWritten) top.sizes.written += sep;
+                const CanonSizes ks = canon_string_sizes<kWritten>(top.obj_cur->name, max_bytes, counts);
+                top.sizes.charged   = canon_checked_size(top.sizes.charged, ks.charged, max_bytes);
+                if constexpr (kWritten) top.sizes.written += ks.written;
+                next_raw            = top.obj_cur->value;
+                top.obj_cur         = top.obj_cur->next;
+            }
+        } else {
+            if (top.arr_cur) {
+                had_item = true;
+                if (!top.first) {
+                    top.sizes.charged = canon_checked_size(top.sizes.charged, 1, max_bytes);
+                    if constexpr (kWritten) top.sizes.written += 1;
+                }
+                top.first   = false;
+                next_raw    = top.arr_cur->value;
+                top.arr_cur = top.arr_cur->next;
+            }
+        }
+        if (!had_item) {
+            if (top.depth > out.deepest) out.deepest = top.depth;
+            if (top.watch_matched) {
+                out.has_part    = true;
+                out.part_charge = top.sizes.charged;
+            }
+            completed     = top.sizes;
+            has_completed = true;
+            stack.pop_back();
+            continue;
+        }
+        const std::size_t child_depth = top.depth + 1;
+        bool              child_watch = false;
+        const JsonBuilderNode* resolved = unwrap_canon_builder_node(next_raw, watch_part, child_watch);
+        if (is_nonempty_builder_container(resolved)) {
+            if (child_depth > max_depth) {
+                throw JsonLimitExceeded(JsonLimit::Depth, "Program JSON exceeds the maximum nesting depth");
+            }
+            stack.push_back(make_frame(resolved, child_watch, child_depth));
+        } else {
+            const CanonSizes part = canon_measure_builder_leaf<kWritten>(
+                resolved, child_watch, child_depth, max_depth, max_bytes, watch_part, out, counts);
+            top.sizes.charged = canon_checked_size(top.sizes.charged, part.charged, max_bytes);
+            if constexpr (kWritten) top.sizes.written += part.written;
+        }
+    }
+    return completed;
+}
+
+template <bool kWritten>
+CanonSizes canon_measure_builder_node(const JsonBuilderNode* node, std::size_t depth, std::size_t max_depth,
+                                      std::size_t max_bytes, const void* watch_part,
+                                      CanonicalMeasureResult& out, CanonicalJsonWorkCounts* counts) {
+    bool wrapped_watch = false;
+    node               = unwrap_canon_builder_node(node, watch_part, wrapped_watch);
+    if (!is_nonempty_builder_container(node)) {
+        return canon_measure_builder_leaf<kWritten>(node, wrapped_watch, depth, max_depth, max_bytes,
+                                                    watch_part, out, counts);
+    }
+    if (depth > max_depth) {
+        throw JsonLimitExceeded(JsonLimit::Depth, "Program JSON exceeds the maximum nesting depth");
+    }
+    if (depth >= 32) {
+        return canon_measure_builder_node_iterative<kWritten>(
+            node, wrapped_watch, depth, max_depth, max_bytes, watch_part, out, counts);
+    }
+    CanonSizes sizes;
+    using K = JsonBuilderNode::Kind;
+    switch (node->kind) {
         case K::Array: {
             sizes          = {2, 2};
             bool       fst = true;
@@ -5494,7 +6165,7 @@ CanonSizes canon_measure_builder_node(const JsonBuilderNode* node, std::size_t d
             throw std::invalid_argument("Program JSON contains an unsupported value");
     }
     if (depth > out.deepest) out.deepest = depth;
-    if (watch_part && tag_builder_node(node) == watch_part) {
+    if (wrapped_watch || (watch_part && tag_builder_node(node) == watch_part)) {
         out.has_part    = true;
         out.part_charge = sizes.charged;
     }
@@ -5520,29 +6191,27 @@ bool canon_members_in_order_builder(const JsonBuilderNode* obj) {
 }
 
 void append_canonical_builder_node(CanonOut& w, const JsonBuilderNode* node,
-                                   CanonicalJsonWorkCounts* counts) {
-    while (node && node->kind == JsonBuilderNode::Kind::BorrowedImm) {
-        if (node->borrowed.bnode) {
-            node = node->borrowed.bnode;
-            continue;
-        }
-        if (node->borrowed.jptr) {
-            if (node->borrowed.all_native) {
-                append_canonical_value<true, false>(w, *node->borrowed.jptr, nullptr, counts);
-            } else {
-                append_canonical_value<false, false>(w, *node->borrowed.jptr, nullptr, counts);
-            }
-        } else {
-            w.write_small("null", 4);
-        }
-        return;
-    }
+                                   CanonicalJsonWorkCounts* counts, std::size_t depth = 0);
+
+NEOGRAPH_NOINLINE void append_canonical_builder_leaf(CanonOut& w, const JsonBuilderNode* node,
+                                                     CanonicalJsonWorkCounts* counts) {
     if (!node) {
         w.write_small("null", 4);
         return;
     }
     using K = JsonBuilderNode::Kind;
     switch (node->kind) {
+        case K::BorrowedImm:
+            if (node->borrowed.jptr) {
+                if (node->borrowed.all_native) {
+                    append_canonical_value<true, false>(w, *node->borrowed.jptr, nullptr, counts);
+                } else {
+                    append_canonical_value<false, false>(w, *node->borrowed.jptr, nullptr, counts);
+                }
+            } else {
+                w.write_small("null", 4);
+            }
+            return;
         case K::Null: w.write_small("null", 4); return;
         case K::Bool: w.write_small(node->b ? "true" : "false", node->b ? 4 : 5); return;
         case K::Unsigned: {
@@ -5562,86 +6231,265 @@ void append_canonical_builder_node(CanonOut& w, const JsonBuilderNode* node,
         case K::Real: append_canonical_float(w, node->r); return;
         case K::String: append_canonical_escaped(w, node->sv, counts); return;
         case K::OwnedJson: append_canonical_value<false, false>(w, node->owned, nullptr, counts); return;
-        case K::Array: {
-            if (node->arr.count == 0) {
-                w.write_small("[]", 2);
-                return;
-            }
-            w.put('[');
-            bool first = true;
-            for (const JsonBuilderNode::Item* it = node->arr.head; it; it = it->next) {
-                if (!first) w.put(',');
-                first = false;
-                append_canonical_builder_node(w, it->value, counts);
-            }
-            w.put(']');
-            return;
-        }
-        case K::Object: {
-            if (node->obj.count == 0) {
-                w.write_small("{}", 2);
-                return;
-            }
-            const bool in_order =
-                node->obj.count <= 1 || canon_members_in_order_builder(node);
-            char       open_ch       = '{';
-            const auto append_member = [&](std::string_view key, const JsonBuilderNode* child) {
-                append_canonical_member_prefix(w, open_ch, key, counts);
-                open_ch = ',';
-                append_canonical_builder_node(w, child, counts);
-            };
-            if (in_order) {
-                for (const JsonBuilderNode::Member* cur = node->obj.head; cur; cur = cur->next) {
-                    append_member(cur->name, cur->value);
-                }
-                w.put('}');
-                return;
-            }
-            if (counts) ++counts->object_sorts;
-            using FieldPair = std::pair<std::string_view, const JsonBuilderNode*>;
-            if (node->obj.count <= 16) {
-                FieldPair   small_fields[16];
-                std::size_t count = 0;
-                for (const JsonBuilderNode::Member* cur = node->obj.head; cur; cur = cur->next) {
-                    small_fields[count++] = {cur->name, cur->value};
-                }
-                for (std::size_t i = 1; i < count; ++i) {
-                    const FieldPair key_val = small_fields[i];
-                    std::size_t     j       = i;
-                    while (j > 0 && key_val.first < small_fields[j - 1].first) {
-                        small_fields[j] = small_fields[j - 1];
-                        --j;
-                    }
-                    small_fields[j] = key_val;
-                }
-                for (std::size_t i = 0; i < count; ++i) {
-                    append_member(small_fields[i].first, small_fields[i].second);
-                }
-            } else {
-                std::vector<FieldPair> fields;
-                fields.reserve(node->obj.count);
-                for (const JsonBuilderNode::Member* cur = node->obj.head; cur; cur = cur->next) {
-                    fields.emplace_back(cur->name, cur->value);
-                }
-                std::sort(fields.begin(), fields.end(),
-                          [](const auto& lhs, const auto& rhs) { return lhs.first < rhs.first; });
-                for (const auto& [key, child] : fields) append_member(key, child);
-            }
-            w.put('}');
-            return;
-        }
+        case K::Array: w.write_small("[]", 2); return;
+        case K::Object: w.write_small("{}", 2); return;
         default:
             throw std::invalid_argument("Program canonical JSON encountered unsupported value");
     }
 }
 
-void canon_validate_strict_unique_builder_node(const JsonBuilderNode* node,
-                                               CanonicalJsonWorkCounts* counts) {
-    while (node && node->kind == JsonBuilderNode::Kind::BorrowedImm) {
-        if (node->borrowed.bnode) {
-            node = node->borrowed.bnode;
-            continue;
+NEOGRAPH_NOINLINE void append_canonical_builder_node_iterative(CanonOut& w, const JsonBuilderNode* root,
+                                                               CanonicalJsonWorkCounts* counts) {
+    using FieldPair = std::pair<std::string_view, const JsonBuilderNode*>;
+    struct BuilderWriteFrame {
+        bool                           is_object = false;
+        bool                           sorted    = false;
+        bool                           first     = true;
+        const JsonBuilderNode::Item*   arr_cur   = nullptr;
+        const JsonBuilderNode::Member* obj_cur   = nullptr;
+        std::vector<FieldPair>         fields;
+        std::size_t                    field_idx = 0;
+    };
+    const auto start_frame = [counts, &w](const JsonBuilderNode* container) {
+        BuilderWriteFrame f;
+        if (container->kind == JsonBuilderNode::Kind::Object) {
+            f.is_object = true;
+            w.put('{');
+            const bool in_order =
+                container->obj.count <= 1 || canon_members_in_order_builder(container);
+            if (in_order) {
+                f.obj_cur = container->obj.head;
+            } else {
+                f.sorted = true;
+                f.fields.reserve(container->obj.count);
+                for (const JsonBuilderNode::Member* cur = container->obj.head; cur; cur = cur->next) {
+                    f.fields.emplace_back(cur->name, cur->value);
+                }
+                if (counts) ++counts->object_sorts;
+                std::sort(f.fields.begin(), f.fields.end(),
+                          [](const auto& lhs, const auto& rhs) { return lhs.first < rhs.first; });
+            }
+        } else {
+            w.put('[');
+            f.arr_cur = container->arr.head;
         }
+        return f;
+    };
+
+    std::vector<BuilderWriteFrame> stack;
+    stack.push_back(start_frame(root));
+    while (!stack.empty()) {
+        BuilderWriteFrame&     top      = stack.back();
+        bool                   had_item = false;
+        const JsonBuilderNode* next_raw = nullptr;
+        if (top.is_object) {
+            std::string_view key;
+            if (top.sorted) {
+                if (top.field_idx < top.fields.size()) {
+                    had_item = true;
+                    key      = top.fields[top.field_idx].first;
+                    next_raw = top.fields[top.field_idx].second;
+                    ++top.field_idx;
+                }
+            } else if (top.obj_cur) {
+                had_item    = true;
+                key         = top.obj_cur->name;
+                next_raw    = top.obj_cur->value;
+                top.obj_cur = top.obj_cur->next;
+            }
+            if (!had_item) {
+                w.put('}');
+                stack.pop_back();
+                continue;
+            }
+            if (!top.first) w.put(',');
+            top.first = false;
+            append_canonical_escaped(w, key, counts);
+            w.put(':');
+        } else {
+            if (top.arr_cur) {
+                had_item    = true;
+                next_raw    = top.arr_cur->value;
+                top.arr_cur = top.arr_cur->next;
+            }
+            if (!had_item) {
+                w.put(']');
+                stack.pop_back();
+                continue;
+            }
+            if (!top.first) w.put(',');
+            top.first = false;
+        }
+        bool                   ignored  = false;
+        const JsonBuilderNode* resolved = unwrap_canon_builder_node(next_raw, nullptr, ignored);
+        if (is_nonempty_builder_container(resolved)) {
+            stack.push_back(start_frame(resolved));
+        } else {
+            append_canonical_builder_leaf(w, resolved, counts);
+        }
+    }
+}
+
+NEOGRAPH_NOINLINE void append_canonical_builder_object_unsorted(CanonOut& w, const JsonBuilderNode* node,
+                                                                CanonicalJsonWorkCounts* counts,
+                                                                std::size_t depth) {
+    if (counts) ++counts->object_sorts;
+    using FieldPair = std::pair<std::string_view, const JsonBuilderNode*>;
+    char       open_ch       = '{';
+    const auto append_member = [&](std::string_view key, const JsonBuilderNode* child) {
+        append_canonical_member_prefix(w, open_ch, key, counts);
+        open_ch = ',';
+        append_canonical_builder_node(w, child, counts, depth + 1);
+    };
+    if (node->obj.count <= 16) {
+        FieldPair   small_fields[16];
+        std::size_t count = 0;
+        for (const JsonBuilderNode::Member* cur = node->obj.head; cur; cur = cur->next) {
+            small_fields[count++] = {cur->name, cur->value};
+        }
+        for (std::size_t i = 1; i < count; ++i) {
+            const FieldPair key_val = small_fields[i];
+            std::size_t     j       = i;
+            while (j > 0 && key_val.first < small_fields[j - 1].first) {
+                small_fields[j] = small_fields[j - 1];
+                --j;
+            }
+            small_fields[j] = key_val;
+        }
+        for (std::size_t i = 0; i < count; ++i) {
+            append_member(small_fields[i].first, small_fields[i].second);
+        }
+    } else {
+        std::vector<FieldPair> fields;
+        fields.reserve(node->obj.count);
+        for (const JsonBuilderNode::Member* cur = node->obj.head; cur; cur = cur->next) {
+            fields.emplace_back(cur->name, cur->value);
+        }
+        std::sort(fields.begin(), fields.end(),
+                  [](const auto& lhs, const auto& rhs) { return lhs.first < rhs.first; });
+        for (const auto& [key, child] : fields) append_member(key, child);
+    }
+    w.put('}');
+}
+
+void append_canonical_builder_node(CanonOut& w, const JsonBuilderNode* node,
+                                   CanonicalJsonWorkCounts* counts, std::size_t depth) {
+    bool ignored = false;
+    node         = unwrap_canon_builder_node(node, nullptr, ignored);
+    if (!is_nonempty_builder_container(node)) {
+        append_canonical_builder_leaf(w, node, counts);
+        return;
+    }
+    if (depth >= 32) {
+        append_canonical_builder_node_iterative(w, node, counts);
+        return;
+    }
+    using K = JsonBuilderNode::Kind;
+    if (node->kind == K::Array) {
+        w.put('[');
+        bool first = true;
+        for (const JsonBuilderNode::Item* it = node->arr.head; it; it = it->next) {
+            if (!first) w.put(',');
+            first = false;
+            append_canonical_builder_node(w, it->value, counts, depth + 1);
+        }
+        w.put(']');
+        return;
+    }
+    const bool in_order = node->obj.count <= 1 || canon_members_in_order_builder(node);
+    if (!in_order) {
+        append_canonical_builder_object_unsorted(w, node, counts, depth);
+        return;
+    }
+    char open_ch = '{';
+    for (const JsonBuilderNode::Member* cur = node->obj.head; cur; cur = cur->next) {
+        append_canonical_member_prefix(w, open_ch, cur->name, counts);
+        open_ch = ',';
+        append_canonical_builder_node(w, cur->value, counts, depth + 1);
+    }
+    w.put('}');
+}
+
+NEOGRAPH_NOINLINE void canon_validate_strict_unique_builder_node_iterative(
+    const JsonBuilderNode* root, CanonicalJsonWorkCounts* counts) {
+    struct BuilderValFrame {
+        bool                           is_object = false;
+        const JsonBuilderNode::Item*   arr_cur   = nullptr;
+        const JsonBuilderNode::Member* obj_cur   = nullptr;
+    };
+    const auto make_frame = [counts](const JsonBuilderNode* container) {
+        BuilderValFrame f;
+        if (container->kind == JsonBuilderNode::Kind::Object) {
+            f.is_object = true;
+            std::string_view previous;
+            bool             first    = true;
+            bool             in_order = true;
+            for (const JsonBuilderNode::Member* cur = container->obj.head; cur; cur = cur->next) {
+                if (!first && !(previous < cur->name)) {
+                    in_order = false;
+                    break;
+                }
+                previous = cur->name;
+                first    = false;
+            }
+            if (!in_order && counts) ++counts->member_name_sets;
+            f.obj_cur = container->obj.head;
+        } else {
+            f.arr_cur = container->arr.head;
+        }
+        return f;
+    };
+
+    std::vector<BuilderValFrame> stack;
+    stack.push_back(make_frame(root));
+    while (!stack.empty()) {
+        BuilderValFrame&       top      = stack.back();
+        const JsonBuilderNode* next_raw = nullptr;
+        if (top.is_object) {
+            if (top.obj_cur) {
+                next_raw    = top.obj_cur->value;
+                top.obj_cur = top.obj_cur->next;
+            } else {
+                stack.pop_back();
+                continue;
+            }
+        } else {
+            if (top.arr_cur) {
+                next_raw    = top.arr_cur->value;
+                top.arr_cur = top.arr_cur->next;
+            } else {
+                stack.pop_back();
+                continue;
+            }
+        }
+        bool                   ignored  = false;
+        const JsonBuilderNode* resolved = unwrap_canon_builder_node(next_raw, nullptr, ignored);
+        if (is_nonempty_builder_container(resolved)) {
+            stack.push_back(make_frame(resolved));
+        } else if (resolved) {
+            if (resolved->kind == JsonBuilderNode::Kind::BorrowedImm && resolved->borrowed.jptr) {
+                if (resolved->borrowed.all_native) {
+                    canon_validate_strict_unique<true>(*resolved->borrowed.jptr, counts);
+                } else {
+                    canon_validate_strict_unique<false>(*resolved->borrowed.jptr, counts);
+                }
+            } else if (resolved->kind == JsonBuilderNode::Kind::OwnedJson) {
+                canon_validate_strict_unique<false>(resolved->owned, counts);
+            }
+        }
+    }
+}
+
+void canon_validate_strict_unique_builder_node(const JsonBuilderNode* node,
+                                               CanonicalJsonWorkCounts* counts, std::size_t depth = 0) {
+    bool ignored = false;
+    node         = unwrap_canon_builder_node(node, nullptr, ignored);
+    if (!node) return;
+    if (depth >= 32 && is_nonempty_builder_container(node)) {
+        canon_validate_strict_unique_builder_node_iterative(node, counts);
+        return;
+    }
+    if (node->kind == JsonBuilderNode::Kind::BorrowedImm) {
         if (node->borrowed.jptr) {
             if (node->borrowed.all_native) {
                 canon_validate_strict_unique<true>(*node->borrowed.jptr, counts);
@@ -5651,7 +6499,6 @@ void canon_validate_strict_unique_builder_node(const JsonBuilderNode* node,
         }
         return;
     }
-    if (!node) return;
     if (node->kind == JsonBuilderNode::Kind::Object && node->obj.count > 0) {
         std::string_view previous;
         bool             first    = true;
@@ -5666,11 +6513,11 @@ void canon_validate_strict_unique_builder_node(const JsonBuilderNode* node,
         }
         if (!in_order && counts) ++counts->member_name_sets;
         for (const JsonBuilderNode::Member* cur = node->obj.head; cur; cur = cur->next) {
-            canon_validate_strict_unique_builder_node(cur->value, counts);
+            canon_validate_strict_unique_builder_node(cur->value, counts, depth + 1);
         }
     } else if (node->kind == JsonBuilderNode::Kind::Array && node->arr.count > 0) {
         for (const JsonBuilderNode::Item* it = node->arr.head; it; it = it->next) {
-            canon_validate_strict_unique_builder_node(it->value, counts);
+            canon_validate_strict_unique_builder_node(it->value, counts, depth + 1);
         }
     } else if (node->kind == JsonBuilderNode::Kind::OwnedJson) {
         canon_validate_strict_unique<false>(node->owned, counts);
