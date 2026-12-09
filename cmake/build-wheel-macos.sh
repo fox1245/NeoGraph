@@ -4,7 +4,7 @@ set -euo pipefail
 # LLVM 20.1.8 has stable C++20 stop-token support. Keep its headers and runtime
 # together; the wheel repair checks every copied dylib against the deployment
 # target rather than retagging a newer-runtime dependency.
-brew install llvm@20 libpq sqlite openssl@3 libnghttp2
+brew install llvm@20 libpq sqlite libnghttp2
 
 : "${CXX:?The macOS build must select llvm@20 clang++}"
 : "${CXXFLAGS:?The macOS build must select the matching libc++ headers}"
@@ -68,6 +68,14 @@ echo "LLVM 20 libc++ stop-token compile, link and execution probe passed (arm64,
 # libraries NeoGraph does not use (content-encoding decoders, SSH, QUIC, Kerberos).
 source "$(dirname "${BASH_SOURCE[0]}")/wheel-curl.sh"
 prefix=${NEOGRAPH_WHEEL_DEPS:-$HOME/neograph-wheel-deps}
+# Derive OpenSSL from the installed libpq bottle instead of hardcoding a formula
+# version, so curl and libpq never pull two OpenSSL major versions into the wheel.
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+libpq_dylib="$(brew --prefix libpq)/lib/libpq.dylib"
+openssl_prefix="$(python3 "$script_dir/macos_wheel_openssl.py" resolve-libpq "$libpq_dylib")"
+echo "Derived OpenSSL prefix from libpq ($libpq_dylib): $openssl_prefix"
+mkdir -p "$prefix"
+ln -sfn "$openssl_prefix" "$prefix/openssl"
 curl_work=$(mktemp -d)
 trap 'rm -rf "$work" "$curl_work"' EXIT
 curl --fail --location \
@@ -80,11 +88,13 @@ tar -xf "$curl_work/curl.tar.xz" -C "$curl_work"
     # curl is C: Apple clang with the release deployment target, not the LLVM 20
     # C++ runtime flags of the NeoGraph build.
     env -u CXX -u CXXFLAGS -u LDFLAGS CC=clang CFLAGS="-arch arm64 -mmacosx-version-min=$MACOSX_DEPLOYMENT_TARGET" \
+        PKG_CONFIG_PATH="$openssl_prefix/lib/pkgconfig:$(brew --prefix libnghttp2)/lib/pkgconfig" \
         ./configure --prefix="$prefix" --libdir="$prefix/lib" \
-        --with-openssl="$(brew --prefix openssl@3)" \
+        --with-openssl="$openssl_prefix" \
         "${wheel_curl_configure_args[@]/--with-nghttp2/--with-nghttp2=$(brew --prefix libnghttp2)}"
     make -j3
     make install
 )
 "$prefix/bin/curl-config" --version
 wheel_curl_check_features "$prefix"
+python3 "$script_dir/macos_wheel_openssl.py" verify-match "$libpq_dylib" "$prefix/lib/libcurl.dylib"

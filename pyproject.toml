@@ -97,6 +97,7 @@ sdist.include = [
     "scripts/verify_ci.py", "scripts/check_install_consumer.py",
     "scripts/check_ci_benchmarks.py", "scripts/run_quickjs_performance.py", "scripts/run_ci_ab_gates.py",
     "scripts/audit_legacy_drain.py", "scripts/check_cross_repository_compatibility.py",
+    "scripts/check_older_binary_compatibility.py",
 ]
 sdist.exclude = [
     "**/.git/**", "**/.env*", "**/__pycache__/**", "**/*.pyc",
@@ -118,9 +119,8 @@ test-skip = ""
 
 [tool.cibuildwheel.linux]
 # OpenSSL 3 requires the AlmaLinux 9 image (glibc >=2.34). Its system curl
-# (7.76) and SQLite (3.34.1) predate NeoGraph's minimum contracts, so
-# before-all builds pinned HTTP/2 curl and upstream SQLite (3.54.1) into
-# /opt/neograph-wheel-deps.
+# and SQLite predate the SDK's and checkpoint store's minimum versions, so
+# before-all builds pinned HTTP/2 curl and pinned SQLite from source.
 # The images are pinned by digest (the ones that built 0.14.0): the wheels bundle
 # LGPL libraries from the image, and their published source must keep matching.
 # Refresh both digests deliberately, together with THIRD_PARTY_LICENSES.md.
@@ -163,7 +163,7 @@ before-all = 'bash "{package}/cmake/build-wheel-macos.sh"'
 # Use the matching Homebrew runtime, not new headers with the old system dylib.
 # delocate must retain the macOS 15 (Sequoia) floor when bundling libc++,
 # libc++abi, libunwind and the other dependency dylibs.
-environment = { MACOSX_DEPLOYMENT_TARGET = "15.0", CC = "/opt/homebrew/opt/llvm@20/bin/clang", CXX = "/opt/homebrew/opt/llvm@20/bin/clang++", CXXFLAGS = "-stdlib=libc++ -nostdinc++ -isystem /opt/homebrew/opt/llvm@20/include/c++/v1", LDFLAGS = "-L/opt/homebrew/opt/llvm@20/lib/c++ -L/opt/homebrew/opt/llvm@20/lib/unwind -Wl,-rpath,/opt/homebrew/opt/llvm@20/lib/c++ -Wl,-rpath,/opt/homebrew/opt/llvm@20/lib/unwind -lunwind", CMAKE_PREFIX_PATH = "/opt/homebrew/opt/libpq:/opt/homebrew/opt/sqlite:/opt/homebrew/opt/openssl@3:$HOME/neograph-wheel-deps", NEOGRAPH_WHEEL_DEPS = "$HOME/neograph-wheel-deps", PATH = "/opt/homebrew/opt/openssl@3/bin:$PATH" }
+environment = { MACOSX_DEPLOYMENT_TARGET = "15.0", CC = "/opt/homebrew/opt/llvm@20/bin/clang", CXX = "/opt/homebrew/opt/llvm@20/bin/clang++", CXXFLAGS = "-stdlib=libc++ -nostdinc++ -isystem /opt/homebrew/opt/llvm@20/include/c++/v1", LDFLAGS = "-L/opt/homebrew/opt/llvm@20/lib/c++ -L/opt/homebrew/opt/llvm@20/lib/unwind -Wl,-rpath,/opt/homebrew/opt/llvm@20/lib/c++ -Wl,-rpath,/opt/homebrew/opt/llvm@20/lib/unwind -lunwind", CMAKE_PREFIX_PATH = "/opt/homebrew/opt/libpq:/opt/homebrew/opt/sqlite:$HOME/neograph-wheel-deps/openssl:$HOME/neograph-wheel-deps", OPENSSL_ROOT_DIR = "$HOME/neograph-wheel-deps/openssl", NEOGRAPH_WHEEL_DEPS = "$HOME/neograph-wheel-deps", PATH = "$HOME/neograph-wheel-deps/openssl/bin:$PATH" }
 repair-wheel-command = 'python "source-dist/source/cmake/repair-macos-wheel.py" --require-archs {delocate_archs} --require-target-macos-version 15.0 -w "{dest_dir}" "{wheel}"'
 # Every actual macOS 15 arm64 wheel must pass the full suite, then relocation.
 test-command = """\

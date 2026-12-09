@@ -4,9 +4,9 @@ set -euo pipefail
 script_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 
 # AlmaLinux 9's curl 7.76 and SQLite 3.34.1 cannot satisfy SchemaProvider's
-# curl >=7.88 contract or NeoGraph's SQLite >=3.35.0 floor. Keep the
-# manylinux_2_34 baseline and build pinned HTTP/2 curl and SQLite libraries
-# into /opt/neograph-wheel-deps.
+# curl >=7.88 contract or SqliteCheckpointStore's SQLite >=3.35.0 floor
+# (RETURNING support). Keep the manylinux_2_34 baseline and build pinned
+# HTTP/2 curl and SQLite libraries into /opt/neograph-wheel-deps.
 # The installed-wheel gate bootstraps the bundled libxcrypt source, including
 # Perl core modules absent from EL9's minimal perl package. The gate also checks
 # that patchelf is available in the manylinux/auditwheel environment.

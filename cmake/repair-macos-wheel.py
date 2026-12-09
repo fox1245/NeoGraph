@@ -20,6 +20,11 @@ from macholib.MachO import MachO, lc_str_value
 from macholib.mach_o import LC_RPATH
 from packaging.version import Version
 
+try:
+    from macos_wheel_openssl import check_repaired_wheel_openssl_dylibs
+except ModuleNotFoundError:
+    from cmake.macos_wheel_openssl import check_repaired_wheel_openssl_dylibs
+
 
 LOGGER = logging.getLogger(__name__)
 
@@ -112,6 +117,11 @@ def main():
                     if stream.read(4) not in MACHO_MAGIC:
                         continue
                 sanitize_payload(str(path))
+            check_repaired_wheel_openssl_dylibs(
+                p.relative_to(context.wheel_path).as_posix()
+                for p in sorted(Path(context.wheel_path).rglob("*"))
+                if p.is_file()
+            )
             # Set output only after all payloads succeed. InWheelCtx regenerates
             # RECORD after signing, and retains delocate's WHEEL/platform tags.
             context.out_wheel = str(destination / repaired.name)

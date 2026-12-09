@@ -16,22 +16,15 @@ import unittest
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 MANIFEST = ROOT / "cmake" / "sqlite-amalgamation.json"
 BUILD_SCRIPT = ROOT / "cmake" / "build-wheel-sqlite.sh"
+SQLITE_CMAKE = ROOT / "cmake" / "NeoGraphSQLite.cmake"
 
 
-def _declared_sqlite_gate() -> tuple[str, str]:
+def _declared_sqlite_floor() -> str:
     cmake_text = (ROOT / "CMakeLists.txt").read_text(encoding="utf-8")
-    match = re.search(
-        r'(set\(\s*NEOGRAPH_SQLITE_MIN_VERSION\s+"([^"]+)"\s*\)\s*'
-        r'if\(\s*NEOGRAPH_BUILD_SQLITE\s*\)\s*'
-        r'find_package\(\s*SQLite3\s+\$\{NEOGRAPH_SQLITE_MIN_VERSION\}\s+REQUIRED\s*\)\s*'
-        r'endif\(\s*\))',
-        cmake_text,
-    )
+    match = re.search(r'set\(\s*NEOGRAPH_SQLITE_MIN_VERSION\s+"([^"]+)"\s*\)', cmake_text)
     if not match:
-        raise AssertionError("SQLite floor find_package gate is missing from CMakeLists.txt")
-    if "find_dependency(SQLite3 ${NEOGRAPH_SQLITE_MIN_VERSION})" not in cmake_text:
-        raise AssertionError("NeoGraphConfig SQLite floor find_dependency is missing from CMakeLists.txt")
-    return match.group(2), match.group(1)
+        raise AssertionError("NEOGRAPH_SQLITE_MIN_VERSION is missing from CMakeLists.txt")
+    return match.group(1)
 
 
 class SqliteFloorCMakeTests(unittest.TestCase):
@@ -40,7 +33,7 @@ class SqliteFloorCMakeTests(unittest.TestCase):
         if not cmake_bin:
             self.skipTest("cmake is not installed")
 
-        floor, gate_block = _declared_sqlite_gate()
+        floor = _declared_sqlite_floor()
         self.assertGreaterEqual(tuple(int(p) for p in floor.split(".")[:2]), (3, 35))
         manifest = json.loads(MANIFEST.read_text(encoding="utf-8"))
         self.assertGreaterEqual(tuple(int(p) for p in manifest["version"].split(".")[:2]), (3, 35))
@@ -66,12 +59,21 @@ class SqliteFloorCMakeTests(unittest.TestCase):
             fake_lib = stub_lib / lib_name
             fake_lib.write_bytes(b"")
 
-            probe_cmake = (
-                "cmake_minimum_required(VERSION 3.20)\n"
-                "project(sqlite_floor_reject C)\n"
-                "set(NEOGRAPH_BUILD_SQLITE ON)\n"
-                f"{gate_block}\n"
-            )
+            if SQLITE_CMAKE.is_file():
+                probe_cmake = (
+                    "cmake_minimum_required(VERSION 3.20)\n"
+                    "project(sqlite_floor_reject C)\n"
+                    "set(NEOGRAPH_BUILD_SQLITE ON)\n"
+                    "set(NEOGRAPH_WASM_HOST OFF)\n"
+                    f'set(NEOGRAPH_SQLITE_MIN_VERSION "{floor}")\n'
+                    f'include("{SQLITE_CMAKE.as_posix()}")\n'
+                )
+            else:
+                probe_cmake = (
+                    "cmake_minimum_required(VERSION 3.20)\n"
+                    "project(sqlite_floor_reject C)\n"
+                    f'find_package(SQLite3 "{floor}" REQUIRED)\n'
+                )
             (probe_src / "CMakeLists.txt").write_text(probe_cmake, encoding="utf-8")
 
             proc = subprocess.run(

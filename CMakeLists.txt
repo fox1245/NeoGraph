@@ -553,13 +553,13 @@ endif()
 # SQLite3 — required by neograph::sqlite (SqliteCheckpointStore).
 # Available as a system package on every Linux distro; on macOS comes
 # with the system. find_package(SQLite3) is provided by CMake itself.
-# The oldest SQLite the checkpoint store runs on (matches the runtime floor
-# enforced by SqliteCheckpointStore). The same floor goes to the installed
-# package's find_dependency and, as a version number, to the store, which
-# refuses an older library loaded at run time.
+# The oldest SQLite the checkpoint store runs on: its save statement uses
+# RETURNING. The same floor goes to the installed package's find_dependency
+# and, as a version number, to the store, which refuses an older library
+# loaded at run time.
 set(NEOGRAPH_SQLITE_MIN_VERSION "3.35.0")
 if(NEOGRAPH_BUILD_SQLITE)
-    find_package(SQLite3 ${NEOGRAPH_SQLITE_MIN_VERSION} REQUIRED)
+    include(cmake/NeoGraphSQLite.cmake)
 endif()
 
 # libpq — required by neograph::postgres (PostgresCheckpointStore).
