@@ -1786,7 +1786,9 @@ PostgresCommitResult execute_commit_batch(PGconn*                    connection,
     for (std::size_t i = 0; i < results.size(); ++i) {
         PGresult* const result = results[i].get();
         if (succeeded(result)) continue;
+#ifdef LIBPQ_HAS_PIPELINING
         if (result && PQresultStatus(result) == PGRES_PIPELINE_ABORTED) continue;
+#endif
         rollback_fn();
         if (std::optional<memory_v3::StageVerdict> verdict = refusal_of(connection, statements[i], result)) {
             const std::string_view sqlstate = error_field(result, PG_DIAG_SQLSTATE);
