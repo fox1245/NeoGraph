@@ -3125,6 +3125,9 @@ asio::awaitable<void> execute_run_attempt(std::shared_ptr<RunControl> control,
                             found_occ == spawn_occurrences.end() ? 0 : found_occ->second;
                         expected_key = occ == 0 ? key_base : key_base + ":" + std::to_string(occ);
                     }
+                    if (exact_input && !control->is_fresh_in_process() &&
+                        (co_await control->has_recorded_child_relation(binding, id, expected_key)))
+                        co_return true;
                     if (exact_input &&
                         (co_await control->can_recover_child(binding, state, id, expected_key)) ==
                             ChildRecoveryMode::Existing)

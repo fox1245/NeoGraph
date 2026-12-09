@@ -4866,20 +4866,18 @@ asio::awaitable<void> RunControl::drain_attempt_ops_async(std::size_t own_op_tok
 }
 
 void RunControl::cancel_attempt_for_refusal() noexcept {
-    bool preserve = false;
     {
         std::lock_guard lock(mutex_);
+        children_cancelled_ = true;
         if (cancellation_cause_ == CancellationCause::None) {
             cancellation_cause_       = CancellationCause::ParentTerminal;
             preserve_paused_children_ = true;
         }
-        preserve = preserve_paused_children_;
     }
     cancel_token->cancel();
     abort_handoff();
     abort_graph_migration();
     wake_pending_ops_waiters_now();
-    cancel_children_in_background(CancellationCause::ParentTerminal, preserve);
 }
 
 bool is_store_write_failure(const std::exception_ptr& error) noexcept {
@@ -5260,6 +5258,10 @@ asio::awaitable<void> RunControl::handle_write_fence_refusal(
     if (refusal.writer_fence != fence) co_return;
     if (!try_claim_refusal(fence)) co_return;
     cancel_attempt_for_refusal();
+    const auto current_cause = cancellation_cause();
+    co_await cancel_children_async(
+        current_cause == CancellationCause::None ? CancellationCause::ParentTerminal : current_cause,
+        {}, preserves_paused_children());
     co_await drain_attempt_ops_async(own_op_tokens);
     std::vector<TerminalCleanup> cleanups;
     SelfTakeoverCallback         callback;

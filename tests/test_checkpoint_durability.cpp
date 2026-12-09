@@ -1201,8 +1201,10 @@ TEST(CheckpointDurabilityEngineTest, T3_TailLossRecoveryAcrossWorkloadsAndCutPoi
             const auto live_path = dir.path() / (w.name + "_snap_live.sqlite");
             WalSyncLog sync_log;
             sync_log.target(live_path);
+            std::mutex snap_mu;
             std::size_t snap_idx = 0;
             recorder->set_on_invocation([&](int, const std::string&) {
+                std::lock_guard lock(snap_mu);
                 const auto snap_path = dir.path() / (w.name + "_snap_" + std::to_string(snap_idx++) + ".sqlite");
                 sync_log.snapshot_after_crash(snap_path);
                 snapshots.push_back(snap_path);

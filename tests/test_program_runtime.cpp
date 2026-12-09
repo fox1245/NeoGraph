@@ -41655,6 +41655,187 @@ TEST(ProgramRuntimeTest,
 }
 
 TEST(ProgramRuntimeTest,
+     ParentRefusalSelfTakeoverWaitsForCancellingChildWithoutBudgetDoubleCount) {
+    interrupt_calls.store(0);
+    blocking_calls.store(0);
+
+    auto checkpoints = std::make_shared<PauseFenceConflictCheckpointStore>(
+        std::make_shared<InMemoryCheckpointStore>());
+    auto raw_transitions = std::make_shared<InMemoryProgramTransitionStore>();
+    const TransitionStoreHandle raw_handle(raw_transitions);
+    auto journal = std::make_shared<BlockAfterJavaScriptResultJournal>(raw_transitions);
+    journal->release_result();
+
+    std::string             root_run_id;
+    std::string             middle_run_id;
+    std::string             grandchild_run_id;
+    std::mutex              gc_mutex;
+    std::condition_variable gc_cv;
+    bool                    gc_paused              = false;
+    bool                    middle_cancel_blocked  = false;
+    bool                    release_middle_cancel  = false;
+    struct ReleaseOnExit {
+        std::mutex&              mutex;
+        std::condition_variable& cv;
+        bool&                    release_flag;
+        ~ReleaseOnExit() {
+            {
+                std::lock_guard lock(mutex);
+                release_flag = true;
+            }
+            cv.notify_all();
+        }
+    } release_guard{gc_mutex, gc_cv, release_middle_cancel};
+
+    journal->after_publication = [&](const ProgramTransitionPublication& pub) {
+        std::lock_guard lock(gc_mutex);
+        if (pub.run_record.child_depth() == 0U && root_run_id.empty()) {
+            root_run_id = pub.run_record.run_id();
+            gc_cv.notify_all();
+        }
+        if (pub.run_record.child_depth() == 1U && middle_run_id.empty()) {
+            middle_run_id = pub.run_record.run_id();
+        }
+        if (pub.run_record.child_depth() == 2U &&
+            pub.run_record.continuation().state == ContinuationState::Interrupted) {
+            grandchild_run_id = pub.run_record.run_id();
+            gc_paused         = true;
+            gc_cv.notify_all();
+        }
+    };
+
+    journal->before_publication = [&](const ProgramTransitionPublication& pub) {
+        if (pub.run_record.child_depth() == 1U &&
+            pub.run_record.continuation().state == ContinuationState::Cancelled) {
+            std::unique_lock lock(gc_mutex);
+            middle_cancel_blocked = true;
+            gc_cv.notify_all();
+            gc_cv.wait_for(lock, kEventBound, [&] { return release_middle_cancel; });
+        }
+    };
+
+    journal->filter_run_read = [&](std::string_view                run_id,
+                                   std::optional<ProgramRunRecord> record) {
+        if (record && !root_run_id.empty() && run_id == root_run_id &&
+            record->continuation().fence >= 2U) {
+            std::lock_guard lock(gc_mutex);
+            release_middle_cancel = true;
+            gc_cv.notify_all();
+        }
+        return record;
+    };
+
+    AdmittedRuntime fixture(4, checkpoints, journal);
+
+    const json await_grandchild{
+        {"op", "await"},
+        {"body", json{{"op", "spawn"}, {"child_binding", "child"}}}};
+    const json middle_parallel{
+        {"op", "parallel"},
+        {"branches", json::array({await_grandchild, json{{"op", "call_core"}}})}};
+    auto middle_doc = orchestration_document(middle_parallel, "runtime-blocking");
+    middle_doc["declared_budget_requirements"][0]["maximum"] = 4000;
+    middle_doc["declared_budget_requirements"][1]["maximum"] = 400;
+    middle_doc["declared_budget_requirements"][2]["maximum"] = 400;
+    middle_doc["declared_budget_requirements"][3]["maximum"] = 2;
+    middle_doc["declared_budget_requirements"][4]["minimum"] = 4;
+    middle_doc["declared_budget_requirements"][4]["maximum"] = 8;
+    middle_doc["declared_budget_requirements"][5]["maximum"] = 10;
+    middle_doc["declared_budget_requirements"][7]["minimum"] = 1;
+    middle_doc["declared_budget_requirements"][7]["maximum"] = 1;
+    middle_doc["declared_budget_requirements"][8]["minimum"] = 1;
+    middle_doc["declared_budget_requirements"][8]["maximum"] = 1;
+
+    const json await_middle{
+        {"op", "await"},
+        {"body", json{{"op", "spawn"}, {"child_binding", "child"}}}};
+    const json root_parallel{
+        {"op", "parallel"},
+        {"branches", json::array({await_middle, json{{"op", "call_core"}}})}};
+    auto root_doc = orchestration_document(root_parallel, "runtime-completed");
+    root_doc["declared_budget_requirements"][0]["maximum"] = 10000;
+    root_doc["declared_budget_requirements"][1]["maximum"] = 1000;
+    root_doc["declared_budget_requirements"][2]["maximum"] = 1000;
+    root_doc["declared_budget_requirements"][3]["maximum"] = 4;
+    root_doc["declared_budget_requirements"][4]["minimum"] = 6;
+    root_doc["declared_budget_requirements"][4]["maximum"] = 16;
+    root_doc["declared_budget_requirements"][5]["maximum"] = 20;
+    root_doc["declared_budget_requirements"][7]["minimum"] = 2;
+    root_doc["declared_budget_requirements"][7]["maximum"] = 4;
+    root_doc["declared_budget_requirements"][8]["minimum"] = 1;
+    root_doc["declared_budget_requirements"][8]["maximum"] = 2;
+
+    auto grandchild_doc = program_document("runtime-interrupt");
+    grandchild_doc["declared_budget_requirements"][0]["maximum"] = 2000;
+    grandchild_doc["declared_budget_requirements"][1]["maximum"] = 200;
+    grandchild_doc["declared_budget_requirements"][2]["maximum"] = 200;
+    grandchild_doc["declared_budget_requirements"][3]["maximum"] = 1;
+    grandchild_doc["declared_budget_requirements"][4]["maximum"] = 1;
+    grandchild_doc["declared_budget_requirements"][5]["maximum"] = 4;
+    grandchild_doc["declared_budget_requirements"][6]["maximum"] = 0;
+    grandchild_doc["declared_budget_requirements"][7]["maximum"] = 0;
+    grandchild_doc["declared_budget_requirements"][8]["maximum"] = 0;
+
+    const auto grandchild_version = fixture.admit_document(std::move(grandchild_doc));
+    const auto middle_version     = fixture.admit_document(std::move(middle_doc));
+    const auto root_version       = fixture.admit_document(std::move(root_doc));
+    const BudgetLimits child_limits{2000, 200, 200, 1, 1, 4, 0, 0, 0};
+    const BudgetLimits middle_limits{4000, 400, 400, 2, 8, 10, 0, 1, 1};
+    (void)link_child_versions(fixture, middle_version, grandchild_version, child_limits);
+    (void)link_child_versions(fixture, root_version, middle_version, middle_limits);
+
+    checkpoints->should_conflict = [&](const Checkpoint&, const CheckpointWriteFence& fence) {
+        if (!checkpoints->inject_conflict_on_fence_save.load(std::memory_order_acquire))
+            return false;
+        std::unique_lock lock(gc_mutex);
+        if (root_run_id.empty() || fence.run_id != root_run_id) return false;
+        if (!gc_cv.wait_for(lock, kEventBound, [&] { return gc_paused; })) return false;
+        lock.unlock();
+        return wait_blocking_active(1);
+    };
+    checkpoints->inject_conflict_on_fence_save.store(true, std::memory_order_release);
+
+    const RunBudget root_budget{10000, 1000, 1000, 4, 16, 20, 0, 2, 2};
+    auto root = fixture.runtime->start(
+        "tenant:runtime", root_version,
+        ProgramInvocation{json::object(), root_budget, "trace-three-level-refusal-held", {}});
+    const auto root_result = root.wait();
+    checkpoints->should_conflict   = {};
+    journal->after_publication     = {};
+    journal->before_publication    = {};
+    journal->filter_run_read       = {};
+    EXPECT_EQ(root_result.status(), ProgramTerminalStatus::Cancelled) << failure_detail(root_result);
+    EXPECT_EQ(checkpoints->conflicts_injected.load(std::memory_order_acquire), 1);
+    EXPECT_GE(blocking_calls.load(), 1);
+
+    std::string middle_id;
+    std::string gc_id;
+    {
+        std::unique_lock lock(gc_mutex);
+        ASSERT_TRUE(gc_cv.wait_for(lock, kEventBound, [&] { return gc_paused; }));
+        EXPECT_TRUE(middle_cancel_blocked);
+        EXPECT_TRUE(release_middle_cancel);
+        middle_id = middle_run_id;
+        gc_id     = grandchild_run_id;
+    }
+    ASSERT_FALSE(middle_id.empty());
+    ASSERT_FALSE(gc_id.empty());
+
+    const auto middle_after_refusal = raw_handle->load("tenant:runtime", middle_id);
+    ASSERT_TRUE(middle_after_refusal.has_value());
+    EXPECT_EQ(middle_after_refusal->continuation().state, ContinuationState::Cancelled);
+
+    const auto gc_after_refusal = raw_handle->load("tenant:runtime", gc_id);
+    ASSERT_TRUE(gc_after_refusal.has_value());
+    EXPECT_EQ(gc_after_refusal->continuation().state, ContinuationState::Interrupted);
+
+    EXPECT_TRUE(fixture.runtime->reconnect("tenant:runtime", gc_id).cancel());
+    const auto gc_after_cancel = raw_handle->load("tenant:runtime", gc_id);
+    ASSERT_TRUE(gc_after_cancel.has_value());
+    EXPECT_EQ(gc_after_cancel->continuation().state, ContinuationState::Cancelled);
+}
+
+TEST(ProgramRuntimeTest,
      TypedAwaitRetainsPausedChildWhenParentPauseCheckpointFenceConflicts) {
     interrupt_calls.store(0);
     auto checkpoints = std::make_shared<PauseFenceConflictCheckpointStore>(
@@ -45199,7 +45380,7 @@ TEST(ProgramRuntimeTest, TimedTypedAwaitHoldsWhenChildOrCompoundBranchIsAmbiguou
         const auto root_linked = admit_typed_parent_with_child(
             fixture,
             json{{"op", "await"},
-                 {"timeout_ms", 80},
+                 {"timeout_ms", 600},
                  {"body", json{{"op", "spawn"}, {"child_binding", "child"}}}},
             middle_linked.parent_version, 2, 24, 6, "runtime-completed",
             BudgetLimits{10000, 1000, 1000, 2, 16, 20, 0, 3, 4});
@@ -45212,9 +45393,10 @@ TEST(ProgramRuntimeTest, TimedTypedAwaitHoldsWhenChildOrCompoundBranchIsAmbiguou
             ASSERT_TRUE(
                 gate_cv.wait_for(lock, std::chrono::seconds(10), [&] { return sibling_entered; }));
         }
+        const auto  timer_armed_before = std::chrono::steady_clock::now();
         std::string middle_id;
         std::string grandchild_id;
-        for (int attempt = 0; attempt < 200 && grandchild_id.empty(); ++attempt) {
+        for (int attempt = 0; attempt < 400 && grandchild_id.empty(); ++attempt) {
             if (middle_id.empty()) {
                 const auto rrels = fixture.journal->load_child_relations("tenant:runtime", root.run_id());
                 if (!rrels.empty()) middle_id = rrels.front().child().child_run_id;
@@ -45228,7 +45410,7 @@ TEST(ProgramRuntimeTest, TimedTypedAwaitHoldsWhenChildOrCompoundBranchIsAmbiguou
                     break;
                 }
             }
-            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
         }
         ASSERT_FALSE(middle_id.empty());
         ASSERT_FALSE(grandchild_id.empty());
@@ -45241,7 +45423,7 @@ TEST(ProgramRuntimeTest, TimedTypedAwaitHoldsWhenChildOrCompoundBranchIsAmbiguou
                 .wait()
                 .status(),
             ProgramTerminalStatus::AmbiguousEffect);
-        std::this_thread::sleep_for(std::chrono::milliseconds(140));
+        std::this_thread::sleep_until(timer_armed_before + std::chrono::milliseconds(750));
         {
             std::lock_guard lock(gate_mu);
             allow_sibling_done = true;
@@ -45285,7 +45467,7 @@ TEST(ProgramRuntimeTest, TimedTypedAwaitHoldsWhenChildOrCompoundBranchIsAmbiguou
         const auto            linked = admit_typed_parent_with_child(
             fixture,
             json{{"op", "await"},
-                 {"timeout_ms", 80},
+                 {"timeout_ms", 600},
                  {"body", plan_parallel(json::array(
                               {json{{"op", "await"},
                                     {"body", json{{"op", "spawn"}, {"child_binding", "child"}}}},
@@ -45302,8 +45484,9 @@ TEST(ProgramRuntimeTest, TimedTypedAwaitHoldsWhenChildOrCompoundBranchIsAmbiguou
             ASSERT_TRUE(
                 gate_cv.wait_for(lock, std::chrono::seconds(10), [&] { return sibling_entered; }));
         }
+        const auto  timer_armed_before = std::chrono::steady_clock::now();
         std::string child_id;
-        for (int attempt = 0; attempt < 200 && child_id.empty(); ++attempt) {
+        for (int attempt = 0; attempt < 400 && child_id.empty(); ++attempt) {
             const auto rels = fixture.journal->load_child_relations("tenant:runtime", root.run_id());
             if (!rels.empty() && rels.front().child().terminal_result &&
                 rels.front().child().terminal_result->interrupt() &&
@@ -45311,7 +45494,7 @@ TEST(ProgramRuntimeTest, TimedTypedAwaitHoldsWhenChildOrCompoundBranchIsAmbiguou
                 child_id = rels.front().child().child_run_id;
                 break;
             }
-            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
         }
         ASSERT_FALSE(child_id.empty());
         const auto cid = child_pending_effect_call_id(*fixture.runtime, child_id);
@@ -45323,7 +45506,7 @@ TEST(ProgramRuntimeTest, TimedTypedAwaitHoldsWhenChildOrCompoundBranchIsAmbiguou
                 .wait()
                 .status(),
             ProgramTerminalStatus::AmbiguousEffect);
-        std::this_thread::sleep_for(std::chrono::milliseconds(140));
+        std::this_thread::sleep_until(timer_armed_before + std::chrono::milliseconds(750));
         {
             std::lock_guard lock(gate_mu);
             allow_sibling_done = true;
