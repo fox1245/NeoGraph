@@ -47,6 +47,9 @@ extern char** environ;
 
 using namespace neograph;
 namespace {
+
+// Upper limit for waits on events; it is reached only when something hangs.
+constexpr std::chrono::seconds kEventBound{600};
 std::string sha(char c) { return "sha256:" + std::string(64, c); }
 std::string database(std::string_view name) {
     auto path = std::filesystem::temp_directory_path() / (std::string("neograph_") + std::string(name) + ".sqlite");
@@ -342,12 +345,14 @@ public:
                std::chrono::milliseconds delay = {},
                std::shared_ptr<graph::CancelToken> cancel_after_write = {},
                std::shared_ptr<std::atomic<bool>> signal_after_write = {},
-               bool crash_after_write = false)
+               bool crash_after_write = false,
+               std::shared_ptr<std::atomic<bool>> release_after_write = {})
         : name_(std::move(name)), ledger_path_(std::move(ledger_path)),
           throw_after_write_(throw_after_write), delay_(delay),
           cancel_after_write_(std::move(cancel_after_write)),
           signal_after_write_(std::move(signal_after_write)),
-          crash_after_write_(crash_after_write) {
+          crash_after_write_(crash_after_write),
+          release_after_write_(std::move(release_after_write)) {
         const auto db = fixture_db(ledger_path_);
         if (sqlite3_exec(db.get(), "CREATE TABLE IF NOT EXISTS sdk_effects "
                                "(id INTEGER PRIMARY KEY, payload TEXT NOT NULL)",
@@ -381,6 +386,15 @@ public:
 #ifdef __linux__
         if (crash_after_write_) std::_Exit(77);
 #endif
+        if (release_after_write_) {
+            // Holds the call after its write until the test releases it, so the test acts while the call is still running.
+            const auto give_up = std::chrono::steady_clock::now() + kEventBound;
+            while (!release_after_write_->load(std::memory_order_acquire)) {
+                if (std::chrono::steady_clock::now() >= give_up)
+                    throw std::runtime_error("fixture SDK call was never released");
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+        }
         if (delay_ != std::chrono::milliseconds::zero()) std::this_thread::sleep_for(delay_);
         if (cancel_after_write_) {
             cancel_after_write_->cancel();
@@ -407,6 +421,7 @@ private:
     std::shared_ptr<graph::CancelToken> cancel_after_write_;
     std::shared_ptr<std::atomic<bool>> signal_after_write_;
     bool crash_after_write_;
+    std::shared_ptr<std::atomic<bool>> release_after_write_;
 };
 
 ToolExecutionContext tool_context(const std::shared_ptr<SQLiteToolEffectBroker>& broker,
@@ -872,8 +887,9 @@ TEST(SQLiteToolEffects, TimeoutAfterSDKCommitDoesNotRedispatch) {
 TEST(SQLiteToolEffects, SimultaneousSameSlotCannotDispatchTwice) {
     ToolEffectTestFiles files;
     auto signalled = std::make_shared<std::atomic<bool>>(false);
-    LedgerTool tool("write", files.ledger(), false, std::chrono::milliseconds(150),
-                    {}, signalled);
+    auto released  = std::make_shared<std::atomic<bool>>(false);
+    // The first call stays running after its write until the test has tried the second dispatch.
+    LedgerTool tool("write", files.ledger(), false, {}, {}, signalled, false, released);
     auto broker = std::make_shared<SQLiteToolEffectBroker>(
         files.journal(), std::vector<SQLiteToolExecutableBinding>{{&tool, "sdk-build:v1"}});
     auto context = tool_context(broker);
@@ -887,12 +903,21 @@ TEST(SQLiteToolEffects, SimultaneousSameSlotCannotDispatchTwice) {
             first_error = error.what();
         }
     });
-    for (int i = 0; i < 500 && !signalled->load(std::memory_order_acquire); ++i)
+    // Declared after the thread, so it releases the call before the thread is joined, also when the test throws.
+    struct ReleaseOnExit {
+        std::shared_ptr<std::atomic<bool>> flag;
+        ~ReleaseOnExit() { flag->store(true, std::memory_order_release); }
+    } release_on_exit{released};
+    const auto signalled_deadline = std::chrono::steady_clock::now() + kEventBound;
+    while (!signalled->load(std::memory_order_acquire) &&
+           std::chrono::steady_clock::now() < signalled_deadline)
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    EXPECT_TRUE(signalled->load(std::memory_order_acquire));
+    EXPECT_TRUE(signalled->load(std::memory_order_acquire))
+        << "waited for the first call to write its effect before kEventBound";
     EXPECT_EQ(LedgerTool::count(files.ledger()), 1);
     EXPECT_THROW(broker_dispatch({sdk_call("another", "write", "{}")}, {&tool}, context),
                  graph::NodeInterrupt);
+    released->store(true, std::memory_order_release);
     first.join();
     EXPECT_TRUE(first_succeeded) << first_error;
     EXPECT_EQ(LedgerTool::count(files.ledger()), 1);

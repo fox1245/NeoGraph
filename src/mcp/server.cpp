@@ -1,31 +1,50 @@
-#include <neograph/mcp/json_schema.h>
 #include <neograph/mcp/server.h>
 #include <neograph/graph/types.h>
 #include <neograph/hook_outbox.h>
 
 #include "server_stdio_internal.h"
+#include "tool_spec_cache_internal.h"
+#include "../core/text_safety.h"
 #include "../core/tool_failure.h"
+
+#include <neomcp/json.h>
+#include <neomcp/json_schema.h>
+#include <neomcp/model.h>
+#include <neomcp/profile.h>
+#include <neomcp/server.h>
+#include <neomcp/server/context.h>
+#include <neomcp/session.h>
 
 #include <algorithm>
 #include <atomic>
 #include <cctype>
 #include <cerrno>
+#include <chrono>
+#include <cmath>
 #include <condition_variable>
+#include <cstdint>
 #include <cstdio>
-#include <deque>
+#include <exception>
+#include <functional>
 #include <initializer_list>
+#include <iomanip>
 #include <iostream>
 #include <limits>
+#include <list>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <random>
+#include <sstream>
 #include <stdexcept>
+#include <stop_token>
 #include <string>
 #include <string_view>
 #include <thread>
 #include <unordered_map>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #ifdef _WIN32
@@ -40,39 +59,16 @@
 namespace neograph::mcp {
 namespace {
 
-json rpc_result(json result, const json& id) {
-    return {{"jsonrpc", "2.0"}, {"id", id}, {"result", std::move(result)}};
-}
-
-// An error response carries the request's id when it could be read, and no id
-// otherwise: the 2025-11-25 schema allows a string, an integer or no id, never
-// null (MCP-S-05, MCP-S-07).
-json rpc_error(int code, std::string message, const json& id, json data = nullptr) {
-    json error = {{"code", code}, {"message", std::move(message)}};
-    if (!data.is_null()) error["data"] = std::move(data);
-    json response = {{"jsonrpc", "2.0"}, {"error", std::move(error)}};
-    if (!id.is_null()) response["id"] = id;
-    return response;
-}
-
-CallToolResult tool_error(std::string message) {
-    CallToolResult result;
-    result.content = json::array({{{"type", "text"}, {"text", std::move(message)}}});
-    result.is_error = true;
-    return result;
-}
-
-// JSON-RPC error codes of the run control signals (reference, "Protocol
-// failure mapping"). They never become a tool result a model could read.
-constexpr int         kServerError          = -32000;
-constexpr int         kInvalidRequest       = -32600;
-constexpr int         kInternalError        = -32603;
-constexpr int         kParseError           = -32700;
-constexpr int         kHookBlocked          = -32010;
-constexpr int         kInterrupted          = -32011;
-constexpr std::size_t kStdioReadBufferBytes = 64 * 1024;
-
-thread_local const void* g_active_worker_impl = nullptr;
+constexpr int         kServerError               = -32000;
+constexpr int         kHookBlocked               = -32010;
+constexpr int         kInterrupted               = -32011;
+constexpr int         kInvalidRequest            = -32600;
+constexpr int         kInternalError             = -32603;
+constexpr int         kParseError                = -32700;
+constexpr int         kSentinelOverrideCode      = -32099;
+constexpr std::size_t kStdioReadBufferBytes      = 64 * 1024;
+constexpr std::size_t kSafeDumpExpansionFactor   = 6;
+constexpr std::size_t kBackendMetaHeadroomBytes  = 512;
 
 enum class LineStatus {
     Complete,
@@ -229,53 +225,154 @@ class FdWakePipeGuard {
 };
 #endif
 
-// The response to a tools/call whose handler failed. Run control signals are
-// JSON-RPC errors with distinct codes; every other failure is a tool result
-// with isError and its stable code in `_meta["io.neograph/failure"]`. Only the
-// public message crosses the wire, never what(): exception text can carry
-// paths, payloads or secrets.
-json failure_response(const std::exception_ptr& error, const graph::CancelToken& cancel,
-                      bool stopping, const json& id) {
-    auto verdict = graph::classify_failure(error, &cancel);
-    if (stopping && cancel.is_cancelled())
-        return rpc_error(kServerError, "MCP server is stopping", id, {{"code", "NG.Cancelled"}});
-    const auto message = ::neograph::detail::public_failure_message(verdict);
-    switch (verdict.failure_class) {
-    case graph::NodeFailureClass::Cancelled:
-        // The handler's own work was cancelled: a server-side condition.
-        return rpc_error(kInternalError, message, id, {{"code", verdict.code}});
-    case graph::NodeFailureClass::HookBlocked: {
-        json data{{"code", verdict.code}};
-        try {
-            if (verdict.signal) std::rethrow_exception(verdict.signal);
-        } catch (const HookBoundaryBlocked& blocked) {
-            data["invocation_id"] = blocked.invocation_id();
-            data["state"] = std::string(to_string(blocked.state()));
-        } catch (...) {
+bool json_needs_sanitize(const json& value) {
+    if (value.is_string()) {
+        return !::neograph::detail::is_valid_utf8(value.get<std::string>());
+    }
+    if (value.is_number_float()) {
+        return !std::isfinite(value.get<double>());
+    }
+    if (value.is_array()) {
+        for (std::size_t i = 0; i < value.size(); ++i) {
+            if (json_needs_sanitize(value[i])) return true;
         }
-        return rpc_error(kHookBlocked, message, id, std::move(data));
+        return false;
     }
-    case graph::NodeFailureClass::Interrupted: {
-        json data{{"code", verdict.code}};
-        try {
-            if (verdict.signal) std::rethrow_exception(verdict.signal);
-        } catch (const graph::NodeInterrupt& interrupt) {
-            // What the interrupt's author meant a human to read.
-            data["reason"] = interrupt.reason();
-            data["value"] = interrupt.value();
-        } catch (...) {
+    if (value.is_object()) {
+        for (auto it = value.begin(); it != value.end(); ++it) {
+            if (!::neograph::detail::is_valid_utf8(it.key()) || json_needs_sanitize(it.value())) {
+                return true;
+            }
         }
-        return rpc_error(kInterrupted, message, id, std::move(data));
+        return false;
     }
-    default: {
-        auto result = tool_error(message);
-        result.meta = json{{"io.neograph/failure",
-                            {{"code", verdict.code},
-                             {"retryable", verdict.retryable},
-                             {"retryable_by_class", verdict.retryable_by_class}}}};
-        return rpc_result(result.to_json(), id);
+    return false;
+}
+
+json sanitize_json_utf8(const json& value) {
+    if (value.is_string()) {
+        return ::neograph::detail::valid_utf8(value.get<std::string>());
     }
+    if (value.is_number_float() && !std::isfinite(value.get<double>())) {
+        return json(nullptr);
     }
+    if (value.is_array()) {
+        json out = json::array();
+        for (std::size_t i = 0; i < value.size(); ++i) {
+            out.push_back(sanitize_json_utf8(value[i]));
+        }
+        return out;
+    }
+    if (value.is_object()) {
+        json out = json::object();
+        for (auto it = value.begin(); it != value.end(); ++it) {
+            out[::neograph::detail::valid_utf8(it.key())] = sanitize_json_utf8(it.value());
+        }
+        return out;
+    }
+    return value;
+}
+
+std::string safe_dump(const json& value) {
+    std::string dumped = value.dump();
+    if (!dumped.empty()) return dumped;
+    return sanitize_json_utf8(value).dump();
+}
+
+json ensure_valid_utf8_json(json value) {
+    return json_needs_sanitize(value) ? sanitize_json_utf8(value) : std::move(value);
+}
+
+json rpc_result(json result, const json& id) {
+    return {{"jsonrpc", "2.0"}, {"id", id}, {"result", std::move(result)}};
+}
+
+// An error response carries the request's id when it could be read, and no id
+// otherwise: the 2025-11-25 schema allows a string, an integer or no id, never
+// null (MCP-S-05, MCP-S-07).
+json rpc_error(int code, std::string message, const json& id, json data = nullptr) {
+    json error = {{"code", code}, {"message", std::move(message)}};
+    if (!data.is_null()) error["data"] = std::move(data);
+    json response = {{"jsonrpc", "2.0"}, {"error", std::move(error)}};
+    if (!id.is_null()) response["id"] = id;
+    return response;
+}
+
+CallToolResult tool_error(std::string message) {
+    CallToolResult result;
+    result.content  = json::array({{{"type", "text"}, {"text", ::neograph::detail::valid_utf8(std::move(message))}}});
+    result.is_error = true;
+    return result;
+}
+
+neomcp::json to_neomcp_json(const json& value) {
+    if (value.is_null()) return nullptr;
+    const std::string dumped = safe_dump(value);
+    auto              parsed = neomcp::json::parse(dumped, nullptr, false);
+    if (parsed.is_discarded()) {
+        throw std::invalid_argument("Failed to serialize JSON payload for MCP server");
+    }
+    return parsed;
+}
+
+json to_neograph_json(const neomcp::json& value) {
+    if (value.is_null()) return json(nullptr);
+    try {
+        return json::parse(neomcp::serialize(value));
+    } catch (const std::exception& error) {
+        throw std::runtime_error(std::string("Invalid JSON payload from MCP server: ") + error.what());
+    }
+}
+
+std::string format_schema_issue(std::string_view subject, const neomcp::json_schema::Issue& issue) {
+    std::string message = issue.message;
+    constexpr std::string_view kMissingPrefix = "is missing required property ";
+    if (message.rfind(kMissingPrefix, 0) == 0) {
+        std::string_view tail(message.data() + kMissingPrefix.size(), message.size() - kMissingPrefix.size());
+        if (tail.size() >= 2 && tail.front() == '"' && tail.back() == '"') {
+            auto unquoted = neomcp::json::parse(tail, nullptr, false);
+            if (unquoted.is_string()) {
+                message = std::string(kMissingPrefix) + unquoted.get<std::string>();
+            }
+        }
+    }
+    std::string out(subject);
+    if (!issue.instance_pointer.empty()) {
+        out += " at $";
+        out += issue.instance_pointer;
+    }
+    out += ' ';
+    out += message;
+    return out;
+}
+
+neomcp::profile::ProfilePtr build_server_compat_profile(std::string_view revision, bool enable_array_batch) {
+    const std::string_view base_text = neomcp::profile::builtin_text(revision);
+    auto                   doc       = neomcp::json::parse(base_text, nullptr, false);
+    if (!doc.is_object()) {
+        return neomcp::profile::builtin(revision);
+    }
+    if (enable_array_batch) {
+        doc["mechanisms"]["batch"] = "array";
+    }
+    auto loaded = neomcp::profile::load(neomcp::serialize(doc));
+    if (auto* profile = std::get_if<neomcp::profile::ProfilePtr>(&loaded)) {
+        return *profile;
+    }
+    return neomcp::profile::builtin(revision);
+}
+
+// Serve the four revisions NeoGraph advertises in MCP_SUPPORTED_PROTOCOL_VERSIONS (2026-07-28 intentionally excluded).
+const std::vector<neomcp::profile::ProfilePtr>& facade_server_profiles() {
+    static const std::vector<neomcp::profile::ProfilePtr> profiles = [] {
+        std::vector<neomcp::profile::ProfilePtr> list;
+        if (auto p = neomcp::profile::builtin("2025-11-25")) list.push_back(std::move(p));
+        if (auto p = neomcp::profile::builtin("2025-06-18")) list.push_back(std::move(p));
+        if (auto p = neomcp::profile::builtin("2025-03-26")) list.push_back(std::move(p));
+        if (auto p = build_server_compat_profile("2024-11-05", true)) list.push_back(std::move(p));
+        return list;
+    }();
+    return profiles;
 }
 
 // A copy of an object without the named members (json has no erase).
@@ -288,58 +385,46 @@ json without(const json& object, std::initializer_list<std::string_view> names) 
     return copy;
 }
 
-// A client that negotiated an older revision gets the fields that revision
-// defines (D2): 2025-06-18 has no Tool.icons or Tool.execution; 2025-03-26 also
-// no Tool.title, Tool.outputSchema, Tool._meta, CallToolResult.structuredContent
-// or resource_link content; 2024-11-05 also no Tool.annotations or audio
-// content. Other members a revision lacks are allowed by its schema and kept.
-bool before_2025_06_18(const std::string& version) {
+bool before_2025_06_18(std::string_view version) noexcept {
     return version == "2025-03-26" || version == "2024-11-05";
 }
 
-json shaped_tool(const json& tool, const std::string& version) {
-    if (version.empty() || version == MCP_PROTOCOL_VERSION) return tool;
-    if (version == "2025-06-18") return without(tool, {"icons", "execution"});
-    if (version == "2025-03-26")
-        return without(tool, {"icons", "execution", "title", "outputSchema", "_meta"});
-    return without(tool, {"icons", "execution", "title", "outputSchema", "_meta", "annotations"});
-}
-
-// Whether @p version defines content blocks of @p type.
-bool has_content_type(const std::string& version, const std::string& type) {
+bool has_content_type(std::string_view version, std::string_view type) noexcept {
     if (type == "resource_link") return !before_2025_06_18(version);
     if (type == "audio") return version != "2024-11-05";
     return true;
 }
 
-json shaped_call_result(const json& result, const std::string& version) {
+// Downgrade unsupported content blocks as JSON text and add the JSON text fallback when a structured
+// result has no text block on pre-2025-06-18 revisions. Keep `structuredContent` on the result so
+// neomcp::Server output-schema settlement sees it; neomcp::to_wire strips it for older revisions.
+json shaped_call_result(const json& result, std::string_view version, bool strip_structured = false) {
     if (!before_2025_06_18(version) || !result.is_object()) return result;
     json shaped = result;
-    // A content block whose type the revision lacks would fail its schema: it
-    // is sent as a text block holding its JSON, so nothing is lost.
     if (result.contains("content") && result["content"].is_array()) {
-        json content = json::array();
-        const json blocks = result["content"];
+        json       content = json::array();
+        const json blocks  = result["content"];
         for (std::size_t i = 0; i < blocks.size(); ++i) {
             json block = blocks[i];
-            if (block.is_object() && !has_content_type(version, block.value("type", "")))
-                block = json{{"type", "text"}, {"text", block.dump()}};
+            if (block.is_object() && !has_content_type(version, block.value("type", ""))) {
+                block = json{{"type", "text"}, {"text", safe_dump(block)}};
+            }
             content.push_back(std::move(block));
         }
         shaped["content"] = std::move(content);
     }
     if (!result.contains("structuredContent")) return shaped;
-    shaped = without(shaped, {"structuredContent"});
-    // Keep the data: a result without a text block carries it as text, as
-    // MCP asks of structured results for clients that cannot read them.
-    json content = shaped.contains("content") && shaped["content"].is_array() ? shaped["content"]
-                                                                               : json::array();
+    json content = shaped.contains("content") && shaped["content"].is_array() ? shaped["content"] : json::array();
     bool has_text = false;
-    for (std::size_t i = 0; i < content.size() && !has_text; ++i)
+    for (std::size_t i = 0; i < content.size() && !has_text; ++i) {
         has_text = content[i].is_object() && content[i].value("type", "") == "text";
+    }
     if (!has_text) {
-        content.push_back({{"type", "text"}, {"text", result["structuredContent"].dump()}});
+        content.push_back({{"type", "text"}, {"text", safe_dump(result["structuredContent"])}});
         shaped["content"] = std::move(content);
+    }
+    if (strip_structured) {
+        shaped = without(shaped, {"structuredContent"});
     }
     return shaped;
 }
@@ -348,16 +433,11 @@ bool valid_request_id(const json& id) {
     return id.is_string() || id.is_number_integer() || id.is_number_unsigned();
 }
 
-// The id of an envelope that is otherwise invalid, when it is a valid id.
 json readable_id(const json& envelope) {
-    if (envelope.is_object() && envelope.contains("id") && valid_request_id(envelope["id"]))
+    if (envelope.is_object() && envelope.contains("id") && valid_request_id(envelope["id"])) {
         return envelope["id"];
+    }
     return nullptr;
-}
-
-std::string request_key(const json& id) {
-    if (id.is_string()) return "s:" + id.get<std::string>();
-    return "n:" + id.dump();
 }
 
 // MCP 2025-11-25 server/tools: a tool name SHOULD be 1 to 128 characters of
@@ -376,52 +456,458 @@ void require_object_schema(const json& schema, const char* field) {
     }
 }
 
-// Every listed tool must survive the official clients' result schemas: one
-// tool with `inputSchema: {}` made pydantic and zod reject the whole
-// tools/list (MCP-S-01). An empty object, the old ToolDefinition default, is
-// read as {"type": "object"}; any other schema must say "type": "object"
-// itself, and so must an outputSchema.
-ToolDefinition validated_definition(ToolDefinition definition) {
+neomcp::json_schema::Validator compile_object_schema(const json& schema, const char* field) {
+    require_object_schema(schema, field);
+    auto compiled = neomcp::json_schema::Validator::compile(to_neomcp_json(schema));
+    if (const auto* issue = std::get_if<neomcp::json_schema::Issue>(&compiled)) {
+        throw std::invalid_argument(std::string("MCP tool ") + field + " is invalid at \"" +
+                                    issue->schema_pointer + "\": " + issue->message);
+    }
+    return std::get<neomcp::json_schema::Validator>(std::move(compiled));
+}
+
+std::vector<neomcp::Icon> to_neomcp_icons(const json& icons_json) {
+    std::vector<neomcp::Icon> out;
+    if (!icons_json.is_array()) return out;
+    for (std::size_t i = 0; i < icons_json.size(); ++i) {
+        const auto& item = icons_json[i];
+        if (!item.is_object() || !item.contains("src") || !item["src"].is_string()) continue;
+        neomcp::Icon icon;
+        icon.src = item["src"].get<std::string>();
+        if (item.contains("mimeType") && item["mimeType"].is_string()) {
+            icon.mime_type = item["mimeType"].get<std::string>();
+        }
+        if (item.contains("sizes") && item["sizes"].is_array()) {
+            for (std::size_t j = 0; j < item["sizes"].size(); ++j) {
+                if (item["sizes"][j].is_string()) icon.sizes.push_back(item["sizes"][j].get<std::string>());
+            }
+        }
+        if (item.contains("theme") && item["theme"].is_string()) {
+            const auto theme = item["theme"].get<std::string>();
+            if (theme == "light") icon.theme = neomcp::IconTheme::light;
+            else if (theme == "dark") icon.theme = neomcp::IconTheme::dark;
+        }
+        out.push_back(std::move(icon));
+    }
+    return out;
+}
+
+neomcp::ToolDefinition to_neomcp_tool_definition(const ToolDefinition& def) {
+    neomcp::ToolDefinition out;
+    out.name = def.name;
+    if (!def.title.empty()) out.title = def.title;
+    if (!def.description.empty()) out.description = def.description;
+    out.input_schema = to_neomcp_json(def.input_schema);
+    if (!def.output_schema.is_null()) out.output_schema = to_neomcp_json(def.output_schema);
+    if (def.annotations.is_object() && !def.annotations.empty()) {
+        neomcp::ToolAnnotations ann;
+        if (def.annotations.contains("title") && def.annotations["title"].is_string()) {
+            ann.title = def.annotations["title"].get<std::string>();
+        }
+        if (def.annotations.contains("readOnlyHint") && def.annotations["readOnlyHint"].is_boolean()) {
+            ann.read_only_hint = def.annotations["readOnlyHint"].get<bool>();
+        }
+        if (def.annotations.contains("destructiveHint") && def.annotations["destructiveHint"].is_boolean()) {
+            ann.destructive_hint = def.annotations["destructiveHint"].get<bool>();
+        }
+        if (def.annotations.contains("idempotentHint") && def.annotations["idempotentHint"].is_boolean()) {
+            ann.idempotent_hint = def.annotations["idempotentHint"].get<bool>();
+        }
+        if (def.annotations.contains("openWorldHint") && def.annotations["openWorldHint"].is_boolean()) {
+            ann.open_world_hint = def.annotations["openWorldHint"].get<bool>();
+        }
+        out.annotations = std::move(ann);
+    }
+    if (def.execution.is_object() && def.execution.contains("taskSupport") &&
+        def.execution["taskSupport"].is_string()) {
+        const auto mode = def.execution["taskSupport"].get<std::string>();
+        if (mode == "forbidden") out.task_support = neomcp::TaskSupport::forbidden;
+        else if (mode == "optional") out.task_support = neomcp::TaskSupport::optional;
+        else if (mode == "required") out.task_support = neomcp::TaskSupport::required;
+    }
+    out.icons = to_neomcp_icons(def.icons);
+    if (def.meta.is_object() && !def.meta.empty()) {
+        out.meta = to_neomcp_json(def.meta);
+    }
+    return out;
+}
+
+template <typename ValuePtr>
+class BoundedMcpLruCache {
+public:
+    explicit BoundedMcpLruCache(std::size_t max_entries) noexcept : max_entries_(max_entries) {}
+
+    ValuePtr find(const std::string& key) {
+        std::lock_guard lock(mutex_);
+        const auto      it = index_.find(key);
+        if (it == index_.end()) return {};
+        lru_.splice(lru_.begin(), lru_, it->second);
+        return it->second->second;
+    }
+
+    ValuePtr insert(std::string key, ValuePtr value) {
+        std::lock_guard lock(mutex_);
+        if (const auto it = index_.find(key); it != index_.end()) {
+            it->second->second = value;
+            lru_.splice(lru_.begin(), lru_, it->second);
+            return value;
+        }
+        if (lru_.size() >= max_entries_) {
+            index_.erase(lru_.back().first);
+            lru_.pop_back();
+        }
+        lru_.emplace_front(key, value);
+        index_.emplace(std::move(key), lru_.begin());
+        return value;
+    }
+
+    void clear() noexcept {
+        std::lock_guard lock(mutex_);
+        index_.clear();
+        lru_.clear();
+    }
+
+private:
+    using Entry = std::pair<std::string, ValuePtr>;
+    std::size_t                                                      max_entries_;
+    std::mutex                                                       mutex_;
+    std::list<Entry>                                                 lru_;
+    std::unordered_map<std::string, typename std::list<Entry>::iterator> index_;
+};
+
+struct ValidatedToolSpec {
+    ToolDefinition                                        definition;
+    std::shared_ptr<const neomcp::json_schema::Validator> input_validator;
+    std::shared_ptr<const neomcp::json_schema::Validator> output_validator;
+    neomcp::ToolDefinition                                neomcp_definition;
+};
+
+constexpr std::size_t kMaxMcpCacheEntries = 512;
+
+BoundedMcpLruCache<std::shared_ptr<const neomcp::json_schema::Validator>>&
+schema_validator_cache() noexcept {
+    static auto* const cache =
+        new BoundedMcpLruCache<std::shared_ptr<const neomcp::json_schema::Validator>>(
+            kMaxMcpCacheEntries);
+    return *cache;
+}
+
+BoundedMcpLruCache<std::shared_ptr<const ValidatedToolSpec>>& validated_tool_spec_cache() noexcept {
+    static auto* const cache =
+        new BoundedMcpLruCache<std::shared_ptr<const ValidatedToolSpec>>(kMaxMcpCacheEntries);
+    return *cache;
+}
+
+std::atomic<std::uint64_t> g_mcp_schema_validator_cache_misses{0};
+std::atomic<std::uint64_t> g_mcp_tool_spec_cache_misses{0};
+
+std::optional<std::string> strict_cache_key(const json& value) {
+    if (json_needs_sanitize(value)) return std::nullopt;
+    try {
+        std::string dumped = value.dump();
+        if (dumped.empty()) return std::nullopt;
+        return dumped;
+    } catch (const json::type_error&) {
+        return std::nullopt;
+    }
+}
+
+std::shared_ptr<const neomcp::json_schema::Validator>
+cached_compile_object_schema(const json& schema, const char* field) {
+    require_object_schema(schema, field);
+    std::optional<std::string> cache_key = strict_cache_key(schema);
+    if (cache_key) {
+        if (auto cached = schema_validator_cache().find(*cache_key)) {
+            return cached;
+        }
+        g_mcp_schema_validator_cache_misses.fetch_add(1, std::memory_order_relaxed);
+    }
+    auto compiled =
+        std::make_shared<const neomcp::json_schema::Validator>(compile_object_schema(schema, field));
+    if (cache_key) {
+        return schema_validator_cache().insert(std::move(*cache_key), std::move(compiled));
+    }
+    return compiled;
+}
+
+std::shared_ptr<const ValidatedToolSpec> cached_validated_tool_spec(ToolDefinition definition) {
     if (!valid_tool_name(definition.name)) {
         throw std::invalid_argument(
             "MCP tool name must be 1 to 128 characters of A-Z, a-z, 0-9, '_', '-' and '.': " +
             json(definition.name).dump());
     }
-    if (definition.input_schema.is_object() && definition.input_schema.empty())
+    if (definition.input_schema.is_object() && definition.input_schema.empty()) {
         definition.input_schema = json{{"type", "object"}};
-    ToolDefinition::from_json(definition.to_json());
-    require_object_schema(definition.input_schema, "inputSchema");
-    validate_json_schema(definition.input_schema, "inputSchema");
-    if (!definition.output_schema.is_null()) {
-        require_object_schema(definition.output_schema, "outputSchema");
-        validate_json_schema(definition.output_schema, "outputSchema");
     }
-    return definition;
+    const json                 normalized_json = definition.to_json();
+    std::optional<std::string> spec_key        = strict_cache_key(normalized_json);
+    if (spec_key) {
+        if (auto cached = validated_tool_spec_cache().find(*spec_key)) {
+            return cached;
+        }
+        g_mcp_tool_spec_cache_misses.fetch_add(1, std::memory_order_relaxed);
+    }
+    definition           = ToolDefinition::from_json(normalized_json);
+    auto input_validator = cached_compile_object_schema(definition.input_schema, "inputSchema");
+    std::shared_ptr<const neomcp::json_schema::Validator> output_validator;
+    if (!definition.output_schema.is_null()) {
+        output_validator = cached_compile_object_schema(definition.output_schema, "outputSchema");
+    }
+    auto neomcp_definition = to_neomcp_tool_definition(definition);
+    auto spec              = std::make_shared<const ValidatedToolSpec>(ValidatedToolSpec{
+        std::move(definition),
+        std::move(input_validator),
+        std::move(output_validator),
+        std::move(neomcp_definition),
+    });
+    if (spec_key) {
+        return validated_tool_spec_cache().insert(std::move(*spec_key), std::move(spec));
+    }
+    return spec;
+}
+
+std::optional<neomcp::ContentAnnotations> to_neomcp_content_annotations(const json& obj) {
+    if (!obj.contains("annotations") || !obj["annotations"].is_object()) return std::nullopt;
+    const auto& src = obj["annotations"];
+    neomcp::ContentAnnotations ann;
+    if (src.contains("audience") && src["audience"].is_array()) {
+        for (std::size_t i = 0; i < src["audience"].size(); ++i) {
+            if (!src["audience"][i].is_string()) continue;
+            const auto role = src["audience"][i].get<std::string>();
+            if (role == "user") ann.audience.push_back(neomcp::Role::user);
+            else if (role == "assistant") ann.audience.push_back(neomcp::Role::assistant);
+        }
+    }
+    if (src.contains("priority") && src["priority"].is_number()) {
+        ann.priority = src["priority"].get<double>();
+    }
+    if (src.contains("lastModified") && src["lastModified"].is_string()) {
+        ann.last_modified = src["lastModified"].get<std::string>();
+    }
+    return ann;
+}
+
+neomcp::json copy_extra_members(const json& block, std::initializer_list<std::string_view> known) {
+    neomcp::json extra = neomcp::json::object();
+    for (auto it = block.begin(); it != block.end(); ++it) {
+        const std::string key = it.key();
+        if (std::find(known.begin(), known.end(), key) == known.end()) {
+            extra[key] = to_neomcp_json(it.value());
+        }
+    }
+    return extra;
+}
+
+neomcp::ContentBlock to_neomcp_content_block(const json& block) {
+    if (!block.is_object()) {
+        neomcp::TextContent text;
+        text.text = safe_dump(block);
+        return text;
+    }
+    const auto type        = block.value("type", "");
+    auto       annotations = to_neomcp_content_annotations(block);
+    std::optional<neomcp::json> meta;
+    if (block.contains("_meta") && block["_meta"].is_object()) {
+        meta = to_neomcp_json(block["_meta"]);
+    }
+
+    if (type == "image") {
+        neomcp::ImageContent img;
+        img.data        = block.value("data", "");
+        img.mime_type   = block.value("mimeType", "");
+        img.annotations = std::move(annotations);
+        img.meta        = std::move(meta);
+        img.extra       = copy_extra_members(block, {"type", "data", "mimeType", "annotations", "_meta"});
+        return img;
+    }
+    if (type == "audio") {
+        neomcp::AudioContent audio;
+        audio.data        = block.value("data", "");
+        audio.mime_type   = block.value("mimeType", "");
+        audio.annotations = std::move(annotations);
+        audio.meta        = std::move(meta);
+        audio.extra       = copy_extra_members(block, {"type", "data", "mimeType", "annotations", "_meta"});
+        return audio;
+    }
+    if (type == "resource_link") {
+        neomcp::ResourceLink link;
+        link.uri  = block.value("uri", "");
+        link.name = block.value("name", "");
+        if (block.contains("title") && block["title"].is_string()) link.title = block["title"].get<std::string>();
+        if (block.contains("description") && block["description"].is_string()) {
+            link.description = block["description"].get<std::string>();
+        }
+        if (block.contains("mimeType") && block["mimeType"].is_string()) {
+            link.mime_type = block["mimeType"].get<std::string>();
+        }
+        if (block.contains("size") && block["size"].is_number_unsigned()) {
+            link.size = block["size"].get<std::uint64_t>();
+        } else if (block.contains("size") && block["size"].is_number_integer() &&
+                   block["size"].get<std::int64_t>() >= 0) {
+            link.size = static_cast<std::uint64_t>(block["size"].get<std::int64_t>());
+        }
+        if (block.contains("icons")) link.icons = to_neomcp_icons(block["icons"]);
+        link.annotations = std::move(annotations);
+        link.meta        = std::move(meta);
+        link.extra       = copy_extra_members(
+            block, {"type", "uri", "name", "title", "description", "mimeType", "size", "icons", "annotations", "_meta"});
+        return link;
+    }
+    if (type == "resource" && block.contains("resource") && block["resource"].is_object()) {
+        const auto&              res = block["resource"];
+        neomcp::EmbeddedResource embedded;
+        std::optional<neomcp::json> res_meta;
+        if (res.contains("_meta") && res["_meta"].is_object()) res_meta = to_neomcp_json(res["_meta"]);
+        std::optional<std::string> mime;
+        if (res.contains("mimeType") && res["mimeType"].is_string()) mime = res["mimeType"].get<std::string>();
+        if (res.contains("blob") && res["blob"].is_string()) {
+            neomcp::BlobResourceContents blob;
+            blob.uri       = res.value("uri", "");
+            blob.mime_type = std::move(mime);
+            blob.blob      = res["blob"].get<std::string>();
+            blob.meta      = std::move(res_meta);
+            embedded.resource = std::move(blob);
+        } else {
+            neomcp::TextResourceContents text;
+            text.uri       = res.value("uri", "");
+            text.mime_type = std::move(mime);
+            text.text      = ::neograph::detail::valid_utf8(res.value("text", ""));
+            text.meta      = std::move(res_meta);
+            embedded.resource = std::move(text);
+        }
+        embedded.annotations = std::move(annotations);
+        embedded.meta        = std::move(meta);
+        embedded.extra       = copy_extra_members(block, {"type", "resource", "annotations", "_meta"});
+        return embedded;
+    }
+
+    neomcp::TextContent text;
+    if (type == "text" && block.contains("text") && block["text"].is_string()) {
+        text.text = ::neograph::detail::valid_utf8(block["text"].get<std::string>());
+    } else {
+        text.text = safe_dump(block);
+    }
+    text.annotations = std::move(annotations);
+    text.meta        = std::move(meta);
+    if (type == "text") {
+        text.extra = copy_extra_members(block, {"type", "text", "annotations", "_meta"});
+    }
+    return text;
+}
+
+neomcp::ToolResult to_neomcp_tool_result(const json& res_json) {
+    neomcp::ToolResult out;
+    if (res_json.contains("content") && res_json["content"].is_array()) {
+        const auto& arr = res_json["content"];
+        out.content.reserve(arr.size());
+        for (std::size_t i = 0; i < arr.size(); ++i) {
+            out.content.push_back(to_neomcp_content_block(arr[i]));
+        }
+    }
+    if (res_json.contains("structuredContent") && !res_json["structuredContent"].is_null()) {
+        out.structured_content = to_neomcp_json(res_json["structuredContent"]);
+    }
+    out.is_error = res_json.value("isError", false);
+    if (res_json.contains("_meta") && res_json["_meta"].is_object() && !res_json["_meta"].empty()) {
+        out.meta = to_neomcp_json(res_json["_meta"]);
+    }
+    return out;
+}
+
+neomcp::ToolResult to_neomcp_failure_result(std::string message, const graph::FailureVerdict& verdict) {
+    neomcp::ToolResult result;
+    neomcp::TextContent block;
+    block.text = ::neograph::detail::valid_utf8(std::move(message));
+    result.content.push_back(std::move(block));
+    result.is_error = true;
+    result.meta     = neomcp::json{{"io.neograph/failure",
+                                {{"code", verdict.code},
+                                 {"retryable", verdict.retryable},
+                                 {"retryable_by_class", verdict.retryable_by_class}}}};
+    return result;
+}
+
+void throw_mapped_failure(const std::exception_ptr& error, const graph::CancelToken& cancel, bool stopping) {
+    auto verdict = graph::classify_failure(error, &cancel);
+    if (stopping && cancel.is_cancelled()) {
+        throw neomcp::ApplicationError(kServerError, "MCP server is stopping",
+                                       neomcp::json{{"code", "NG.Cancelled"}});
+    }
+    const auto message = ::neograph::detail::valid_utf8(::neograph::detail::public_failure_message(verdict));
+    switch (verdict.failure_class) {
+    case graph::NodeFailureClass::Cancelled: {
+        // neomcp forbids -32603 in ApplicationError; emit a private sentinel and restore in OutputSink.
+        throw neomcp::ApplicationError(
+            kSentinelOverrideCode, message,
+            neomcp::json{{"__ng_override_code", kInternalError},
+                         {"__ng_override_data", {{"code", verdict.code}}}});
+    }
+    case graph::NodeFailureClass::HookBlocked: {
+        neomcp::json data{{"code", verdict.code}};
+        try {
+            if (verdict.signal) std::rethrow_exception(verdict.signal);
+        } catch (const HookBoundaryBlocked& blocked) {
+            data["invocation_id"] = blocked.invocation_id();
+            data["state"]         = std::string(to_string(blocked.state()));
+        } catch (...) {
+        }
+        throw neomcp::ApplicationError(kHookBlocked, message, std::move(data));
+    }
+    case graph::NodeFailureClass::Interrupted: {
+        neomcp::json data{{"code", verdict.code}};
+        try {
+            if (verdict.signal) std::rethrow_exception(verdict.signal);
+        } catch (const graph::NodeInterrupt& interrupt) {
+            data["reason"] = ::neograph::detail::valid_utf8(interrupt.reason());
+            data["value"]  = to_neomcp_json(interrupt.value());
+        } catch (...) {
+        }
+        throw neomcp::ApplicationError(kInterrupted, message, std::move(data));
+    }
+    default:
+        return;
+    }
+}
+
+thread_local const void* g_active_worker_impl = nullptr;
+
+struct ActiveWorkerScope {
+    const void* prev;
+    explicit ActiveWorkerScope(const void* current) noexcept : prev(g_active_worker_impl) {
+        g_active_worker_impl = current;
+    }
+    ~ActiveWorkerScope() { g_active_worker_impl = prev; }
+};
+
+std::function<void(neomcp::Output)> make_output_sink_helper(void* ctx, void (*thunk)(void*, neomcp::Output)) {
+    return [ctx, thunk](neomcp::Output out) { thunk(ctx, std::move(out)); };
+}
+
+std::function<void()> make_delivery_task(std::function<void(std::optional<json>)> deliver,
+                                       std::optional<json> payload) {
+    return [deliver = std::move(deliver), payload = std::move(payload)]() mutable {
+        try {
+            deliver(std::move(payload));
+        } catch (...) {
+        }
+    };
+}
+
+std::thread spawn_stop_thread_helper(void* ctx, void (*thunk)(void*)) {
+    return std::thread([ctx, thunk] { thunk(ctx); });
 }
 
 } // namespace
 
 struct MCPServer::Impl {
     struct RegisteredTool {
-        ToolDefinition definition;
-        ToolHandler handler;
-        RawToolHandler raw_handler;
+        std::shared_ptr<const ValidatedToolSpec> spec;
+        ToolHandler                              handler;
+        RawToolHandler                           raw_handler;
     };
 
     /// Where a deferred outcome goes: a response, or nullopt for none.
     using Deliver = std::function<void(std::optional<json>)>;
-
-    struct CallTask {
-        json id;
-        std::string key;
-        json arguments;
-        json                                meta;
-        RegisteredTool tool;
-        std::shared_ptr<graph::CancelToken> cancel;
-        /// Set by notifications/cancelled before the token is cancelled.
-        std::atomic<bool> client_cancelled{false};
-        Deliver deliver;
-    };
 
     /// What process() knows when it returns: the response (null for none), or
     /// that the outcome reaches its Deliver later.
@@ -434,12 +920,11 @@ struct MCPServer::Impl {
     /// has its outcome. `outstanding` counts the messages still to settle and
     /// the dispatch itself until every message was given to the server.
     struct Batch {
-        std::mutex mu;
-        json responses = json::array();
-        std::size_t outstanding = 1;
-        Deliver deliver;
+        std::mutex              mu;
+        json                    responses   = json::array();
+        std::size_t             outstanding = 1;
+        Deliver                 deliver;
 
-        /// Adds one message's outcome; true for the last one.
         bool add(std::optional<json> response) {
             std::lock_guard lk(mu);
             if (response && !response->is_null()) responses.push_back(std::move(*response));
@@ -452,45 +937,92 @@ struct MCPServer::Impl {
         }
     };
 
-    explicit Impl(MCPServerConfig value) : config(std::move(value)) {}
+    struct CallSlot {
+        bool                  entered = false;
+        bool                  exited  = false;
+        std::function<void()> deferred_end_deliver;
+    };
+
+    struct PendingUnit {
+        Deliver              deliver;
+        bool                 is_tool_call = false;
+        bool                 in_receive   = false;
+        std::thread::id      reader_thread;
+        std::uint64_t        call_seq        = 0;
+        bool                 inline_captured = false;
+        std::optional<json>  inline_response;
+    };
+
+    struct RawResultEntry {
+        json                                payload;
+        std::shared_ptr<graph::CancelToken> cancel;
+    };
+
+    explicit Impl(MCPServerConfig value) : config(std::move(value)) {
+        std::random_device rd;
+        std::uint64_t      seed = (static_cast<std::uint64_t>(rd()) << 32) ^ static_cast<std::uint64_t>(rd());
+        seed ^= static_cast<std::uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count());
+        seed ^= reinterpret_cast<std::uintptr_t>(this);
+        std::ostringstream oss;
+        oss << "__ng_raw_result:" << std::hex << std::setw(16) << std::setfill('0') << seed << ":";
+        raw_result_prefix = oss.str();
+    }
 
     MCPServerConfig config;
-    mutable std::mutex version_mu;
-    std::string negotiated_version;
-    std::atomic<bool> initialize_seen{false};
-    std::atomic<bool> operational{false};
-    std::atomic<bool> running{false};
-    std::atomic<bool> stopping{false};
 
-    std::mutex tools_mu;
+    mutable std::mutex version_mu;
+    std::string        negotiated_version;
+    std::string        raw_result_prefix;
+    std::atomic<bool>  initialize_seen{false};
+    std::atomic<bool>  initialize_completed{false};
+    std::atomic<bool>  operational{false};
+    std::atomic<bool>  running{false};
+    std::atomic<bool>  stopping{false};
+
+    std::mutex                        tools_mu;
     std::map<std::string, RegisteredTool> tools;
     std::map<std::string, MethodHandler>  methods;
-    json                                  extensions        = json::object();
-    json                                  client_extensions = json::object();
+    json                              extensions        = json::object();
+    json                              client_extensions = json::object();
 
-    /// Where asynchronous outcomes go: a response, or the id of a call that
-    /// ends without one. Replaced together, read without a lock.
     struct Sinks {
         ResponseSink   response;
         NoResponseSink no_response;
     };
     std::shared_ptr<const Sinks> sinks;
 
-    std::mutex calls_mu;
-    std::condition_variable calls_cv;
-    std::deque<std::shared_ptr<CallTask>> queue;
-    std::unordered_map<std::string, std::shared_ptr<CallTask>> active;
-    std::vector<std::thread> workers;
+    // Lifecycle & backend ownership. Lock order (never nest in reverse):
+    //   session_receive_mu -> lifecycle_mu -> units_mu / tools_mu / raw_results_mu.
+    // Deliver / user callbacks NEVER execute while holding any of these mutexes.
+    std::mutex                       session_receive_mu;
+    std::mutex                       run_wake_mu;
+    int                              stop_wake_fd = -1;
+    std::mutex                       stop_join_mu;
+    std::mutex                       stop_mu;
+    std::condition_variable          stop_cv;
+    bool                             stop_in_progress = false;
+    bool                             stop_done        = false;
+    std::thread::id                  stop_owner{};
+    std::thread                      async_stop_thread;
+    std::mutex                       lifecycle_mu;
+    std::unique_ptr<neomcp::Server>  backend_server;
+    std::shared_ptr<neomcp::Session> backend_session;
 
-#ifndef _WIN32
-    std::mutex run_wake_mu;
-    int        stop_wake_fd = -1;
-#endif
-    std::mutex              stop_mu;
-    std::condition_variable stop_cv;
-    bool                    stop_in_progress = false;
-    bool                    stop_done        = false;
-    std::thread::id         stop_owner{};
+    // Guarded by units_mu: allows synchronous deliveries triggered inside receive()/close()
+    // on the receiving thread to run after session_receive_mu is released.
+    std::mutex                                                      units_mu;
+    std::thread::id                                                 receiving_thread;
+    std::vector<std::function<void()>>                              deferred_callbacks;
+    neomcp::UnitId                                                  next_unit_id = 1;
+    std::unordered_map<neomcp::UnitId, std::shared_ptr<PendingUnit>> pending_units;
+
+    std::mutex                                         raw_results_mu;
+    std::uint64_t                                      next_raw_token = 1;
+    std::unordered_map<std::string, RawResultEntry>    raw_results;
+
+    std::mutex                                                call_slots_mu;
+    std::uint64_t                                             next_call_seq = 1;
+    std::unordered_map<std::uint64_t, std::shared_ptr<CallSlot>> call_slots;
 
     std::string protocol_version() const {
         std::lock_guard lk(version_mu);
@@ -506,10 +1038,6 @@ struct MCPServer::Impl {
         }
     }
 
-    // A call the client cancelled: MCP asks the receiver of
-    // notifications/cancelled not to respond, and the official clients
-    // report a response to an id they gave up as an error. No transport
-    // answers it; one that holds the request open is told it ended.
     void end_without_response(const json& id) noexcept {
         try {
             auto current = std::atomic_load_explicit(&sinks, std::memory_order_acquire);
@@ -518,16 +1046,6 @@ struct MCPServer::Impl {
         }
     }
 
-    static void deliver(CallTask& task, std::optional<json> outcome) noexcept {
-        try {
-            if (task.deliver) task.deliver(std::move(outcome));
-        } catch (...) {
-            // A transport failure cannot safely be reported through itself.
-        }
-    }
-
-    /// The Deliver of the one-argument handle_message: a response goes to the
-    /// response sink, a call that ends without one to the no-response sink.
     Deliver to_sinks(const json& message) {
         const json id = message.is_object() && message.contains("id") ? message["id"] : json();
         return [this, id](std::optional<json> outcome) {
@@ -536,12 +1054,519 @@ struct MCPServer::Impl {
         };
     }
 
-    // MCP 2025-03-26 (basic, "Batching") makes receiving JSON-RPC batches a
-    // MUST, and 2025-06-18 removed them. 2024-11-05 defined none; its peers
-    // are answered as 2025-03-26 ones. Before initialize no revision is
-    // negotiated, and initialize itself is never part of a batch.
     static bool has_batches(const std::string& version) {
         return version == "2025-03-26" || version == "2024-11-05";
+    }
+
+    static RegisteredTool validated_definition(ToolDefinition definition) {
+        RegisteredTool reg;
+        reg.spec = cached_validated_tool_spec(std::move(definition));
+        return reg;
+    }
+
+    void prune_cancelled_raw_results() {
+        std::lock_guard lk(raw_results_mu);
+        for (auto it = raw_results.begin(); it != raw_results.end();) {
+            if (!it->second.cancel || it->second.cancel->is_cancelled()) {
+                it = raw_results.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+
+    std::string store_raw_result(json payload, std::shared_ptr<graph::CancelToken> cancel) {
+        std::lock_guard lk(raw_results_mu);
+        if (!cancel) {
+            throw std::runtime_error("missing MCP tool cancellation token");
+        }
+        cancel->throw_if_cancelled("after tool execution");
+        const std::string token = std::to_string(next_raw_token++);
+        raw_results.emplace(token, RawResultEntry{std::move(payload), std::move(cancel)});
+        return token;
+    }
+
+    std::optional<json> take_raw_result(const std::string& token) {
+        std::lock_guard lk(raw_results_mu);
+        auto            it = raw_results.find(token);
+        if (it == raw_results.end()) return std::nullopt;
+        json payload = std::move(it->second.payload);
+        raw_results.erase(it);
+        return payload;
+    }
+
+    void normalize_wire_response(json& msg) {
+        if (!msg.is_object()) return;
+
+        // MCP-S-07: an error response must never carry "id": null.
+        if (msg.contains("error") && msg.contains("id") && msg["id"].is_null()) {
+            msg = without(msg, {"id"});
+        }
+
+        // Unwrap raw tool results passed through the error-sentinel bridge.
+        if (msg.contains("result") && msg["result"].is_object()) {
+            const auto& result = msg["result"];
+            if (result.value("isError", false) && result.contains("content") && result["content"].is_array() &&
+                result["content"].size() == 1 && result["content"][0].is_object() &&
+                result["content"][0].value("type", "") == "text") {
+                const auto text = result["content"][0].value("text", "");
+                if (text.rfind(raw_result_prefix, 0) == 0) {
+                    const auto token = text.substr(raw_result_prefix.size());
+                    if (auto raw = take_raw_result(token)) {
+                        msg["result"] = std::move(*raw);
+                    }
+                }
+            }
+            return;
+        }
+
+        if (!msg.contains("error") || !msg["error"].is_object()) return;
+        json      err  = msg["error"];
+        const int code = err.value("code", 0);
+
+        // Restore handler CancelledException (-32603 with {"code": "NG.Cancelled"}).
+        if (code == kSentinelOverrideCode && err.contains("data") && err["data"].is_object() &&
+            err["data"].contains("__ng_override_code")) {
+            err["code"] = err["data"]["__ng_override_code"];
+            if (err["data"].contains("__ng_override_data")) {
+                err["data"] = err["data"]["__ng_override_data"];
+            } else {
+                err = without(err, {"data"});
+            }
+            msg["error"] = std::move(err);
+            return;
+        }
+
+        if (code == kInternalError) {
+            if (err.contains("data") && err["data"].is_object() &&
+                err["data"].value("reason", "") == "busy") {
+                const std::size_t capacity = config.max_concurrent_calls + config.max_pending_calls;
+                err["code"]                = kServerError;
+                err["message"]             = "MCP tool queue is full";
+                err["data"]                = {{"capacity", capacity}};
+                msg["error"]               = std::move(err);
+                return;
+            }
+            if (stopping.load(std::memory_order_acquire)) {
+                err["code"]    = kServerError;
+                err["message"] = "MCP server is stopping";
+                err["data"]    = {{"code", "NG.Cancelled"}};
+                msg["error"]   = std::move(err);
+                return;
+            }
+        }
+    }
+
+    static bool is_immediate_call_refusal(const json& msg) {
+        if (!msg.is_object() || !msg.contains("error") || !msg["error"].is_object()) return false;
+        const int code = msg["error"].value("code", 0);
+        return code == -32600 || code == -32602 || code == kServerError;
+    }
+
+    static void on_output_thunk(void* ctx, neomcp::Output output) {
+        static_cast<Impl*>(ctx)->handle_session_output(std::move(output));
+    }
+
+    void handle_session_output(neomcp::Output output) {
+        if (!output.unit) return;
+        if (output.kind == neomcp::OutputKind::notification || output.kind == neomcp::OutputKind::request) {
+            return;
+        }
+
+        std::shared_ptr<PendingUnit> unit;
+        std::optional<json>          parsed;
+        if (output.kind == neomcp::OutputKind::response) {
+            parsed = json::parse(output.line);
+            normalize_wire_response(*parsed);
+        }
+
+        const auto this_thread = std::this_thread::get_id();
+        std::function<void()> async_delivery;
+        std::uint64_t         ended_call_seq  = 0;
+        bool                  queued_deferred = false;
+        {
+            std::lock_guard lk(units_mu);
+            auto            it = pending_units.find(*output.unit);
+            if (it == pending_units.end()) return;
+            unit = it->second;
+            pending_units.erase(it);
+            ended_call_seq = unit->is_tool_call ? unit->call_seq : 0;
+
+            if (output.kind == neomcp::OutputKind::end) {
+                if (unit->in_receive && !unit->is_tool_call && this_thread == unit->reader_thread) {
+                    unit->inline_captured = true;
+                    unit->inline_response = std::nullopt;
+                    return;
+                }
+            } else {
+                const bool capture_inline =
+                    unit->in_receive && this_thread == unit->reader_thread &&
+                    (!unit->is_tool_call || is_immediate_call_refusal(*parsed));
+                if (capture_inline) {
+                    unit->inline_captured = true;
+                    unit->inline_response = std::move(parsed);
+                    if (ended_call_seq != 0) {
+                        std::lock_guard clk(call_slots_mu);
+                        call_slots.erase(ended_call_seq);
+                    }
+                    return;
+                }
+            }
+            if (unit->deliver) {
+                async_delivery = make_delivery_task(std::move(unit->deliver), std::move(parsed));
+            }
+            if (output.kind == neomcp::OutputKind::end && ended_call_seq != 0) {
+                bool held_by_handler = false;
+                {
+                    std::lock_guard clk(call_slots_mu);
+                    if (auto cit = call_slots.find(ended_call_seq); cit != call_slots.end()) {
+                        if (cit->second->entered && !cit->second->exited) {
+                            cit->second->deferred_end_deliver = std::move(async_delivery);
+                            held_by_handler                   = true;
+                        } else {
+                            call_slots.erase(cit);
+                        }
+                    }
+                }
+                if (held_by_handler) {
+                    async_delivery = nullptr;
+                }
+            } else if (ended_call_seq != 0) {
+                std::lock_guard clk(call_slots_mu);
+                call_slots.erase(ended_call_seq);
+            }
+            if (async_delivery && this_thread == receiving_thread) {
+                deferred_callbacks.push_back(std::move(async_delivery));
+                queued_deferred = true;
+            }
+        }
+
+        if (output.kind == neomcp::OutputKind::end) {
+            prune_cancelled_raw_results();
+        }
+        if (queued_deferred || !async_delivery) return;
+        ActiveWorkerScope worker_scope(this);
+        async_delivery();
+    }
+
+    neomcp::ServerOptions build_server_options() const {
+        neomcp::ServerOptions opts;
+        opts.name    = config.server_info.at("name").get<std::string>();
+        opts.version = config.server_info.at("version").get<std::string>();
+        if (config.server_info.contains("title") && config.server_info["title"].is_string()) {
+            opts.title = config.server_info["title"].get<std::string>();
+        }
+        if (config.server_info.contains("description") && config.server_info["description"].is_string()) {
+            opts.description = config.server_info["description"].get<std::string>();
+        }
+        if (config.server_info.contains("websiteUrl") && config.server_info["websiteUrl"].is_string()) {
+            opts.website_url = config.server_info["websiteUrl"].get<std::string>();
+        }
+        if (config.server_info.contains("icons")) {
+            opts.icons = to_neomcp_icons(config.server_info["icons"]);
+        }
+        if (!config.instructions.empty()) {
+            opts.instructions = config.instructions;
+        }
+        opts.profiles             = facade_server_profiles();
+        opts.max_concurrent_calls = config.max_concurrent_calls;
+        opts.max_pending_calls    = config.max_pending_calls;
+        opts.max_coroutine_calls  = std::max<std::size_t>(64, config.max_concurrent_calls + config.max_pending_calls);
+        // Align neomcp's internal message bound with max_frame_bytes plus headroom for
+        // safe_dump() re-serialization expansion (e.g., compact ,1e20 (5B) -> fixed
+        // ,100000000000000000000.0 (24B, 4.8x) in json.cpp for dot_ofs <= 21) and
+        // NeoGraph's internal _meta sequence tag injected in dispatch_session().
+        constexpr std::size_t kMaxSize = (std::numeric_limits<std::size_t>::max)();
+        const std::size_t     expanded_limit =
+            config.max_frame_bytes > (kMaxSize - kBackendMetaHeadroomBytes) / kSafeDumpExpansionFactor
+                ? kMaxSize
+                : (config.max_frame_bytes * kSafeDumpExpansionFactor) + kBackendMetaHeadroomBytes;
+        opts.max_message_bytes    = (std::max)(opts.max_message_bytes, expanded_limit);
+        opts.include_server_info  = false;
+        opts.expose_error_details = false;
+        return opts;
+    }
+
+    std::shared_ptr<neomcp::Session> create_backend(const json& client_ext) {
+        auto server = std::make_unique<neomcp::Server>(build_server_options());
+
+        std::map<std::string, RegisteredTool> tools_snapshot;
+        {
+            std::lock_guard lk(tools_mu);
+            tools_snapshot = tools;
+        }
+
+        for (const auto& [name, reg] : tools_snapshot) {
+            (void)name;
+            auto nm_def = reg.spec->neomcp_definition;
+            server->tool(
+                std::move(nm_def),
+                [this, reg, client_ext](const neomcp::json& nm_args, neomcp::Context& ctx) -> neomcp::ToolResult {
+                    ActiveWorkerScope         worker_scope(this);
+                    std::uint64_t             call_seq = 0;
+                    std::shared_ptr<CallSlot> call_slot;
+                    if (ctx.request_meta().is_object() && ctx.request_meta().contains("__ng_call_seq") &&
+                        ctx.request_meta()["__ng_call_seq"].is_number_unsigned()) {
+                        call_seq = ctx.request_meta()["__ng_call_seq"].get<std::uint64_t>();
+                    }
+                    if (call_seq != 0) {
+                        std::lock_guard clk(call_slots_mu);
+                        if (auto cit = call_slots.find(call_seq); cit != call_slots.end()) {
+                            call_slot          = cit->second;
+                            call_slot->entered = true;
+                        }
+                    }
+                    struct CallExitGuard {
+                        Impl&                     self;
+                        std::uint64_t             seq;
+                        std::shared_ptr<CallSlot> slot;
+                        ~CallExitGuard() {
+                            if (!slot) return;
+                            std::function<void()> deferred_end;
+                            {
+                                std::lock_guard clk(self.call_slots_mu);
+                                slot->exited = true;
+                                deferred_end = std::move(slot->deferred_end_deliver);
+                                self.call_slots.erase(seq);
+                            }
+                            if (deferred_end) deferred_end();
+                        }
+                    } exit_guard{*this, call_seq, call_slot};
+
+                    auto               cancel = std::make_shared<graph::CancelToken>();
+                    std::stop_callback stop_cb(ctx.stop_token(), [cancel] { cancel->cancel(); });
+                    if (ctx.cancelled()) cancel->cancel();
+
+                    std::exception_ptr failure;
+                    try {
+                        const json args = to_neograph_json(nm_args);
+                        cancel->throw_if_cancelled("before tool execution");
+
+                        if (reg.raw_handler) {
+                            json meta = ctx.request_meta().is_object()
+                                            ? without(to_neograph_json(ctx.request_meta()), {"__ng_call_seq"})
+                                            : json::object();
+                            meta["io.neograph/negotiatedExtensions"] = client_ext;
+                            json raw_res = reg.raw_handler(args, cancel, meta);
+                            if (!raw_res.is_object()) {
+                                throw std::invalid_argument("raw MCP tool handler must return an object");
+                            }
+                            cancel->throw_if_cancelled("after tool execution");
+                            const auto token = store_raw_result(
+                                ensure_valid_utf8_json(shaped_call_result(raw_res, ctx.revision(), true)),
+                                cancel);
+                            neomcp::ToolResult  bridge;
+                            neomcp::TextContent tag;
+                            tag.text = raw_result_prefix + token;
+                            bridge.content.push_back(std::move(tag));
+                            bridge.is_error = true;
+                            return bridge;
+                        }
+
+                        auto result = reg.handler(args, cancel);
+                        result      = CallToolResult::from_json(result.to_json());
+                        if (!result.is_error && reg.spec->output_validator) {
+                            std::string problem;
+                            if (result.structured_content.is_null()) {
+                                problem = "tool advertised outputSchema but returned no structuredContent";
+                            } else {
+                                auto issue =
+                                    reg.spec->output_validator->validate(to_neomcp_json(result.structured_content));
+                                if (issue) {
+                                    problem = format_schema_issue("MCP tool structuredContent", *issue);
+                                }
+                            }
+                            if (!problem.empty()) {
+                                result      = tool_error("Tool result does not match its outputSchema: " + problem);
+                                result.meta = json{{"io.neograph/failure",
+                                                    {{"code", "NG.LogicError"},
+                                                     {"retryable", false},
+                                                     {"retryable_by_class", false}}}};
+                            }
+                        }
+                        cancel->throw_if_cancelled("after tool execution");
+                        const json shaped = shaped_call_result(result.to_json(), ctx.revision());
+                        return to_neomcp_tool_result(shaped);
+                    } catch (...) {
+                        failure = std::current_exception();
+                    }
+
+                    throw_mapped_failure(failure, *cancel, stopping.load(std::memory_order_acquire));
+                    auto       verdict = graph::classify_failure(failure, cancel.get());
+                    const auto message = ::neograph::detail::public_failure_message(verdict);
+                    return to_neomcp_failure_result(message, verdict);
+                });
+        }
+
+        auto connected = server->connect_tagged(neomcp::profile::Transport::stdio,
+                                                make_output_sink_helper(this, &Impl::on_output_thunk));
+        if (auto* err = std::get_if<neomcp::CreateError>(&connected)) {
+            throw std::runtime_error("Failed to create neomcp server session: " + err->message);
+        }
+        std::shared_ptr<neomcp::Session> session = std::move(std::get<std::unique_ptr<neomcp::Session>>(connected));
+
+        bool is_stopping = false;
+        {
+            std::lock_guard lk(lifecycle_mu);
+            is_stopping = stopping.load(std::memory_order_acquire);
+            if (!is_stopping) {
+                backend_server  = std::move(server);
+                backend_session = session;
+            }
+        }
+        if (is_stopping) {
+            server.reset();
+            with_session_receive([&] { session->close(); });
+            return nullptr;
+        }
+        return session;
+    }
+
+    std::shared_ptr<neomcp::Session> active_session() {
+        std::lock_guard lk(lifecycle_mu);
+        return backend_session;
+    }
+
+    template <class Fn>
+    auto with_session_receive(Fn&& fn) -> decltype(fn()) {
+        std::vector<std::function<void()>> to_flush;
+        struct Scope {
+            Impl& self;
+            explicit Scope(Impl& s) : self(s) {
+                std::lock_guard lk(self.units_mu);
+                self.receiving_thread = std::this_thread::get_id();
+            }
+            void release(std::vector<std::function<void()>>& out) noexcept {
+                std::lock_guard lk(self.units_mu);
+                self.receiving_thread = std::thread::id{};
+                out.swap(self.deferred_callbacks);
+            }
+            ~Scope() {
+                std::lock_guard lk(self.units_mu);
+                self.receiving_thread = std::thread::id{};
+            }
+        };
+
+        auto flush = [](std::vector<std::function<void()>>& fns) {
+            for (auto& fn_cb : fns) fn_cb();
+        };
+
+        if constexpr (std::is_void_v<decltype(fn())>) {
+            try {
+                std::lock_guard rlk(session_receive_mu);
+                Scope           scope(*this);
+                fn();
+                scope.release(to_flush);
+            } catch (...) {
+                {
+                    std::lock_guard lk(units_mu);
+                    to_flush.swap(deferred_callbacks);
+                }
+                flush(to_flush);
+                throw;
+            }
+            flush(to_flush);
+        } else {
+            decltype(fn()) result;
+            try {
+                std::lock_guard rlk(session_receive_mu);
+                Scope           scope(*this);
+                result = fn();
+                scope.release(to_flush);
+            } catch (...) {
+                {
+                    std::lock_guard lk(units_mu);
+                    to_flush.swap(deferred_callbacks);
+                }
+                flush(to_flush);
+                throw;
+            }
+            flush(to_flush);
+            return result;
+        }
+    }
+
+    Outcome dispatch_session(const std::shared_ptr<neomcp::Session>& session,
+                             const json& message,
+                             bool is_tool_call,
+                             Deliver deliver,
+                             std::uint64_t call_seq = 0) {
+        if (!session || stopping.load(std::memory_order_acquire)) {
+            if (call_seq != 0) {
+                std::lock_guard clk(call_slots_mu);
+                call_slots.erase(call_seq);
+            }
+            return {false, rpc_error(kServerError, "MCP server is stopping", readable_id(message))};
+        }
+
+        const std::string line = safe_dump(message);
+        auto              unit = std::make_shared<PendingUnit>();
+        unit->deliver          = std::move(deliver);
+        unit->is_tool_call     = is_tool_call;
+        unit->in_receive       = true;
+        unit->reader_thread    = std::this_thread::get_id();
+        unit->call_seq         = call_seq;
+
+        neomcp::UnitId unit_id = 0;
+        {
+            std::lock_guard lk(units_mu);
+            unit_id = next_unit_id++;
+            pending_units.emplace(unit_id, unit);
+        }
+
+        bool awaited = false;
+        try {
+            awaited = with_session_receive([&] { return session->receive(unit_id, line); });
+        } catch (...) {
+            {
+                std::lock_guard lk(units_mu);
+                pending_units.erase(unit_id);
+            }
+            if (call_seq != 0) {
+                std::lock_guard clk(call_slots_mu);
+                call_slots.erase(call_seq);
+            }
+            throw;
+        }
+
+        bool                captured = false;
+        std::optional<json> inline_resp;
+        {
+            std::lock_guard lk(units_mu);
+            unit->in_receive = false;
+            captured         = unit->inline_captured;
+            inline_resp      = std::move(unit->inline_response);
+            if (!awaited && !captured) {
+                pending_units.erase(unit_id);
+            }
+        }
+
+        if (captured) {
+            return {false, inline_resp ? std::move(*inline_resp) : json()};
+        }
+        if (!awaited) {
+            if (call_seq != 0) {
+                std::lock_guard clk(call_slots_mu);
+                call_slots.erase(call_seq);
+            }
+            if (is_tool_call) {
+                return {false, rpc_error(kServerError, "MCP server is stopping", readable_id(message),
+                                         {{"code", "NG.Cancelled"}})};
+            }
+            return {false, rpc_error(kServerError, "MCP server is stopping", readable_id(message))};
+        }
+        return {true, json()};
+    }
+
+    void dispatch_notification(const std::shared_ptr<neomcp::Session>& session, const json& message) {
+        if (!session || stopping.load(std::memory_order_acquire)) return;
+        const std::string line    = safe_dump(message);
+        neomcp::UnitId    unit_id = 0;
+        {
+            std::lock_guard lk(units_mu);
+            unit_id = next_unit_id++;
+        }
+        with_session_receive([&] { static_cast<void>(session->receive(unit_id, line)); });
     }
 
     Outcome process(const json& message, Deliver deliver) {
@@ -555,7 +1580,7 @@ struct MCPServer::Impl {
                                      nullptr)};
         }
         if (message.empty()) return {false, rpc_error(-32600, "empty JSON-RPC batch", nullptr)};
-        auto batch = std::make_shared<Batch>();
+        auto batch     = std::make_shared<Batch>();
         batch->deliver = std::move(deliver);
         bool any_deferred = false;
         for (std::size_t i = 0; i < message.size(); ++i) {
@@ -564,22 +1589,22 @@ struct MCPServer::Impl {
                 std::lock_guard lk(batch->mu);
                 ++batch->outstanding;
             }
-            Outcome outcome;
             if (element.is_array()) {
-                outcome.response = rpc_error(-32600, "a JSON-RPC batch cannot hold a batch", nullptr);
-            } else {
+                batch->add(rpc_error(-32600, "a JSON-RPC batch cannot hold a batch", nullptr));
+                continue;
+            }
+            Outcome outcome;
+            try {
                 outcome = process_single(element, [batch](std::optional<json> response) {
                     if (batch->add(std::move(response))) batch->deliver(batch->answer());
                 });
+            } catch (...) {
+                batch->add(rpc_error(kInternalError, "Internal error", readable_id(element)));
+                continue;
             }
             if (outcome.deferred) any_deferred = true;
             else batch->add(std::move(outcome.response));
         }
-        // Every message was given to the server. A batch without a deferred
-        // call is answered now. One with a tool call is always answered
-        // through deliver, by whichever finishes last (this thread too, when
-        // the calls were quick), so the way it is answered never depends on
-        // timing.
         const bool last = batch->add(std::nullopt);
         if (!any_deferred) {
             auto answer = batch->answer();
@@ -595,23 +1620,18 @@ struct MCPServer::Impl {
             return {false, rpc_error(-32600, "Invalid JSON-RPC 2.0 request", readable_id(envelope))};
         }
         if (!envelope.contains("method")) {
-            // The server currently sends no requests, so inbound responses
-            // have no waiter. Valid response envelopes are ignored rather than
-            // answered.
             if (envelope.contains("id") &&
                 (envelope.contains("result") || envelope.contains("error"))) {
                 return {};
             }
-            return {false, rpc_error(-32600, "JSON-RPC request is missing method",
-                                     readable_id(envelope))};
+            return {false, rpc_error(-32600, "JSON-RPC request is missing method", readable_id(envelope))};
         }
         if (!envelope["method"].is_string()) {
-            return {false, rpc_error(-32600, "JSON-RPC method must be a string",
-                                     readable_id(envelope))};
+            return {false, rpc_error(-32600, "JSON-RPC method must be a string", readable_id(envelope))};
         }
 
         const bool notification = !envelope.contains("id");
-        json id = notification ? json(nullptr) : envelope["id"];
+        json       id           = notification ? json(nullptr) : envelope["id"];
         if (!notification && !valid_request_id(id)) {
             return {false, rpc_error(-32600, "JSON-RPC id must be a string or integer", nullptr)};
         }
@@ -620,145 +1640,58 @@ struct MCPServer::Impl {
 
         if (notification) {
             if (method == "notifications/initialized") {
-                if (initialize_seen.load(std::memory_order_acquire)) {
-                    operational.store(true, std::memory_order_release);
+                if (initialize_completed.load(std::memory_order_acquire)) {
+                    if (auto session = active_session()) {
+                        dispatch_notification(session, envelope);
+                        operational.store(true, std::memory_order_release);
+                    }
                 }
             } else if (method == "notifications/cancelled") {
-                handle_cancel(params);
+                if (params.is_object() && params.contains("requestId") && valid_request_id(params["requestId"])) {
+                    dispatch_notification(active_session(), envelope);
+                }
             }
             return {};
         }
 
-        if (method == "ping") return {false, rpc_result(json::object(), id)};
-        if (method == "initialize") return {false, handle_initialize(params, id)};
+        if (method == "ping") {
+            if (auto session = active_session()) {
+                return dispatch_session(session, envelope, false, std::move(deliver));
+            }
+            return {false, rpc_result(json::object(), id)};
+        }
+        if (method == "initialize") return {false, handle_initialize(envelope, params, id)};
         if (!operational.load(std::memory_order_acquire)) {
             return {false, rpc_error(-32002, "MCP server is not initialized", id)};
         }
-        if (method == "tools/list") return {false, handle_tools_list(params, id)};
-        if (method == "tools/call") {
-            auto response = handle_tools_call(params, id, std::move(deliver));
-            return {response.is_null(), std::move(response)};
-        }
+        if (method == "tools/list") return handle_tools_list(envelope, params, id, std::move(deliver));
+        if (method == "tools/call") return handle_tools_call(envelope, params, id, std::move(deliver));
+
         MCPServer::MethodHandler extension_handler;
+        json                     ext_snapshot;
         {
             std::lock_guard lk(tools_mu);
             auto            it = methods.find(method);
             if (it != methods.end()) extension_handler = it->second;
+            ext_snapshot = client_extensions;
         }
         if (extension_handler) {
             try {
-                json context = {{"extensions", client_extensions}};
-                return {false, rpc_result(extension_handler(params, context), id)};
+                json context = {{"extensions", ext_snapshot}};
+                return {false, rpc_result(ensure_valid_utf8_json(extension_handler(params, context)), id)};
             } catch (const std::invalid_argument& error) {
                 return {false, rpc_error(-32602, error.what(), id)};
             } catch (...) {
-                // Exception text never crosses the wire (MCP-S-20).
-                return {false, rpc_error(-32603, "Internal error", id)};
+                return {false, rpc_error(kInternalError, "Internal error", id)};
             }
+        }
+        if (auto session = active_session()) {
+            return dispatch_session(session, envelope, false, std::move(deliver));
         }
         return {false, rpc_error(-32601, "Method not found: " + method, id)};
     }
 
-    void start_workers() {
-        workers.reserve(config.max_concurrent_calls);
-        try {
-            for (std::size_t i = 0; i < config.max_concurrent_calls; ++i) {
-                workers.emplace_back([this] { worker_loop(); });
-            }
-        } catch (...) {
-            stopping.store(true, std::memory_order_release);
-            calls_cv.notify_all();
-            for (auto& worker : workers) {
-                if (worker.joinable()) worker.join();
-            }
-            workers.clear();
-            throw;
-        }
-    }
-
-    void worker_loop() {
-        struct WorkerThreadScope {
-            const void* previous;
-            explicit WorkerThreadScope(const void* self) noexcept : previous(g_active_worker_impl) {
-                g_active_worker_impl = self;
-            }
-            ~WorkerThreadScope() { g_active_worker_impl = previous; }
-        } worker_scope{this};
-
-        while (true) {
-            std::shared_ptr<CallTask> task;
-            {
-                std::unique_lock lk(calls_mu);
-                calls_cv.wait(lk, [this] {
-                    return stopping.load(std::memory_order_acquire) || !queue.empty();
-                });
-                if (queue.empty()) return;
-                task = std::move(queue.front());
-                queue.pop_front();
-            }
-
-            json result_json;
-            std::exception_ptr failure;
-            try {
-                task->cancel->throw_if_cancelled("before tool execution");
-                if (task->tool.raw_handler) {
-                    result_json = task->tool.raw_handler(task->arguments, task->cancel, task->meta);
-                    if (!result_json.is_object()) {
-                        throw std::invalid_argument("raw MCP tool handler must return an object");
-                    }
-                } else {
-                    auto result = task->tool.handler(task->arguments, task->cancel);
-                    result      = CallToolResult::from_json(result.to_json());
-                    if (!result.is_error && !task->tool.definition.output_schema.is_null()) {
-                        // A result that breaks the tool's own outputSchema is
-                        // a tool error the client may read: the validator's
-                        // diagnostic names the schema path, not handler text.
-                        std::string problem;
-                        if (result.structured_content.is_null()) {
-                            problem = "tool advertised outputSchema but returned no "
-                                      "structuredContent";
-                        } else {
-                            try {
-                                validate_json_value(result.structured_content,
-                                                    task->tool.definition.output_schema,
-                                                    "MCP tool structuredContent", "$");
-                            } catch (const std::invalid_argument& error) {
-                                problem = error.what();
-                            }
-                        }
-                        if (!problem.empty()) {
-                            result = tool_error("Tool result does not match its outputSchema: " +
-                                                problem);
-                            result.meta = json{{"io.neograph/failure",
-                                                {{"code", "NG.LogicError"},
-                                                 {"retryable", false},
-                                                 {"retryable_by_class", false}}}};
-                        }
-                    }
-                    result_json = result.to_json();
-                }
-                task->cancel->throw_if_cancelled("after tool execution");
-            } catch (...) {
-                failure = std::current_exception();
-            }
-
-            {
-                std::lock_guard lk(calls_mu);
-                active.erase(task->key);
-            }
-            if (failure && task->client_cancelled.load(std::memory_order_acquire)) {
-                deliver(*task, std::nullopt);
-                continue;
-            }
-            deliver(*task,
-                    failure ? failure_response(failure, *task->cancel,
-                                               stopping.load(std::memory_order_acquire), task->id)
-                            : rpc_result(shaped_call_result(result_json, protocol_version()),
-                                         task->id));
-        }
-    }
-
-    json handle_initialize(const json& params, const json& id) {
+    json handle_initialize(const json& envelope, const json& params, const json& id) {
         if (initialize_seen.exchange(true, std::memory_order_acq_rel)) {
             return rpc_error(-32600, "MCP initialize may only be sent once", id);
         }
@@ -771,135 +1704,184 @@ struct MCPServer::Impl {
                 -32602, "initialize requires protocolVersion, capabilities, and clientInfo", id);
         }
 
-        // D2: answer the revision the client asks for when this server
-        // supports it, and the newest one otherwise (MCP lifecycle, "Version
-        // Negotiation").
-        const auto requested = params["protocolVersion"].get<std::string>();
-        const std::string version =
-            is_supported_protocol_version(requested) ? requested : MCP_PROTOCOL_VERSION;
+        const auto client_capabilities = params.value("capabilities", json::object());
+        const json client_ext          = client_capabilities.contains("extensions") &&
+                                                client_capabilities["extensions"].is_object()
+                                            ? client_capabilities["extensions"]
+                                            : json::object();
+
+        std::shared_ptr<neomcp::Session> session;
+        try {
+            session = create_backend(client_ext);
+        } catch (...) {
+            initialize_seen.store(false, std::memory_order_release);
+            throw;
+        }
+        if (!session) {
+            return rpc_error(kServerError, "MCP server is stopping", id);
+        }
+
+        Outcome init_outcome = dispatch_session(session, envelope, false, {});
+        json    response     = std::move(init_outcome.response);
+        if (!response.contains("result") || !response["result"].is_object()) {
+            std::unique_ptr<neomcp::Server>  server_to_reset;
+            std::shared_ptr<neomcp::Session> session_to_close;
+            {
+                std::lock_guard lk(lifecycle_mu);
+                server_to_reset  = std::move(backend_server);
+                session_to_close = std::move(backend_session);
+            }
+            server_to_reset.reset();
+            if (session_to_close) {
+                with_session_receive([&] { session_to_close->close(); });
+                session_to_close.reset();
+            }
+            initialize_seen.store(false, std::memory_order_release);
+            return response;
+        }
+
+        const auto version = response["result"].value("protocolVersion", std::string(MCP_PROTOCOL_VERSION));
         {
             std::lock_guard lk(version_mu);
             negotiated_version = version;
         }
-        json result = {
-            {"protocolVersion", version},
-            {"capabilities", {{"tools", {{"listChanged", false}}}}},
-            {"serverInfo", config.server_info},
-        };
-        const auto client_capabilities = params.value("capabilities", json::object());
-        client_extensions              = client_capabilities.value("extensions", json::object());
-        if (!extensions.empty()) {
-            result["capabilities"]["extensions"] = extensions;
+        if (!response["result"].contains("capabilities") || !response["result"]["capabilities"].is_object()) {
+            response["result"]["capabilities"] = json::object();
         }
-        if (!config.instructions.empty()) {
-            result["instructions"] = config.instructions;
-        }
-        return rpc_result(std::move(result), id);
-    }
-
-    json handle_tools_list(const json& params, const json& id) {
-        if (!params.is_null() && !params.is_object()) {
-            return rpc_error(-32602, "tools/list params must be an object", id);
-        }
-        if (params.is_object() && params.contains("cursor")) {
-            return rpc_error(-32602, "tools/list cursor is invalid: this catalogue is unpaged", id);
-        }
-
-        const auto version = protocol_version();
-        json listed = json::array();
+        response["result"]["capabilities"]["tools"]["listChanged"] = false;
         {
             std::lock_guard lk(tools_mu);
-            for (const auto& [name, tool] : tools) {
-                (void)name;
-                listed.push_back(shaped_tool(tool.definition.to_json(), version));
+            client_extensions = client_ext;
+            if (!extensions.empty()) {
+                response["result"]["capabilities"]["extensions"] = extensions;
             }
         }
-        return rpc_result({{"tools", std::move(listed)}}, id);
+        initialize_completed.store(true, std::memory_order_release);
+        return response;
     }
 
-    json handle_tools_call(const json& params, const json& id, Deliver deliver) {
+    Outcome handle_tools_list(const json& envelope, const json& params, const json& id, Deliver deliver) {
+        if (!params.is_null() && !params.is_object()) {
+            return {false, rpc_error(-32602, "tools/list params must be an object", id)};
+        }
+        if (params.is_object() && params.contains("cursor")) {
+            return {false, rpc_error(-32602, "tools/list cursor is invalid: this catalogue is unpaged", id)};
+        }
+        if (auto session = active_session()) {
+            return dispatch_session(session, envelope, false, std::move(deliver));
+        }
+        return {false, rpc_error(kServerError, "MCP server is stopping", id)};
+    }
+
+    Outcome handle_tools_call(const json& envelope, const json& params, const json& id, Deliver deliver) {
         if (!params.is_object() || !params.contains("name") || !params["name"].is_string() ||
             params["name"].get<std::string>().empty()) {
-            return rpc_error(-32602, "tools/call requires a non-empty name", id);
+            return {false, rpc_error(-32602, "tools/call requires a non-empty name", id)};
         }
         json arguments = params.value("arguments", json::object());
         if (!arguments.is_object()) {
-            return rpc_error(-32602, "tools/call arguments must be an object", id);
+            return {false, rpc_error(-32602, "tools/call arguments must be an object", id)};
         }
         json meta = params.value("_meta", json::object());
         if (!meta.is_object()) {
-            return rpc_error(-32602, "tools/call _meta must be an object", id);
+            return {false, rpc_error(-32602, "tools/call _meta must be an object", id)};
         }
 
-        RegisteredTool tool;
-        const auto name = params["name"].get<std::string>();
+        std::shared_ptr<const neomcp::json_schema::Validator> input_validator;
+        const auto                                            name = params["name"].get<std::string>();
         {
             std::lock_guard lk(tools_mu);
-            auto it = tools.find(name);
+            auto            it = tools.find(name);
             if (it == tools.end()) {
-                // MCP 2025-11-25 server/tools, "Error Handling": an unknown tool
-                // is a protocol error (MCP-S-06).
-                return rpc_error(-32602, "Unknown tool: " + name, id,
-                                 {{"code", "NG.ToolNotFound"}});
+                return {false, rpc_error(-32602, "Unknown tool: " + name, id,
+                                         {{"code", "NG.ToolNotFound"}})};
             }
-            tool = it->second;
+            input_validator = it->second.spec->input_validator;
         }
         try {
-            validate_json_value(arguments, tool.definition.input_schema, "MCP tool arguments", "$");
+            if (auto issue = input_validator->validate(to_neomcp_json(arguments))) {
+                auto refused = tool_error(format_schema_issue("MCP tool arguments", *issue));
+                refused.meta = json{{"io.neograph/failure",
+                                     {{"code", "NG.InvalidRequest"},
+                                      {"retryable", false},
+                                      {"retryable_by_class", false}}}};
+                return {false, rpc_result(refused.to_json(), id)};
+            }
         } catch (const std::exception& e) {
-            // The handler never ran, and the same arguments are refused
-            // again: the marker tells a NeoGraph client that nothing happened.
             auto refused = tool_error(e.what());
             refused.meta = json{{"io.neograph/failure",
                                  {{"code", "NG.InvalidRequest"},
                                   {"retryable", false},
                                   {"retryable_by_class", false}}}};
-            return rpc_result(refused.to_json(), id);
+            return {false, rpc_result(refused.to_json(), id)};
         }
 
-        auto task = std::make_shared<CallTask>();
-        task->id = id;
-        task->key = request_key(id);
-        task->arguments = std::move(arguments);
-        task->meta                                     = std::move(meta);
-        task->meta["io.neograph/negotiatedExtensions"] = client_extensions;
-        task->tool = std::move(tool);
-        task->cancel = std::make_shared<graph::CancelToken>();
-        task->deliver = std::move(deliver);
+        if (stopping.load(std::memory_order_acquire)) {
+            return {false, rpc_error(kServerError, "MCP server is stopping", id)};
+        }
 
+        std::uint64_t call_seq = 0;
         {
-            std::lock_guard lk(calls_mu);
-            if (stopping.load(std::memory_order_acquire)) {
-                return rpc_error(-32000, "MCP server is stopping", id);
-            }
-            if (active.contains(task->key)) {
-                return rpc_error(-32600, "duplicate in-flight request id", id);
-            }
-            const auto capacity = config.max_concurrent_calls + config.max_pending_calls;
-            if (active.size() >= capacity) {
-                return rpc_error(-32000, "MCP tool queue is full", id, {{"capacity", capacity}});
-            }
-            active.emplace(task->key, task);
-            queue.push_back(task);
+            std::lock_guard clk(call_slots_mu);
+            call_seq = next_call_seq++;
+            call_slots.emplace(call_seq, std::make_shared<CallSlot>());
         }
-        calls_cv.notify_one();
-        return nullptr;
+        json forwarded_envelope      = envelope;
+        json forwarded_params        = params;
+        meta["__ng_call_seq"]        = call_seq;
+        forwarded_params["_meta"]    = std::move(meta);
+        forwarded_envelope["params"] = std::move(forwarded_params);
+        return dispatch_session(active_session(), forwarded_envelope, true, std::move(deliver), call_seq);
+    }
+    static void finish_stop_thunk(void* ctx) {
+        auto* self = static_cast<Impl*>(ctx);
+        {
+            std::lock_guard lk(self->stop_mu);
+            self->stop_owner = std::this_thread::get_id();
+        }
+        self->finish_teardown();
     }
 
-    void handle_cancel(const json& params) {
-        if (!params.is_object() || !params.contains("requestId") ||
-            !valid_request_id(params["requestId"])) {
-            return;
-        }
-        std::shared_ptr<CallTask> task;
+    void finish_teardown() {
+        struct StopDoneGuard {
+            Impl& self;
+            ~StopDoneGuard() {
+                {
+                    std::lock_guard lk(self.stop_mu);
+                    self.stop_in_progress = false;
+                    self.stop_done        = true;
+                    self.stop_owner       = {};
+                }
+                self.stop_cv.notify_all();
+            }
+        } stop_done_guard{*this};
+
+        std::unique_ptr<neomcp::Server> server_to_stop;
         {
-            std::lock_guard lk(calls_mu);
-            auto it = active.find(request_key(params["requestId"]));
-            if (it != active.end()) task = it->second;
+            std::lock_guard lk(lifecycle_mu);
+            server_to_stop = std::move(backend_server);
         }
-        if (task) {
-            task->client_cancelled.store(true, std::memory_order_release);
-            task->cancel->cancel();
+        // Destroy backend_server while backend_session stays open so ServerCore::shutdown() cancels
+        // in-flight handlers, fails queued calls, and joins all worker threads through OutputSink.
+        server_to_stop.reset();
+
+        std::shared_ptr<neomcp::Session> session_to_close;
+        {
+            std::lock_guard lk(lifecycle_mu);
+            session_to_close = std::move(backend_session);
+        }
+        if (session_to_close) {
+            with_session_receive([&] { session_to_close->close(); });
+        }
+        session_to_close.reset();
+
+        {
+            std::lock_guard lk(raw_results_mu);
+            raw_results.clear();
+        }
+        {
+            std::lock_guard lk(call_slots_mu);
+            call_slots.clear();
         }
     }
 
@@ -908,7 +1890,7 @@ struct MCPServer::Impl {
         std::mutex    mu;
         void          write(const json& message) {
             std::lock_guard lk(mu);
-            out << message.dump() << '\n';
+            out << safe_dump(message) << '\n';
             out.flush();
         }
     };
@@ -930,9 +1912,6 @@ struct MCPServer::Impl {
             sink.write(rpc_error(kParseError, "Parse error", nullptr));
             return;
         }
-        // Every outcome is written as it comes: at once, or from a worker
-        // when a tool call (or a batch holding one) completes. stop() below
-        // waits for the workers, so none writes after this returns.
         try {
             server.handle_message(message, [&sink](std::optional<json> outcome) {
                 if (outcome) sink.write(*outcome);
@@ -1088,7 +2067,6 @@ MCPServer::MCPServer(MCPServerConfig config) : impl_(std::make_unique<Impl>(std:
     if (impl_->config.max_frame_bytes == 0) {
         throw std::invalid_argument("MCP max_frame_bytes must be positive");
     }
-    impl_->start_workers();
 }
 
 MCPServer::~MCPServer() {
@@ -1097,14 +2075,14 @@ MCPServer::~MCPServer() {
 
 void MCPServer::register_tool(ToolDefinition definition, ToolHandler handler) {
     if (!handler) throw std::invalid_argument("MCP tool handler must be callable");
+    auto       reg  = Impl::validated_definition(std::move(definition));
+    const auto name = reg.spec->definition.name;
+    reg.handler     = std::move(handler);
+    std::lock_guard lk(impl_->tools_mu);
     if (impl_->initialize_seen.load(std::memory_order_acquire)) {
         throw std::logic_error("MCP tools must be registered before initialize");
     }
-    definition = validated_definition(std::move(definition));
-    const auto name = definition.name;
-    std::lock_guard lk(impl_->tools_mu);
-    auto [it, inserted] = impl_->tools.emplace(
-        name, Impl::RegisteredTool{std::move(definition), std::move(handler), {}});
+    auto [it, inserted] = impl_->tools.emplace(name, std::move(reg));
     if (!inserted) {
         throw std::invalid_argument("duplicate MCP tool name: " + it->first);
     }
@@ -1112,14 +2090,14 @@ void MCPServer::register_tool(ToolDefinition definition, ToolHandler handler) {
 
 void MCPServer::register_raw_tool(ToolDefinition definition, RawToolHandler handler) {
     if (!handler) throw std::invalid_argument("MCP raw tool handler must be callable");
+    auto       reg  = Impl::validated_definition(std::move(definition));
+    const auto name = reg.spec->definition.name;
+    reg.raw_handler = std::move(handler);
+    std::lock_guard lk(impl_->tools_mu);
     if (impl_->initialize_seen.load(std::memory_order_acquire)) {
         throw std::logic_error("MCP tools must be registered before initialize");
     }
-    definition = validated_definition(std::move(definition));
-    const auto      name = definition.name;
-    std::lock_guard lk(impl_->tools_mu);
-    auto [it, inserted] = impl_->tools.emplace(
-        name, Impl::RegisteredTool{std::move(definition), {}, std::move(handler)});
+    auto [it, inserted] = impl_->tools.emplace(name, std::move(reg));
     if (!inserted) {
         throw std::invalid_argument("duplicate MCP tool name: " + it->first);
     }
@@ -1129,10 +2107,10 @@ void MCPServer::register_method(std::string method, MethodHandler handler) {
     if (method.empty() || !handler) {
         throw std::invalid_argument("MCP extension method requires a name and callable handler");
     }
+    std::lock_guard lk(impl_->tools_mu);
     if (impl_->initialize_seen.load(std::memory_order_acquire)) {
         throw std::logic_error("MCP methods must be registered before initialize");
     }
-    std::lock_guard lk(impl_->tools_mu);
     auto [it, inserted] = impl_->methods.emplace(std::move(method), std::move(handler));
     if (!inserted) {
         throw std::invalid_argument("duplicate MCP method name: " + it->first);
@@ -1143,14 +2121,14 @@ void MCPServer::register_extension(std::string identifier, json settings) {
     if (identifier.empty() || !settings.is_object()) {
         throw std::invalid_argument("MCP extension requires an identifier and object settings");
     }
+    std::lock_guard lk(impl_->tools_mu);
     if (impl_->initialize_seen.load(std::memory_order_acquire)) {
         throw std::logic_error("MCP extensions must be registered before initialize");
     }
-    std::lock_guard lk(impl_->tools_mu);
     if (impl_->extensions.contains(identifier)) {
         throw std::invalid_argument("duplicate MCP extension: " + identifier);
     }
-    impl_->extensions[identifier] = std::move(settings);
+    impl_->extensions[identifier] = ensure_valid_utf8_json(std::move(settings));
 }
 
 json MCPServer::handle_message(const json& envelope) {
@@ -1159,7 +2137,7 @@ json MCPServer::handle_message(const json& envelope) {
 }
 
 void MCPServer::handle_message(const json& message, Reply reply) {
-    auto shared = std::make_shared<Reply>(std::move(reply));
+    auto shared  = std::make_shared<Reply>(std::move(reply));
     auto outcome = impl_->process(message, [shared](std::optional<json> response) {
         (*shared)(std::move(response));
     });
@@ -1209,53 +2187,43 @@ void MCPServer::stop() {
         }
     }
 #endif
-    const bool on_worker = (g_active_worker_impl == static_cast<const void*>(impl_.get()));
+    const bool on_worker = (g_active_worker_impl == impl_.get());
 
-    bool do_join = false;
+    bool do_inline_teardown = false;
     {
         std::unique_lock lk(impl_->stop_mu);
         if (impl_->stop_done) {
-            return;
-        }
-        if (impl_->stop_in_progress) {
+            if (on_worker) return;
+        } else if (impl_->stop_in_progress) {
             if (on_worker || impl_->stop_owner == std::this_thread::get_id()) return;
             impl_->stop_cv.wait(lk, [&] { return impl_->stop_done; });
+        } else if (on_worker) {
+            impl_->stop_in_progress = true;
+            impl_->stop_owner       = {};
+            try {
+                impl_->async_stop_thread = spawn_stop_thread_helper(impl_.get(), &Impl::finish_stop_thunk);
+            } catch (...) {
+                impl_->stop_in_progress = false;
+                throw;
+            }
             return;
-        }
-        if (!on_worker) {
+        } else {
             impl_->stop_in_progress = true;
             impl_->stop_owner       = std::this_thread::get_id();
-            do_join                 = true;
+            do_inline_teardown      = true;
         }
     }
 
-    {
-        std::lock_guard lk(impl_->calls_mu);
-        for (auto& [key, task] : impl_->active) {
-            (void)key;
-            task->cancel->cancel();
-        }
-    }
-    impl_->calls_cv.notify_all();
-
-    if (!do_join) {
+    if (do_inline_teardown) {
+        impl_->finish_teardown();
         return;
     }
 
-    struct StopFinishGuard {
-        Impl& impl;
-        ~StopFinishGuard() {
-            std::lock_guard lk(impl.stop_mu);
-            impl.stop_in_progress = false;
-            impl.stop_done        = true;
-            impl.stop_cv.notify_all();
-        }
-    } finish_guard{*impl_};
-
-    for (auto& worker : impl_->workers) {
-        if (worker.joinable()) worker.join();
+    std::lock_guard jlk(impl_->stop_join_mu);
+    if (impl_->async_stop_thread.joinable() &&
+        impl_->async_stop_thread.get_id() != std::this_thread::get_id()) {
+        impl_->async_stop_thread.join();
     }
-    impl_->workers.clear();
 }
 
 bool MCPServer::initialized() const {
@@ -1271,6 +2239,21 @@ std::string MCPServer::protocol_version() const {
 }
 
 namespace detail {
+
+std::uint64_t mcp_schema_validator_cache_misses_for_testing() noexcept {
+    return g_mcp_schema_validator_cache_misses.load(std::memory_order_relaxed);
+}
+
+std::uint64_t mcp_tool_spec_cache_misses_for_testing() noexcept {
+    return g_mcp_tool_spec_cache_misses.load(std::memory_order_relaxed);
+}
+
+void clear_mcp_tool_spec_caches_for_testing() noexcept {
+    validated_tool_spec_cache().clear();
+    schema_validator_cache().clear();
+    g_mcp_schema_validator_cache_misses.store(0, std::memory_order_relaxed);
+    g_mcp_tool_spec_cache_misses.store(0, std::memory_order_relaxed);
+}
 
 void MCPServerStdioAccess::run_on_fd(MCPServer& server, int in_fd, std::ostream& out) {
     server.impl_->run_fd(server, in_fd, out);

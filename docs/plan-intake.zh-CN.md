@@ -1,4 +1,4 @@
-<!-- neograph-i18n: source=docs/plan-intake.md locale=zh-CN source_sha256=69600014da30bc764c1fde85c2622f45ee13bd5f0a98c35f647aeff50dc58cc9 -->
+<!-- neograph-i18n: source=docs/plan-intake.md locale=zh-CN source_sha256=733d1c5ab95c775e889b932a47942c84895bd9b0f062c599fe046b049f47c920 -->
 # Plan intake 与 plan repair
 
 **Languages:** [English](plan-intake.md) | [한국어](plan-intake.ko.md) | [日本語](plan-intake.ja.md) | [简体中文](plan-intake.zh-CN.md)
@@ -182,6 +182,17 @@ task 可以声明 `max_attempts`（从 1 到宿主的 `TaskGraphProposalLimits::
 - 每次尝试都是一个独立的子运行，run id 由尝试 identity 推出，拿到 task 的全部预算。
 - 重试发生在下一次扫描图的时候，与新就绪的 task 一样处理：依赖被重试 task 的 task 会等待，在 `fail_fast` 策略下，可重试的失败也不会取消其他 task。
 - 下一次尝试开始前发生崩溃，会重新启动同一次尝试；它的子运行已经带着那个失败，所以会再次得出同样的判定。
+
+## 子运行暂停的 task
+
+当 task 的子运行暂停（`Interrupted`）或以 `AmbiguousEffect` 结束时，task 会以 `active` 保留在 fragment 记录中，连同它的 `child_run_id`、尝试编号和尝试 identity，除非下面的排序取消了它，并且绝不会用新的子运行重试。一批结束时，expansion 按 join 规则对 task 排序：
+
+- 取消排在最前，但当所等待的子运行处于 `AmbiguousEffect` 时，取消该运行会被拒绝：expansion 运行期间到达的、对该运行、某个祖先或 expansion 作用域的取消会使它结束，在保留 `AmbiguousEffect` task 及其子运行的同时，其余暂停的 task 被记录为 `cancelled` 且其子运行被取消。取消没有 `AmbiguousEffect` 后代的已暂停运行，会取消它所等待的子运行。
+- 在 `fail_fast` 下旁边有失败的 task 时，不会询问普通问题：该 task 被记录为 `cancelled`（`P_TASK_FAIL_FAST`），它的子运行被取消，尚未开始的 task 也一样。因不确定的副作用（`kind == "tool_effect_reconciliation"`）而暂停的 task 绝不会被 `fail_fast` 取消：expansion 只在这类 task 上暂停，待它们都有了结果后，除非有 task 的子运行以 `AmbiguousEffect` 结束，否则以 `Failed` 结束。
+- 否则，expansion 在每个暂停的 task 上暂停。在 `collect` 下，即使旁边有失败也是如此，并在每个 task 都有了结果后，除非有 task 的子运行以 `AmbiguousEffect` 结束，否则报告失败。
+- expansion 暂停时，父以 `Interrupted` 结束，对父的恢复或对账会被 `P_CHILD_INTERRUPTED` 拒绝；`witness.child_run_ids` 列出 expansion 仍在等待的子运行。不论 fragment 中 task 的顺序如何，不确定的副作用都先于普通问题被报告。
+- 当 expansion 没有在任何 task 上暂停时，子运行以 `AmbiguousEffect` 结束的 task 会让父以 `AmbiguousEffect` 结束、记录其等待的子运行并保留该子运行；对该父运行直接恢复或对账同样会被 `P_CHILD_INTERRUPTED` 拒绝。
+- expansion 所等待的每个子运行都结束后，运行时从 `Interrupted` 或 `AmbiguousEffect` 继续父，每个暂停的 task 以同样的尝试重新加入它已有的子运行。
 
 ## plan repair
 

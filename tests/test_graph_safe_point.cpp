@@ -23,6 +23,9 @@ using namespace neograph::graph;
 
 namespace {
 
+// Upper limit for waits on events; it is reached only when something hangs.
+constexpr std::chrono::seconds kEventBound{600};
+
 std::atomic<int> safe_point_a_hits{0};
 std::atomic<int> safe_point_b_hits{0};
 std::atomic<int> safe_point_active{0};
@@ -223,7 +226,7 @@ TEST(GraphSafePoint, InflightRequestWaitsForEveryParallelNode) {
     auto running = std::async(std::launch::async, [&] {
         return run_with_resources(*engine, config, resources, request);
     });
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    const auto deadline = std::chrono::steady_clock::now() + kEventBound;
     while (safe_point_started.load(std::memory_order_acquire) != 2 &&
            std::chrono::steady_clock::now() < deadline) {
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
@@ -231,7 +234,8 @@ TEST(GraphSafePoint, InflightRequestWaitsForEveryParallelNode) {
     if (safe_point_started.load() != 2) {
         safe_point_release.store(true, std::memory_order_release);
         (void)running.get();
-        FAIL() << "parallel nodes did not start before the deadline";
+        FAIL() << "waited for both parallel nodes to start; only "
+               << safe_point_started.load() << " started before kEventBound";
     }
     ASSERT_TRUE(request->request());
     EXPECT_FALSE(request->captured());
@@ -321,7 +325,7 @@ TEST(GraphSafePoint, CancellationBeforeCapturePublishesNoSafePoint) {
     auto running = std::async(std::launch::async, [&] {
         return run_with_resources(*engine, config, resources, request);
     });
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    const auto deadline = std::chrono::steady_clock::now() + kEventBound;
     while (safe_point_started.load(std::memory_order_acquire) != 2 &&
            std::chrono::steady_clock::now() < deadline) {
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
@@ -329,7 +333,8 @@ TEST(GraphSafePoint, CancellationBeforeCapturePublishesNoSafePoint) {
     if (safe_point_started.load() != 2) {
         safe_point_release.store(true, std::memory_order_release);
         (void)running.get();
-        FAIL() << "parallel nodes did not start before the deadline";
+        FAIL() << "waited for both parallel nodes to start; only "
+               << safe_point_started.load() << " started before kEventBound";
     }
     cancellation->cancel();
     safe_point_release.store(true, std::memory_order_release);

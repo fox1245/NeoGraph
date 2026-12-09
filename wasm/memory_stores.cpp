@@ -240,16 +240,25 @@ std::string memory_store_methods(std::string_view member) {
     return names.dump();
 }
 
+std::string call_sync_store(const SyncStoreView& set, std::string_view member, std::string_view method,
+                            std::string_view arguments) {
+    const auto parsed = json::parse(arguments);
+    if (member == "transitions") return dispatch(transition_handlers(), set.transitions, member, method, parsed);
+    if (member == "programs") return dispatch(program_handlers(), set.programs, member, method, parsed);
+    if (member == "grants") return dispatch(grant_handlers(), set.grants, member, method, parsed);
+    if (member == "fragments") return dispatch(fragment_handlers(), set.fragments, member, method, parsed);
+    if (member == "modules") return dispatch(module_handlers(), set.modules, member, method, parsed);
+    throw std::invalid_argument("no store named '" + std::string(member) + "'");
+}
+
 std::string call_memory_store(MemoryStoreSet& set, std::string_view member, std::string_view method,
                               std::string_view arguments) {
-    const auto parsed = json::parse(arguments);
-    if (member == "transitions") return dispatch(transition_handlers(), *set.transitions, member, method, parsed);
-    if (member == "programs") return dispatch(program_handlers(), *set.programs, member, method, parsed);
-    if (member == "grants") return dispatch(grant_handlers(), *set.grants, member, method, parsed);
-    if (member == "fragments") return dispatch(fragment_handlers(), *set.fragments, member, method, parsed);
-    if (member == "modules") return dispatch(module_handlers(), *set.modules, member, method, parsed);
-    if (member == "checkpoints") return dispatch(checkpoint_handlers(), *set.checkpoints, member, method, parsed);
-    throw std::invalid_argument("no store named '" + std::string(member) + "'");
+    if (member == "checkpoints") {
+        const auto parsed = json::parse(arguments);
+        return dispatch(checkpoint_handlers(), *set.checkpoints, member, method, parsed);
+    }
+    return call_sync_store({*set.transitions, *set.programs, *set.grants, *set.fragments, *set.modules}, member, method,
+                           arguments);
 }
 
 }  // namespace neograph::wasm

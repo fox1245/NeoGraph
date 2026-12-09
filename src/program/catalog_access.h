@@ -3,6 +3,8 @@
 #include <neograph/graph/engine.h>
 #include <neograph/program/catalog.h>
 
+#include "end_room.h"
+
 #include <cstdint>
 #include <map>
 #include <memory>
@@ -34,6 +36,13 @@ struct MaterializedProgram {
     ProgramVersion                              version;
     std::shared_ptr<const PinnedCoreGeneration> root;
     std::map<std::uint32_t, AdmittedNativeControlBinding> native_bindings;
+    std::string                                 input_contract_fingerprint;
+    std::string                                 output_contract_fingerprint;
+    bool                                        has_dynamic_expansion = false;
+    bool                                        policy_covers_closure = false;
+    /// What this materialization keeps to know the room of its runs' barest ends (end_room.h): it lives as long as the
+    /// materialization does, whichever catalogue or run holds it last.
+    std::shared_ptr<EndRoomModels> end_room_models = std::make_shared<EndRoomModels>();
 };
 
 class CatalogRuntimeAccess {
@@ -63,6 +72,8 @@ public:
     // The same operations, awaited (arguments by value). They are the bodies of the four above.
     static asio::awaitable<std::shared_ptr<const MaterializedProgram>> pin_async(
         const ProgramCatalog& catalog, ProgramVersion version);
+    static asio::awaitable<std::shared_ptr<const MaterializedProgram>> resolve_and_pin_async(
+        ProgramCatalog& catalog, std::string owner_scope, std::string version_id);
     static asio::awaitable<std::shared_ptr<const MaterializedProgram>> pin_with_binding_async(
         ProgramCatalog& catalog, std::string owner_scope, std::string version_id,
         CatalogCapabilityBinding binding);

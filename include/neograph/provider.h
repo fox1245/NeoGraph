@@ -455,7 +455,7 @@ NEOGRAPH_API bool on_blocking_bridge(const asio::any_io_executor& executor) noex
 /// The SDK's refusal of such a call: Misuse, `runtime.blocking.host_pumped`, nothing sent.
 NEOGRAPH_API sp::runtime::Result blocking_bridge_refusal();
 /// Whether `GraphNode::run` requires provider calls on the calling thread to
-/// cross the run's provider call broker or model-token budget mediation.
+/// cross the run's provider call broker or model-token budget mediation (#86).
 enum class ProviderMediationRequirement : std::uint8_t {
     None = 0,
     BrokerRequired = 1,
@@ -467,10 +467,21 @@ NEOGRAPH_API asio::awaitable<sp::runtime::Result> provider_mediation_refusal_asy
     ProviderMediationRequirement requirement);
 /// Returns the violated mediation requirement if `invoke_provider` or
 /// `RuntimeInterpositionController::invoke_async` is not permitted under
-/// the calling thread's active GraphNode::run mediation policy.
+/// the calling thread's active GraphNode::run mediation policy (#86).
 NEOGRAPH_API std::optional<ProviderMediationRequirement> check_provider_invocation_mediation(
     const graph::ProviderCallBroker* broker,
     const graph::ProviderCallIdentity& identity) noexcept;
+/// Whether the calling thread runs inside an `AtBarriers` graph step whose prior
+/// deferred checkpoint state requires a durability sync before external effects.
+NEOGRAPH_API bool has_active_effect_durability_barrier() noexcept;
+/// Forces a durability barrier on the active `AtBarriers` checkpoint store(s)
+/// (unless the effect's own first write is a synced commit on `synced_effect_store`)
+/// and marks the current super-step so its step commit is also a barrier (B7).
+NEOGRAPH_API void ensure_effect_durability_barrier_sync(
+    const graph::CheckpointStore* synced_effect_store = nullptr);
+/// Async peer of `ensure_effect_durability_barrier_sync`.
+NEOGRAPH_API asio::awaitable<void> ensure_effect_durability_barrier_async(
+    const graph::CheckpointStore* synced_effect_store = nullptr);
 } // namespace detail
 
 /// Capability identity plus a single prepared, owned operation contract.
@@ -572,7 +583,11 @@ public:
             return sp::runtime::detail::typed_outcome(
                 *detail::provider_mediation_refusal(mediation), static_cast<const Outcome*>(nullptr));
         }
-        return require_endpoint_runtime()->complete(std::move(prepared));
+        auto client = require_endpoint_runtime();
+        if (prepared.valid()) {
+            detail::ensure_effect_durability_barrier_sync(nullptr);
+        }
+        return client->complete(std::move(prepared));
     }
     template <EndpointRequest Request>
     EndpointOutcomeOf<Request> complete_endpoint(Request request, sp::runtime::RunOptions options = {}) {
@@ -582,7 +597,9 @@ public:
                 *detail::provider_mediation_refusal(mediation),
                 static_cast<const EndpointOutcomeOf<Request>*>(nullptr));
         }
-        return require_endpoint_runtime()->complete(std::move(request), std::move(options));
+        auto client = require_endpoint_runtime();
+        detail::ensure_effect_durability_barrier_sync(nullptr);
+        return client->complete(std::move(request), std::move(options));
     }
     /// The same call without blocking a thread. The awaitable owns the client and
     /// the call; cancelling the awaiting coroutine cancels the call, and its
@@ -647,6 +664,9 @@ private:
             mediation != detail::ProviderMediationRequirement::None)
             co_return sp::runtime::detail::typed_outcome(*detail::provider_mediation_refusal(mediation),
                                                          static_cast<const Outcome*>(nullptr));
+        if (prepared.valid()) {
+            co_await detail::ensure_effect_durability_barrier_async(nullptr);
+        }
         sp::runtime::EndpointCall<Outcome> call;
         auto delivered = std::make_shared<std::optional<Outcome>>();
         try {

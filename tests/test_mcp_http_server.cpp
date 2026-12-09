@@ -14,7 +14,9 @@
 #include <neograph/tool_dispatch.h>
 #endif
 
+#ifdef NEOGRAPH_TESTS_HAVE_OPENSSL
 #define CPPHTTPLIB_OPENSSL_SUPPORT
+#endif
 #include <httplib.h>
 
 #include <asio/connect.hpp>

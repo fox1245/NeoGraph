@@ -83,7 +83,7 @@ The wheel on PyPI is built from release 0.16.0. Changes listed under *Unreleased
 
 ### C++
 
-You need a C++20 compiler, CMake 3.20 or newer, git, and the libcurl development files (libcurl 7.88 or newer; `libcurl4-openssl-dev` on Debian and Ubuntu). The first configure downloads the pinned SchemaProvider SDK, which Core requires even when no model call is made; for an offline machine, see [Build and run](#build-and-run) below.
+You need a C++20 compiler, CMake 3.20 or newer, git, and the libcurl development files (libcurl 7.88 or newer for SchemaProvider, or 8.5.0 or newer when `NEOGRAPH_BUILD_MCP_CLIENT` is enabled; `libcurl4-openssl-dev` on Debian and Ubuntu). The first configure downloads the pinned SchemaProvider SDK, which Core requires even when no model call is made; for an offline machine, see [Build and run](#build-and-run) below.
 
 NeoGraph has no tagged release that matches this documentation yet, so the project below fetches the `master` branch. Replace `master` with a commit hash to make the build reproducible.
 
@@ -239,7 +239,7 @@ The source declares which channels the node reads and writes, so `GraphEngine::b
 
 SchemaProvider is a required external SDK even when `NEOGRAPH_BUILD_LLM=OFF`, because Core exports its typed provider contracts. The commands below use an installed [SchemaProvider runtime package](https://github.com/fox1245/SchemaProvider): set `SCHEMAPROVIDER_PREFIX` to its install prefix. An explicit checkout supplied with `-DNEOGRAPH_SCHEMAPROVIDER_SOURCE_DIR=../SchemaProvider` takes precedence; otherwise CMake prefers an installed package and, if none is found, fetches the pinned public SDK archive. Set `NEOGRAPH_FETCH_SCHEMAPROVIDER=OFF` for an offline build with an installed package or explicit checkout. CMake does not guess a sibling checkout or use the removed bundled interpreter.
 
-Prerequisites include a C++20 compiler, CMake 3.20 or newer, and the SDK's runtime dependency libcurl 7.88 or newer; the SDK itself needs no OpenSSL, because its TLS comes from libcurl's backend. Full builds with NeoGraph's HTTPS components require OpenSSL 3. The default build also enables SQLite and PostgreSQL integrations; the command below disables unnecessary NeoGraph components without removing SDK dependencies. See [troubleshooting](docs/troubleshooting.md) for platform and build constraints.
+Prerequisites include a C++20 compiler, CMake 3.20 or newer, and libcurl development files (7.88+ for SchemaProvider, or 8.5.0+ when `NEOGRAPH_BUILD_MCP_CLIENT` is enabled; the SDK itself needs no OpenSSL, because its TLS comes from libcurl's backend). Full builds with NeoGraph's OpenSSL-backed HTTPS components require OpenSSL 3; MCP builds fetch pinned `neomcp` by default (pass `NEOGRAPH_NEOMCP_SOURCE_DIR` and `NEOGRAPH_FETCH_NEOMCP=OFF` offline, or disable MCP). The default build also enables SQLite and PostgreSQL integrations; the command below disables unnecessary NeoGraph components without removing SDK dependencies. See [troubleshooting](docs/troubleshooting.md) for platform and build constraints.
 
 ```bash
 git clone https://github.com/fox1245/NeoGraph.git
@@ -347,6 +347,8 @@ Measure a workload with its actual nodes, provider, stores, concurrency, and bui
 |---|---|
 | `NEOGRAPH_SCHEMAPROVIDER_SOURCE_DIR` | Explicit SDK checkout; takes precedence over installed-package discovery and fetching. |
 | `NEOGRAPH_FETCH_SCHEMAPROVIDER` | Fetch the pinned public SDK archive when no package is installed; default on. Disable for offline builds. |
+| `NEOGRAPH_NEOMCP_SOURCE_DIR` | Explicit `neomcp` checkout when MCP is enabled; takes precedence over fetching. |
+| `NEOGRAPH_FETCH_NEOMCP` | Fetch the pinned `neomcp` archive when no checkout is supplied; default on. Disable for offline builds. |
 | `NEOGRAPH_BUILD_PROGRAM` | Program runtime, catalogs, lineage, and migration; default off. |
 | `NEOGRAPH_BUILD_QUICKJS_CONTROL` | Embedded QuickJS Program authoring; default off. |
 | `NEOGRAPH_BUILD_PYBIND` | Python extension; default off. |

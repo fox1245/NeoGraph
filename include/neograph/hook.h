@@ -162,6 +162,7 @@ public:
     HookRegistry(HookTargetResolver target_resolver,
                  std::set<std::string> admitted_host_mapper_ids = {});
     void admit(HookDefinition definition);
+    [[nodiscard]] bool has_hooks_for(HookPhase phase) const noexcept;
     [[nodiscard]] std::vector<HookInvocation> plan(const RuntimeEvent& event) const;
 
 private:

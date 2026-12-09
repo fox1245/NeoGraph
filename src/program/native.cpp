@@ -1,5 +1,6 @@
 #include <neograph/program/native.h>
 
+#include "bundle_access.h"
 #include "canonical_json.h"
 
 #include <atomic>
@@ -357,8 +358,8 @@ NativeInvocationResult decode_completion(
                                     "Native binding success output must be a JSON value");
         }
         try {
-            validate_contract_value(value, invocation->binding->metadata.output_contract,
-                                    "Native binding output");
+            detail::ProgramBundleAccess::validate_admitted_contract_value(
+                value, invocation->binding->metadata.output_contract, "Native binding output");
         } catch (const std::exception& error) {
             return protocol_failure("P_NATIVE_OUTPUT_SCHEMA",
                                     "Native binding output violates its declared schema: " +
@@ -578,7 +579,8 @@ NativeInvocation NativeControlBinding::invoke(std::uint64_t invocation_id, const
     if (invocation_id == 0) {
         throw std::invalid_argument("Native control invocation id must be positive");
     }
-    validate_contract_value(input, impl_->metadata.input_contract, "Native binding input");
+    detail::ProgramBundleAccess::validate_admitted_contract_value(
+        input, impl_->metadata.input_contract, "Native binding input");
     const auto canonical_input = detail::canonical_json_bytes(input);
     if (canonical_input.size() > impl_->metadata.resource_declaration.max_input_bytes) {
         throw std::invalid_argument("Native binding input exceeds its declared byte limit");

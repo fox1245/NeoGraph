@@ -1,4 +1,4 @@
-<!-- neograph-i18n: source=wasm/README.md locale=zh-CN source_sha256=8dbab3136a1296f96959c5c2b4c54a9103e574d154301a0d41eaa9e10005392e -->
+<!-- neograph-i18n: source=wasm/README.md locale=zh-CN source_sha256=8fcfad48b8539380b98f4dad26aaeb16229085020a4f7ec9f276be2eb98f3575 -->
 # WebAssembly 上的 NeoGraph
 
 **Languages:** [English](README.md) | [한국어](README.ko.md) | [日本語](README.ja.md) | [简体中文](README.zh-CN.md)
@@ -22,13 +22,13 @@
 | 构建模式 | 单线程（WebAssembly 上的默认值）和 pthread，二者都在 CI 中构建并运行。JavaScript 模块是单线程的。 |
 | 运行时 | CI 中的 Node.js 22 和 24。Workers 示例在 Node 中以 `Request` 调用来运行，尚未在 workerd 上运行。图 smoke 也通过 `smoke.html` 和 `serve_smoke.py` 在 Chromium 中运行（见下文）；浏览器中的 JavaScript 模块、Deno 和 WASI 尚未验证。 |
 | SDK | SchemaProvider 0.4.7，接口修订版 7，使用 `cmake/NeoGraphSchemaProvider.cmake` 固定的提交。可在没有 libcurl、没有线程的情况下构建，其 JavaScript 宿主（`sp_js_host`）就是模块的 executor 和 `fetch` 传输层。 |
-| 组件 | Core、LLM（通过宿主的模型调用），以及 Program（宿主循环上的运行时；存储在内存中，或由宿主提供）。 |
+| 组件 | Core、LLM（通过宿主的模型调用），以及 Program（宿主循环上的运行时；存储在内存、SQLite、PGlite 中，或由宿主提供）。 |
 
 ## 构建
 
 构建需要 Emscripten 6.0.13（其 libc++ 提供 C++20 协程、`<stop_token>` 和 `std::bit_cast`）、CMake 3.20 或更新版本以及 Ninja。
-ASYNC、MCP 客户端、A2A、gRPC 以及 SQLite 和 PostgreSQL 存储需要 WebAssembly 宿主不提供的套接字、TLS 或系统库，
-因此 CMake 会拒绝它们，下面也将它们关闭。LLM 按宿主方式构建（见下文）。
+ASYNC、MCP 客户端、A2A、gRPC 以及 PostgreSQL 存储需要 WebAssembly 宿主不提供的套接字、TLS 或系统库，
+因此 CMake 会拒绝它们，下面也将它们关闭。SQLite（`NEOGRAPH_BUILD_SQLITE=ON`，默认值）从 `cmake/sqlite-amalgamation.json` 中固定的合并源码（amalgamation）编译，并链接 Emscripten 文件系统（`-sFILESYSTEM=1 -lnodefs.js`）；传入 `-DNEOGRAPH_BUILD_SQLITE=OFF` 可生成不含 SQLite、`-lnodefs.js` 及 `FS`/`NODEFS` 运行时导出的精简构建。LLM 按宿主方式构建（见下文）。
 
 单线程，WebAssembly 上的默认值：
 
@@ -42,7 +42,7 @@ emcmake cmake -S . -B build-wasm -G Ninja \
   -DNEOGRAPH_BUILD_ASYNC=OFF -DNEOGRAPH_BUILD_LLM=ON -DNEOGRAPH_BUILD_MCP=OFF \
   -DNEOGRAPH_BUILD_MCP_CLIENT=OFF -DNEOGRAPH_BUILD_MCP_SERVER=OFF -DNEOGRAPH_BUILD_MCP_HTTP_SERVER=OFF \
   -DNEOGRAPH_BUILD_A2A=OFF -DNEOGRAPH_BUILD_ACP=OFF -DNEOGRAPH_BUILD_GRPC=OFF \
-  -DNEOGRAPH_BUILD_POSTGRES=OFF -DNEOGRAPH_BUILD_SQLITE=OFF -DNEOGRAPH_BUILD_UTIL=OFF \
+  -DNEOGRAPH_BUILD_POSTGRES=OFF -DNEOGRAPH_BUILD_SQLITE=ON -DNEOGRAPH_BUILD_UTIL=OFF \
   -DNEOGRAPH_BUILD_EXAMPLES=OFF -DNEOGRAPH_BUILD_TESTS=OFF -DNEOGRAPH_BUILD_BENCHMARKS=OFF \
   -DNEOGRAPH_USE_LIBCURL=OFF
 cmake --build build-wasm --target neograph_wasm_smoke neograph_wasm_checks neograph_js
@@ -51,9 +51,10 @@ node build-wasm/wasm/checks.js
 node wasm/test/llm_host_test.mjs build-wasm/wasm
 node wasm/test/workers_test.mjs build-wasm/wasm
 node wasm/test/program_test.mjs build-wasm/wasm
+node wasm/test/sqlite_stores_test.mjs build-wasm/wasm
 ```
 
-如果还要构建 Program 存储测试（针对 JavaScript 存储的一致性测试套件和存储检查，见下文“JavaScript 中的 Program 存储”和“测试”），
+如果还要构建 Program 存储测试（针对 JavaScript 和 SQLite 存储的一致性测试套件和存储检查，见下文“JavaScript 中的 Program 存储”和“测试”），
 请在 configure 命令行中加上 `-DNEOGRAPH_BUILD_WASM_STORE_TESTS=ON`；它会获取 googletest。然后：
 
 ```bash
@@ -63,10 +64,10 @@ node wasm/test/js_stores_test.mjs build-wasm/wasm
 ```
 
 `NEOGRAPH_BUILD_WASM_JS=ON` 会在 `build-wasm/wasm/` 中生成 JavaScript 模块：`neograph_module.wasm`、
-`neograph_module.mjs`（Emscripten 加载器）、`neograph.mjs`（从本目录复制的 API）、`stores.mjs`（`neograph.mjs` 导入的、通向宿主存储的桥）和
-`neograph.d.ts`（类型）。把前四个文件复制到项目中即可使用。有 `NEOGRAPH_BUILD_PROGRAM=ON` 时，模块带有 Program API（[见下文](#programs-in-the-module)）；
+`neograph_module.mjs`（Emscripten 加载器）、`neograph.mjs`（从本目录复制的 API）、`stores.mjs`（`neograph.mjs` 导入的、通向宿主存储的桥）、`pglite_stores.mjs`（`neograph.mjs` 同样导入的 PGlite 六存储适配器）和
+`neograph.d.ts`（类型）。把前五个文件复制到项目中即可使用。有 `NEOGRAPH_BUILD_PROGRAM=ON` 时，模块带有 Program API（[见下文](#programs-in-the-module)）；
 `NEOGRAPH_BUILD_QUICKJS_CONTROL=ON` 会加入用 JavaScript 编写的 Program 所需的 QuickJS 控制运行时，没有它就只接受以文档形式给出的 Program。
-`NEOGRAPH_WASM_JS_PROGRAMS=OFF` 构建只运行图的模块，大小约为一半（见[实测大小](#measured-sizes)）。
+`NEOGRAPH_BUILD_SQLITE=OFF` 构建不含 SQLite、`-lnodefs.js` 及 `FS`/`NODEFS` 运行时导出的精简模块（当调用方传入外部 `@electric-sql/pglite` 实例时，`neograph.pgliteStores(db)` 仍可使用），`NEOGRAPH_BUILD_ZSTD=ON`（`NEOGRAPH_BUILD_PROGRAM=ON` 时的默认值）将 Zstd 编入 Program 模块以支持 Format v3 流式压缩与解压（传入 `-DNEOGRAPH_BUILD_ZSTD=OFF` 可禁用 Zstd，使 Zstd 编码记录以 `CodecUnavailable` fail closed），`NEOGRAPH_WASM_JS_PROGRAMS=OFF` 构建只运行图的模块，大小约为一半（见[实测大小](#measured-sizes)）。
 pthread：在 configure 命令行中加上 `-DNEOGRAPH_THREADS=ON`，保持 `NEOGRAPH_BUILD_WASM_JS` 和 `NEOGRAPH_BUILD_LLM` 关闭，并使用另一个构建目录。
 
 两种模式之间只有 `NEOGRAPH_THREADS` 这一个开关。它在 Emscripten 和 WASI 上为 `OFF`，其他平台为 `ON`。
@@ -246,7 +247,7 @@ QuickJS 的栈限制在这个构建中是开启的，所以无限递归、或嵌
 
 准入不受信任的控制源码的宿主，应当在可以丢弃的 Worker 里进行。上面的限制能挡住试过的递归形态，但 WebAssembly 中的陷阱无法在同一个模块实例里恢复：宿主的栈一旦溢出，调用永远不会敲定，该实例随之无法使用，在 Node 中，若宿主不处理，未捕获的 `RangeError` 会使进程退出。请只在模块中运行宿主信任或已审查过的控制源码。
 
-暂停的图的检查点保存在模块的内存里，所以运行只有在启动它的 `Programs` 对象存活期间才能被恢复或分叉。
+暂停的图的检查点除非传入了 SQLite 存储（`neograph.sqliteStores(...)`，见下文）或 PGlite 存储（`neograph.pgliteStores(...)`，见下文），否则保存在模块的内存里，所以使用内存存储时，运行只有在启动它的 `Programs` 对象存活期间才能被恢复或分叉。
 
 ## 工作原理
 
@@ -378,8 +379,8 @@ releaseStores(module, handle);
 ```
 
 `wasm/js_stores.h` 声明了 `adapt_js_stores(handle, lease)`，它返回由五个 `shared_ptr` 组成的 `JsStoreSet`（对象没有该种存储时，对应成员为 null）。每次调用都会在同一个对象上创建新的适配器，
-所以两个集合就是同一份数据上的两个写入者。`lease` 如果给出，由每个适配器持有，并随最后一个适配器一起释放；模块的 `Programs` 对象在它的 deleter 中结束注册。`stores.mjs` 是 JavaScript 一半，
-复制在 `neograph.mjs` 旁边。链接了 `neograph_wasm_js_stores` 的模块会导出桥所调用的函数（`ng_store_resolve`、`ng_store_reject`、`ng_store_alloc`、`ng_store_free`）以及参考存储的函数（`ng_memory_*`）。
+所以两个集合就是同一份数据上的两个写入者。`lease` 如果给出，由每个适配器持有，并随最后一个适配器一起释放；模块的 `Programs` 对象在它的 deleter 中结束注册。`stores.mjs` 与 `pglite_stores.mjs` 构成 JavaScript 一半，
+复制在 `neograph.mjs` 旁边。链接了 `neograph_wasm_js_stores` 的模块会导出桥所调用的函数（`ng_store_resolve`、`ng_store_reject`、`ng_store_alloc`、`ng_store_free`）、无状态存储规划器辅助函数（`ng_store_plan_call`、`ng_store_plan_reply`）以及参考存储的函数（`ng_memory_*`）。
 
 **调用。** 存储成员是一个对象，其方法以 C++ 操作命名（camelCase），并按顺序接受 C++ 操作的参数。方法返回值，或该值的 Promise。
 
@@ -403,7 +404,7 @@ releaseStores(module, handle);
 | `bool` | 布尔值 |
 | `std::optional<T>` | `T` 的值，或 `null`（`undefined` 按 `null` 读取） |
 | `std::vector<T>` | 数组 |
-| `ProgramTransitionPublishResult` | `"published"`, `"already_present"`, `"conflict"` |
+| `ProgramTransitionPublishResult` | `"published"`, `"already_present"`, `"conflict"`, `"stale"`, `"unknown"`, `"collected"`, `"retryable_conflict"` |
 | `ProgramActivationResult` | `"activated"`, `"already_present"`, `"conflict"` |
 | `ProgramCoreToolGrantAdmission` | `"admitted"`, `"already_present"`, `"conflict"` |
 | `TaskGraphPublishResult` | `"published"`, `"already_present"`, `"conflict"`, `"missing"` |
@@ -490,6 +491,8 @@ releaseStores(module, handle);
 （`wasm/memory_stores.cpp`）：参数用适配器编码时所用的同一张表解码，运行存储自己的操作，结果用适配器解码时所用的表编码。它的方法返回值而不是 Promise，内存存储的拒绝会通过 `kind` 以同一个 C++ 异常类到达适配器。
 库里没有 grant 存储的内存形式，所以参考存储自带一个小的实现，沿用 SQLite grant 存储的判断。`stores.release()` 丢弃这个集合；请在其上的运行已经结束（它们的 `result` 已敲定）之后再做，因为对已丢弃集合的调用会失败。
 
+**二进制转换存储。** 向 `neograph.programs(...)` 传入 `{ contractVersion: 3, stores }`（二进制参考存储为 `neograph.binaryMemoryStores(options)`）即可通过二进制 `NGV3` 桥（`readHeaderAndProfiles`、`fetchLayout`、`fetchSegments`、`commitBatch` 以及可选的 `loadDictionary`）路由转换读写，取代逐次调用的遗留 JSON 方法，并支持面向遗留存储按流延迟填充的 `hasLegacyData` 协商与数值 `BigInt` 64 位栅栏检查。
+
 想要持久存储的宿主，应当包装参考存储，而不是重新写一遍规则。每个方法都委托给它；改变了什么的调用，其参数被写入宿主自己的存储；启动时，包装层把它们按顺序重放进一个新的参考存储。
 参考存储根据每次调用的参数和它之前的状态做决定，所以重放会到达日志所描述的状态。下面的包装层在参考存储做出决定之后、返回结果之前追加日志；不能因两者之间的崩溃而丢失调用的宿主，应先写日志条目，再应用调用。
 `test/program_stores_test.mjs` 对一次完整的 Program 运行做的就是这件事。
@@ -518,6 +521,39 @@ function durable(reference, log) {                          // log.append(entry)
 // On start: for (const { member, method, args } of log.entries()) fresh[member][method](...args);
 ```
 
+**SQLite 存储（`neograph.sqliteStores`）。** 当模块以 `NEOGRAPH_BUILD_SQLITE=ON`（默认值）构建时，`neograph.sqliteStores(options)`（即 `stores.mjs` 的 `sqliteStores(module, options)`）打开持久 `ProgramRuntime` 运行所需的 C++ SQLite 存储（`wasm/sqlite_stores.cpp`）：`SqliteCheckpointStore`（Core 检查点与待处理写入）、`SQLiteProgramTransitionStore`（`transitions`）、`SQLiteProgramStore`（`programs`）和 `SQLiteProgramCoreToolGrantStore`（`grants`），并配对 `InMemoryTaskGraphFragmentStore`（`fragments`）和 `InMemoryModuleStore`（`modules`）。把返回的对象作为 `stores` 传给 `neograph.programs({ provider, stores })` 会将这些 C++ 存储直接接入 `ProgramRuntime`（启用 `portable_provider_history_without_archive = true`，见下文），而其 `{ transitions, programs, grants, fragments, modules }` 成员也同样实现上文的 JavaScript 存储契约。
+
+```js
+const neograph = await load();
+const stores = neograph.sqliteStores({ directory: '/abs/path/to/state' }); // or { memory: true }
+const programs = neograph.programs({ provider, stores });
+// ... admit, start, pause and resume across module instances ...
+programs.release();
+stores.release();
+```
+
+- **Node 目录（`NODEFS`）与内存模式。** 在 Node.js 上传入带宿主绝对目录路径的 `{ directory, filename?, journalMode? }`：模块用 Emscripten 的 `NODEFS` 将 `directory` 挂载到 `wasm/sqlite_config.json` 配置的挂载根下，并打开其中的 `filename`（默认为 `neograph.sqlite`），使四个 SQLite 存储共享宿主文件系统上的同一个数据库文件。传入 `{ memory: true, journalMode? }` 可在每个存储中打开 `:memory:` 数据库而不挂载文件系统。相对目录路径、`filename` 中的路径穿越片段，以及在 Node.js 之外（如没有 `NODEFS` 的浏览器）打开基于文件的存储，都会以 `NeoGraphError` 拒绝，而不会回退到 `MEMFS`。
+- **日志模式。** `journalMode` 为 `'rollback'`（WebAssembly 上的默认值，`PRAGMA journal_mode = DELETE`）或 `'wal'`。Emscripten 单线程构建没有用于 WAL 索引的共享内存（`mmap`/`shm`），且四个 SQLite 存储对同一个文件各自打开连接，因此 WebAssembly 构建默认使用带常规锁模式（绝不使用 `locking_mode = EXCLUSIVE`）的回滚日志。原生构建保持 `WAL` 为默认值。
+- **Node 上每个数据库文件限单进程且单次打开一套存储。** Emscripten 的 `NODEFS` 不会跨进程获取操作系统文件锁，因此两个 Node 进程不能同时打开同一个 SQLite 数据库文件。在同一个模块实例内，当第一套存储仍处于打开状态时，对同一数据库路径打开第二套 `sqliteStores` 会以 `NeoGraphError` 被拒绝，直到 `stores.release()`（或在 `programs({ stores })` 直接从选项打开 SQLite 存储时由 `programs.release()`）关闭第一套存储且使用它的在途运行全部排空（`await stores.whenClosed()`）。
+- **无需 `NativeArchive` 的可移植提供方历史。** WebAssembly 没有 `NativeArchive` 保管后端（`sp::NativeArchive::provision` 返回 `Unsupported`）。`wasm/programs.cpp` 不保存未经认证的 wire 封装，而是按需开启 `portable_provider_history_without_archive = true`（`native_history_archive = nullptr`）：在持久检查点或待处理写入序列化前，仅对严格可移植的 `sp::Message` 条目（纯 `Text`、`Refusal`、`Media`、未签名 `Thinking`、无 wire 元数据的客户端执行 `ToolCall`/`InvalidToolCall`、不含 `Opaque` 部件的 `ToolResult`，且无 `wire_output`）剥离 `message.native` 并记录 `provider_history_native_retained: false`。非可移植原生形态（带签名 `Thinking`、`RedactedThinking`、`Reasoning`、`Opaque`、`ServerToolResult`、`Thought`、非客户端工具调用、`wire_output` 或含 `Opaque` 的 `ToolResult`）以及无 `NativeArchive` 的独立受管预算（`model_token_budget > 0`）仍 fail closed。
+
+**PGlite 存储（`neograph.pgliteStores`）。** `await neograph.pgliteStores(db, options)`（即 `pglite_stores.mjs` 的 `pgliteStores(module, db, options)`）使用调用方传入的 `@electric-sql/pglite` `PGlite` 实例（`db`）与 `wasm/pglite_planner.cpp` 中的无状态 C++ 规划器辅助函数（`ng_store_plan_call` / `ng_store_plan_reply`）实现全部六个存储（`checkpoints`、`transitions`、`programs`、`grants`、`fragments`、`modules`），同时支持默认构建与精简构建（`NEOGRAPH_BUILD_SQLITE=OFF`）。NeoGraph 不内置 `@electric-sql/pglite` 或 `node_modules`，由宿主自行安装、构造并持有 `PGlite` 数据库。
+
+```js
+import { PGlite } from '@electric-sql/pglite';
+
+const db = new PGlite('/abs/path/to/pgdata'); // or new PGlite(), or new PGlite('idb://neograph')
+const neograph = await load();
+const stores = await neograph.pgliteStores(db);
+const programs = neograph.programs({ provider, stores });
+// ... admit, start, pause, fork, replace and resume across instances ...
+programs.release();
+await stores.release();
+await db.close();
+```
+
+- **宿主自持的 `PGlite` 后端。** 内存执行传入 `new PGlite()`，Node 上无需 `NODEFS` 即可持久化传入 `new PGlite('/abs/path/to/pgdata')`，浏览器/Worker 传入 `new PGlite('idb://...')`。`db` 需提供 PostgreSQL `query()` 与 `exec()` 方法（若存在可选 `waitReady` Promise 也会被 `await`）；`stores.close()` 与 `stores.release()` 会在不关闭调用方 `db` 的前提下排空在途存储调用（`await stores.whenClosed()`）并拒绝后续操作。将未 `await` 的 `pgliteStores` Promise 直接传给 `neograph.programs({ stores })` 会被拒绝。
+- **64 位 fence、串行化与可移植历史。** Schema 初始化会在表缺失时建表，跨 JavaScript `BigInt` 边界以 `NUMERIC(20,0)` 存储单调 fence（接管时 `continuation.fence ?? 1`），将并发调用串行到单个 `PGlite` 连接上使交错运行无事务竞争地完成，持久化检查点（`handoff`、`replace`、`synthesizeChild`），并应用与 `sqliteStores` 相同的 `portable_provider_history_without_archive = true` 规则。
 
 ## 示例
 
@@ -542,7 +578,7 @@ CI 构建该模块，并在 Node 22 和 24 下运行以下测试，不需要网�
   目录里没有上限的模型不会被调用，无法覆盖一次调用的预算会在调用发出之前耗尽运行，超出版本准入范围的预算被拒绝，密钥不在任何结果或事件中。Node 示例作为子进程运行。
 - `test/program_stores_test.mjs`：模块的 `stores` 选项。参考存储原样、以及包装成在后续任务中应答，都能服务完整的生命周期（调用之间宿主的定时器继续运行）；被拒绝的调用、抛出的错误和不是值的值，
   都带着存储的消息和方法名 fail closed，且不调用模型；缺少必需方法的对象被拒绝；一个把变化写入日志的包装层，让第二个对象在由日志重放得到的存储之上读回已完成的运行，看到暂停的运行仍在暂停，
-  并启动第一个对象的 Program；存储仍在应答时被取消的 fork 以取消结束，一起创建的 fork 依次拿走各自的份额；拼错的成员和缺少的谱系读取方法会被拒绝；释放对象会取消正在执行的运行，让等待的运行保持原样。
+  并启动第一个对象的 Program；存储仍在应答时被取消的 fork 以取消结束，一起创建的 fork 依次拿走各自的份额；拼错的成员和缺少的谱系读取方法会被拒绝；释放对象会取消正在执行的运行，让等待的运行保持原样；并覆盖在同步与异步 `neograph.binaryMemoryStores` 上的 `contractVersion: 3` 完整生命周期与跨实例读回。
 - `test/program_replacement_test.mjs`：检查点 handoff（`handoff`、`releaseHandoff`），把保持在检查点处的运行 `replace` 为已准入的第二个版本（剩余预算结转、保留子运行），五种替换拒绝（`P_REPLACEMENT_AUTHORITY`、`P_REPLACEMENT_BUDGET`、`P_REPLACEMENT_TARGET`、`P_REPLACEMENT_INPUT`、`P_REPLACEMENT_HANDOFF`）及其 `witness` 与之后源运行及其保持状态（hold）维持原样，向运行自身已准入版本的 `migrateGraph` 及其守卫拒绝（相同 run id、不兼容的目标），带宿主 grant 与决定的 `synthesizeChild`、无 grant 时的拒绝以及 `P_CHILD_SYNTHESIS_AUTHORITY`，子运行在运行期间被替换的 `root -> child -> grandchild` 层级，以及在异步 JavaScript `stores` 对象上的检查点 handoff、`replace`、`synthesizeChild` 和该层级替换。
 - `test/workers_test.mjs`：以 `Request` 调用 Workers 示例导出的 `fetch` 处理程序，对着同一个服务器，分别缓冲和流式。它展示的是
   处理程序的逻辑及其对平台 API 的使用，并不是在 workerd 上运行。
@@ -558,31 +594,35 @@ CI 构建该模块，并在 Node 22 和 24 下运行以下测试，不需要网�
 - `tests/test_program_store_awaitable.cpp` 在原生环境中运行存储契约：内联存储不挂起即完成，交给线程池的存储在自己的 executor 上
   恢复等待的协程，阻塞视图会等待稍后完成的存储，或者拒绝。
 - `tests/test_host_loop.cpp` 针对手动 executor 在原生环境中运行循环和宿主接缝提供方，所以原生构建也覆盖相同的路径。
-- `test/store_conformance_test.mjs` 在 Node 下针对 JavaScript 存储运行 `tests/` 里的存储一致性测试套件（`ProgramTransitionStoreConformance`、`ProgramStoreConformance` 和图迁移胶囊那一行）。
-  模块用 `-DNEOGRAPH_BUILD_WASM_STORE_TESTS=ON`（会获取 googletest）从目标 `neograph_wasm_store_conformance` 构建：带有 JavaScript 后端的测试套件，给每个用例的存储都经过参考存储之上的适配器，
-  并以两种形式运行（`JavaScript` 调用同步调用方使用的操作，`JavaScriptAwaited` 调用 awaitable 操作）。在线程上让两个写入者竞争的用例，在那一个线程上让它们轮流执行。脚本打印每个后端的计数和每个被跳过用例的原因，有失败则以非零码退出。
+- `test/store_conformance_test.mjs` 在 Node 下针对 JavaScript 和 SQLite 存储运行 `tests/` 里的存储一致性测试套件（`ProgramTransitionStoreConformance`、`ProgramStoreConformance` 和图迁移胶囊那一行）。
+  模块用 `-DNEOGRAPH_BUILD_WASM_STORE_TESTS=ON`（会获取 googletest）从目标 `neograph_wasm_store_conformance` 构建：测试套件运行 JavaScript 后端（参考存储上的 `JavaScript`、`JavaScriptAwaited`、`JavaScriptV3` 和 `JavaScriptV3Awaited`），并在 `NEOGRAPH_BUILD_SQLITE=ON` 时运行 SQLite 后端（`SQLite`、`SQLiteAwaited`、`SQLiteV3`、`SQLiteV3Awaited`）。在线程上让两个写入者竞争的用例，在那一个线程上让它们轮流执行。脚本打印每个后端的计数和每个被跳过用例的原因，有失败则以非零码退出。
 - `test/js_stores_test.mjs` 用其方法返回 Promise（在后续任务中敲定）的存储驱动目标 `neograph_wasm_store_checks`：Promise 在循环的某个回合里恢复等待的协程，悬而未决期间没有任何东西在等待；不是 Promise 的值不占用回合；
-  拒绝、抛出和无法解析的值变成带方法名的 C++ 异常；混用两者的对象也能工作；协程被销毁或取消之后才到达的结果被丢弃；缺少必需方法会使 `adapt_js_stores` 失败；整个 Program 在 Promise 存储之上运行，在拒绝的存储之上 fail closed。
+  拒绝、抛出和无法解析的值变成带方法名的 C++ 异常；混用两者的对象也能工作；协程被销毁或取消之后才到达的结果被丢弃；缺少必需方法会使 `adapt_js_stores` 失败；await 同步工具会以 `SynchronousToolUnavailable` 失败；整个 Program 在 Promise 存储和 `sqliteStores` 之上运行，在拒绝的存储之上 fail closed；并通过二进制桥场景（`12–25`）验证纯二进制等价性、遗留到二进制按流延迟填充、`commitBatch` 合并、取消与异常回滚原子性、写入期间配置刷新、带温热 `ContextCache` 复用的流式 Zstd `K=4` 续写、故障不晋升、字典清单校验以及 `ZSTD=OFF` 下的 `CodecUnavailable` fail-closed 行为。
+- `test/sqlite_stores_test.mjs` 在 Node 下测试 `neograph.sqliteStores`：在一个模块实例中通过 `NODEFS` 挂载的宿主目录写入 Program 运行，关闭该实例后，用 Node 的 `fs` 验证数据库文件存在于宿主文件系统上，再用新的模块实例重新打开同一目录以读回已完成和暂停的运行，并无需重新准入即可运行已准入版本；在共享同一数据库文件的四个 SQLite 存储上交错于宿主循环的两次运行无 busy 错误地全部完成；`{ memory: true }` 完成暂停、分叉与恢复；在同一模块实例中对同一数据库路径（含符号链接别名）的第二次打开在释放前被拒绝；在 Node 之外或以相对路径打开基于文件的存储会被拒绝；并覆盖关闭/释放顺序（`programs.release()` 前调用 `stores.close()`、通过选项直接开启的自动拥有存储，以及在途运行期间关闭和 `whenClosed()`）。
+- `test/pglite_stores_test.mjs` 在默认构建（`build-wasm/wasm`）与精简构建（`build-wasm-slim/wasm`）上同时测试调用方传入 `@electric-sql/pglite` 实例（通过 `NEOGRAPH_PGLITE_PATH` 指定）时的 `neograph.pgliteStores`：覆盖跨两个 WASM 与 `PGlite` 实例的持久化 `dataDir`（`PG_VERSION` 与 SQL 行验证）、内存 `PGlite()` 的暂停/分叉/恢复、并发交错运行（SSE + JSON）、检查点 `handoff`/`replace`/`synthesizeChild` 持久化、六存储契约（`NUMERIC(20,0)` `BigInt` fence、`continuation.fence ?? 1` 接管、关闭后拒绝及未 `await` Promise 守卫）以及异步 `store_checks.mjs` Scenario 8。
+- `test/slim_module_test.mjs`（以及 CI 中针对 `build-wasm-slim/wasm` 运行的 `llm_host_test.mjs`、`workers_test.mjs`、`program_test.mjs`、`pglite_stores_test.mjs`）验证精简构建（`NEOGRAPH_BUILD_SQLITE=OFF`）省略了 `FS` 与 `NODEFS` 运行时导出，以 `NeoGraphError` 拒绝 `sqliteStores` 调用，同时仍支持 `pgliteStores`。
 
 <a id="measured-sizes"></a>
 ## 实测大小
 
-Release，`-O3 -flto`，Emscripten 6.0.13。图 smoke 包含 Core 引擎和 SDK 运行时；只含图的模块在此基础上增加了 LLM 组件、SDK 的
+Release（`-O3 -flto` 历史基线对比当前非 LTO Release 构建），Emscripten 6.0.13。图 smoke 包含 Core 引擎和 SDK 运行时；只含图的模块在此基础上增加了 LLM 组件、SDK 的
 JavaScript 宿主和 C API。其余的大部分是 Program 组件：带 Program 的模块是只含图的模块的两倍大，其中 QuickJS 约 1 MB。
 
 | 构建 | `.wasm` | `.wasm` gzip -9 | `.js` |
 |---|---:|---:|---:|
-| 图 smoke，单线程 | 5,615,386 B (5.4 MiB) | 1,642,238 B (1.6 MiB) | 83,223 B |
-| 图 smoke，pthread | 5,448,684 B (5.2 MiB) | 1,660,246 B (1.6 MiB) | 103,691 B |
-| 含 Program、LLM 和 QuickJS 的 checks，单线程 | 12,495,665 B (11.9 MiB) | 3,741,204 B (3.6 MiB) | 91,040 B |
-| JavaScript 模块，只含图（`NEOGRAPH_WASM_JS_PROGRAMS=OFF`），单线程 | 6,466,458 B (6.2 MiB) | 1,893,168 B (1.8 MiB) | 87,762 B |
-| 带 Program、不带 QuickJS 的 JavaScript 模块，单线程 | 12,148,715 B (11.6 MiB) | 3,551,238 B (3.4 MiB) | 95,154 B |
-| 带 Program 和 QuickJS 的 JavaScript 模块，单线程 | 13,209,571 B (12.6 MiB) | 3,931,479 B (3.7 MiB) | 96,889 B |
+| 图 smoke，单线程（`-flto`，`NEOGRAPH_BUILD_SQLITE=OFF`） | 5,615,386 B (5.4 MiB) | 1,642,238 B (1.6 MiB) | 83,223 B |
+| 图 smoke，pthread（`-flto`，`NEOGRAPH_BUILD_SQLITE=OFF`） | 5,448,684 B (5.2 MiB) | 1,660,246 B (1.6 MiB) | 103,691 B |
+| 含 Program、LLM 和 QuickJS 的 checks，单线程（`-flto`，`NEOGRAPH_BUILD_SQLITE=OFF`） | 12,495,665 B (11.9 MiB) | 3,741,204 B (3.6 MiB) | 91,040 B |
+| JavaScript 模块，只含图（`NEOGRAPH_WASM_JS_PROGRAMS=OFF`，`-flto`，`NEOGRAPH_BUILD_SQLITE=OFF`），单线程 | 6,466,458 B (6.2 MiB) | 1,893,168 B (1.8 MiB) | 87,762 B |
+| 带 Program、不带 QuickJS 的 JavaScript 模块（`-flto`，`NEOGRAPH_BUILD_SQLITE=OFF`），单线程 | 12,148,715 B (11.6 MiB) | 3,551,238 B (3.4 MiB) | 95,154 B |
+| 带 Program 和 QuickJS 的精简 JavaScript 模块（`-flto`，`NEOGRAPH_BUILD_SQLITE=OFF`），单线程 | 13,209,571 B (12.6 MiB) | 3,931,479 B (3.7 MiB) | 96,889 B |
 
-带 Program 和 QuickJS 的模块用 `-DCMAKE_CXX_FLAGS_RELEASE="-Oz -DNDEBUG"`（C 同样）构建时为 10,378,540 B，gzip 后 3,122,630 B；没有测速度。
+带 Program 和 QuickJS 的精简模块用 `-DCMAKE_CXX_FLAGS_RELEASE="-Oz -DNDEBUG"`（C 同样）构建时为 10,378,540 B，gzip 后 3,122,630 B（`-flto`，`NEOGRAPH_BUILD_SQLITE=OFF`）；没有测速度。
 
-CI 把单线程 smoke 限制在 `.wasm` 6,000,000 字节、gzip 后 1,750,000 字节（实测大小加约 9%）以内，把模块（CI 带 Program 和 QuickJS 构建它）限制在 `.wasm` 14,400,000 字节、gzip 后 4,300,000 字节 以内，
-并在作业摘要中报告大小。Worker 脚本有随套餐而定的大小限制；请把模块压缩后的大小与你所用套餐的限制比较。
+上表中的 `-flto` 行为历史实测值。现在任何 NeoGraph 库或程序都不再用链接时优化编译（所有对象使用同一个设置，这样没有对象会以另一种签名引用
+位码函数）。在同一工具链的非 LTO 构建下，单线程 smoke 为 5,757,741 B（gzip 后 1,765,603 B），带 Program、QuickJS 与 Zstd 的精简模块（`NEOGRAPH_BUILD_SQLITE=OFF`、`NEOGRAPH_BUILD_ZSTD=ON`）为 17,892,501 B（gzip 后 5,231,193 B），默认的 SQLite 与 Zstd 启用模块（`NEOGRAPH_BUILD_SQLITE=ON`、`NEOGRAPH_BUILD_ZSTD=ON`）为 20,314,402 B（gzip 后 6,020,780 B）；相对于 `NEOGRAPH_BUILD_ZSTD=OFF`，Zstd 在默认模块增加约 334 KiB（gzip 后约 100 KiB），在精简模块增加约 617 KiB（gzip 后约 115 KiB），smoke 为 0 B；没有测这些构建的速度。
+
+CI 的大小预算位于 `wasm/size_budgets.json`（由 `wasm/size_gate.py` 和 `.github/workflows/wasm.yml` 读取），遵循实测大小加约 9% 的规则，包含 `smoke`、`module`（`NEOGRAPH_BUILD_SQLITE=ON`）和 `module_slim`（`NEOGRAPH_BUILD_SQLITE=OFF`）条目。CI 同时构建并检查默认模块（`SQLite ON`）和精简模块（`SQLite OFF`），并在作业摘要中报告大小。Worker 脚本有随套餐而定的大小限制；请把模块压缩后的大小与你所用套餐的限制比较。
 本页旧版本中的 712 KB 是在带类型的 SDK 之前测得的，现已不适用。
 
 ## 这些宿主上不可用的功能
@@ -592,17 +632,18 @@ CI 把单线程 smoke 限制在 `.wasm` 6,000,000 字节、gzip 后 1,750,000 �
 - **不经宿主的模型调用。** ASYNC、MCP 客户端和 A2A 需要套接字和 TLS。模型调用通过上述模块走宿主的 `fetch`；面向其他
   WebAssembly 宿主的构建则把自己的 executor 和传输层交给 `SchemaProvider`。
 - **宿主驱动的提供方上的阻塞入口。** `run()`、`Provider::dispatch` 等会予以拒绝（见上文）。
-- **宿主数据库上的 Program 存储。** 存储接口是 awaitable 的。SQLite 和 PostgreSQL 存储需要系统库，
-  所以宿主数据库需要自己的存储。操作立即完成的存储（宿主的同步存储）和只能通过宿主事件循环完成的存储，都可以通过 `_async` 形式
+- **原生 `libpq` PostgreSQL 与浏览器 SQLite 文件存储。** 存储接口是 awaitable 的。原生 PostgreSQL 存储（`NEOGRAPH_BUILD_POSTGRES`）需要 `libpq` 和套接字，不在 WebAssembly 上构建；但当宿主传入外部 `@electric-sql/pglite` 实例时，可在 Node（`dataDir` 或内存）与浏览器/Worker（`idb://` 或内存）中通过 `neograph.pgliteStores(...)`（见上文）使用六存储 PostgreSQL 持久化。SQLite 存储（`NEOGRAPH_BUILD_SQLITE=ON`）由固定的合并源码编译内建，并在 Node（`NODEFS`）和内存中通过 `neograph.sqliteStores(...)`（见上文）公开；在没有 `NODEFS` 的浏览器或 Worker 中打开基于文件的 SQLite 存储会被拒绝。操作立即完成的存储（宿主的同步存储）和只能通过宿主事件循环完成的存储，都可以通过 `_async` 形式
   在宿主循环上为运行时服务（[#557](https://github.com/fox1245/NeoGraph/issues/557)）。同步的 Program 调用在宿主循环上会被拒绝，请使用 `_async` 形式。JavaScript 模块把这样的存储作为 JavaScript 对象接收（上文的 `stores`）。
 - **原生 Program 控件。** C v1 插件 ABI 是 64 位布局，因此在 wasm32 上 `NativeControlBinding::create` 会以
   `NativeControlUnavailable` 拒绝。
-- **同步检查点存储。** 非异步的存储会在工作线程池中执行每个操作。单线程构建没有线程池，因此操作会以
-  `SynchronousCheckpointStoreUnavailable` 被拒绝，而不是等待线程；请实现 `AsyncCheckpointStore`。内置的内存存储在
-  调用线程上执行其全部操作（包括 managed 预算），所以带 `model_token_budget` 的运行可以在它上面工作。
+- **自定义同步检查点存储。** 未重写 `*_async` 方法的 `CheckpointStore` 会在工作线程池中执行每个操作。单线程构建没有线程池，因此默认 `*_async` 方法会以
+  `SynchronousCheckpointStoreUnavailable` 拒绝操作，而不是等待线程；请实现 `AsyncCheckpointStore`。`InMemoryCheckpointStore` 和未被子类的 `SqliteCheckpointStore`（以及 Program 的各 SQLite 存储）在单线程 WebAssembly 构建中都在调用协程上内联执行；独立受管预算（`model_token_budget`）可在 `InMemoryCheckpointStore` 上运行，而 `SqliteCheckpointStore` 上的持久独立受管预算仍需 `NativeArchive`。
+- **同步工具。** 只实现了 `execute` 的 `Tool` 会通过默认的 `Tool::execute_async` 或 `BlockingThread` 执行策略，在工作线程池中
+  执行它。单线程构建没有线程池，因此调用会在工具执行之前以 `SynchronousToolUnavailable` 被拒绝；该工具调用的结果是
+  `failed`，其效果不是不确定的。请重写 `execute_async`，或继承 `AsyncTool`。
 - **带期限的 managed 预算。** 期限绑定到重启后仍可恢复的时钟起点，而 WebAssembly 宿主没有这样的起点。
   运行会在询问存储之前，以 `ManagedBudgetDeadlineClockUnavailable` 被拒绝。
-- **原生归档。** 没有文件保管（custody）后端，SDK 会以 `Unsupported` 错误拒绝。
+- **原生归档与独立受管预算保管。** 没有文件保管（custody）后端，`sp::NativeArchive::provision` 会以 `Unsupported` 拒绝。`wasm/programs.cpp` 启用了 `portable_provider_history_without_archive` 以从严格可移植的提供方消息中移除 `message.native`，而不可移植的原生消息与无归档的独立受管预算继续被拒绝。
 - **子进程委托**（Harness CLI、stdio MCP 服务器）、**监听套接字**、**gRPC**、**文件路径上传**和 **Python**。
 
 ## 浏览器

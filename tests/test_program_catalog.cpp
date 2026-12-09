@@ -13,13 +13,15 @@
 #include <neograph/program/postgres_store.h>
 #endif
 #ifdef NEOGRAPH_PROGRAM_TESTS_HAVE_SQLITE
-#include <asio/co_spawn.hpp>
-#include <asio/io_context.hpp>
-#include <asio/use_awaitable.hpp>
-
 #include <filesystem>
 #endif
+#include <asio/co_spawn.hpp>
+#include <asio/io_context.hpp>
+#include <asio/redirect_error.hpp>
+#include <asio/steady_timer.hpp>
+#include <asio/use_awaitable.hpp>
 #include <cstdlib>
+#include "bundle_access.h"
 #include "catalog_access.h"
 #include "canonical_json.h"
 #include "registry_access.h"
@@ -808,9 +810,6 @@ TEST(ProgramCatalogTest, NodeFactoriesReceiveOnlyTheirExactCapabilities) {
 }
 
 TEST(ProgramCatalogTest, FixedBrokeredCoreNodesDispatchOnlyThroughRunGate) {
-#if !NEOGRAPH_BUILD_THREADS
-    GTEST_SKIP() << "a synchronous Tool runs on the bounded blocking pool, which a build without OS threads does not have";
-#endif
     provider_calls.store(0);
     tool_calls.store(0);
     const auto provider = manifest(ExecutableKind::Provider, "catalog-provider", '3');
@@ -876,11 +875,31 @@ TEST(ProgramCatalogTest, FixedBrokeredCoreNodesDispatchOnlyThroughRunGate) {
     };
     EXPECT_EQ(run("brokered-denied", false).status(), RunStatus::Completed);
     EXPECT_EQ(tool_calls.load(), 0U);
-    EXPECT_EQ(run("brokered-allowed", true).status(), RunStatus::Completed);
-    EXPECT_EQ(tool_calls.load(), 1U);
+    const auto allowed = run("brokered-allowed", true);
+    EXPECT_EQ(allowed.status(), RunStatus::Completed);
+#if NEOGRAPH_BUILD_THREADS
+    // The synchronous tool runs on the bounded blocking pool.
+    const unsigned allowed_calls = 1;
+#else
+    // A build without threads has no pool for a synchronous tool: the allowed call is refused before the tool runs,
+    // and the model reads a failed call whose effect is not uncertain.
+    const unsigned allowed_calls = 0;
+    std::vector<neograph::ChatMessage> results;
+    for (const auto& item : allowed.channel_raw("messages")) {
+        neograph::ChatMessage message;
+        from_json(item, message);
+        if (message.role == "tool") results.push_back(std::move(message));
+    }
+    ASSERT_EQ(results.size(), 1U);
+    EXPECT_EQ(results[0].tool_status, "failed");
+    EXPECT_FALSE(results[0].tool_effect_uncertain);
+    const auto content = json::parse(results[0].content);
+    EXPECT_EQ(content.value("error", ""), std::string(neograph::SynchronousToolUnavailable().what()));
+#endif
+    EXPECT_EQ(tool_calls.load(), allowed_calls);
     model->request_tool("out-of-scope");
     EXPECT_EQ(run("brokered-out-of-scope", true).status(), RunStatus::Completed);
-    EXPECT_EQ(tool_calls.load(), 1U);
+    EXPECT_EQ(tool_calls.load(), allowed_calls);
     EXPECT_EQ(provider_calls.load(), 3U);
 }
 
@@ -2257,4 +2276,448 @@ TEST_P(ProgramStoreConformance, TamperedStoredVersionFailsClosed) {
     EXPECT_THROW((void)store.get_version(CATALOG_OWNER, v.first.id()), std::exception);
     EXPECT_THROW((void)store.get_active_binding(CATALOG_OWNER), std::exception);
     EXPECT_THROW(store.publish_admitted(v.bundle, v.first), std::exception);
+}
+
+TEST(ProgramCatalogTest, Scale256SpawnAwaitValidationInCompilerAndCatalog) {
+    constexpr std::size_t kSpawns    = 256;
+    json                  doc        = document();
+    const auto            definition = doc["root"]["definition"];
+    auto                  children   = json::array();
+    children.push_back(json{{"op", "call_core"}});
+    for (std::size_t i = 0; i < kSpawns; ++i) {
+        children.push_back(json{
+            {"op", "await"},
+            {"body", json{{"op", "spawn"}, {"child_binding", "child-" + std::to_string(i)}}}});
+    }
+    doc["program_schema_version"] = PROGRAM_SCHEMA_VERSION_V2;
+    doc["root"] = json{{"op", "sequence"},
+                       {"name", "main"},
+                       {"definition", definition},
+                       {"children", std::move(children)}};
+    doc["declared_budget_requirements"] = json::array({
+        json{{"resource", "wall_time_ms"}, {"minimum", 1}, {"maximum", 1000}},
+        json{{"resource", "model_tokens"}, {"minimum", 0}, {"maximum", 100}},
+        json{{"resource", "monetary_microunits"}, {"minimum", 0}, {"maximum", 100}},
+        json{{"resource", "max_concurrency"}, {"minimum", 1}, {"maximum", 1}},
+        json{{"resource", "max_program_operations"}, {"minimum", 1}, {"maximum", 1024}},
+        json{{"resource", "max_core_steps"}, {"minimum", 1}, {"maximum", 200}},
+        json{{"resource", "max_dynamic_compiles"}, {"minimum", 0}, {"maximum", 0}},
+        json{{"resource", "max_child_depth"}, {"minimum", 1}, {"maximum", 1}},
+        json{{"resource", "max_total_children"}, {"minimum", 256}, {"maximum", 256}},
+    });
+
+    const auto       snap          = registry();
+    const auto       v2_admission  = profile(snap, true, true, true, PROGRAM_SCHEMA_VERSION_V2);
+    const auto       v2_policy     = policy(v2_admission, BudgetLimits{1000, 100, 100, 1, 1024, 200, 1, 1, 256});
+    const auto       v2_store      = std::make_shared<InMemoryProgramStore>();
+    ProgramCatalog   v2_catalog(CatalogConfig{v2_store, snap, std::make_shared<EngineGenerationCache>(),
+                                              "catalog-test/v1"});
+    const auto       v2_request    = ProgramAdmission{"tenant:catalog", v2_admission, v2_policy, {}};
+    ProgramCompiler  compiler(snap, {"catalog-test/v1"});
+    const auto       bundle = compiler.compile(
+        ProgramSource::from_cpp_builder("test:catalog-scale-256", PROGRAM_SCHEMA_VERSION_V2, doc));
+    const auto version = v2_catalog.admit(bundle, v2_request);
+    EXPECT_EQ(version.bundle_id(), bundle.id());
+
+    auto bad_doc                         = doc;
+    bad_doc["root"]["children"][kSpawns] = json{{"op", "spawn"}, {"child_binding", "child-unawaited"}};
+    EXPECT_THROW((void)compiler.compile(ProgramSource::from_cpp_builder(
+                     "test:catalog-scale-256-bad", PROGRAM_SCHEMA_VERSION_V2, bad_doc)),
+                 std::exception);
+
+    auto        bad_data = copy_data(bundle);
+    auto        ops      = bad_data.orchestration_plan.plan.at("operations");
+    std::string target_spawn_id;
+    std::string target_await_id;
+    for (const auto& op : ops) {
+        if (op.at("op") == "await" && op.contains("body") && op.at("body").is_string()) {
+            const auto candidate_body = op.at("body").get<std::string>();
+            for (const auto& inner : ops) {
+                if (inner.at("id") == candidate_body && inner.at("op") == "spawn") {
+                    target_await_id = op.at("id").get<std::string>();
+                    target_spawn_id = candidate_body;
+                    break;
+                }
+            }
+            if (!target_await_id.empty()) break;
+        }
+    }
+    ASSERT_FALSE(target_await_id.empty());
+    ASSERT_FALSE(target_spawn_id.empty());
+
+    auto rewritten = json::array();
+    for (auto op : ops) {
+        if (op.at("id") == target_await_id) continue;
+        if (op.at("op") == "sequence" && op.contains("children") && op.at("children").is_array()) {
+            auto updated_children = json::array();
+            for (const auto& child_ref : op.at("children")) {
+                if (child_ref == target_await_id) {
+                    updated_children.push_back(target_spawn_id);
+                } else {
+                    updated_children.push_back(child_ref);
+                }
+            }
+            op["children"] = std::move(updated_children);
+        }
+        rewritten.push_back(std::move(op));
+    }
+    bad_data.orchestration_plan.plan["operations"] = std::move(rewritten);
+    EXPECT_THROW(
+        (void)v2_catalog.admit(ProgramBundle(std::move(bad_data)), v2_request),
+        ProgramAdmissionError);
+}
+
+TEST(ProgramCatalogTest, AdmittedContractValueValidationMatchesPublicValidatorParity) {
+    const ContractRecord contract{
+        1,
+        json{
+            {"type", "object"},
+            {"required", json::array({"mode", "payload", "items"})},
+            {"properties",
+             json{
+                 {"mode", json{{"type", "string"}, {"const", "strict"}}},
+                 {"tag", json{{"type", "string"}, {"enum", json::array({"alpha", "beta"})}}},
+                 {"nullable", json{{"type", json::array({"string", "null"})}}},
+                 {"", json{{"type", "integer"}}},
+                 {"payload",
+                  json{
+                      {"type", "object"},
+                      {"required", json::array({"count"})},
+                      {"properties", json{{"count", json{{"type", "integer"}}}}},
+                      {"additionalProperties", false},
+                  }},
+                 {"ext",
+                  json{
+                      {"type", "object"},
+                      {"additionalProperties", json{{"type", "boolean"}}},
+                  }},
+                 {"items", json{{"type", "array"}, {"items", json{{"type", "string"}}}}},
+             }},
+            {"additionalProperties", false},
+        }};
+
+    const json valid_value = {
+        {"mode", "strict"},
+        {"tag", "alpha"},
+        {"nullable", nullptr},
+        {"", 7},
+        {"payload", json{{"count", 3}}},
+        {"ext", json{{"flag", true}}},
+        {"items", json::array({"one", "two"})},
+    };
+    EXPECT_NO_THROW(validate_contract_value(valid_value, contract, "Parity contract"));
+    EXPECT_NO_THROW(
+        neograph::program::detail::ProgramBundleAccess::validate_admitted_contract_value(
+            valid_value, contract, "Parity contract"));
+
+    const auto expect_same_failure = [&](const ContractRecord& target_contract, const json& value,
+                                         std::string_view expected_substr) {
+        std::string public_err;
+        std::string admitted_err;
+        try {
+            validate_contract_value(value, target_contract, "Parity subject", "$");
+            FAIL() << "Expected public validate_contract_value to throw";
+        } catch (const std::invalid_argument& err) {
+            public_err = err.what();
+        }
+        try {
+            neograph::program::detail::ProgramBundleAccess::validate_admitted_contract_value(
+                value, target_contract, "Parity subject", "$");
+            FAIL() << "Expected validate_admitted_contract_value to throw";
+        } catch (const std::invalid_argument& err) {
+            admitted_err = err.what();
+        }
+        EXPECT_EQ(admitted_err, public_err);
+        EXPECT_NE(admitted_err.find(expected_substr), std::string::npos) << admitted_err;
+    };
+
+    auto bad_const = valid_value;
+    bad_const["mode"] = "loose";
+    expect_same_failure(contract, bad_const, "at $/mode does not match const");
+
+    auto bad_enum = valid_value;
+    bad_enum["tag"] = "gamma";
+    expect_same_failure(contract, bad_enum, "at $/tag is not in enum");
+
+    auto bad_type = valid_value;
+    bad_type["nullable"] = 42;
+    expect_same_failure(contract, bad_type, "at $/nullable has the wrong JSON type");
+
+    auto missing_req = valid_value;
+    missing_req["payload"].erase("count");
+    expect_same_failure(contract, missing_req, "at $/payload is missing required property count");
+
+    auto extra_prop = valid_value;
+    extra_prop["payload"]["extra"] = 1;
+    expect_same_failure(contract, extra_prop, "at $/payload has unexpected property extra");
+
+    auto bad_add_schema = valid_value;
+    bad_add_schema["ext"]["ok"] = "not-bool";
+    expect_same_failure(contract, bad_add_schema, "at $/ext/ok has the wrong JSON type");
+
+    auto bad_item = valid_value;
+    bad_item["items"][1] = 99;
+    expect_same_failure(contract, bad_item, "at $/items/1 has the wrong JSON type");
+
+    auto bad_empty_key = valid_value;
+    bad_empty_key[""] = "nope";
+    expect_same_failure(contract, bad_empty_key, "at $/ has the wrong JSON type");
+
+    ContractRecord bad_ver{2, json::object()};
+    expect_same_failure(bad_ver, json::object(), "schema_version must be 1");
+
+    // Depth 64 succeeds; depth 65 fails identically with lazy path formatting.
+    const auto build_nested = [](std::size_t depth, bool leaf_valid) {
+        json schema_leaf = json{{"type", "integer"}};
+        json value_leaf  = leaf_valid ? json(1) : json("bad");
+        for (std::size_t i = 0; i < depth; ++i) {
+            schema_leaf = json{{"type", "object"}, {"properties", json{{"n", std::move(schema_leaf)}}}};
+            value_leaf  = json{{"n", std::move(value_leaf)}};
+        }
+        return std::pair{ContractRecord{1, std::move(schema_leaf)}, std::move(value_leaf)};
+    };
+    const auto [schema64, val64] = build_nested(64, true);
+    EXPECT_NO_THROW(validate_contract_value(val64, schema64));
+    EXPECT_NO_THROW(
+        neograph::program::detail::ProgramBundleAccess::validate_admitted_contract_value(val64, schema64));
+
+    const auto [schema64_bad, val64_bad] = build_nested(64, false);
+    expect_same_failure(schema64_bad, val64_bad, "has the wrong JSON type");
+
+    const auto [schema65, val65] = build_nested(65, true);
+    try {
+        validate_contract_value(val65, schema65);
+        FAIL() << "Expected public validate_contract_value to reject depth 65";
+    } catch (const std::invalid_argument& err) {
+        EXPECT_NE(std::string_view(err.what()).find("nesting exceeds 64 levels at $/properties/n"),
+                  std::string_view::npos)
+            << err.what();
+    }
+    try {
+        neograph::program::detail::ProgramBundleAccess::validate_admitted_contract_value(val65, schema65);
+        FAIL() << "Expected validate_admitted_contract_value to reject depth 65";
+    } catch (const std::invalid_argument& err) {
+        EXPECT_NE(std::string_view(err.what()).find("nesting exceeds 64 levels at $/n"), std::string_view::npos)
+            << err.what();
+    }
+}
+
+namespace {
+
+class GatedCountingProgramStore final : public ProgramStore {
+public:
+    explicit GatedCountingProgramStore(std::shared_ptr<ProgramStore> inner) : inner_(std::move(inner)) {}
+
+    void gate_next_get_version(std::string_view target_id, asio::steady_timer* gate) {
+        gated_version_id_ = std::string(target_id);
+        gate_timer_       = gate;
+    }
+
+    asio::awaitable<void> publish_admitted(const ProgramBundle&  bundle,
+                                           const ProgramVersion& version) override {
+        co_await inner_->publish_admitted(bundle, version);
+    }
+    asio::awaitable<std::optional<ProgramBundle>> get_bundle(std::string_view id) const override {
+        ++unqualified_bundle_calls;
+        co_return co_await inner_->get_bundle(id);
+    }
+    asio::awaitable<std::optional<ProgramVersion>> get_version(std::string_view id) const override {
+        ++version_calls;
+        co_return co_await inner_->get_version(id);
+    }
+    asio::awaitable<std::optional<ProgramBundle>> get_bundle(std::string_view owner_scope,
+                                                             std::string_view id) const override {
+        ++owner_bundle_calls;
+        co_return co_await inner_->get_bundle(owner_scope, id);
+    }
+    asio::awaitable<std::optional<ProgramVersion>> get_version(std::string_view owner_scope,
+                                                               std::string_view id) const override {
+        ++version_calls;
+        if (gate_timer_ && id == gated_version_id_) {
+            asio::steady_timer* timer = gate_timer_;
+            gate_timer_               = nullptr;
+            gate_entered              = true;
+            asio::error_code ec;
+            (void)co_await timer->async_wait(asio::redirect_error(asio::use_awaitable, ec));
+        }
+        co_return co_await inner_->get_version(owner_scope, id);
+    }
+    asio::awaitable<std::optional<ProgramActivation>> get_activation(
+        std::string_view owner_scope) const override {
+        co_return co_await inner_->get_activation(owner_scope);
+    }
+    asio::awaitable<std::optional<ProgramActivationBinding>> get_active_binding(
+        std::string_view owner_scope) const override {
+        co_return co_await inner_->get_active_binding(owner_scope);
+    }
+    asio::awaitable<ProgramActivationResult> compare_activate(std::string_view owner_scope,
+                                                              std::uint64_t    expected_generation,
+                                                              std::string_view version_id,
+                                                              std::string_view policy_snapshot_hash) override {
+        co_return co_await inner_->compare_activate(owner_scope, expected_generation, version_id,
+                                                    policy_snapshot_hash);
+    }
+    asio::awaitable<std::vector<ProgramVersion>> list_versions(std::string_view owner_scope) const override {
+        co_return co_await inner_->list_versions(owner_scope);
+    }
+    asio::awaitable<ProgramRetentionReport> collect_garbage(
+        std::string_view owner_scope, const std::vector<std::string>& pinned_version_ids) override {
+        co_return co_await inner_->collect_garbage(owner_scope, pinned_version_ids);
+    }
+
+    void reset_counts() noexcept {
+        version_calls            = 0;
+        owner_bundle_calls       = 0;
+        unqualified_bundle_calls = 0;
+    }
+
+    mutable std::atomic<std::uint64_t> version_calls{0};
+    mutable std::atomic<std::uint64_t> owner_bundle_calls{0};
+    mutable std::atomic<std::uint64_t> unqualified_bundle_calls{0};
+    mutable bool                       gate_entered = false;
+
+private:
+    std::shared_ptr<ProgramStore> inner_;
+    std::string                   gated_version_id_;
+    mutable asio::steady_timer*   gate_timer_ = nullptr;
+};
+
+}  // namespace
+
+TEST(ProgramCatalogTest, InMemoryStoreBundleOwnersIndexMaintainsMultiOwnerVisibilityAndGc) {
+    auto       snapshot = registry();
+    const auto adm      = profile(snapshot);
+    const auto bundle   = compile(snapshot);
+    auto       store    = std::make_shared<InMemoryProgramStore>();
+    auto       engines  = std::make_shared<EngineGenerationCache>();
+
+    PolicySnapshotBuilder pol_a1;
+    pol_a1.id("p-a1").semantic_version("1.0.0").owner_scope("tenant:a").admission_profile(adm).budget_ceiling(
+        BudgetLimits{1000, 100, 100, 1, 1, 20, 1, 1, 1});
+    PolicySnapshotBuilder pol_a2;
+    pol_a2.id("p-a2").semantic_version("1.0.0").owner_scope("tenant:a").admission_profile(adm).budget_ceiling(
+        BudgetLimits{1000, 100, 100, 1, 1, 20, 1, 1, 1});
+    PolicySnapshotBuilder pol_b1;
+    pol_b1.id("p-b1").semantic_version("1.0.0").owner_scope("tenant:b").admission_profile(adm).budget_ceiling(
+        BudgetLimits{1000, 100, 100, 1, 1, 20, 1, 1, 1});
+
+    ProgramCatalog cat(CatalogConfig{store, snapshot, engines, "catalog-test/v1"});
+    const auto     v_a1 = cat.admit(bundle, ProgramAdmission{"tenant:a", adm, std::move(pol_a1).build(), {}});
+    const auto     v_a2 = cat.admit(bundle, ProgramAdmission{"tenant:a", adm, std::move(pol_a2).build(), {}});
+    const auto     v_b1 = cat.admit(bundle, ProgramAdmission{"tenant:b", adm, std::move(pol_b1).build(), {}});
+
+    EXPECT_TRUE(store->get_bundle_sync("tenant:a", bundle.id()).has_value());
+    EXPECT_TRUE(store->get_bundle_sync("tenant:b", bundle.id()).has_value());
+    EXPECT_FALSE(store->get_bundle_sync("tenant:c", bundle.id()).has_value());
+
+    const auto gc1 = store->collect_garbage_sync("tenant:a", {v_a1.id()});
+    EXPECT_EQ(gc1.versions_removed, 1U);
+    EXPECT_EQ(gc1.bundles_removed, 0U);
+    EXPECT_TRUE(store->get_bundle_sync("tenant:a", bundle.id()).has_value());
+    EXPECT_TRUE(store->get_bundle_sync("tenant:b", bundle.id()).has_value());
+
+    const auto gc2 = store->collect_garbage_sync("tenant:a", {});
+    EXPECT_EQ(gc2.versions_removed, 1U);
+    EXPECT_EQ(gc2.bundles_removed, 0U);
+    EXPECT_FALSE(store->get_bundle_sync("tenant:a", bundle.id()).has_value());
+    EXPECT_TRUE(store->get_bundle_sync("tenant:b", bundle.id()).has_value());
+    EXPECT_TRUE(store->get_bundle_sync(bundle.id()).has_value());
+
+    const auto gc3 = store->collect_garbage_sync("tenant:b", {});
+    EXPECT_EQ(gc3.versions_removed, 1U);
+    EXPECT_EQ(gc3.bundles_removed, 1U);
+    EXPECT_FALSE(store->get_bundle_sync("tenant:b", bundle.id()).has_value());
+    EXPECT_FALSE(store->get_bundle_sync(bundle.id()).has_value());
+    EXPECT_FALSE(store->get_version_sync(v_a2.id()).has_value());
+    EXPECT_FALSE(store->get_version_sync(v_b1.id()).has_value());
+}
+
+TEST(ProgramCatalogTest, ResolveAndPinUsesSingleStorePairDoesNotHoldLockAcrossAwaitAndRespectsGc) {
+    auto                  snapshot = registry();
+    const auto            adm      = profile(snapshot);
+    const auto            bundle   = compile(snapshot);
+    auto                  backing  = std::make_shared<InMemoryProgramStore>();
+    auto                  store    = std::make_shared<GatedCountingProgramStore>(backing);
+    auto                  engines  = std::make_shared<EngineGenerationCache>();
+    PolicySnapshotBuilder pol1;
+    pol1.id("pol-1").semantic_version("1.0.0").owner_scope("tenant:catalog").admission_profile(adm).budget_ceiling(
+        BudgetLimits{1000, 100, 100, 1, 1, 20, 1, 1, 1});
+    PolicySnapshotBuilder pol2;
+    pol2.id("pol-2").semantic_version("1.0.0").owner_scope("tenant:catalog").admission_profile(adm).budget_ceiling(
+        BudgetLimits{1000, 100, 100, 1, 1, 20, 1, 1, 1});
+
+    ProgramCatalog catalog(CatalogConfig{store, snapshot, engines, "catalog-test/v1"});
+    const auto     v1 = catalog.admit(bundle, ProgramAdmission{"tenant:catalog", adm, std::move(pol1).build(), {}});
+    const auto     v2 = catalog.admit(bundle, ProgramAdmission{"tenant:catalog", adm, std::move(pol2).build(), {}});
+    store->reset_counts();
+
+    asio::io_context   ioc;
+    asio::steady_timer gate(ioc, std::chrono::hours(1));
+    store->gate_next_get_version(v1.id(), &gate);
+
+    std::shared_ptr<const neograph::program::detail::MaterializedProgram> p1;
+    std::shared_ptr<const neograph::program::detail::MaterializedProgram> p2;
+    std::optional<ProgramVersion>                                         f2;
+    bool                                                                  first_done  = false;
+    bool                                                                  second_done = false;
+
+    asio::co_spawn(
+        ioc,
+        [&]() -> asio::awaitable<void> {
+            p1         = co_await neograph::program::detail::CatalogRuntimeAccess::resolve_and_pin_async(
+                catalog, "tenant:catalog", v1.id());
+            first_done = true;
+        },
+        asio::detached);
+
+    // Advance until first coroutine suspends inside get_version(v1).
+    while (!store->gate_entered && ioc.run_one() > 0) {}
+    ASSERT_TRUE(store->gate_entered);
+    ASSERT_FALSE(first_done);
+
+    // Concurrent resolve_and_pin and find_version must complete WITHOUT waiting for gate (lock-free across await).
+    asio::co_spawn(
+        ioc,
+        [&]() -> asio::awaitable<void> {
+            p2          = co_await neograph::program::detail::CatalogRuntimeAccess::resolve_and_pin_async(
+                catalog, "tenant:catalog", v2.id());
+            f2          = co_await catalog.find_version_async("tenant:catalog", v2.id());
+            second_done = true;
+            gate.cancel();
+        },
+        asio::detached);
+
+    ioc.run();
+    EXPECT_TRUE(second_done);
+    EXPECT_TRUE(first_done);
+    ASSERT_TRUE(p1);
+    ASSERT_TRUE(p2);
+    ASSERT_TRUE(f2.has_value());
+    EXPECT_EQ(p1->version.id(), v1.id());
+    EXPECT_EQ(p2->version.id(), v2.id());
+    // 2 resolve_and_pin (1 version + 1 bundle each) + 1 find_version (1 version) = 3 version, 2 owner bundle.
+    EXPECT_EQ(store->version_calls.load(), 3U);
+    EXPECT_EQ(store->owner_bundle_calls.load(), 2U);
+    EXPECT_EQ(store->unqualified_bundle_calls.load(), 0U);
+
+    // After GC removes v1, resolve_and_pin returns nullptr and pin_async fails closed.
+    backing->collect_garbage_sync("tenant:catalog", {v2.id()});
+    asio::io_context ioc2;
+    std::shared_ptr<const neograph::program::detail::MaterializedProgram> after_gc;
+    bool                                                                  pin_threw = false;
+    asio::co_spawn(
+        ioc2,
+        [&]() -> asio::awaitable<void> {
+            after_gc = co_await neograph::program::detail::CatalogRuntimeAccess::resolve_and_pin_async(
+                catalog, "tenant:catalog", v1.id());
+            try {
+                (void)co_await neograph::program::detail::CatalogRuntimeAccess::pin_async(catalog, v1);
+            } catch (const ProgramDiagnosticError&) {
+                pin_threw = true;
+            }
+        },
+        asio::detached);
+    ioc2.run();
+    EXPECT_EQ(after_gc, nullptr);
+    EXPECT_TRUE(pin_threw);
 }

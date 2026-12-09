@@ -4,6 +4,7 @@
 #include "canonical_json.h"
 #include "../core/json_builder.h"
 #include "node_retry_budget.h"
+#include "record_v3_typed.h"
 
 #include <limits>
 #include <set>
@@ -15,8 +16,6 @@
 namespace neograph::program {
 namespace {
 
-constexpr std::string_view GENERATION_FORMAT = "neograph-program-run-generation";
-constexpr std::string_view LINEAGE_FORMAT    = "neograph-program-run-lineage";
 constexpr std::string_view TRANSFER_RECEIPT_FORMAT = "neograph-program-runtime-state-transfer-receipt";
 constexpr std::size_t MAX_TRANSFER_REFERENCES = 4096;
 
@@ -188,7 +187,7 @@ std::vector<std::string> parse_transfer_id_array(const json& value, std::string_
 json generation_body(const ProgramRunGenerationData& data, std::uint32_t schema_version) {
     Builder j;
     auto*   value = j.object(
-        {{"format", j.make(std::string(GENERATION_FORMAT))},
+        {{"format", j.make(std::string(detail::kRunGenerationFormat))},
          {"storage_schema_version", j.make(schema_version)},
          {"owner_scope", j.make(data.owner_scope)},
          {"lineage_id", j.make(data.lineage_id)},
@@ -205,20 +204,21 @@ json generation_body(const ProgramRunGenerationData& data, std::uint32_t schema_
     if (schema_version >= 2) {
         j.set(value, "replacement_receipt",
               data.replacement_receipt
-                  ? j.make(detail::parse_json_strict(data.replacement_receipt->serialize_canonical()))
+                  ? j.make(neograph::detail::parse_json_strict(
+                        data.replacement_receipt->serialize_canonical()))
                   : j.null());
     }
     if (schema_version >= 3) {
         j.set(value, "graph_migration_receipt",
               data.graph_migration_receipt
-                  ? j.make(detail::parse_json_strict(
+                  ? j.make(neograph::detail::parse_json_strict(
                         data.graph_migration_receipt->serialize_canonical()))
                   : j.null());
     }
     if (schema_version >= 4) {
         j.set(value, "runtime_state_transfer_receipt",
               data.runtime_state_transfer_receipt
-                  ? j.make(detail::parse_json_strict(
+                  ? j.make(neograph::detail::parse_json_strict(
                         data.runtime_state_transfer_receipt->serialize_canonical()))
                   : j.null());
     }
@@ -228,7 +228,7 @@ json generation_body(const ProgramRunGenerationData& data, std::uint32_t schema_
 json lineage_body(const ProgramRunLineageData& data) {
     Builder j;
     auto*   value = j.object(
-        {{"format", j.make(std::string(LINEAGE_FORMAT))},
+        {{"format", j.make(std::string(detail::kRunLineageFormat))},
          {"storage_schema_version", j.make(ProgramRunLineage::STORAGE_SCHEMA_VERSION)},
          {"owner_scope", j.make(data.owner_scope)},
          {"lineage_id", j.make(data.lineage_id)},
@@ -430,9 +430,8 @@ ProgramRuntimeStateTransferReceipt::ProgramRuntimeStateTransferReceipt(
 ProgramRuntimeStateTransferReceipt::ProgramRuntimeStateTransferReceipt(
     std::shared_ptr<const Impl> impl) : impl_(std::move(impl)) {}
 
-ProgramRuntimeStateTransferReceipt ProgramRuntimeStateTransferReceipt::parse(
-    std::string_view stored_bytes) {
-    const auto value = detail::parse_json_strict(stored_bytes);
+ProgramRuntimeStateTransferReceipt detail::RuntimeStateTransferReceiptAccess::parse_json(
+    const json& value) {
     if (!value.is_object() || require_string(value, "format") != TRANSFER_RECEIPT_FORMAT)
         throw std::invalid_argument("Stored Program runtime-state transfer receipt has unknown format");
     detail::reject_unknown_fields(
@@ -442,7 +441,9 @@ ProgramRuntimeStateTransferReceipt ProgramRuntimeStateTransferReceipt::parse(
          "source_run_record_id", "source_journal_head", "target_generation", "target_run_id",
          "target_initial_run_record_id", "target_initial_journal_head", "source_context_epoch_ids",
          "target_context_epoch_id", "hook_references"});
-    if (require_uint32(value, "storage_schema_version") != STORAGE_SCHEMA_VERSION ||
+    const auto schema_version = require_uint32(value, "storage_schema_version");
+    if (schema_version < ProgramRuntimeStateTransferReceipt::MIN_STORAGE_SCHEMA_VERSION ||
+        schema_version > ProgramRuntimeStateTransferReceipt::STORAGE_SCHEMA_VERSION ||
         !value.contains("source_context_epoch_ids") || !value.contains("target_context_epoch_id") ||
         !value.contains("hook_references"))
         throw std::invalid_argument("Stored Program runtime-state transfer receipt is incomplete");
@@ -483,6 +484,12 @@ ProgramRuntimeStateTransferReceipt ProgramRuntimeStateTransferReceipt::parse(
     return result;
 }
 
+ProgramRuntimeStateTransferReceipt ProgramRuntimeStateTransferReceipt::parse(
+    std::string_view stored_bytes) {
+    const auto value = detail::parse_json_strict(stored_bytes);
+    return detail::RuntimeStateTransferReceiptAccess::parse_json(value);
+}
+
 const std::string& ProgramRuntimeStateTransferReceipt::owner_scope() const noexcept { return impl_->data.owner_scope; }
 const std::string& ProgramRuntimeStateTransferReceipt::lineage_id() const noexcept { return impl_->data.lineage_id; }
 const std::string& ProgramRuntimeStateTransferReceipt::source_generation_id() const noexcept { return impl_->data.source_generation_id; }
@@ -510,6 +517,15 @@ struct ProgramRunGeneration::Impl {
         canonical_bytes  = detail::canonical_json_bytes(value_body);
     }
 
+    Impl(ProgramRunGenerationData value,
+         std::uint32_t            version,
+         std::string              verified_id,
+         std::string              verified_canonical_bytes)
+        : data(std::move(value)),
+          schema_version(version),
+          id(std::move(verified_id)),
+          canonical_bytes(std::move(verified_canonical_bytes)) {}
+
     ProgramRunGenerationData data;
     std::uint32_t             schema_version;
     std::string              id;
@@ -525,12 +541,42 @@ ProgramRunGeneration ProgramRunGeneration::create(ProgramRunGenerationData data)
         std::make_shared<const Impl>(std::move(data), STORAGE_SCHEMA_VERSION));
 }
 
+ProgramRunGeneration ProgramRunGeneration::seal_parsed(
+    std::uint32_t                   storage_schema_version,
+    ProgramRunGenerationData        data,
+    std::optional<std::string_view> stored_id,
+    std::string                     canonical_bytes) {
+    if (storage_schema_version < MIN_STORAGE_SCHEMA_VERSION ||
+        storage_schema_version > STORAGE_SCHEMA_VERSION) {
+        throw std::invalid_argument("Stored Program run generation schema is unsupported");
+    }
+    validate_generation(data);
+    if (!canonical_bytes.empty()) {
+        return ProgramRunGeneration(std::make_shared<const Impl>(
+            std::move(data), storage_schema_version, std::string(*stored_id),
+            std::move(canonical_bytes)));
+    }
+    ProgramRunGeneration result(
+        std::make_shared<const Impl>(std::move(data), storage_schema_version));
+    if (!stored_id.has_value())
+        throw std::invalid_argument("Program lineage field 'id' must be a string");
+    if (result.id() != *stored_id)
+        throw std::invalid_argument(
+            "Stored Program run generation identity does not match content");
+    return result;
+}
+
 ProgramRunGeneration ProgramRunGeneration::parse(std::string_view stored_bytes) {
-    const auto value = detail::parse_json_strict(stored_bytes);
-    if (!value.is_object() || require_string(value, "format") != GENERATION_FORMAT)
+    return parse_json(detail::parse_json_strict(stored_bytes));
+}
+ProgramRunGeneration ProgramRunGeneration::parse_json(const json& value) {
+    if (!value.is_object() || require_string(value, "format") != detail::kRunGenerationFormat)
         throw std::invalid_argument("Stored Program run generation has unknown format");
     const auto schema_version = require_uint32(value, "storage_schema_version");
-    if (schema_version == 1) {
+    if (schema_version < MIN_STORAGE_SCHEMA_VERSION || schema_version > STORAGE_SCHEMA_VERSION) {
+        throw std::invalid_argument("Stored Program run generation schema is unsupported");
+    }
+    if (schema_version == MIN_STORAGE_SCHEMA_VERSION) {
         detail::reject_unknown_fields(
             value, "Stored Program run generation",
             {"format", "storage_schema_version", "id", "owner_scope", "lineage_id",
@@ -552,7 +598,7 @@ ProgramRunGeneration ProgramRunGeneration::parse(std::string_view stored_bytes) 
              "initial_run_record_id", "initial_journal_head", "predecessor_generation_id",
               "created_at_ms", "child_depth", "replacement_receipt",
               "graph_migration_receipt"});
-    } else if (schema_version == STORAGE_SCHEMA_VERSION) {
+    } else {
         detail::reject_unknown_fields(
             value, "Stored Program run generation",
             {"format", "storage_schema_version", "id", "owner_scope", "lineage_id",
@@ -560,8 +606,6 @@ ProgramRunGeneration ProgramRunGeneration::parse(std::string_view stored_bytes) 
              "initial_run_record_id", "initial_journal_head", "predecessor_generation_id",
              "created_at_ms", "child_depth", "replacement_receipt", "graph_migration_receipt",
              "runtime_state_transfer_receipt"});
-    } else {
-        throw std::invalid_argument("Stored Program run generation schema is unsupported");
     }
     std::optional<ProgramReplacementReceipt> replacement_receipt;
     if (schema_version >= 2) {
@@ -569,8 +613,8 @@ ProgramRunGeneration ProgramRunGeneration::parse(std::string_view stored_bytes) 
             throw std::invalid_argument("Stored generation requires a replacement receipt field");
         }
         if (!value.at("replacement_receipt").is_null()) {
-            replacement_receipt = ProgramReplacementReceipt::parse(
-                detail::canonical_json_bytes(value.at("replacement_receipt")));
+            replacement_receipt =
+                detail::ReplacementReceiptAccess::parse_json(value.at("replacement_receipt"));
         }
     }
     std::optional<ProgramGraphMigrationReceipt> graph_migration_receipt;
@@ -580,8 +624,8 @@ ProgramRunGeneration ProgramRunGeneration::parse(std::string_view stored_bytes) 
                 "Stored generation requires a Graph migration receipt field");
         }
         if (!value.at("graph_migration_receipt").is_null()) {
-            graph_migration_receipt = ProgramGraphMigrationReceipt::parse(
-                detail::canonical_json_bytes(value.at("graph_migration_receipt")));
+            graph_migration_receipt =
+                detail::GraphMigrationAccess::parse_receipt_json(value.at("graph_migration_receipt"));
         }
     }
     std::optional<ProgramRuntimeStateTransferReceipt> runtime_state_transfer_receipt;
@@ -591,8 +635,9 @@ ProgramRunGeneration ProgramRunGeneration::parse(std::string_view stored_bytes) 
                 "Stored generation requires a runtime-state transfer receipt field");
         }
         if (!value.at("runtime_state_transfer_receipt").is_null()) {
-            runtime_state_transfer_receipt = ProgramRuntimeStateTransferReceipt::parse(
-                detail::canonical_json_bytes(value.at("runtime_state_transfer_receipt")));
+            runtime_state_transfer_receipt =
+                detail::RuntimeStateTransferReceiptAccess::parse_json(
+                    value.at("runtime_state_transfer_receipt"));
         }
     }
     ProgramRunGenerationData data{
@@ -605,13 +650,11 @@ ProgramRunGeneration ProgramRunGeneration::parse(std::string_view stored_bytes) 
          require_int64(value, "created_at_ms"), require_uint32(value, "child_depth"),
          std::move(replacement_receipt), std::move(graph_migration_receipt),
          std::move(runtime_state_transfer_receipt)};
-    validate_generation(data);
-    ProgramRunGeneration result(
-        std::make_shared<const Impl>(std::move(data), schema_version));
-    if (result.id() != require_string(value, "id"))
-        throw std::invalid_argument(
-            "Stored Program run generation identity does not match content");
-    return result;
+    const std::optional<std::string> stored_id =
+        (value.contains("id") && value.at("id").is_string())
+            ? std::optional<std::string>(value.at("id").get<std::string>())
+            : std::nullopt;
+    return seal_parsed(schema_version, std::move(data), stored_id, {});
 }
 
 const std::string& ProgramRunGeneration::owner_scope() const noexcept {
@@ -672,6 +715,13 @@ struct ProgramRunLineage::Impl {
         canonical_bytes  = detail::canonical_json_bytes(value_body);
     }
 
+    Impl(ProgramRunLineageData value,
+         std::string           verified_id,
+         std::string           verified_canonical_bytes)
+        : data(std::move(value)),
+          id(std::move(verified_id)),
+          canonical_bytes(std::move(verified_canonical_bytes)) {}
+
     ProgramRunLineageData data;
     std::string           id;
     std::string           canonical_bytes;
@@ -684,9 +734,30 @@ ProgramRunLineage ProgramRunLineage::create(ProgramRunLineageData data) {
     return ProgramRunLineage(std::make_shared<const Impl>(std::move(data)));
 }
 
+ProgramRunLineage ProgramRunLineage::seal_parsed(std::uint32_t                   storage_schema_version,
+                                                 ProgramRunLineageData           data,
+                                                 std::optional<std::string_view> stored_id,
+                                                 std::string                     canonical_bytes) {
+    if (storage_schema_version != STORAGE_SCHEMA_VERSION)
+        throw std::invalid_argument("Stored Program run lineage schema is unsupported");
+    validate_lineage(data);
+    if (!canonical_bytes.empty()) {
+        return ProgramRunLineage(std::make_shared<const Impl>(
+            std::move(data), std::string(*stored_id), std::move(canonical_bytes)));
+    }
+    ProgramRunLineage result(std::make_shared<const Impl>(std::move(data)));
+    if (!stored_id.has_value())
+        throw std::invalid_argument("Program lineage field 'id' must be a string");
+    if (result.id() != *stored_id)
+        throw std::invalid_argument("Stored Program run lineage identity does not match content");
+    return result;
+}
+
 ProgramRunLineage ProgramRunLineage::parse(std::string_view stored_bytes) {
-    const auto value = detail::parse_json_strict(stored_bytes);
-    if (!value.is_object() || require_string(value, "format") != LINEAGE_FORMAT)
+    return parse_json(detail::parse_json_strict(stored_bytes));
+}
+ProgramRunLineage ProgramRunLineage::parse_json(const json& value) {
+    if (!value.is_object() || require_string(value, "format") != detail::kRunLineageFormat)
         throw std::invalid_argument("Stored Program run lineage has unknown format");
     detail::reject_unknown_fields(
         value, "Stored Program run lineage",
@@ -694,12 +765,13 @@ ProgramRunLineage ProgramRunLineage::parse(std::string_view stored_bytes) {
          "active_generation", "active_generation_id", "active_run_record_id", "active_journal_head",
          "remaining_budget", "inflight_reservation", "predecessor_head_id", "created_at_ms",
          "updated_at_ms", "committed_descendant_budget"});
-    if (require_uint32(value, "storage_schema_version") != STORAGE_SCHEMA_VERSION)
+    const std::uint32_t schema_version = require_uint32(value, "storage_schema_version");
+    if (schema_version != STORAGE_SCHEMA_VERSION)
         throw std::invalid_argument("Stored Program run lineage schema is unsupported");
     if (!value.contains("remaining_budget") || !value.contains("inflight_reservation") ||
         !value.contains("committed_descendant_budget"))
         throw std::invalid_argument("Stored Program run lineage requires budget fields");
-    auto result = create(ProgramRunLineageData{
+    ProgramRunLineageData data{
         require_string(value, "owner_scope"), require_string(value, "lineage_id"),
         require_string(value, "root_run_id"), require_uint64(value, "active_generation"),
         require_string(value, "active_generation_id"),
@@ -707,10 +779,12 @@ ProgramRunLineage ProgramRunLineage::parse(std::string_view stored_bytes) {
         parse_budget(value.at("remaining_budget")), parse_budget(value.at("inflight_reservation")),
         require_optional_identity(value, "predecessor_head_id"),
         require_int64(value, "created_at_ms"), require_int64(value, "updated_at_ms"),
-        parse_budget(value.at("committed_descendant_budget"))});
-    if (result.id() != require_string(value, "id"))
-        throw std::invalid_argument("Stored Program run lineage identity does not match content");
-    return result;
+        parse_budget(value.at("committed_descendant_budget"))};
+    const std::optional<std::string> stored_id =
+        (value.contains("id") && value.at("id").is_string())
+            ? std::optional<std::string>(value.at("id").get<std::string>())
+            : std::nullopt;
+    return seal_parsed(schema_version, std::move(data), stored_id, {});
 }
 
 const std::string& ProgramRunLineage::owner_scope() const noexcept {
@@ -814,5 +888,42 @@ bool is_valid_program_run_lineage_transition(
            next.active_run_record_id() == successor->initial_run_record_id() &&
            next.active_journal_head() == successor->initial_journal_head();
 }
+
+namespace detail {
+
+ProgramRunLineage RunLineageAccess::seal_parsed(std::uint32_t                   storage_schema_version,
+                                                ProgramRunLineageData           data,
+                                                std::optional<std::string_view> stored_id,
+                                                std::string                     canonical_bytes) {
+    return ProgramRunLineage::seal_parsed(storage_schema_version, std::move(data), stored_id,
+                                          std::move(canonical_bytes));
+}
+
+ProgramRunGeneration RunGenerationAccess::seal_parsed(
+    std::uint32_t                   storage_schema_version,
+    ProgramRunGenerationData        data,
+    std::optional<std::string_view> stored_id,
+    std::string                     canonical_bytes) {
+    return ProgramRunGeneration::seal_parsed(storage_schema_version, std::move(data), stored_id,
+                                             std::move(canonical_bytes));
+}
+
+ProgramRunLineage RunLineageAccess::parse_json(const json& value) {
+    return ProgramRunLineage::parse_json(value);
+}
+
+ProgramRunGeneration RunGenerationAccess::parse_json(const json& value) {
+    return ProgramRunGeneration::parse_json(value);
+}
+
+std::string_view RunLineageAccess::canonical_bytes(const ProgramRunLineage& value) noexcept {
+    return value.impl_->canonical_bytes;
+}
+
+std::string_view RunGenerationAccess::canonical_bytes(const ProgramRunGeneration& value) noexcept {
+    return value.impl_->canonical_bytes;
+}
+
+}  // namespace detail
 
 }  // namespace neograph::program

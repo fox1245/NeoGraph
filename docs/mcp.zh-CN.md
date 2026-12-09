@@ -1,4 +1,4 @@
-<!-- neograph-i18n: source=docs/mcp.md locale=zh-CN source_sha256=b9bf9962a4940a79256307c271914555f4c900c6f3ae49155c71703f8c96c16e -->
+<!-- neograph-i18n: source=docs/mcp.md locale=zh-CN source_sha256=6dc09368cd1d61b3fb195bd3d4927a0ea2eefaf839ccaff4717ed33c15059b65 -->
 # MCP：把图公开为工具，以及使用工具的图
 
 **Languages:** [English](mcp.md) | [한국어](mcp.ko.md) | [日本語](mcp.ja.md) | [简体中文](mcp.zh-CN.md)
@@ -16,6 +16,8 @@ Model Context Protocol（MCP）在 JSON-RPC 2.0 之上规定了客户端如何�
 | Streamable HTTP 服务器 | `neograph::mcp_http_server` | `NEOGRAPH_BUILD_MCP_HTTP_SERVER`（**关**） | 无 |
 
 `NEOGRAPH_BUILD_MCP`（开）决定客户端和 stdio 服务器两个选项的默认值。HTTP 服务器需要自行开启。Python 包里没有 MCP 服务器；要在 Python 中提供服务，请使用官方 MCP Python SDK，并在工具函数里调用已编译的引擎。
+
+所有 MCP 目标（`neograph::mcp`、`neograph::mcp_server`、`neograph::mcp_http_server` 与 `<neograph/mcp/json_schema.h>`）均委托给 `neomcp`（在启用 MCP 的离线构建中，请设置 `NEOGRAPH_NEOMCP_SOURCE_DIR` 和 `NEOGRAPH_FETCH_NEOMCP=OFF`）。`neograph::mcp`（`NEOGRAPH_BUILD_MCP_CLIENT`）在 `libcurl >= 8.5.0` 上运行 Streamable HTTP——遵循标准代理环境变量（`http_proxy`、`https_proxy`、`ALL_PROXY`、`NO_PROXY`）、保持 TLS 证书校验开启、并仅在端点源内跟随 `307`/`308` 重定向——既不需要 `NEOGRAPH_BUILD_ASYNC` 也不需要 OpenSSL；`neograph::mcp_http_server` 同样不依赖这二者。JSON Schema 的 `pattern` 约束使用线性时间的 RE2（反向引用、环视断言等 RE2 不支持的模式会在模式编译时被拒绝）。
 
 ## 协议版本
 

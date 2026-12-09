@@ -152,6 +152,10 @@ SQLiteToolEffectBroker::SQLiteToolEffectBroker(
     if (neograph::detail::sqlite_enable_wal(impl_->db, std::chrono::milliseconds(5000)) != SQLITE_OK)
         db_error(impl_->db, "journal mode");
     sql(impl_->db, "PRAGMA synchronous=FULL");
+    if (std::string fk_error;
+        !neograph::detail::sqlite_enable_and_verify_foreign_keys(impl_->db, &fk_error)) {
+        throw std::runtime_error("SQLite Tool effect: " + fk_error);
+    }
     sql(impl_->db, R"(
         CREATE TABLE IF NOT EXISTS neograph_tool_effects (
             owner TEXT NOT NULL, run TEXT NOT NULL, thread TEXT NOT NULL,

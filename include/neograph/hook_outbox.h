@@ -3,6 +3,7 @@
 
 #include <neograph/context_store.h>
 #include <neograph/hook.h>
+#include <neograph/json.h>
 
 #include <chrono>
 #include <cstdint>
@@ -14,6 +15,11 @@
 #include <vector>
 
 namespace neograph {
+
+namespace detail {
+class HookExecutionReceiptAccess;
+class HookOutboxEntryAccess;
+}  // namespace detail
 
 enum class HookExecutionState : std::uint8_t {
     Triggered, Pending, Dispatched, Succeeded, Failed, TimedOut,
@@ -47,6 +53,9 @@ public:
     [[nodiscard]] const HookExecutionReceiptData& data() const noexcept { return data_; }
     [[nodiscard]] std::string serialize_canonical() const;
 private:
+    friend class detail::HookExecutionReceiptAccess;
+    /// Reads the stored receipt body of @p value.
+    static HookExecutionReceipt parse_json(const json& value);
     explicit HookExecutionReceipt(HookExecutionReceiptData data) : data_(std::move(data)) {}
     HookExecutionReceiptData data_;
     std::string id_;
@@ -74,6 +83,9 @@ public:
     [[nodiscard]] const HookOutboxEntryData& data() const noexcept { return data_; }
     [[nodiscard]] std::string serialize_canonical() const;
 private:
+    friend class detail::HookOutboxEntryAccess;
+    /// Reads the stored entry body of @p value.
+    static HookOutboxEntry parse_json(const json& value);
     explicit HookOutboxEntry(HookOutboxEntryData data) : data_(std::move(data)) {}
     HookOutboxEntryData data_;
     std::string id_;
@@ -191,6 +203,9 @@ public:
     asio::awaitable<void> run_async(const RuntimeEvent& event,
                                     std::chrono::system_clock::time_point deadline,
                                     std::uint32_t max_attempts = 1);
+    /// Whether the registry admits any Hook for @p phase.
+    [[nodiscard]] bool has_hooks_for(HookPhase phase) const noexcept;
+
     /// Whether the registry plans a BlockingMandatory Hook for @p event.
     [[nodiscard]] bool blocks(const RuntimeEvent& event) const;
 private:

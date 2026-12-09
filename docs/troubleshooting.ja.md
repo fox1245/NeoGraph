@@ -1,4 +1,4 @@
-<!-- neograph-i18n: source=docs/troubleshooting.md locale=ja source_sha256=63e74ee549ceb47f55f1a9ecea44535099dda4d3968034ba2ddb836445e410c2 -->
+<!-- neograph-i18n: source=docs/troubleshooting.md locale=ja source_sha256=e29e21c545a3bf220804746412eb2c2c578a1aff2eaa7128b928af66b38ba78f -->
 # トラブルシューティング
 
 **Languages:** [English](troubleshooting.md) | [한국어](troubleshooting.ko.md) | [日本語](troubleshooting.ja.md) | [简体中文](troubleshooting.zh-CN.md)
@@ -15,7 +15,7 @@ GLIBCのシンボルが見つからないというエラーが出た場合は、
 
 Coreは、`NEOGRAPH_BUILD_LLM=OFF` にしても、`SchemaProvider::runtime` を必要とします。NeoGraphの構成にはCMake 3.20以降が必要です。SchemaProviderの解決順は、明示した `NEOGRAPH_SCHEMAPROVIDER_SOURCE_DIR`、インストール済みのパッケージ、リビジョンを固定した公開archiveの既定のフォールバック、の順です。オフラインで構成するには、対応するSDKをインストールし、`CMAKE_PREFIX_PATH` でそのプレフィックスを指定して、`NEOGRAPH_FETCH_SCHEMAPROVIDER=OFF` を設定します。SDKをソースからビルドするには、C++20、Python、スタンドアロンのAsio、yyjson、libcurl 7.88以降、OpenSSL Cryptoが必要です。NeoGraphは、リポジトリに含めているAsioとyyjsonを、取得したSDKやソースのSDKとの統合に提供します。
 
-SDK単体は、OpenSSL Cryptoの最低バージョンを宣言していません。NeoGraphのHTTPSをフルに有効にした構成と、wheelやsdistのビルドでは、非同期／MCPのHTTP依存を通じて、OpenSSL 3が必要です。Cryptoのヘッダーだけをインストールしても、これらのビルドには足りません。
+SDK単体は、OpenSSL Cryptoの最低バージョンを宣言していません。NeoGraphのHTTPSをフルに有効にした構成と、wheelやsdistのビルドでは、非同期／A2A／ACPのHTTPS依存を通じてOpenSSL 3が必要です（MCPターゲットはOpenSSLも `NEOGRAPH_BUILD_ASYNC` も要求しません）。Cryptoのヘッダーだけをインストールしても、これらのビルドには足りません。`NEOGRAPH_BUILD_MCP_CLIENT` を有効にするには、libcurl 8.5.0以降と固定された `neomcp` が必要です（オフラインでは `NEOGRAPH_NEOMCP_SOURCE_DIR` と `NEOGRAPH_FETCH_NEOMCP=OFF` を指定するか、MCPを無効にしてください）。
 
 ```bash
 cmake -S . -B build -DCMAKE_PREFIX_PATH="$SDK_PREFIX" \
@@ -113,7 +113,7 @@ worker_countのデフォルトは `1` で、エンジンが所有するプール
 | `P_START_BUDGET`: `Program invocation budget <field>=<n> is outside its admitted bounds` | 実行時の予算が、`compile_admit` に渡した予算と異なります | 同じ予算を渡すか、コンパイルとadmissionをやり直します |
 | `ng.spawn` が出す `P_CHILD_BINDING` | `LocalProgramHost` に、子のバインディングを解決するリゾルバーがありません | 子Programは、C++のホストで実行します |
 | `resume()` が出す `P_RUN_NOT_FOUND`: `run '<id>' was not found in this LocalProgramHost` | その実行は、別の、または破棄済みの `LocalProgramHost` のものです | その実行を開始したホストを通して再開します |
-| `reconnect()` が出す `P_RUN_LEASE_EXPIRED` | 子の予算なしで始めた `define()` だけの Program は、開始時の絶対的な実時間のデッドラインを保ちます。そのデッドラインの後に再接続されたため、再び実行されることなく `TimedOut` で終わります | 実行により大きな `wall_time_ms` を与えるか、デッドラインの前に再接続します。デッドラインの前であれば、`reconnect` が実行を引き継ぎ、最後のチェックポイントから続行します |
+| `reconnect()` が出す `P_RUN_LEASE_EXPIRED` | 子の予算なしで始めた `define()` だけの Program は、開始時の絶対的な実時間のデッドラインを保ちます。そのデッドラインの後に再接続されたため、再び実行されることなく `TimedOut` で終わります。ただし、その終了がストアの遷移サイズの上限より大きくてストアに拒否された場合(終了のための余地を確保せずに受け付けられた実行、つまりその確保が行われるようになる前に開始された実行でのみ起こり得ます)、`reconnect` は代わりに `P_RUN_LEASE_EXPIRED` を持つ `Failed` の結果を返します。ストアのサイズ拒否(`P_TRANSITION_TOO_LARGE`)は結果の失敗詳細に示され、保存された実行はフェンスとリースを保ったまま `Running` のままです。別の所有者にフェンスを実際に奪われた場合は、引き続き `P_RUN_RECOVERY_CONFLICT` が報告されます | 実行により大きな `wall_time_ms` を与えるか、デッドラインの前に再接続します。デッドラインの前であれば、`reconnect` が実行を引き継ぎ、最後のチェックポイントから続行します。上の拒否が原因の場合は、ストアの遷移サイズの上限を引き上げるか、実行の終了が運ぶ内容を減らします |
 | 実行のハンドルに出る `P_RUN_TAKEN_OVER` | このプロセスがまだ実行を動かしている間に別のプロセスがその実行に再接続して引き継ぎました。このプロセスはそれ以上何も公開せず、最大でも実行中だったスーパーステップの後、次の Core チェックポイント保存で止まります | 再接続したプロセスを通して実行を追います |
 | `fork()` が出す `P_FORK_SOURCE_BUDGET` | フォークの予算が、一時停止した実行に残っている `wall_time_ms` または `max_core_steps` をすべて取るため、その実行が再開できなくなります | フォークには `paused.remaining_budget` の一部（たとえば半分）を渡します。`max_concurrency` はそのまま渡して構いません |
 | `P_CORE_BARRIER_STALLED` | バリアのメンバーが、joinにつながらないルートを取ったため、joinはもう発火できません | すべてのメンバーを、joinか `__end__` にルーティングします。そうしたルートは、コンパイル時に `P_CORE_E15` が警告します |

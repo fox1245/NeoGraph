@@ -20,6 +20,7 @@
 namespace neograph::program {
 
 namespace detail {
+class GraphMigrationAccess;
 class RunControl;
 }
 
@@ -57,10 +58,13 @@ struct ProgramExecutionLeaseData {
 /** Backend-global ownership of one migration-capable root Core dispatch. */
 class NEOGRAPH_PROGRAM_API ProgramExecutionLease final {
 public:
-    static constexpr std::uint32_t STORAGE_SCHEMA_VERSION = 1;
+    static constexpr std::uint32_t MIN_STORAGE_SCHEMA_VERSION = 1;
+    static constexpr std::uint32_t STORAGE_SCHEMA_VERSION     = 1;
 
     explicit ProgramExecutionLease(ProgramExecutionLeaseData data);
     static ProgramExecutionLease parse(std::string_view stored_bytes);
+    /** The format name every stored lease carries. */
+    static std::string_view format_name() noexcept;
 
     const std::string& id() const noexcept;
     const std::string& owner_scope() const noexcept;
@@ -113,7 +117,8 @@ private:
  */
 class NEOGRAPH_PROGRAM_API GraphMigrationCapsule final {
 public:
-    static constexpr std::uint32_t STORAGE_SCHEMA_VERSION = 1;
+    static constexpr std::uint32_t MIN_STORAGE_SCHEMA_VERSION = 1;
+    static constexpr std::uint32_t STORAGE_SCHEMA_VERSION     = 1;
 
     static GraphMigrationCapsule seal(
         const ProgramRunGeneration& generation,
@@ -121,6 +126,8 @@ public:
         const ProgramVersion& version,
         const graph::GraphSafePoint& safe_point);
     static GraphMigrationCapsule parse(std::string_view stored_bytes);
+    /** The format name every stored capsule carries. */
+    static std::string_view format_name() noexcept;
 
     const std::string& id() const noexcept;
     const std::string& owner_scope() const noexcept;
@@ -136,6 +143,8 @@ public:
     std::string serialize_canonical() const;
 
 private:
+    friend class detail::GraphMigrationAccess;
+
     struct Impl;
     explicit GraphMigrationCapsule(std::shared_ptr<const Impl> impl);
     std::shared_ptr<const Impl> impl_;
@@ -206,6 +215,8 @@ public:
     std::string serialize_canonical() const;
 
 private:
+    friend class detail::GraphMigrationAccess;
+
     struct Impl;
     explicit GraphSemanticMigrationAdapter(std::shared_ptr<const Impl> impl);
     std::shared_ptr<const Impl> impl_;
@@ -236,6 +247,7 @@ class NEOGRAPH_PROGRAM_API ProgramGraphMigrationReceipt final {
 public:
     static constexpr std::uint32_t STORAGE_SCHEMA_VERSION = 2;
     static constexpr std::uint32_t PREVIOUS_STORAGE_SCHEMA_VERSION = 1;
+    static constexpr std::uint32_t MIN_STORAGE_SCHEMA_VERSION = PREVIOUS_STORAGE_SCHEMA_VERSION;
 
     explicit ProgramGraphMigrationReceipt(ProgramGraphMigrationReceiptData data);
     static ProgramGraphMigrationReceipt parse(std::string_view stored_bytes);
@@ -261,6 +273,8 @@ public:
     std::string serialize_canonical() const;
 
 private:
+    friend class detail::GraphMigrationAccess;
+
     struct Impl;
     explicit ProgramGraphMigrationReceipt(std::shared_ptr<const Impl> impl);
     std::shared_ptr<const Impl> impl_;

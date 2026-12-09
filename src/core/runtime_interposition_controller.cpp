@@ -317,6 +317,7 @@ asio::awaitable<sp::runtime::Result> RuntimeInterpositionController::invoke_asyn
     } catch (const ProviderFailure& failure) {
         co_return failure.outcome();
     }
+    co_await detail::ensure_effect_durability_barrier_async(nullptr);
     const auto remaining = turn.request.deadline() - std::chrono::steady_clock::now();
     const auto hook_deadline = std::chrono::system_clock::now() +
         std::chrono::duration_cast<std::chrono::system_clock::duration>(remaining);

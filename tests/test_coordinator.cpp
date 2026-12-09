@@ -12,6 +12,7 @@
 
 #include <gtest/gtest.h>
 #include <neograph/neograph.h>
+#include <neograph/async/run_sync.h>
 #include <neograph/graph/coordinator.h>
 #include <neograph/graph/checkpoint.h>
 
@@ -273,4 +274,111 @@ TEST(CoordinatorPending, RecordIsNoOpWhenDisabled) {
     // Exercises the early return in record_pending_write.
     coord.record_pending_write("parent", "t", "t", "n", NodeResult{}, 0);
     SUCCEED();
+}
+
+// =========================================================================
+// commit_super_step_id_async
+// =========================================================================
+
+namespace {
+
+// The checkpoint the in-memory store holds for `thread_id`, newest first.
+Checkpoint latest_checkpoint(InMemoryCheckpointStore& store, const std::string& thread_id) {
+    auto latest = store.load_latest(thread_id);
+    EXPECT_TRUE(latest.has_value());
+    return latest.value_or(Checkpoint{});
+}
+
+}  // namespace
+
+TEST(CoordinatorCommitId, ReturnsTheIdOfTheCheckpointItStoredAndClearsTheParentsWrites) {
+    auto store = std::make_shared<InMemoryCheckpointStore>();
+    CheckpointCoordinator coord(store, "commit-id");
+    GraphState state; populate_state(state, "x", json(7));
+
+    const auto parent = coord.save_super_step(state, "n", {"n"}, CheckpointPhase::Completed, 0, "", {});
+    coord.record_pending_write(parent, "t0", "t0", "n", NodeResult{}, 0);
+    ASSERT_EQ(store->get_writes("commit-id", parent).size(), 1u);
+
+    bool committed = false;
+    std::string id;
+    neograph::async::run_sync(coord.commit_super_step_id_async(
+        state, "n", {"m"}, 1, parent, {}, json(), &committed, id));
+    EXPECT_TRUE(committed);
+
+    const auto stored = latest_checkpoint(*store, "commit-id");
+    EXPECT_EQ(stored.id, id);
+    EXPECT_EQ(stored.parent_id, parent);
+    EXPECT_EQ(stored.step, 1);
+    EXPECT_EQ(stored.current_node, "n");
+    EXPECT_EQ(stored.next_nodes, (std::vector<std::string>{"m"}));
+    EXPECT_EQ(stored.interrupt_phase, CheckpointPhase::Completed);
+    EXPECT_TRUE(store->get_writes("commit-id", parent).empty());
+}
+
+TEST(CoordinatorCommitId, RetainedReceivesTheExactCheckpointThatWasStored) {
+    auto store = std::make_shared<InMemoryCheckpointStore>();
+    CheckpointCoordinator coord(store, "commit-retained");
+    GraphState state; populate_state(state, "x", json(7));
+    const auto parent = coord.save_super_step(state, "n", {"n"}, CheckpointPhase::Completed, 0, "", {});
+
+    Checkpoint retained;
+    std::string id;
+    neograph::async::run_sync(coord.commit_super_step_id_async(
+        state, "n", {"m"}, 1, parent, {}, json(), nullptr, id, &retained));
+
+    const auto stored = latest_checkpoint(*store, "commit-retained");
+    EXPECT_EQ(retained.id, id);
+    EXPECT_EQ(retained.id, stored.id);
+    EXPECT_EQ(retained.thread_id, stored.thread_id);
+    EXPECT_EQ(retained.parent_id, stored.parent_id);
+    EXPECT_EQ(retained.step, stored.step);
+    EXPECT_EQ(retained.timestamp, stored.timestamp);
+    EXPECT_EQ(retained.next_nodes, stored.next_nodes);
+    EXPECT_EQ(retained.current_node, stored.current_node);
+}
+
+TEST(CoordinatorCommitId, TheCheckpointReturnedByCommitSuperStepIsTheOneStored) {
+    auto store = std::make_shared<InMemoryCheckpointStore>();
+    CheckpointCoordinator coord(store, "commit-returned");
+    GraphState state; populate_state(state, "x", json(7));
+    const auto parent = coord.save_super_step(state, "n", {"n"}, CheckpointPhase::Completed, 0, "", {});
+
+    const auto returned = neograph::async::run_sync(coord.commit_super_step_async(
+        state, "n", {"m"}, 1, parent, {}, json()));
+
+    const auto stored = latest_checkpoint(*store, "commit-returned");
+    EXPECT_EQ(returned.id, stored.id);
+    EXPECT_EQ(returned.parent_id, parent);
+    EXPECT_EQ(returned.next_nodes, stored.next_nodes);
+    EXPECT_EQ(returned.step, 1);
+}
+
+TEST(CoordinatorCommitId, OneStringForTheParentIdAndTheCheckpointIdIsRefusedAndNothingIsStored) {
+    auto store = std::make_shared<InMemoryCheckpointStore>();
+    CheckpointCoordinator coord(store, "commit-alias");
+    GraphState state; populate_state(state, "x", json(7));
+
+    const auto parent = coord.save_super_step(state, "n", {"n"}, CheckpointPhase::Completed, 0, "", {});
+    coord.record_pending_write(parent, "t0", "t0", "n", NodeResult{}, 0);
+
+    bool committed = false;
+    std::string id = parent;
+    EXPECT_THROW(neograph::async::run_sync(coord.commit_super_step_id_async(
+                     state, "n", {"m"}, 1, id, {}, json(), &committed, id)),
+                 std::logic_error);
+    EXPECT_FALSE(committed);
+    EXPECT_EQ(id, parent);
+    EXPECT_EQ(latest_checkpoint(*store, "commit-alias").id, parent);
+    EXPECT_EQ(store->get_writes("commit-alias", parent).size(), 1u);
+}
+
+TEST(CoordinatorCommitId, ADisabledCoordinatorRefusesToCommit) {
+    CheckpointCoordinator coord(nullptr, "commit-disabled");
+    GraphState state; populate_state(state, "x", json(7));
+    std::string id = "unchanged";
+    EXPECT_THROW(neograph::async::run_sync(coord.commit_super_step_id_async(
+                     state, "n", {"m"}, 1, "", {}, json(), nullptr, id)),
+                 std::logic_error);
+    EXPECT_EQ(id, "unchanged");
 }

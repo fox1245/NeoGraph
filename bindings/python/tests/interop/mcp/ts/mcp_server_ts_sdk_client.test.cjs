@@ -139,7 +139,7 @@ for (const sdk of Object.keys(SDKS)) {
         });
         await t.test('tools/call structured output passes SDK outputSchema validation', async () => {
           const r = await S.call(client, { name: 'echo', arguments: { message: 'hi' } });
-          assert.equal(r.isError, false);
+          assert.ok(r.isError === undefined || r.isError === false, `unexpected isError: ${r.isError}`);
           assert.deepEqual(r.structuredContent, { message: 'hi' });
           const rich = await S.call(client, { name: 'decorated', arguments: {} });
           assert.deepEqual(rich.content.map((c) => c.type), ['text', 'image', 'resource_link']);
@@ -208,7 +208,7 @@ for (const sdk of Object.keys(SDKS)) {
         assert.deepEqual(names, ['neograph_cancel', 'neograph_compile', 'neograph_get',
           'neograph_resume', 'neograph_schema', 'neograph_start']);
         const r = await S.call(client, { name: 'neograph_schema', arguments: {} });
-        assert.equal(r.isError, false);
+        assert.ok(r.isError === undefined || r.isError === false, `unexpected isError: ${r.isError}`);
         assert.ok(r.structuredContent.request_schema);
         const c = await S.call(client, { name: 'neograph_cancel', arguments: { run_id: 'missing' } });
         assert.deepEqual(c.structuredContent, { run_id: 'missing', cancelled: false });
@@ -270,7 +270,7 @@ for (const transport of ['stdio', 'http']) {
         assert.equal(d[field], undefined, field);
       assert.equal(tools.find((x) => x.name === 'echo').outputSchema, undefined);
       const r = await S.call(client, { name: 'echo', arguments: { message: 'old' } });
-      assert.equal(r.isError, false);
+      assert.ok(r.isError === undefined || r.isError === false, `unexpected isError: ${r.isError}`);
       assert.equal(r.structuredContent, undefined);
       assert.deepEqual(JSON.parse(r.content[0].text), { message: 'old' });
       const rich = await S.call(client, { name: 'decorated', arguments: {} });

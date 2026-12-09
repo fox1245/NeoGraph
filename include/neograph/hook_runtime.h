@@ -67,6 +67,9 @@ public:
     /// explicit in NativeHookExecutionAdapter's direct execution path.
     [[nodiscard]] static bool executing_hook_target() noexcept;
 
+    /// Whether this runtime (or any composed sub-runtime) admits any Hook for @p phase.
+    [[nodiscard]] bool has_hooks_for(HookPhase phase) const noexcept;
+
 private:
     HookRuntime(std::shared_ptr<HookRuntime> outer, std::shared_ptr<HookRuntime> inner);
 

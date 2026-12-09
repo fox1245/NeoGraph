@@ -371,6 +371,7 @@ class VerifyVendoredZstdOfflineTests(unittest.TestCase):
                 proc, "lib/common/extra_link.h: unexpected symlink under lib"
             )
 
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "requires os.mkfifo")
     def test_non_regular_entry_in_vendor_tree_fails(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             copy_dir = self._copy_vendor(tmp)
@@ -622,14 +623,15 @@ def _make_test_gpg_homedir() -> str:
 
 
 def _cleanup_test_gpg_homedir(gpg_home: str) -> None:
-    gpgconf_bin = shutil.which("gpgconf")
+    gpgconf_bin = VERIFIER._resolve_gpgconf_bin(GPG_BIN)
     if gpgconf_bin is not None:
+        gpgconf_home = VERIFIER._format_gpg_path(gpgconf_bin, gpg_home)
         env = dict(os.environ)
-        env["GNUPGHOME"] = gpg_home
+        env["GNUPGHOME"] = gpgconf_home
         env["LC_ALL"] = "C"
         try:
             subprocess.run(
-                [gpgconf_bin, "--homedir", gpg_home, "--kill", "all"],
+                [gpgconf_bin, "--homedir", gpgconf_home, "--kill", "all"],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
                 env=env,
@@ -646,8 +648,9 @@ def _generate_throwaway_key(
     name: str,
     email: str,
 ) -> Tuple[str, str]:
+    gpg_home_arg = VERIFIER._format_gpg_path(gpg_bin, gpg_home)
     env = dict(os.environ)
-    env["GNUPGHOME"] = gpg_home
+    env["GNUPGHOME"] = gpg_home_arg
     env["LC_ALL"] = "C"
 
     eddsa_spec = (
@@ -672,6 +675,7 @@ def _generate_throwaway_key(
     )
 
     param_path = Path(gpg_home) / f"params-{name}.txt"
+    param_arg = VERIFIER._format_gpg_path(gpg_bin, param_path)
     gen_proc: Optional[subprocess.CompletedProcess[str]] = None
     for spec in (eddsa_spec, rsa_spec):
         param_path.write_text(spec, encoding="utf-8")
@@ -679,13 +683,13 @@ def _generate_throwaway_key(
             [
                 gpg_bin,
                 "--homedir",
-                gpg_home,
+                gpg_home_arg,
                 "--batch",
                 "--no-tty",
                 "--status-fd",
                 "1",
                 "--generate-key",
-                str(param_path),
+                param_arg,
             ],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -716,7 +720,7 @@ def _generate_throwaway_key(
         [
             gpg_bin,
             "--homedir",
-            gpg_home,
+            gpg_home_arg,
             "--batch",
             "--no-tty",
             "--armor",
@@ -741,14 +745,15 @@ def _detach_sign_file(
     data_path: Path,
     sig_path: Path,
 ) -> None:
+    gpg_home_arg = VERIFIER._format_gpg_path(gpg_bin, gpg_home)
     env = dict(os.environ)
-    env["GNUPGHOME"] = gpg_home
+    env["GNUPGHOME"] = gpg_home_arg
     env["LC_ALL"] = "C"
     subprocess.run(
         [
             gpg_bin,
             "--homedir",
-            gpg_home,
+            gpg_home_arg,
             "--batch",
             "--no-tty",
             "--yes",
@@ -756,8 +761,8 @@ def _detach_sign_file(
             signer_fpr,
             "--detach-sign",
             "--output",
-            str(sig_path),
-            str(data_path),
+            VERIFIER._format_gpg_path(gpg_bin, sig_path),
+            VERIFIER._format_gpg_path(gpg_bin, data_path),
         ],
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -1041,19 +1046,19 @@ class VerifyVendoredZstdArchiveTests(unittest.TestCase):
         other_key_sha = hashlib.sha256(self.other_pub_asc.encode("utf-8")).hexdigest()
         with tempfile.TemporaryDirectory() as tmp:
             vendor_dir, archive_path, sig_path = self._make_signed_fixture(tmp)
-            (vendor_dir / "release-signing-key.asc").write_text(
-                self.other_pub_asc, encoding="utf-8"
+            (vendor_dir / "release-signing-key.asc").write_bytes(
+                self.other_pub_asc.encode("utf-8")
             )
             self._edit_pin(vendor_dir, lambda d: d.__setitem__("signing_key_sha256", other_key_sha))
             caller_env = dict(os.environ)
-            caller_env["GNUPGHOME"] = self._gpg_home
+            caller_env["GNUPGHOME"] = VERIFIER._format_gpg_path(GPG_BIN, self._gpg_home)
             proc = self._run_archive(vendor_dir, archive_path, sig_path, env=caller_env)
             self._assert_fails_with(proc, "does not match pinned")
 
         with tempfile.TemporaryDirectory() as tmp:
             vendor_dir, archive_path, sig_path = self._make_signed_fixture(tmp)
-            (vendor_dir / "release-signing-key.asc").write_text(
-                self.other_pub_asc, encoding="utf-8"
+            (vendor_dir / "release-signing-key.asc").write_bytes(
+                self.other_pub_asc.encode("utf-8")
             )
             self._edit_pin(vendor_dir, lambda d: d.__setitem__("signing_key_sha256", other_key_sha))
             _detach_sign_file(GPG_BIN, self._gpg_home, self.other_fpr, archive_path, sig_path)
@@ -1367,14 +1372,15 @@ class VerifyVendoredZstdArchiveTests(unittest.TestCase):
 
     def test_key_file_containing_private_key_fails(self) -> None:
         assert GPG_BIN is not None
+        gpg_home_arg = VERIFIER._format_gpg_path(GPG_BIN, self._gpg_home)
         env = dict(os.environ)
-        env["GNUPGHOME"] = self._gpg_home
+        env["GNUPGHOME"] = gpg_home_arg
         env["LC_ALL"] = "C"
         export_sec = subprocess.run(
             [
                 GPG_BIN,
                 "--homedir",
-                self._gpg_home,
+                gpg_home_arg,
                 "--batch",
                 "--no-tty",
                 "--armor",
@@ -1545,12 +1551,13 @@ class VerifyVendoredZstdArchiveTests(unittest.TestCase):
             proc = self._run_archive(vendor_dir, archive_dir, sig_path)
             self._assert_fails_with(proc, f"{archive_dir}: missing archive file")
 
-        with tempfile.TemporaryDirectory() as tmp:
-            vendor_dir, _, sig_path = self._make_signed_fixture(tmp)
-            archive_fifo = Path(tmp) / "archive.fifo"
-            os.mkfifo(archive_fifo)
-            proc = self._run_archive(vendor_dir, archive_fifo, sig_path)
-            self._assert_fails_with(proc, f"{archive_fifo}: missing archive file")
+        if hasattr(os, "mkfifo"):
+            with tempfile.TemporaryDirectory() as tmp:
+                vendor_dir, _, sig_path = self._make_signed_fixture(tmp)
+                archive_fifo = Path(tmp) / "archive.fifo"
+                os.mkfifo(archive_fifo)
+                proc = self._run_archive(vendor_dir, archive_fifo, sig_path)
+                self._assert_fails_with(proc, f"{archive_fifo}: missing archive file")
 
     def test_missing_pinned_vendored_file_in_archive_mode_fails(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -1610,8 +1617,9 @@ class VerifyVendoredZstdArchiveTests(unittest.TestCase):
 
     def test_signing_key_file_with_additional_public_key_fails(self) -> None:
         assert GPG_BIN is not None
+        gpg_home_arg = VERIFIER._format_gpg_path(GPG_BIN, self._gpg_home)
         env = dict(os.environ)
-        env["GNUPGHOME"] = self._gpg_home
+        env["GNUPGHOME"] = gpg_home_arg
         env["LC_ALL"] = "C"
 
         for fpr_pair in (
@@ -1622,7 +1630,7 @@ class VerifyVendoredZstdArchiveTests(unittest.TestCase):
                 [
                     GPG_BIN,
                     "--homedir",
-                    self._gpg_home,
+                    gpg_home_arg,
                     "--batch",
                     "--no-tty",
                     "--armor",

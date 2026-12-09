@@ -2,16 +2,28 @@
 // include a public header, construct engine types, run a graph, print the result.
 //
 // It deliberately touches a header that pulls in the vendored asio
-// (graph/engine.h ships asio::awaitable through the coroutine surface) and one
-// that pulls in the vendored yyjson (json.h). Those are the dependencies that
-// leak through NeoGraph's public API, so a consumer cannot compile unless the
-// install ships them and the exported targets point at them. Linking alone is
+// (graph/engine.h ships asio::awaitable through the coroutine surface) and
+// <neograph/neograph.h> (pulling json.h / Descriptor). Those are the dependencies
+// that leak through NeoGraph's public API, so a consumer cannot compile unless
+// the install ships them and the exported targets point at them. Linking alone is
 // not enough — this has to *compile*.
 
 #include <neograph/neograph.h>
 #include <neograph/async/run_sync.h>
 #include <descriptor/descriptor.h>
 #include <json/json.h>
+#ifdef NEOGRAPH_CONSUMER_HAS_MCP_TYPES
+#include <neograph/mcp/json_schema.h>
+#endif
+#ifdef NEOGRAPH_CONSUMER_HAS_MCP_CLIENT
+#include <neograph/mcp/client.h>
+#endif
+#ifdef NEOGRAPH_CONSUMER_HAS_MCP_SERVER
+#include <neograph/mcp/server.h>
+#endif
+#ifdef NEOGRAPH_CONSUMER_HAS_MCP_HTTP_SERVER
+#include <neograph/mcp/http_server.h>
+#endif
 #ifdef NEOGRAPH_CONSUMER_HAS_MCP_SQLITE
 #include <neograph/mcp/sqlite_harness_store.h>
 #endif
@@ -141,6 +153,57 @@ int main() {
         std::cerr << "unexpected channel value\n";
         return EXIT_FAILURE;
     }
+
+#ifdef NEOGRAPH_CONSUMER_HAS_MCP_TYPES
+    {
+        const json schema = {{"type", "object"},
+                             {"properties", {{"name", {{"type", "string"}, {"pattern", "^[a-z]+$"}}}}},
+                             {"required", json::array({"name"})}};
+        neograph::mcp::validate_json_schema(schema);
+        neograph::mcp::validate_json_value({{"name", "ok"}}, schema);
+    }
+#endif
+
+#ifdef NEOGRAPH_CONSUMER_HAS_MCP_CLIENT
+    {
+        neograph::mcp::MCPClient client("http://127.0.0.1:1/mcp");
+        client.shutdown();
+    }
+#endif
+
+#ifdef NEOGRAPH_CONSUMER_HAS_MCP_SERVER
+    {
+        neograph::mcp::MCPServerConfig srv_cfg;
+        srv_cfg.server_info = {{"name", "installed-mcp"}, {"version", "1.0.0"}};
+        neograph::mcp::MCPServer server(std::move(srv_cfg));
+        neograph::mcp::ToolDefinition ping_def;
+        ping_def.name = "ping";
+        ping_def.description = "Ping tool";
+        ping_def.input_schema = {{"type", "object"}, {"properties", json::object()}};
+        server.register_tool(
+            std::move(ping_def),
+            [](const json&, const std::shared_ptr<neograph::graph::CancelToken>&) {
+                neograph::mcp::CallToolResult result;
+                result.content = json::array({{{"type", "text"}, {"text", "ok"}}});
+                return result;
+            });
+    }
+#endif
+
+#ifdef NEOGRAPH_CONSUMER_HAS_MCP_HTTP_SERVER
+    {
+        neograph::mcp::MCPHttpServerConfig http_cfg;
+        if (http_cfg.endpoint != "/mcp") return EXIT_FAILURE;
+        neograph::mcp::MCPHttpServer http_server([](std::string_view) {
+            neograph::mcp::MCPServerConfig cfg;
+            cfg.server_info = {{"name", "installed-http"}, {"version", "1.0.0"}};
+            return neograph::mcp::MCPHttpServerSession{
+                std::make_unique<neograph::mcp::MCPServer>(std::move(cfg)), {}};
+        });
+        if (!http_server.start_async() || http_server.port() <= 0) return EXIT_FAILURE;
+        http_server.stop();
+    }
+#endif
 
 #ifdef NEOGRAPH_CONSUMER_HAS_MCP_SQLITE
     neograph::mcp::SqliteHarnessRecordStore records(":memory:");

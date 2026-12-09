@@ -26,6 +26,14 @@ struct MemoryStoreSet {
     std::shared_ptr<graph::InMemoryCheckpointStore>          checkpoints;
 };
 
+struct SyncStoreView {
+    program::SyncProgramTransitionStore&     transitions;
+    program::SyncProgramStore&               programs;
+    program::SyncProgramCoreToolGrantStore&  grants;
+    program::SyncTaskGraphFragmentStore&     fragments;
+    program::SyncModuleStore&                modules;
+};
+
 /// A new set of empty stores; the returned id names it.
 int create_memory_stores();
 /// Drops a set. Does nothing for an id that names none.
@@ -40,5 +48,7 @@ std::string memory_store_methods(std::string_view member);
 /// Throws what the store throws, std::invalid_argument for an unknown member or method or a malformed argument list.
 std::string call_memory_store(MemoryStoreSet& set, std::string_view member, std::string_view method,
                               std::string_view arguments);
+std::string call_sync_store(const SyncStoreView& set, std::string_view member, std::string_view method,
+                            std::string_view arguments);
 
 }  // namespace neograph::wasm

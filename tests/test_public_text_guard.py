@@ -82,6 +82,8 @@ class RuleTest(unittest.TestCase):
             "https://github.com/fox1245/NeoGraph/issues/12",
             "https://github.com/fox1245/NeoGraph.git",
             "https://github.com/fox1245/SchemaProvider",
+            "https://github.com/fox1245/neojson",
+            "https://github.com/fox1245/neomcp",
             "https://github.com/fox1245/cppdotenv",
             "(https://github.com/fox1245/NeoGraph).",
             "https://github.com/fox1245",

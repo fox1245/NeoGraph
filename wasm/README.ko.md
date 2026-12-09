@@ -1,4 +1,4 @@
-<!-- neograph-i18n: source=wasm/README.md locale=ko source_sha256=8dbab3136a1296f96959c5c2b4c54a9103e574d154301a0d41eaa9e10005392e -->
+<!-- neograph-i18n: source=wasm/README.md locale=ko source_sha256=8fcfad48b8539380b98f4dad26aaeb16229085020a4f7ec9f276be2eb98f3575 -->
 # WebAssembly에서의 NeoGraph
 
 **Languages:** [English](README.md) | [한국어](README.ko.md) | [日本語](README.ja.md) | [简体中文](README.zh-CN.md)
@@ -23,13 +23,15 @@
 | 빌드 모드 | 싱글 스레드(WebAssembly의 기본값)와 pthread. 둘 다 CI에서 빌드하고 실행합니다. JavaScript 모듈은 싱글 스레드입니다. |
 | 런타임 | CI의 Node.js 22와 24. Workers 예제는 `Request`를 넘겨 Node에서 실행하며, workerd에서는 실행하지 않았습니다. 그래프 smoke는 `smoke.html`과 `serve_smoke.py`를 통해 Chromium에서도 실행됩니다(아래). 브라우저에서의 JavaScript 모듈, Deno, WASI는 검증하지 않았습니다. |
 | SDK | SchemaProvider 0.4.7, 인터페이스 리비전 7. `cmake/NeoGraphSchemaProvider.cmake`가 고정한 커밋을 씁니다. libcurl 없이, 스레드 없이 빌드되며, SDK의 JavaScript 호스트(`sp_js_host`)가 모듈의 executor와 `fetch` 트랜스포트입니다. |
-| 구성 요소 | Core, LLM(호스트를 통한 모델 호출), 그리고 Program(호스트 루프 위의 런타임. 저장소는 메모리에 있거나 호스트가 제공합니다). |
+| 구성 요소 | Core, LLM(호스트를 통한 모델 호출), 그리고 Program(호스트 루프 위의 런타임. 저장소는 메모리, SQLite, PGlite에 있거나 호스트가 제공합니다). |
 
 ## 빌드
 
 빌드에는 Emscripten 6.0.13(C++20 코루틴, `<stop_token>`, `std::bit_cast`가 libc++에 있습니다), CMake 3.20 이상,
-Ninja가 필요합니다. ASYNC, MCP 클라이언트, A2A, gRPC, SQLite와 PostgreSQL 저장소는 WebAssembly 호스트가 제공하지
-않는 소켓, TLS, 시스템 라이브러리가 필요하므로 CMake가 거부하며, 아래에서는 꺼 둡니다. LLM은 호스트용으로
+Ninja가 필요합니다. ASYNC, MCP 클라이언트, A2A, gRPC와 PostgreSQL 저장소는 WebAssembly 호스트가 제공하지
+않는 소켓, TLS, 시스템 라이브러리가 필요하므로 CMake가 거부하며, 아래에서는 꺼 둡니다. SQLite(`NEOGRAPH_BUILD_SQLITE=ON`, 기본값)는
+`cmake/sqlite-amalgamation.json`에 고정된 아말가메이션으로 컴파일하며 Emscripten 파일 시스템(`-sFILESYSTEM=1 -lnodefs.js`)을 링크합니다.
+SQLite, `-lnodefs.js`, `FS`/`NODEFS` 런타임 내보내기가 없는 슬림 빌드를 원하면 `-DNEOGRAPH_BUILD_SQLITE=OFF`를 넘기세요. LLM은 호스트용으로
 빌드됩니다(아래).
 
 싱글 스레드, WebAssembly의 기본값:
@@ -44,7 +46,7 @@ emcmake cmake -S . -B build-wasm -G Ninja \
   -DNEOGRAPH_BUILD_ASYNC=OFF -DNEOGRAPH_BUILD_LLM=ON -DNEOGRAPH_BUILD_MCP=OFF \
   -DNEOGRAPH_BUILD_MCP_CLIENT=OFF -DNEOGRAPH_BUILD_MCP_SERVER=OFF -DNEOGRAPH_BUILD_MCP_HTTP_SERVER=OFF \
   -DNEOGRAPH_BUILD_A2A=OFF -DNEOGRAPH_BUILD_ACP=OFF -DNEOGRAPH_BUILD_GRPC=OFF \
-  -DNEOGRAPH_BUILD_POSTGRES=OFF -DNEOGRAPH_BUILD_SQLITE=OFF -DNEOGRAPH_BUILD_UTIL=OFF \
+  -DNEOGRAPH_BUILD_POSTGRES=OFF -DNEOGRAPH_BUILD_SQLITE=ON -DNEOGRAPH_BUILD_UTIL=OFF \
   -DNEOGRAPH_BUILD_EXAMPLES=OFF -DNEOGRAPH_BUILD_TESTS=OFF -DNEOGRAPH_BUILD_BENCHMARKS=OFF \
   -DNEOGRAPH_USE_LIBCURL=OFF
 cmake --build build-wasm --target neograph_wasm_smoke neograph_wasm_checks neograph_js
@@ -53,9 +55,10 @@ node build-wasm/wasm/checks.js
 node wasm/test/llm_host_test.mjs build-wasm/wasm
 node wasm/test/workers_test.mjs build-wasm/wasm
 node wasm/test/program_test.mjs build-wasm/wasm
+node wasm/test/sqlite_stores_test.mjs build-wasm/wasm
 ```
 
-Program 저장소 테스트(JavaScript 저장소를 상대로 하는 적합성 스위트와 저장소 검사, 아래의 *JavaScript의 Program 저장소*와 *테스트*를 보세요)도
+Program 저장소 테스트(JavaScript 및 SQLite 저장소를 상대로 하는 적합성 스위트와 저장소 검사, 아래의 *JavaScript의 Program 저장소*와 *테스트*를 보세요)도
 빌드하려면 configure 줄에 `-DNEOGRAPH_BUILD_WASM_STORE_TESTS=ON`을 더하세요. googletest를 내려받습니다. 그런 다음:
 
 ```bash
@@ -66,9 +69,11 @@ node wasm/test/js_stores_test.mjs build-wasm/wasm
 
 `NEOGRAPH_BUILD_WASM_JS=ON`은 `build-wasm/wasm/`에 JavaScript 모듈을 만듭니다. `neograph_module.wasm`,
 `neograph_module.mjs`(Emscripten 로더), `neograph.mjs`(이 디렉터리에서 복사한 API), `stores.mjs`(`neograph.mjs`가 import하는,
-호스트 저장소로 가는 브리지), `neograph.d.ts`(타입)입니다. 앞의 네 파일을 프로젝트에 복사해 사용합니다.
+호스트 저장소로 가는 브리지), `pglite_stores.mjs`(`neograph.mjs`가 함께 import하는 PGlite 6-저장소 어댑터), `neograph.d.ts`(타입)입니다. 앞의 다섯 파일을 프로젝트에 복사해 사용합니다.
 `NEOGRAPH_BUILD_PROGRAM=ON`이면 모듈에 Program API가 들어갑니다([아래](#programs-in-the-module)). `NEOGRAPH_BUILD_QUICKJS_CONTROL=ON`은
 JavaScript로 쓴 Program에 필요한 QuickJS 제어 런타임을 더하며, 없으면 문서 형태로 준 Program만 받아들입니다.
+`NEOGRAPH_BUILD_SQLITE=OFF`는 SQLite, `-lnodefs.js`, `FS`/`NODEFS` 런타임 내보내기가 없는 슬림 모듈을 만들고(호출자가 `@electric-sql/pglite` 인스턴스를 넘기면 `neograph.pgliteStores(db)`는 계속 동작합니다),
+`NEOGRAPH_BUILD_ZSTD=ON`(`NEOGRAPH_BUILD_PROGRAM=ON`일 때 기본값)은 Format v3 스트림 압축·해제를 위해 Program 모듈에 Zstd를 포함하며(`-DNEOGRAPH_BUILD_ZSTD=OFF`로 끄면 Zstd로 인코딩된 레코드가 `CodecUnavailable`로 fail closed합니다),
 `NEOGRAPH_WASM_JS_PROGRAMS=OFF`는 그래프만 실행하는 모듈을 만들며, 크기는 약 절반입니다([측정한 크기](#measured-sizes)를 보세요).
 pthread: configure 줄에 `-DNEOGRAPH_THREADS=ON`을 더하고, `NEOGRAPH_BUILD_WASM_JS`와 `NEOGRAPH_BUILD_LLM`은 끄고,
 다른 빌드 디렉터리를 씁니다.
@@ -275,7 +280,7 @@ QuickJS의 스택 제한이 이 빌드에서는 켜져 있으므로, 끝없이 �
 
 신뢰하지 않는 제어 소스를 승인하는 호스트는 버릴 수 있는 Worker에서 그렇게 해야 합니다. 위의 제한은 시험해 본 재귀의 형태를 막지만, WebAssembly의 트랩은 같은 모듈 인스턴스에서 복구할 수 없습니다. 호스트의 스택이 넘치면 호출은 결정되지 않고, 그 인스턴스는 쓸 수 없게 되며, Node에서는 호스트가 처리하지 않으면 잡히지 않은 `RangeError`로 프로세스가 종료됩니다. 모듈에서는 호스트가 신뢰하거나 검증한 제어 소스만 실행하세요.
 
-일시 정지한 그래프의 체크포인트는 모듈의 메모리에 있으므로, 실행은 그것을 시작한 `Programs` 객체가 살아 있는 동안에만 재개하거나 fork할 수 있습니다.
+일시 정지한 그래프의 체크포인트는 SQLite 저장소(`neograph.sqliteStores(...)`, 아래)나 PGlite 저장소(`neograph.pgliteStores(...)`, 아래)를 주지 않으면 모듈의 메모리에 있으므로, 인메모리 저장소를 쓸 때 실행은 그것을 시작한 `Programs` 객체가 살아 있는 동안에만 재개하거나 fork할 수 있습니다.
 
 ## 동작 방식
 
@@ -423,9 +428,9 @@ releaseStores(module, handle);
 
 `wasm/js_stores.h`는 `adapt_js_stores(handle, lease)`를 선언하며, 이 함수는 `shared_ptr` 다섯 개의 `JsStoreSet`을 돌려줍니다(객체에 해당 종류의 저장소가
 없으면 그 멤버는 null입니다). 호출할 때마다 같은 객체 위에 새 어댑터를 만들므로, 두 집합은 같은 데이터에 쓰는 두 작성자입니다. `lease`는 주어지면
-모든 어댑터가 쥐고 있다가 마지막 어댑터와 함께 해제됩니다. 모듈의 `Programs` 객체는 그 삭제자에서 등록을 끝냅니다. `stores.mjs`는 JavaScript 쪽 절반이며
+모든 어댑터가 쥐고 있다가 마지막 어댑터와 함께 해제됩니다. 모듈의 `Programs` 객체는 그 삭제자에서 등록을 끝냅니다. `stores.mjs`와 `pglite_stores.mjs`는 JavaScript 쪽 절반이며
 `neograph.mjs` 옆에 복사됩니다. `neograph_wasm_js_stores`를 링크한 모듈은 브리지가 부르는 함수(`ng_store_resolve`, `ng_store_reject`, `ng_store_alloc`,
-`ng_store_free`)와 참조 저장소의 함수(`ng_memory_*`)를 export합니다.
+`ng_store_free`), 상태 없는 저장소 플래너 도우미(`ng_store_plan_call`, `ng_store_plan_reply`), 그리고 참조 저장소의 함수(`ng_memory_*`)를 export합니다.
 
 **호출.** 저장소 멤버는 C++ 연산의 이름을 camelCase로 딴 메서드를 가진 객체이며, 메서드는 C++ 연산의 인자를 같은 순서로 받습니다. 메서드는 값 또는 그
 값의 Promise를 돌려줍니다.
@@ -453,7 +458,7 @@ JavaScript 오류의 메시지, 또는 거부 값을 문자열로 바꾼 것을 
 | `bool` | 불리언 |
 | `std::optional<T>` | `T`의 값 또는 `null`(`undefined`는 `null`로 읽습니다) |
 | `std::vector<T>` | 배열 |
-| `ProgramTransitionPublishResult` | `"published"`, `"already_present"`, `"conflict"` |
+| `ProgramTransitionPublishResult` | `"published"`, `"already_present"`, `"conflict"`, `"stale"`, `"unknown"`, `"collected"`, `"retryable_conflict"` |
 | `ProgramActivationResult` | `"activated"`, `"already_present"`, `"conflict"` |
 | `ProgramCoreToolGrantAdmission` | `"admitted"`, `"already_present"`, `"conflict"` |
 | `TaskGraphPublishResult` | `"published"`, `"already_present"`, `"conflict"`, `"missing"` |
@@ -544,6 +549,9 @@ JavaScript 오류의 메시지, 또는 거부 값을 문자열로 바꾼 것을 
 같은 C++ 예외 클래스로 어댑터에 닿습니다. 라이브러리에는 grant 저장소의 인메모리 형태가 없으므로, 참조 저장소는 SQLite grant 저장소의 판단을 따르는 작은 구현을 갖고 있습니다.
 `stores.release()`는 집합을 버립니다. 그 위의 실행이 끝났을 때(`result`가 결정된 뒤) 하세요. 버려진 집합에 대한 호출은 실패하기 때문입니다.
 
+**바이너리 전이 저장소.** `neograph.programs(...)`에 `{ contractVersion: 3, stores }`를 넘기면(`neograph.binaryMemoryStores(options)`가 바이너리 참조 저장소입니다)
+호출마다 레거시 JSON 메서드를 거치는 대신 바이너리 `NGV3` 브리지(`readHeaderAndProfiles`, `fetchLayout`, `fetchSegments`, `commitBatch`, 선택적 `loadDictionary`)를 통해 전이 읽기와 쓰기를 수행하며, 레거시 저장소에서의 지연 스트림별 시딩을 위한 `hasLegacyData` 협상과 숫자 기반 `BigInt` 64비트 펜스 검사를 함께 지원합니다.
+
 영속 저장소가 필요한 호스트는 규칙을 다시 쓰지 않고 참조 저장소를 감쌉니다. 모든 메서드는 참조 저장소에 위임하고, 무언가를 바꾸는 호출의 인자는 호스트 자신의 스토리지에 쓰며,
 시작할 때 감싼 객체가 그것을 순서대로 새 참조 저장소에 재생합니다. 참조 저장소는 각 호출을 그 인자와 그 이전의 상태로 결정하므로, 재생하면 로그가 설명하는 상태에 이릅니다.
 아래 래퍼는 참조 저장소가 결정한 뒤, 결과를 돌려주기 전에 로그에 덧붙입니다. 그 사이의 크래시로 호출을 잃으면 안 되는 호스트는 로그 항목을 먼저 쓰고 호출을 그 뒤에 적용합니다.
@@ -573,6 +581,39 @@ function durable(reference, log) {                          // log.append(entry)
 // On start: for (const { member, method, args } of log.entries()) fresh[member][method](...args);
 ```
 
+**SQLite 저장소(`neograph.sqliteStores`).** 모듈을 `NEOGRAPH_BUILD_SQLITE=ON`(기본값)으로 빌드하면 `neograph.sqliteStores(options)`(`stores.mjs`의 `sqliteStores(module, options)`)가 영속 `ProgramRuntime` 실행에 필요한 C++ SQLite 저장소(`wasm/sqlite_stores.cpp`)를 엽니다. `SqliteCheckpointStore`(Core 체크포인트와 대기 쓰기), `SQLiteProgramTransitionStore`(`transitions`), `SQLiteProgramStore`(`programs`), `SQLiteProgramCoreToolGrantStore`(`grants`)를 `InMemoryTaskGraphFragmentStore`(`fragments`), `InMemoryModuleStore`(`modules`)와 짝지어 구성합니다. 돌려받은 객체를 `neograph.programs({ provider, stores })`의 `stores`로 넘기면 해당 C++ 저장소들이 `ProgramRuntime`에 직접 연결되며(`portable_provider_history_without_archive = true`, 아래 참조), `{ transitions, programs, grants, fragments, modules }` 멤버는 위의 JavaScript 저장소 계약도 그대로 구현합니다.
+
+```js
+const neograph = await load();
+const stores = neograph.sqliteStores({ directory: '/abs/path/to/state' }); // or { memory: true }
+const programs = neograph.programs({ provider, stores });
+// ... admit, start, pause and resume across module instances ...
+programs.release();
+stores.release();
+```
+
+- **Node 디렉터리(`NODEFS`)와 인메모리 모드.** Node.js에서 호스트 절대 디렉터리 경로와 함께 `{ directory, filename?, journalMode? }`를 넘기면, 모듈이 `wasm/sqlite_config.json`에 설정된 마운트 루트 아래에 Emscripten의 `NODEFS`로 `directory`를 마운트하고 그 안의 `filename`(기본값은 `neograph.sqlite`)을 열어 네 개의 SQLite 저장소가 호스트 파일 시스템의 데이터베이스 파일 하나를 공유합니다. 파일 시스템을 마운트하지 않고 각 저장소에 `:memory:` 데이터베이스를 열려면 `{ memory: true, journalMode? }`를 넘기세요. 상대 디렉터리 경로, `filename`의 경로 탐색 세그먼트, 그리고 Node.js 밖(`NODEFS`를 쓸 수 없는 브라우저 등)에서 파일 기반 저장소를 여는 호출은 `MEMFS`로 대체하지 않고 `NeoGraphError`로 거부합니다.
+- **저널 모드.** `journalMode`는 `'rollback'`(WebAssembly의 기본값, `PRAGMA journal_mode = DELETE`) 또는 `'wal'`입니다. Emscripten 싱글 스레드 빌드에는 WAL 인덱스용 공유 메모리(`mmap`/`shm`)가 없고 네 개의 SQLite 저장소가 같은 파일에 별도의 연결을 열므로, WebAssembly 빌드는 기본 잠금 모드(`locking_mode = EXCLUSIVE`는 쓰지 않음)와 롤백 저널을 기본값으로 씁니다. 네이티브 빌드는 `WAL` 기본값을 그대로 유지합니다.
+- **Node에서 데이터베이스 파일당 한 프로세스 및 한 열린 저장소 집합.** Emscripten의 `NODEFS`는 프로세스 간 OS 파일 잠금을 잡지 않으므로, 두 Node 프로세스가 같은 SQLite 데이터베이스 파일을 동시에 열면 안 됩니다. 하나의 모듈 인스턴스 안에서는 첫 번째 집합이 열려 있는 동안 같은 데이터베이스 경로로 두 번째 `sqliteStores` 집합을 여는 호출을 `stores.release()`(또는 `programs({ stores })`가 옵션에서 SQLite 저장소를 직접 열었을 때 `programs.release()`)가 첫 집합을 닫고 사용 중이던 실행이 모두 정리될 때까지(`await stores.whenClosed()`) `NeoGraphError`로 거부합니다.
+- **`NativeArchive` 없는 포터블 공급자 히스토리.** WebAssembly에는 `NativeArchive` 보관 백엔드가 없습니다(`sp::NativeArchive::provision`이 `Unsupported`를 반환함). `wasm/programs.cpp`는 비인증 와이어 씰을 저장하는 대신 `native_history_archive = nullptr`과 함께 `portable_provider_history_without_archive = true`를 선택 활성화합니다. 영속 체크포인트·쓰기 직렬화 전에 엄격히 포터블한 `sp::Message` 항목(일반 `Text`, `Refusal`, `Media`, 서명 없는 `Thinking`, 와이어 메타데이터 없는 클라이언트 실행 `ToolCall`/`InvalidToolCall`, `Opaque` 파트가 없는 `ToolResult`, `wire_output` 없음)에서는 `message.native`를 제거하고 `provider_history_native_retained: false`를 기록합니다. 비포터블 네이티브 형태(서명 있는 `Thinking`, `RedactedThinking`, `Reasoning`, `Opaque`, `ServerToolResult`, `Thought`, 비클라이언트 도구 호출, `wire_output`, `Opaque` 파트가 있는 `ToolResult`)와 호스트 `NativeArchive` 없는 독립 managed 예산(`model_token_budget > 0`)은 계속 fail closed합니다.
+
+**PGlite 저장소(`neograph.pgliteStores`).** `await neograph.pgliteStores(db, options)`(`pglite_stores.mjs`의 `pgliteStores(module, db, options)`)는 호출자가 전달한 `@electric-sql/pglite` `PGlite` 인스턴스(`db`)와 `wasm/pglite_planner.cpp`의 상태 없는 C++ 플래너 도우미(`ng_store_plan_call`/`ng_store_plan_reply`)로 여섯 저장소(`checkpoints`, `transitions`, `programs`, `grants`, `fragments`, `modules`)를 모두 구현합니다. 기본 빌드와 슬림 빌드(`NEOGRAPH_BUILD_SQLITE=OFF`) 둘 다에서 동작합니다. NeoGraph는 `@electric-sql/pglite`나 `node_modules`를 번들하지 않으며, 호스트가 직접 `PGlite` 데이터베이스를 설치하고 열어 소유합니다.
+
+```js
+import { PGlite } from '@electric-sql/pglite';
+
+const db = new PGlite('/abs/path/to/pgdata'); // or new PGlite(), or new PGlite('idb://neograph')
+const neograph = await load();
+const stores = await neograph.pgliteStores(db);
+const programs = neograph.programs({ provider, stores });
+// ... admit, start, pause, fork, replace and resume across instances ...
+programs.release();
+await stores.release();
+await db.close();
+```
+
+- **호스트 소유 `PGlite` 백엔드.** 인메모리 실행에는 `new PGlite()`, `NODEFS` 없는 Node 파일 시스템 영속화에는 `new PGlite('/abs/path/to/pgdata')`, 브라우저/Worker에서는 `new PGlite('idb://...')`를 생성해 전달하세요. `db`는 PostgreSQL `query()`와 `exec()` 메서드를 제공해야 하고(선택적 `waitReady` Promise는 await됩니다), `stores.close()`와 `stores.release()`는 호출자의 `db`를 닫지 않고 진행 중인 저장소 호출을 마친 뒤(`await stores.whenClosed()`) 이후 호출을 거부합니다. `await`하지 않은 `pgliteStores` Promise를 `neograph.programs({ stores })`에 그대로 넘기면 거부됩니다.
+- **64비트 fence, 직렬화, 포터블 히스토리.** 스키마 초기화 시 저장소 테이블이 없으면 생성하고 단조 fence를 JavaScript `BigInt` 경계 너머 `NUMERIC(20,0)`으로 저장합니다(`continuation.fence ?? 1` 승계). 단일 `PGlite` 연결에 대한 동시 호출을 직렬화해 교차 실행이 트랜잭션 경합 없이 끝나도록 하며, 체크포인트(`handoff`, `replace`, `synthesizeChild`)를 영속화하고 `sqliteStores`와 동일한 `portable_provider_history_without_archive = true` 규칙을 적용합니다.
 
 ## 예제
 
@@ -601,7 +642,7 @@ CI는 모듈을 빌드해 Node 22와 24에서, 네트워크도 키도 없이 다
 - `test/program_stores_test.mjs`: 모듈의 `stores` 옵션. 참조 저장소는 그대로, 그리고 이후 task에서 답하도록 감싼 채로 전체 수명 주기를 처리합니다(호출 사이에 호스트의 타이머가 계속 돕니다).
   거부된 호출, 던져진 오류, 값이 아닌 값은 저장소의 메시지와 메서드 이름과 함께 fail closed하고 모델은 호출되지 않습니다. 필수 메서드가 없는 객체는 거부됩니다.
   바뀐 것을 로그에 쓰는 래퍼 덕분에, 로그에서 재생한 저장소 위의 두 번째 객체가 끝난 실행을 다시 읽고, 멈춘 실행이 여전히 멈춰 있음을 보고, 첫 객체의 Program을 시작합니다.
-  저장소가 아직 답하는 동안 취소된 fork는 취소로 끝나고, 함께 만든 fork들은 차례로 자기 몫을 가져가며, 오타 난 멤버와 빠진 계보 읽기 메서드는 거부되며, 객체를 해제하면 실행 중인 run은 취소되고 기다리는 run은 그대로 남습니다.
+  저장소가 아직 답하는 동안 취소된 fork는 취소로 끝나고, 함께 만든 fork들은 차례로 자기 몫을 가져가며, 오타 난 멤버와 빠진 계보 읽기 메서드는 거부되며, 객체를 해제하면 실행 중인 run은 취소되고 기다리는 run은 그대로 남으며, `neograph.binaryMemoryStores` 위에서 `contractVersion: 3`의 동기·비동기 전체 수명 주기와 인스턴스 간 다시 읽기를 검증합니다.
 - `test/program_replacement_test.mjs`: 체크포인트 handoff(`handoff`, `releaseHandoff`), 체크포인트에 붙잡힌 실행을 승인된 두 번째 버전으로 `replace`(남은 예산 이어받기, 자식 유지), 다섯 가지 교체 거부(`P_REPLACEMENT_AUTHORITY`, `P_REPLACEMENT_BUDGET`, `P_REPLACEMENT_TARGET`, `P_REPLACEMENT_INPUT`, `P_REPLACEMENT_HANDOFF`)와 그 `witness` 및 이후에도 원본 실행과 그 붙잡힌 상태(hold)가 있던 그대로 남는지, 실행 자신이 승인받은 버전으로의 `migrateGraph`와 그 가드 거부(같은 run id, 호환되지 않는 대상), 호스트의 grant와 결정을 갖춘 `synthesizeChild`와 grant가 없을 때의 거부 및 `P_CHILD_SYNTHESIS_AUTHORITY`, 실행 중에 자식이 교체되는 `root -> child -> grandchild` 계층, 그리고 비동기 JavaScript `stores` 객체 위에서의 체크포인트 handoff, `replace`, `synthesizeChild`와 그 계층 교체를 확인합니다.
 - `test/workers_test.mjs`: Workers 예제가 내보내는 `fetch` 핸들러를 같은 서버를 상대로 `Request`와 함께 호출합니다.
   버퍼링과 스트리밍 모두입니다. 핸들러의 로직과 플랫폼 API 사용을 보여 줄 뿐, workerd에서 실행하는 것은 아닙니다.
@@ -620,36 +661,41 @@ CI는 모듈을 빌드해 Node 22와 24에서, 네트워크도 키도 없이 다
 - `tests/test_host_loop.cpp`는 수동 executor를 상대로 루프와 호스트 seam 공급자를 네이티브로 실행하므로, 네이티브 빌드도
   같은 경로를 다룹니다.
 - `test/store_conformance_test.mjs`는 `tests/`의 저장소 적합성 스위트(`ProgramTransitionStoreConformance`, `ProgramStoreConformance`, 그래프 마이그레이션
-  캡슐 행)를 JavaScript 저장소를 상대로 Node에서 실행합니다. 모듈은 `-DNEOGRAPH_BUILD_WASM_STORE_TESTS=ON`(googletest를 내려받습니다)으로
-  타깃 `neograph_wasm_store_conformance`에서 빌드합니다. JavaScript 백엔드를 가진 스위트는 모든 케이스에 참조 저장소 위의 어댑터를 통한 저장소를 주며,
-  두 형태로 실행합니다(`JavaScript`는 동기 호출자가 쓰는 연산을, `JavaScriptAwaited`는 awaitable 연산을 호출합니다). 스레드에서 두 작성자를 경쟁시키는 케이스는 스레드 하나에서
+  캡슐 행)를 JavaScript 및 SQLite 저장소를 상대로 Node에서 실행합니다. 모듈은 `-DNEOGRAPH_BUILD_WASM_STORE_TESTS=ON`(googletest를 내려받습니다)으로
+  타깃 `neograph_wasm_store_conformance`에서 빌드합니다. 스위트는 JavaScript 백엔드(참조 저장소 위의 `JavaScript`, `JavaScriptAwaited`, `JavaScriptV3`, `JavaScriptV3Awaited`)와 `NEOGRAPH_BUILD_SQLITE=ON`일 때 SQLite 백엔드(`SQLite`, `SQLiteAwaited`, `SQLiteV3`, `SQLiteV3Awaited`)로 실행합니다. 스레드에서 두 작성자를 경쟁시키는 케이스는 스레드 하나에서
   차례로 실행하게 합니다. 스크립트는 백엔드별 개수와 건너뛴 모든 케이스의 이유를 출력하고, 실패가 있으면 0이 아닌 값으로 종료합니다.
 - `test/js_stores_test.mjs`는 이후 task에서 결정되는 Promise를 돌려주는 메서드를 가진 저장소로 타깃 `neograph_wasm_store_checks`를 구동합니다. Promise는
   루프의 한 턴에서 기다리던 코루틴을 재개하고, 대기하는 동안 아무것도 기다리지 않습니다. Promise가 아닌 값은 턴을 쓰지 않습니다. 거부, throw, 파싱되지 않는 값은
   메서드 이름을 담은 C++ 예외가 됩니다. 둘을 섞은 객체도 동작합니다. 코루틴이 파괴되거나 취소된 뒤에 도착한 결과는 버려집니다. 필수 메서드가 없으면 `adapt_js_stores`가
-  실패합니다. Program 전체가 Promise 저장소 위에서 실행되고, 거부하는 저장소 위에서는 fail closed합니다.
+  실패합니다. 동기 도구 대기는 `SynchronousToolUnavailable`로 실패하며, Program 전체가 Promise 저장소와 `sqliteStores` 위에서 실행되고, 거부하는 저장소 위에서는 fail closed합니다. 또한 바이너리 브리지 시나리오(`12–25`)로 순수 바이너리 패리티, 레거시->바이너리 지연 스트림별 시딩, `commitBatch` 배치 병합·취소·오류 롤백 원자성, 쓰기 중 프로파일 재조회, 웜 `ContextCache` 재사용을 동반한 스트림 Zstd `K=4` 연속 기록, 장애 시 비승격, 사전 매니페스트 검증, `ZSTD=OFF`에서의 `CodecUnavailable` fail-closed 처리를 검증합니다.
+- `test/sqlite_stores_test.mjs`는 Node에서 `neograph.sqliteStores`를 시험합니다. 한 모듈 인스턴스에서 `NODEFS`로 마운트한 호스트 디렉터리에 Program 실행을 쓰고 인스턴스를 닫은 뒤, Node의 `fs`로 호스트 파일 시스템에 데이터베이스 파일이 존재하는지 확인하고, 새 모듈 인스턴스에서 같은 디렉터리를 다시 열어 완료되거나 일시 정지한 실행을 읽고 재승인 없이 실행합니다. 또한 데이터베이스 파일 하나 위의 네 SQLite 저장소를 공유하며 호스트 루프에서 교차 실행되는 두 실행이 busy 오류 없이 끝나는지, `{ memory: true }`의 일시 정지·포크·재개가 동작하는지, 한 모듈 인스턴스에서 같은 데이터베이스 경로(심볼릭 링크 별칭 포함)를 두 번 여는 호출이 해제 전까지 거부되는지, Node 밖이나 상대 경로로 파일 기반 저장소를 여는 호출이 거부되는지, 그리고 닫기/해제 순서(`programs.release()` 전 `stores.close()`, 옵션으로 직접 연 자동 소유 저장소, 진행 중인 실행 도중 닫기 및 `whenClosed()`)를 확인합니다.
+- `test/pglite_stores_test.mjs`는 호출자가 전달한 `@electric-sql/pglite` 인스턴스(`NEOGRAPH_PGLITE_PATH`로 지정) 위의 `neograph.pgliteStores`를 기본 빌드(`build-wasm/wasm`)와 슬림 빌드(`build-wasm-slim/wasm`) 모두에서 시험합니다. 영속 `dataDir`를 두 WASM·`PGlite` 인스턴스에 걸쳐 재오픈(`PG_VERSION` 및 SQL 행 확인), 인메모리 `PGlite()`의 일시 정지·포크·재개, 동시 교차 실행(SSE + JSON), 체크포인트 `handoff`/`replace`/`synthesizeChild` 영속성, 6-저장소 계약(`NUMERIC(20,0)` `BigInt` fence, `continuation.fence ?? 1` 승계, close 이후 호출 거부, `await` 없는 Promise 가드), 그리고 비동기 `store_checks.mjs` 시나리오 8을 검증합니다.
+- `test/slim_module_test.mjs`(및 CI에서 `build-wasm-slim/wasm`을 대상으로 실행하는 `llm_host_test.mjs`, `workers_test.mjs`, `program_test.mjs`, `pglite_stores_test.mjs`)는 슬림 빌드(`NEOGRAPH_BUILD_SQLITE=OFF`)가 `FS`·`NODEFS` 런타임 내보내기를 제외하고 `sqliteStores` 호출을 `NeoGraphError`로 거부하면서도 `pgliteStores`를 지원함을 확인합니다.
 
 <a id="measured-sizes"></a>
 ## 측정한 크기
 
-Release, `-O3 -flto`, Emscripten 6.0.13. 그래프 smoke는 Core 엔진과 SDK 런타임을 포함하고, 그래프 전용 모듈은 여기에 LLM 구성
+Release(`-O3 -flto` 과거 기준치 대 현재 비-LTO Release 빌드), Emscripten 6.0.13. 그래프 smoke는 Core 엔진과 SDK 런타임을 포함하고, 그래프 전용 모듈은 여기에 LLM 구성
 요소, SDK의 JavaScript 호스트, C API를 더합니다. 나머지의 대부분은 Program 구성 요소입니다. Program이 있는 모듈은 그래프 전용 모듈의
 두 배 크기이고, 그중 QuickJS가 약 1 MB입니다.
 
 | 빌드 | `.wasm` | `.wasm` gzip -9 | `.js` |
 |---|---:|---:|---:|
-| 그래프 smoke, 싱글 스레드 | 5,615,386 B (5.4 MiB) | 1,642,238 B (1.6 MiB) | 83,223 B |
-| 그래프 smoke, pthread | 5,448,684 B (5.2 MiB) | 1,660,246 B (1.6 MiB) | 103,691 B |
-| Program, LLM, QuickJS를 포함한 checks, 싱글 스레드 | 12,495,665 B (11.9 MiB) | 3,741,204 B (3.6 MiB) | 91,040 B |
-| JavaScript 모듈, 그래프 전용(`NEOGRAPH_WASM_JS_PROGRAMS=OFF`), 싱글 스레드 | 6,466,458 B (6.2 MiB) | 1,893,168 B (1.8 MiB) | 87,762 B |
-| Program이 있고 QuickJS가 없는 JavaScript 모듈, 싱글 스레드 | 12,148,715 B (11.6 MiB) | 3,551,238 B (3.4 MiB) | 95,154 B |
-| Program과 QuickJS가 있는 JavaScript 모듈, 싱글 스레드 | 13,209,571 B (12.6 MiB) | 3,931,479 B (3.7 MiB) | 96,889 B |
+| 그래프 smoke, 싱글 스레드(`-flto`, `NEOGRAPH_BUILD_SQLITE=OFF`) | 5,615,386 B (5.4 MiB) | 1,642,238 B (1.6 MiB) | 83,223 B |
+| 그래프 smoke, pthread(`-flto`, `NEOGRAPH_BUILD_SQLITE=OFF`) | 5,448,684 B (5.2 MiB) | 1,660,246 B (1.6 MiB) | 103,691 B |
+| Program, LLM, QuickJS를 포함한 checks, 싱글 스레드(`-flto`, `NEOGRAPH_BUILD_SQLITE=OFF`) | 12,495,665 B (11.9 MiB) | 3,741,204 B (3.6 MiB) | 91,040 B |
+| JavaScript 모듈, 그래프 전용(`NEOGRAPH_WASM_JS_PROGRAMS=OFF`, `-flto`, `NEOGRAPH_BUILD_SQLITE=OFF`), 싱글 스레드 | 6,466,458 B (6.2 MiB) | 1,893,168 B (1.8 MiB) | 87,762 B |
+| Program이 있고 QuickJS가 없는 JavaScript 모듈(`-flto`, `NEOGRAPH_BUILD_SQLITE=OFF`), 싱글 스레드 | 12,148,715 B (11.6 MiB) | 3,551,238 B (3.4 MiB) | 95,154 B |
+| Program과 QuickJS가 있는 슬림 JavaScript 모듈(`-flto`, `NEOGRAPH_BUILD_SQLITE=OFF`), 싱글 스레드 | 13,209,571 B (12.6 MiB) | 3,931,479 B (3.7 MiB) | 96,889 B |
 
-Program과 QuickJS가 있는 모듈을 `-DCMAKE_CXX_FLAGS_RELEASE="-Oz -DNDEBUG"`(C도 마찬가지)로 빌드하면 10,378,540 B, gzip한 크기 3,122,630 B입니다.
+Program과 QuickJS가 있는 슬림 모듈을 `-DCMAKE_CXX_FLAGS_RELEASE="-Oz -DNDEBUG"`(C도 마찬가지)로 빌드했을 때 10,378,540 B, gzip한 크기 3,122,630 B였습니다(`-flto`, `NEOGRAPH_BUILD_SQLITE=OFF`).
 속도는 재지 않았습니다.
 
-CI는 싱글 스레드 smoke를 `.wasm` 6,000,000바이트, gzip한 크기 1,750,000바이트(측정한 크기에 약 9%를 더한 값)로 제한하고,
-모듈(CI는 Program과 QuickJS를 포함해 빌드합니다)은 `.wasm` 14,400,000바이트, gzip한 크기 4,300,000바이트로 제한하며, 크기를 잡 요약에 보고합니다. Worker 스크립트에는 요금제에 따른 크기 제한이 있으니,
+위 `-flto` 행들은 과거 측정값입니다. 지금은 어떤 NeoGraph 라이브러리나 프로그램도 링크 타임 최적화로 컴파일하지 않습니다(어떤 객체도
+다른 시그니처로 비트코드 함수를 참조하지 않도록 모두에 하나의 설정을 씁니다). 같은 툴체인에서 LTO 없이 싱글 스레드 smoke는 5,757,741 B(gzip
+1,765,603 B), Program·QuickJS·Zstd가 있는 슬림 모듈(`NEOGRAPH_BUILD_SQLITE=OFF`, `NEOGRAPH_BUILD_ZSTD=ON`)은 17,892,501 B(gzip 5,231,193 B), 기본 SQLite·Zstd 내장 모듈(`NEOGRAPH_BUILD_SQLITE=ON`, `NEOGRAPH_BUILD_ZSTD=ON`)은 20,314,402 B(gzip 6,020,780 B)였으며, `NEOGRAPH_BUILD_ZSTD=OFF` 대비 Zstd로 인한 증분은 기본 모듈 ~334 KiB(gzip ~100 KiB), 슬림 모듈 ~617 KiB(gzip ~115 KiB), smoke 0 B이고, 이 빌드들의 속도는 재지 않았습니다.
+
+CI 크기 예산은 `wasm/size_budgets.json`(`wasm/size_gate.py`와 `.github/workflows/wasm.yml`이 읽습니다)에 정의되어 있으며, 측정한 크기에 약 9%를 더하는 규칙에 따라 `smoke`, `module`(`NEOGRAPH_BUILD_SQLITE=ON`), `module_slim`(`NEOGRAPH_BUILD_SQLITE=OFF`) 항목을 둡니다. CI는 기본 모듈(`SQLite ON`)과 슬림 모듈(`SQLite OFF`)을 모두 빌드해 검사하고 크기를 잡 요약에 보고합니다. Worker 스크립트에는 요금제에 따른 크기 제한이 있으니,
 모듈의 압축 크기를 사용하는 요금제의 제한과 비교하세요. 이전 버전의 이 문서에 있던 712 KB는 타입이 있는 SDK 이전에 잰 값이어서
 더 이상 맞지 않습니다.
 
@@ -660,20 +706,23 @@ NeoGraph가 호출을 소유하는 경우 타입이 있는 오류로 실패하�
 - **호스트를 거치지 않는 모델 호출.** ASYNC, MCP 클라이언트, A2A는 소켓과 TLS가 필요합니다. 모델 호출은 위의 모듈로 호스트의
   `fetch`를 거칩니다. 다른 WebAssembly 호스트용 빌드는 자신의 executor와 트랜스포트를 `SchemaProvider`에 넘깁니다.
 - **호스트 펌프 공급자에 대한 블로킹 진입점.** `run()`, `Provider::dispatch` 등은 거부합니다(위).
-- **호스트 데이터베이스의 Program 저장소.** 저장소 인터페이스는 awaitable입니다.
-  SQLite와 PostgreSQL 저장소는 시스템 라이브러리가 필요하므로 호스트 데이터베이스에는 직접 만든 저장소가 필요합니다.
+- **네이티브 `libpq` PostgreSQL 및 브라우저 SQLite 파일 저장소.** 저장소 인터페이스는 awaitable입니다.
+  네이티브 PostgreSQL 저장소(`NEOGRAPH_BUILD_POSTGRES`)는 `libpq`와 소켓이 필요하므로 WebAssembly에서 빌드되지 않지만, 호스트가 외부 `@electric-sql/pglite` 인스턴스를 넘기면 `neograph.pgliteStores(...)`(위)로 Node(`dataDir` 또는 인메모리)와 브라우저/Worker(`idb://` 또는 인메모리) 모두에서 6-저장소 PostgreSQL 영속성을 쓸 수 있습니다. SQLite 저장소(`NEOGRAPH_BUILD_SQLITE=ON`)는 고정된 아말가메이션으로 내장되어 Node(`NODEFS`)와 인메모리에서 `neograph.sqliteStores(...)`(위)를 통해 노출되며, `NODEFS`가 없는 브라우저나 Worker에서 파일 기반 SQLite 저장소를 여는 호출은 거부됩니다.
   연산이 즉시 완료되는 저장소(호스트의 동기 스토리지)와 호스트의 이벤트 루프를 통해서만 완료되는 저장소 모두 `_async` 형태를 통해
   호스트 루프의 런타임에 쓸 수 있습니다([#557](https://github.com/fox1245/NeoGraph/issues/557)). 동기 Program
   호출은 호스트 루프에서 거부되므로 `_async` 형태를 쓰십시오. JavaScript 모듈은 그런 저장소를 JavaScript 객체(`stores`, 위)로 받습니다.
 - **네이티브 Program 컨트롤.** C v1 플러그인 ABI는 64비트 레이아웃이므로 wasm32에서
   `NativeControlBinding::create`는 `NativeControlUnavailable`로 거부합니다.
-- **동기 체크포인트 저장소.** 비동기가 아닌 저장소는 각 연산을 워커 스레드 풀에서 실행합니다. 싱글 스레드 빌드에는
-  풀이 없으므로, 스레드를 기다리는 대신 `SynchronousCheckpointStoreUnavailable`로 연산을 거부합니다.
-  `AsyncCheckpointStore`를 구현하세요. 내장 인메모리 저장소는 managed 예산을 포함한 모든 연산을 호출한 스레드에서
-  실행하므로, `model_token_budget`이 있는 실행이 그 위에서 동작합니다.
+- **커스텀 동기 체크포인트 저장소.** `*_async`를 재정의하지 않은 `CheckpointStore`는 각 연산을 워커 스레드 풀에서 실행합니다. 싱글 스레드 빌드에는
+  풀이 없으므로, 기본 `*_async` 메서드는 스레드를 기다리는 대신 `SynchronousCheckpointStoreUnavailable`로 연산을 거부합니다.
+  `AsyncCheckpointStore`를 구현하세요. `InMemoryCheckpointStore`와 서브클래싱하지 않은 `SqliteCheckpointStore`(및 Program SQLite 저장소들)는 싱글 스레드 WebAssembly 빌드에서 호출한 코루틴에서 인라인으로 실행되며, 독립 managed 예산(`model_token_budget`)은 `InMemoryCheckpointStore`에서 동작하지만 `SqliteCheckpointStore`에서의 영속 독립 managed 예산은 여전히 `NativeArchive`가 필요합니다.
+- **동기 도구.** `execute`만 구현한 `Tool`은 기본 `Tool::execute_async`나 `BlockingThread` 실행 정책을 통해 그 함수를
+  워커 스레드 풀에서 실행합니다. 싱글 스레드 빌드에는 풀이 없으므로, 도구가 실행되기 전에
+  `SynchronousToolUnavailable`로 호출을 거부합니다. 도구 호출의 결과는 `failed`이고, 그 효과는 불확실하지 않습니다.
+  `execute_async`를 재정의하거나 `AsyncTool`을 상속하세요.
 - **기한이 있는 managed 예산.** 기한은 재시작 후에도 복구할 수 있는 시계 원점에 묶이는데 WebAssembly 호스트에는 그런
   것이 없습니다. 실행은 저장소에 묻기 전에 `ManagedBudgetDeadlineClockUnavailable`로 거부됩니다.
-- **네이티브 아카이브.** 파일 보관(custody) 백엔드가 없어서 SDK가 `Unsupported` 오류로 거부합니다.
+- **네이티브 아카이브 및 독립 managed 예산 보관.** 파일 보관(custody) 백엔드가 없어 `sp::NativeArchive::provision`은 `Unsupported`로 거부합니다. `wasm/programs.cpp`는 `portable_provider_history_without_archive`를 선택 활성화하여 엄격히 포터블한 공급자 메시지에서 `message.native`를 정리해 제거하며, 비포터블 네이티브 메시지와 아카이브 없는 독립 managed 예산은 계속 거부합니다.
 - **서브프로세스 위임**(Harness CLI, stdio MCP 서버), **수신 소켓**, **gRPC**, **파일 경로 업로드**, **Python**.
 
 ## 브라우저

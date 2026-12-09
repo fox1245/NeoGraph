@@ -10,6 +10,7 @@
 #include <thread>
 #include <future>
 #include <atomic>
+#include <functional>
 #include <mutex>
 
 using namespace neograph;
@@ -960,4 +961,301 @@ TEST(GraphProviderBrokerTest, ManagedInMemoryBudgetSurvivesResumeAndForkWithoutR
         branch_checkpoint->native_history);
     EXPECT_EQ(lowered_state.budget_bank(), bank);
     EXPECT_EQ(lowered_state.budget_ceiling(), 20u);
+}
+
+// ── A managed-bank fork stores its channel values as every save does ──
+//
+// A fork of a run under a managed budget goes through the in-memory store's managed fork path. Its checkpoint keeps
+// each channel value at (thread, channel, version), the first value there, so that a later line of history on the
+// fork's thread shares a value it keeps and stores another value beside it.
+
+namespace {
+
+// A run that pauses after its first model call, with the value channels `values` names set by its input, and the
+// pause forked to `target`. The definition and the provider are those of the managed-bank tests above.
+struct ManagedFork {
+    std::unique_ptr<GraphEngine> engine;
+    std::string                  source_id;
+    std::string                  fork_id;
+    std::size_t                  blobs_before_fork = 0;
+};
+
+json managed_fork_definition(const json& values) {
+    json channels = {{"messages", {{"reducer", "append"}}}};
+    for (const auto& [name, value] : values.items()) channels[name] = {{"reducer", "overwrite"}};
+    return {
+        {"name", "managed-bank-fork-values"},
+        {"channels", channels},
+        {"nodes", {{"first", {{"type", "llm_call"}}}, {"second", {{"type", "llm_call"}}}}},
+        {"edges", json::array({
+            {{"from", "__start__"}, {"to", "first"}},
+            {{"from", "first"}, {"to", "second"}},
+            {{"from", "second"}, {"to", "__end__"}}})},
+        {"interrupt_after", json::array({"first"})}};
+}
+
+ManagedFork run_and_fork(const std::shared_ptr<InMemoryCheckpointStore>& checkpoints, const json& values,
+                         const std::string& target) {
+    auto provider = std::make_shared<test::LocalProvider>(
+        [](ProviderRequest, const PreparedProviderRequest&,
+           const test::LocalProvider::EventCallback&) -> asio::awaitable<sp::runtime::Result> {
+            co_return test::success("ok", test::usage(2, 1, 3));
+        }, "managed-fork-provider", test::bounded_client("managed-model", 8));
+    NodeContext context;
+    context.provider = provider;
+    context.model = "managed-model";
+    context.provider_controls.max_output_tokens = 1;
+    ManagedFork out;
+    out.engine = GraphEngine::compile(managed_fork_definition(values), context, checkpoints);
+    RunConfig config;
+    config.thread_id = "managed-fork-source";
+    config.model_token_budget = 30;
+    config.input = {{"messages", json::array({{{"role", "user"}, {"content", "hi"}}})}};
+    for (const auto& [name, value] : values.items()) config.input[name] = value;
+    const auto interrupted = out.engine->run(config);
+    EXPECT_TRUE(interrupted.interrupted);
+    out.source_id = interrupted.checkpoint_id;
+    out.blobs_before_fork = checkpoints->blob_count();
+    if (!target.empty()) out.fork_id = out.engine->fork(config.thread_id, target, out.source_id);
+    return out;
+}
+
+std::size_t channels_with_a_value(const Checkpoint& checkpoint) {
+    std::size_t count = 0;
+    for (const auto& [name, channel] : checkpoint.channel_values["channels"].items())
+        if (channel.is_object() && channel.contains("value")) ++count;
+    return count;
+}
+
+// A checkpoint of another line on the fork's thread: the fork's channels, with `changes` (name -> value) saved at the
+// version the fork holds them at.
+Checkpoint other_line(const Checkpoint& fork, const std::string& id, const json& changes) {
+    Checkpoint line = fork;
+    line.id        = id;
+    line.parent_id = fork.id;
+    line.native_history.reset();
+    for (const auto& [name, value] : changes.items()) line.channel_values["channels"][name]["value"] = value;
+    return line;
+}
+
+std::string text_of(const Checkpoint& checkpoint, const std::string& channel) {
+    return checkpoint.channel_values["channels"][channel]["value"].dump();
+}
+
+json nested_300(const std::string& leaf) {
+    std::string text;
+    for (int level = 0; level < 300; ++level) text += '[';
+    text += leaf;
+    for (int level = 0; level < 300; ++level) text += ']';
+    return json::parse(text, 400);
+}
+
+json integers(std::size_t count) {
+    std::string text = "[";
+    for (std::size_t index = 0; index < count; ++index) text += (index ? "," : "") + std::to_string(index);
+    return json::parse(text + "]");
+}
+
+}  // namespace
+
+TEST(BlobVariantsManagedFork, AForkStoresItsValuesAtTheirKeysAndALineFromItSharesTheOnesItKeeps) {
+    auto checkpoints = std::make_shared<InMemoryCheckpointStore>();
+    const auto fork  = run_and_fork(checkpoints, json{{"kept", json::parse(R"({"b":[1,2],"a":"x"})")}},
+                                    "managed-fork-target");
+    const auto source = checkpoints->load_by_id(fork.source_id);
+    const auto forked = checkpoints->load_by_id(fork.fork_id);
+    ASSERT_TRUE(source && forked);
+    EXPECT_EQ(checkpoints->blob_count() - fork.blobs_before_fork, channels_with_a_value(*forked))
+        << "each channel value of the fork is stored at its key";
+    for (const auto& [name, channel] : source->channel_values["channels"].items())
+        EXPECT_EQ(forked->channel_values["channels"][name].dump(), channel.dump()) << name;
+
+    // Another line on the fork's thread keeps "kept" and writes messages anew: it shares the value at kept's key.
+    auto       line = other_line(*forked, "managed-fork-line", json::object());
+    const auto next = line.channel_values["global_version"].get<std::uint64_t>() + 1;
+    line.channel_values["channels"]["messages"]["value"].push_back(json{{"role", "user"}, {"content", "more"}});
+    line.channel_values["channels"]["messages"]["version"] = next;
+    line.channel_values["global_version"]                  = next;
+    const auto blobs       = checkpoints->blob_count();
+    const auto comparisons = checkpoints->blob_comparisons_for_test();
+    checkpoints->save(line);
+    EXPECT_EQ(checkpoints->blob_count() - blobs, 1U) << "only the new value of messages is stored";
+    EXPECT_EQ(checkpoints->blob_comparisons_for_test() - comparisons, 1U)
+        << "kept is compared with the fork's value at its key";
+    EXPECT_EQ(text_of(*checkpoints->load_by_id("managed-fork-line"), "kept"), text_of(*forked, "kept"));
+    EXPECT_EQ(text_of(*checkpoints->load_by_id(fork.fork_id), "messages"), text_of(*forked, "messages"));
+}
+
+TEST(BlobVariantsManagedFork, ValuesThatAnotherLineSavesAtAForksKeysAreKeptBesideTheForksOwn) {
+    // The fork holds the first value at each key; another line on its thread saves a second value there. A value
+    // that has a canonical form can be held by the fork (its custody is committed by that form); the second line's
+    // value can be anything a store saves.
+    struct Pair {
+        const char* channel;
+        json        first;
+        json        second;
+        bool        same;
+    };
+    const std::vector<Pair> pairs = {
+        {"repeated", json::parse(R"({"a":1,"b":5})"), json::parse(R"({"a":1,"a":1})"), false},
+        {"deep", json("plain"), nested_300("1"), false},
+        {"large", json("plain"), integers(600000), false},
+        {"names", json("plain"), json::parse(R"({"k":1,"k":2})"), false},
+        {"bytes", json("plain"), json(std::string("bad\xff\xfe", 5)), false},
+        {"integer_real", json(1), json(1.0), false},
+        {"zeros", json(0.0), json(-0.0), false},
+        {"order", json::parse(R"({"a":1,"b":[1,2]})"), json::parse(R"({"b":[1,2],"a":1})"), false},
+        {"signedness", json(5LL), json(5ULL), true},
+        {"canonical", json::parse(R"({"k":0})"), json::parse(R"({"x":[1.0],"y":2})"), false},
+    };
+    json firsts = json::object();
+    json seconds = json::object();
+    std::size_t differing = 0;
+    for (const auto& pair : pairs) {
+        firsts[pair.channel]  = pair.first;
+        seconds[pair.channel] = pair.second;
+        differing += pair.same ? 0 : 1;
+    }
+    auto checkpoints = std::make_shared<InMemoryCheckpointStore>();
+    const auto fork  = run_and_fork(checkpoints, firsts, "managed-fork-pairs");
+    const auto forked = checkpoints->load_by_id(fork.fork_id);
+    ASSERT_TRUE(forked);
+    const auto blobs = checkpoints->blob_count();
+    checkpoints->save(other_line(*forked, "second-line", seconds));
+    EXPECT_EQ(checkpoints->blob_count() - blobs, differing) << "one value beside the fork's for each pair that differs";
+    // A third line whose value has the canonical form of the second line's and another text.
+    const auto third = json::parse(R"({"y":2,"x":[1]})");
+    checkpoints->save(other_line(*forked, "third-line", json{{"canonical", third}}));
+    EXPECT_EQ(checkpoints->blob_count() - blobs, differing + 1);
+    const auto fork_again = checkpoints->load_by_id(fork.fork_id);
+    const auto second     = checkpoints->load_by_id("second-line");
+    const auto third_line = checkpoints->load_by_id("third-line");
+    ASSERT_TRUE(fork_again && second && third_line);
+    for (const auto& pair : pairs) {
+        EXPECT_EQ(text_of(*fork_again, pair.channel), pair.first.dump()) << pair.channel;
+        EXPECT_EQ(text_of(*second, pair.channel), pair.second.dump()) << pair.channel;
+    }
+    EXPECT_EQ(text_of(*third_line, "canonical"), third.dump());
+    EXPECT_TRUE(checkpoints->load_by_id(fork.fork_id)->channel_values["channels"]["integer_real"]["value"]
+                    .is_number_integer());
+}
+
+TEST(BlobVariantsManagedFork, AForkWhoseChannelsAreNotTheStateItsCustodyHoldsIsRefusedAndStoresNothing) {
+    // The store keeps a managed fork only when its channels are the state its native custody projects, which holds a
+    // value for every channel. A channel with a version and no value, or one whose own "variant" member is an object,
+    // never reaches the store's records: the fork is refused before anything is written.
+    struct AlteringStore final : InMemoryCheckpointStore {
+        std::function<void(Checkpoint&)> alter;
+        void publish_managed_budget_fork(const Checkpoint& source, const Checkpoint& forked) override {
+            auto changed = forked;
+            if (alter) alter(changed);
+            InMemoryCheckpointStore::publish_managed_budget_fork(source, changed);
+        }
+    };
+    auto checkpoints = std::make_shared<AlteringStore>();
+    auto fork        = run_and_fork(checkpoints, json{{"kept", "value"}}, "");
+    const std::vector<std::pair<std::string, std::function<void(Checkpoint&)>>> alterations = {
+        {"a channel with a version and no value",
+         [](Checkpoint& cp) { cp.channel_values["channels"]["extra"] = json{{"version", 1}}; }},
+        {"a kept channel without its value",
+         [](Checkpoint& cp) {
+             const auto version = cp.channel_values["channels"]["kept"]["version"].get<std::uint64_t>();
+             cp.channel_values["channels"]["kept"] = json{{"version", version}};
+         }},
+        {"a channel whose variant member is an object",
+         [](Checkpoint& cp) {
+             cp.channel_values["channels"]["extra"] = json{{"version", 1}, {"variant", json{{"x", 1}}}};
+         }},
+    };
+    int target = 0;
+    for (const auto& [what, alter] : alterations) {
+        checkpoints->alter = alter;
+        const auto name    = "managed-fork-refused-" + std::to_string(++target);
+        const auto blobs   = checkpoints->blob_count();
+        EXPECT_THROW(fork.engine->fork("managed-fork-source", name, fork.source_id), std::runtime_error) << what;
+        EXPECT_FALSE(checkpoints->load_latest(name)) << what;
+        EXPECT_EQ(checkpoints->blob_count(), blobs) << what;
+    }
+    // The same fork unaltered: the source is still forkable, so each refusal above came from its alteration.
+    checkpoints->alter = nullptr;
+    const auto blobs   = checkpoints->blob_count();
+    const auto fork_id = fork.engine->fork("managed-fork-source", "managed-fork-accepted", fork.source_id);
+    const auto forked  = checkpoints->load_latest("managed-fork-accepted");
+    ASSERT_TRUE(forked);
+    EXPECT_EQ(forked->id, fork_id);
+    EXPECT_EQ(checkpoints->blob_count() - blobs, channels_with_a_value(*forked));
+}
+
+TEST(BlobVariantsManagedFork, ForkCustodyCheckRejectsMemberOrderAndSignedZeroChangesAndAcceptsReorderedEnvelopes) {
+    struct ForkAlteringStore final : InMemoryCheckpointStore {
+        std::function<void(Checkpoint&, Checkpoint&)> alter;
+        void publish_managed_budget_fork(const Checkpoint& source, const Checkpoint& forked) override {
+            auto next_source = source;
+            auto next_forked = forked;
+            if (alter) alter(next_source, next_forked);
+            InMemoryCheckpointStore::publish_managed_budget_fork(next_source, next_forked);
+        }
+    };
+    auto checkpoints = std::make_shared<ForkAlteringStore>();
+    const json initial = {
+        {"kept", json::parse(R"({"a":1,"b":2,"a":3})")},
+        {"sign_zero", json(-0.0)},
+    };
+    auto fork = run_and_fork(checkpoints, initial, "");
+
+    const std::vector<std::pair<std::string, std::function<void(Checkpoint&, Checkpoint&)>>> bad_alterations = {
+        {"forked member order differs after repeated-key parse",
+         [](Checkpoint&, Checkpoint& forked) {
+             forked.channel_values["channels"]["kept"]["value"] = json::parse(R"({"b":2,"a":3})");
+         }},
+        {"source member order differs with same canonical commitment",
+         [](Checkpoint& source, Checkpoint&) {
+             source.channel_values["channels"]["kept"]["value"] = json::parse(R"({"b":2,"a":3})");
+         }},
+        {"forked signed zero flipped to positive zero",
+         [](Checkpoint&, Checkpoint& forked) {
+             forked.channel_values["channels"]["sign_zero"]["value"] = json(0.0);
+         }},
+    };
+
+    int idx = 0;
+    for (const auto& [what, alter] : bad_alterations) {
+        checkpoints->alter = alter;
+        const auto target  = "managed-fork-custody-bad-" + std::to_string(++idx);
+        const auto blobs   = checkpoints->blob_count();
+        try {
+            (void)fork.engine->fork("managed-fork-source", target, fork.source_id);
+            FAIL() << "Expected fork custody refusal for " << what;
+        } catch (const std::runtime_error& err) {
+            EXPECT_NE(std::string(err.what()).find(
+                          "Managed budget fork projection differs from its actual C++ custody"),
+                      std::string::npos)
+                << what << ": " << err.what();
+        }
+        EXPECT_FALSE(checkpoints->load_latest(target)) << what;
+        EXPECT_EQ(checkpoints->blob_count(), blobs) << what;
+    }
+
+    // Reordered wrapper envelopes ({"version", "value"} and trailing "channels") remain accepted when values match.
+    checkpoints->alter = [](Checkpoint&, Checkpoint& forked) {
+        json reordered_channels = json::object();
+        for (const auto& [name, entry] : forked.channel_values.at("channels").items()) {
+            json next_entry       = json::object();
+            next_entry["version"] = entry.at("version");
+            next_entry["value"]   = entry.at("value");
+            reordered_channels[name] = std::move(next_entry);
+        }
+        json next_root = json::object();
+        for (const auto& [key, val] : forked.channel_values.items()) {
+            if (key != "channels") next_root[key] = val;
+        }
+        next_root["channels"] = std::move(reordered_channels);
+        forked.channel_values = std::move(next_root);
+    };
+    const auto blobs   = checkpoints->blob_count();
+    const auto fork_id = fork.engine->fork("managed-fork-source", "managed-fork-custody-ok", fork.source_id);
+    const auto forked  = checkpoints->load_latest("managed-fork-custody-ok");
+    ASSERT_TRUE(forked);
+    EXPECT_EQ(forked->id, fork_id);
+    EXPECT_EQ(checkpoints->blob_count() - blobs, channels_with_a_value(*forked));
 }

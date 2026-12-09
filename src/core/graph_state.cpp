@@ -2,8 +2,16 @@
 #include <neograph/graph/cancel.h>
 #include <neograph/provider_outcome_codec.h>
 #include <neograph/graph/run_context.h>
+#include "builtin_reducers.h"
 #include "canonical_json.h"
+#include "checkpoint_blob_variants.h"
+#include "graph_state_internal.h"
+#include "json_builder.h"
+#include "json_tree.h"
+#include "portable_provider_history.h"
 #include <algorithm>
+#include <atomic>
+#include <limits>
 #include <stdexcept>
 #include <vector>
 
@@ -41,8 +49,8 @@ static sp::Message read_portable_message(const json& value) {
 // the "Write to unknown channel" error so the user immediately sees what
 // IS declared, instead of having to compare against the JSON definition.
 // Caller already holds the mutex.
-static std::string declared_channel_list(
-    const std::map<std::string, Channel>& channels) {
+template <class ChannelMap>
+static std::string declared_channel_list(const ChannelMap& channels) {
     if (channels.empty()) return "(none — no channels declared in the graph definition)";
     std::string out;
     bool first = true;
@@ -76,43 +84,100 @@ static json apply_retention(json value, const ChannelLifecyclePolicy& lifecycle)
     return retained;
 }
 
-// A reducer may return a view into one of its arguments (for example
-// `incoming["payload"]`): a handle that shares the argument's document and does
-// not point at the document's root. Storing such a handle would alias the
-// caller's value, so detach it. A value that is the root of its own document
-// is independent and is stored without a copy.
-static void detach_if_view(json& value) {
-    yyjson_mut_doc* const doc = value.raw_doc();
-    if (doc != nullptr && value.raw_val() != yyjson_mut_doc_get_root(doc)) {
-        json detached(value);
-        value = std::move(detached);
+// A reducer or restore call may produce a view or mutable path handle into a
+// larger container: freeze_immutable() detaches any shared/path/subview handle
+// and converts uniquely-owned or immutable containers into standalone
+// immutable documents so stored channel values never alias caller values.
+static void normalize_channel_value(json& value) {
+    neograph::detail::JsonTree::freeze_immutable(value);
+}
+
+static void apply_builtin_append_with_retention(json&                         target,
+                                                const json&                   incoming,
+                                                const ChannelLifecyclePolicy& lifecycle) {
+    if (lifecycle.retention == ChannelRetentionPolicy::Bounded && lifecycle.retention_limit == 0) {
+        throw std::invalid_argument(
+            "bounded channel retention requires a positive retention_limit");
+    }
+    if (lifecycle.retention == ChannelRetentionPolicy::Unbounded) {
+        neograph::detail::JsonTree::append_array_in_place(target, incoming);
+        return;
+    }
+    if (lifecycle.retention == ChannelRetentionPolicy::Latest) {
+        if (incoming.is_array()) {
+            if (!incoming.empty()) {
+                target = json::array({incoming.back()});
+            } else if (!target.is_array() || target.empty()) {
+                target = json::array();
+            } else if (target.size() > 1) {
+                target = json::array({target.back()});
+            }
+        } else {
+            target = json::array({incoming});
+        }
+        return;
+    }
+    const std::uint64_t limit = lifecycle.retention_limit;
+    if (incoming.is_array() && incoming.size() >= limit) {
+        json retained = json::array();
+        const std::size_t start = static_cast<std::size_t>(incoming.size() - limit);
+        for (std::size_t i = start; i < incoming.size(); ++i) {
+            retained.push_back(incoming[i]);
+        }
+        target = std::move(retained);
+        return;
+    }
+    neograph::detail::JsonTree::append_array_in_place(target, incoming);
+    if (target.size() > limit) {
+        json retained = json::array();
+        const json& ro_target = target;
+        const std::size_t start = static_cast<std::size_t>(ro_target.size() - limit);
+        for (std::size_t i = start; i < ro_target.size(); ++i) {
+            retained.push_back(ro_target[i]);
+        }
+        target = std::move(retained);
     }
 }
 
+uint64_t GraphState::next_state_id() noexcept {
+    static std::atomic<uint64_t> next_block{1};
+    thread_local uint64_t        block_base = 0;
+    thread_local uint32_t        local_seq  = 0;
+    if (local_seq == 0) {
+        block_base = next_block.fetch_add(1, std::memory_order_relaxed) << 32;
+    }
+    const uint64_t id = block_base | static_cast<uint64_t>(local_seq);
+    ++local_seq;
+    return id;
+}
+
 // {"channels": {name: {"value": v, "version": n}}, "global_version": g}, built in
-// one yyjson document. The initializer-list form this replaces created and then
+// one document. The initializer-list form this replaces created and then
 // copied about seven documents per channel (three heap blocks each); a run that
 // only snapshots its state paid more for that than for executing its nodes.
 // "channels" is present only when at least one channel is included.
-static json channel_snapshot(const std::map<std::string, Channel>& channels,
+template <class ChannelMap>
+static json channel_snapshot(const ChannelMap& channels,
                              std::uint64_t global_version, bool skip_ephemeral) {
-    json data = json::object();
-    yyjson_mut_doc* const doc = data.raw_doc();
-    yyjson_mut_val* const root = data.raw_val();
-    yyjson_mut_val* channel_map = nullptr;
-    for (const auto& [name, channel] : channels) {
+    using neograph::detail::JsonBuilder;
+    JsonBuilder              builder;
+    JsonBuilder::Value const root        = builder.object();
+    JsonBuilder::Value       channel_map = nullptr;
+    for (const auto& [name, slot] : channels) {
+        const auto& channel = slot.channel;
         if (skip_ephemeral && channel.lifecycle.persistence == ChannelPersistencePolicy::Ephemeral)
             continue;
-        if (channel_map == nullptr) channel_map = yyjson_mut_obj_add_obj(doc, root, "channels");
-        yyjson_mut_val* entry = yyjson_mut_obj(doc);
-        yyjson_mut_obj_add(channel_map, yyjson_mut_strncpy(doc, name.data(), name.size()), entry);
-        yyjson_mut_val* const source = channel.value.raw_val();
-        yyjson_mut_obj_add_val(doc, entry, "value",
-                               source ? yyjson_mut_val_mut_copy(doc, source) : yyjson_mut_null(doc));
-        yyjson_mut_obj_add_uint(doc, entry, "version", channel.version);
+        if (channel_map == nullptr) {
+            channel_map = builder.object();
+            builder.add(root, "channels", channel_map);
+        }
+        JsonBuilder::Value const entry = builder.object();
+        builder.add(channel_map, name, entry);
+        builder.add(entry, "value", builder.make(channel.value));
+        builder.add(entry, "version", builder.make(static_cast<unsigned long long>(channel.version)));
     }
-    yyjson_mut_obj_add_uint(doc, root, "global_version", global_version);
-    return data;
+    builder.add(root, "global_version", builder.make(static_cast<unsigned long long>(global_version)));
+    return std::move(builder).finish(root);
 }
 
 void GraphState::init_channel(const std::string& name,
@@ -126,16 +191,24 @@ void GraphState::init_channel(const std::string& name,
             "bounded channel retention requires a positive retention_limit");
     }
     std::unique_lock lock(mutex_);
+    provider_history_synced_versions_.erase(name);
+    json initial = apply_retention(initial_value, lifecycle);
+    normalize_channel_value(initial);
+    const auto existing = channels_.find(name);
+    const std::uint64_t next_revision =
+        (existing != channels_.end()) ? existing->second.revision + 1 : 0;
     channels_.insert_or_assign(
-        name, Channel{name, type, std::move(reducer), lifecycle,
-                      apply_retention(initial_value, lifecycle), 0});
+        name, ChannelSlot{Channel{name, type, std::move(reducer), lifecycle,
+                                  std::move(initial), 0},
+                          next_revision});
+    if (existing != channels_.end()) state_id_ = next_state_id();
 }
 
 json GraphState::get(const std::string& channel) const {
     std::shared_lock lock(mutex_);
     auto it = channels_.find(channel);
     if (it == channels_.end()) return json();
-    return it->second.value;
+    return it->second.channel.value;
 }
 
 std::vector<ChatMessage> GraphState::get_messages() const {
@@ -153,19 +226,22 @@ std::vector<ChatMessage> GraphState::get_messages() const {
 
 std::vector<sp::Message> GraphState::get_provider_messages(const std::string& channel) const {
     std::shared_lock lock(mutex_);
-    if (const auto found = provider_histories_.find(channel); found != provider_histories_.end())
-        return found->second.messages;
+    if (const auto found = provider_histories_.find(channel);
+        found != provider_histories_.end() && found->second)
+        return found->second->messages;
     std::vector<sp::Message> messages;
-    if (const auto found = channels_.find(channel); found != channels_.end() && found->second.value.is_array())
-        for (const auto& value : found->second.value) messages.push_back(read_portable_message(value));
+    if (const auto found = channels_.find(channel);
+        found != channels_.end() && found->second.channel.value.is_array())
+        for (const auto& value : found->second.channel.value) messages.push_back(read_portable_message(value));
     return messages;
 }
 
 std::optional<std::vector<sp::Message>> GraphState::captured_provider_messages(
     const std::string& channel) const {
     std::shared_lock lock(mutex_);
-    if (const auto found = provider_histories_.find(channel); found != provider_histories_.end())
-        return found->second.messages;
+    if (const auto found = provider_histories_.find(channel);
+        found != provider_histories_.end() && found->second)
+        return found->second->messages;
     return std::nullopt;
 }
 
@@ -174,12 +250,20 @@ void GraphState::set_native_history_archive(std::shared_ptr<sp::NativeArchive> a
     native_history_archive_ = std::move(archive);
 }
 
+void GraphState::set_portable_provider_history_without_archive(bool enabled) noexcept {
+    std::unique_lock lock(mutex_);
+    portable_provider_history_without_archive_ = enabled;
+}
+
 void GraphState::copy_provider_history_from(const GraphState& source) {
     if (&source == this) return;
-    std::shared_lock source_lock(source.mutex_);
-    std::unique_lock lock(mutex_);
+    std::shared_lock source_lock(source.mutex_, std::defer_lock);
+    std::unique_lock lock(mutex_, std::defer_lock);
+    std::lock(source_lock, lock);
     provider_histories_ = source.provider_histories_;
+    provider_history_synced_versions_.clear();
     native_history_archive_ = source.native_history_archive_;
+    portable_provider_history_without_archive_ = source.portable_provider_history_without_archive_;
     provider_loops_ = source.provider_loops_;
     provider_outcomes_ = source.provider_outcomes_;
     provider_budget_ = source.provider_budget_;
@@ -336,10 +420,8 @@ void GraphState::validate_budget_context(const std::string& graph, const std::st
 }
 
 void GraphState::update_provider_history_locked(const std::string& channel, const json& before, const json& incoming,
-    const json& after, const std::shared_ptr<const std::vector<sp::Message>>& native) {
-    auto& history = provider_histories_[channel];
-    auto& provider_messages_ = history.messages;
-    auto& provider_projection_ = history.projection;
+    const json& after, const std::shared_ptr<const std::vector<sp::Message>>& native,
+    bool projection_in_sync, bool builtin_unbounded_append) {
     if (!after.is_array()) throw std::invalid_argument("provider history channel must be an array");
     if (native) {
         if (!incoming.is_array() || native->size() != incoming.size())
@@ -351,33 +433,43 @@ void GraphState::update_provider_history_locked(const std::string& channel, cons
                 throw std::invalid_argument("Native message write differs from portable projection");
         }
     }
-    const auto& channel_state = channels_.at(channel);
-    if (before == provider_projection_ && before.is_array() && incoming.is_array() &&
+    const auto existing_it = provider_histories_.find(channel);
+    const ProviderHistory* existing =
+        existing_it != provider_histories_.end() ? existing_it->second.get() : nullptr;
+    const auto& channel_state = channels_.at(channel).channel;
+    const bool  same_before   = projection_in_sync ||
+        (existing ? (before == existing->projection) : (before == json::array()));
+    if (same_before && before.is_array() && incoming.is_array() &&
         channel_state.reducer_type == ReducerType::APPEND &&
         channel_state.lifecycle.retention == ChannelRetentionPolicy::Unbounded &&
         after.size() == before.size() + incoming.size() &&
-        [&] {
+        (builtin_unbounded_append || [&] {
             for (std::size_t index = 0; index < before.size(); ++index)
                 if (before[index] != after[index]) return false;
             for (std::size_t index = 0; index < incoming.size(); ++index)
                 if (incoming[index] != after[before.size() + index]) return false;
             return true;
-        }()) {
-        if (native) provider_messages_.insert(provider_messages_.end(), native->begin(), native->end());
-        else {
+        }())) {
+        auto next = std::make_shared<ProviderHistory>();
+        if (existing) next->messages = existing->messages;
+        if (native) {
+            next->messages.insert(next->messages.end(), native->begin(), native->end());
+        } else {
             std::vector<sp::Message> portable;
             portable.reserve(incoming.size());
             for (const auto& item : incoming) portable.push_back(read_portable_message(item));
-            provider_messages_.insert(provider_messages_.end(), std::make_move_iterator(portable.begin()),
-                                      std::make_move_iterator(portable.end()));
+            next->messages.insert(next->messages.end(), std::make_move_iterator(portable.begin()),
+                                  std::make_move_iterator(portable.end()));
         }
-        provider_projection_ = after;
+        next->projection = after;
+        normalize_channel_value(next->projection);
+        provider_histories_.insert_or_assign(channel, std::move(next));
         return;
     }
     std::vector<sp::Message> candidates;
     json projections = json::array();
-    if (before == provider_projection_) {
-        candidates = provider_messages_;
+    if (same_before) {
+        if (existing) candidates = existing->messages;
         projections = before;
     } else if (before.is_array()) {
         for (const auto& item : before) {
@@ -413,8 +505,11 @@ void GraphState::update_provider_history_locked(const std::string& channel, cons
     for (const auto& [group, counts] : groups)
         if (counts.second != 0 && counts.first != counts.second)
             throw std::invalid_argument("Message retention split a native replay group");
-    provider_messages_ = std::move(selected);
-    provider_projection_ = after;
+    auto next = std::make_shared<ProviderHistory>();
+    next->messages = std::move(selected);
+    next->projection = after;
+    normalize_channel_value(next->projection);
+    provider_histories_.insert_or_assign(channel, std::move(next));
 }
 
 void GraphState::save_provider_history_locked(json& snapshot, bool durable, bool include_budget) const {
@@ -450,16 +545,25 @@ void GraphState::save_provider_history_locked(json& snapshot, bool durable, bool
     const auto bank_binding = durable && native_history_archive_ &&
         (!budget.is_null() || !provider_histories_.empty() || !loops.empty() || !outcomes.empty())
         ? graph_bank_binding(budget) : std::string{};
-    for (const auto& [channel, history] : provider_histories_) {
-        if (durable && channels_.at(channel).lifecycle.persistence == ChannelPersistencePolicy::Ephemeral) continue;
+    const bool allow_portable_strip =
+        durable && !native_history_archive_ && portable_provider_history_without_archive_;
+    bool stripped_portable_native = false;
+    for (const auto& [channel, history_ptr] : provider_histories_) {
+        if (!history_ptr) continue;
+        if (durable && channels_.at(channel).channel.lifecycle.persistence == ChannelPersistencePolicy::Ephemeral) continue;
+        const auto& history = *history_ptr;
+        std::vector<sp::Message> messages = history.messages;
+        if (allow_portable_strip) {
+            stripped_portable_native |= neograph::graph::detail::strip_portable_native_state(messages);
+        }
         json item;
         item["projection"] = json::array();
-        for (const auto& message : history.messages)
+        for (const auto& message : messages)
             item["projection"].push_back(provider_codec::encode_message(message));
         item["portable_projection"] = history.projection;
         if (durable) {
             sp::Completion completion;
-            completion.messages = history.messages;
+            completion.messages = std::move(messages);
             item["outcome"] = provider_codec::encode_outcome(sp::Outcome(std::move(completion)),
                 native_history_archive_, "graph-history:" + channel + history.projection.dump() + bank_binding);
         }
@@ -469,6 +573,10 @@ void GraphState::save_provider_history_locked(json& snapshot, bool durable, bool
         for (const auto& [task, entry] : loops) {
             sp::Completion completion;
             completion.messages = entry.messages;
+            if (allow_portable_strip) {
+                stripped_portable_native |=
+                    neograph::graph::detail::strip_portable_native_state(completion.messages);
+            }
             const sp::Outcome outcome(std::move(completion));
             const auto binding = "graph-loop:" + task + ":" + std::to_string(entry.turns) +
                                  ":" + (entry.client_calls_ready ? "ready" : "not-ready") + bank_binding;
@@ -481,14 +589,24 @@ void GraphState::save_provider_history_locked(json& snapshot, bool durable, bool
         if (!outcomes.empty()) snapshot["provider_outcomes"] = json::array();
         for (std::size_t index = 0; index < outcomes.size(); ++index) {
             const auto binding = "graph-outcome:" + std::to_string(index) + bank_binding;
-            snapshot["provider_outcomes"].push_back(durable
-                ? provider_codec::encode_outcome(*outcomes[index], native_history_archive_, binding)
-                : provider_codec::observe_outcome(*outcomes[index]));
+            if (durable) {
+                sp::Outcome portable_outcome = *outcomes[index];
+                if (allow_portable_strip) {
+                    portable_outcome = neograph::graph::detail::strip_portable_native_state(
+                        std::move(portable_outcome), stripped_portable_native);
+                }
+                snapshot["provider_outcomes"].push_back(
+                    provider_codec::encode_outcome(portable_outcome, native_history_archive_, binding));
+            } else {
+                snapshot["provider_outcomes"].push_back(provider_codec::observe_outcome(*outcomes[index]));
+            }
         }
     }
     if (snapshot.contains("provider_histories") || snapshot.contains("provider_loops") ||
-        snapshot.contains("provider_outcomes"))
+        snapshot.contains("provider_outcomes")) {
         snapshot["provider_history_durable"] = durable;
+        if (stripped_portable_native) snapshot["provider_history_native_retained"] = false;
+    }
     if (!include_budget) return;
     if (!budget.is_null()) {
         if (durable) {
@@ -554,32 +672,34 @@ void GraphState::restore_provider_history_locked(const json& snapshot, bool trus
                 data.at("graph_identity").get<std::string>(), {}, {}});
         }
     }
-    std::map<std::string, ProviderHistory> histories;
+    std::map<std::string, std::shared_ptr<const ProviderHistory>> histories;
     if (snapshot.contains("provider_histories")) {
         for (const auto& [channel, item] : snapshot.at("provider_histories").items()) {
             if (!channels_.contains(channel)) throw std::invalid_argument("Checkpoint has undeclared provider history");
-            ProviderHistory history;
-            history.projection = snapshot.at("channels").at(channel).at("value");
-            if (history.projection != item.at("portable_projection"))
+            auto history = std::make_shared<ProviderHistory>();
+            history->projection = snapshot.at("channels").at(channel).at("value");
+            if (history->projection != item.at("portable_projection"))
                 throw std::invalid_argument("Checkpoint portable history was edited");
+            normalize_channel_value(history->projection);
             if (item.contains("outcome")) {
                 auto restored = provider_codec::decode_outcome(item.at("outcome"), native_history_archive_,
-                    "graph-history:" + channel + history.projection.dump() + bank_binding);
-                history.messages = outcome_messages(*restored);
+                    "graph-history:" + channel + history->projection.dump() + bank_binding);
+                history->messages = outcome_messages(*restored);
             } else {
                 json current = json::array();
                 const auto previous = provider_histories_.find(channel);
-                if (previous != provider_histories_.end())
-                    for (const auto& message : previous->second.messages) current.push_back(provider_codec::encode_message(message));
+                if (previous != provider_histories_.end() && previous->second)
+                    for (const auto& message : previous->second->messages)
+                        current.push_back(provider_codec::encode_message(message));
                 const auto stored = current_projection(item.at("projection"));
                 if (current == stored && previous != provider_histories_.end() &&
-                    previous->second.projection == history.projection)
-                    history.messages = previous->second.messages;
+                    previous->second && previous->second->projection == history->projection)
+                    history->messages = previous->second->messages;
                 else
-                    for (const auto& message : stored) history.messages.push_back(provider_codec::decode_message(message));
+                    for (const auto& message : stored) history->messages.push_back(provider_codec::decode_message(message));
             }
             json full = json::array();
-            for (const auto& message : history.messages)
+            for (const auto& message : history->messages)
                 full.push_back(provider_codec::encode_message(message));
             if (full != current_projection(item.at("projection")))
                 throw std::invalid_argument("Checkpoint provider history projection was edited");
@@ -619,12 +739,49 @@ void GraphState::restore_provider_history_locked(const json& snapshot, bool trus
     // captured state; a later invalid reference must not consume a bank restore.
     if (saved_bank) admit_budget_binding(std::move(*saved_bank), std::move(authority));
     provider_histories_ = std::move(histories);
+    provider_history_synced_versions_.clear();
     if (!trusted_runtime_copy) {
         if (!provider_loops_) provider_loops_ = std::make_shared<ProviderLoopHistory>();
         for (auto& [task, entry] : loops) provider_loops_->set(task, std::move(entry));
         if (!provider_outcomes_) provider_outcomes_ = std::make_shared<ProviderOutcomes>();
         if (provider_outcomes_->snapshot().empty())
             for (auto& outcome : outcomes) provider_outcomes_->add(std::move(outcome));
+    }
+}
+
+void GraphState::write_locked(std::map<std::string, ChannelSlot, std::less<>>::iterator it,
+                              const json& value) {
+    auto& slot = it->second;
+    auto& ch   = slot.channel;
+    if (!provider_histories_.contains(it->first) &&
+        ch.reducer_type == ReducerType::APPEND &&
+        detail::is_builtin_append_reducer(ch.reducer)) {
+        apply_builtin_append_with_retention(ch.value, value, ch.lifecycle);
+        normalize_channel_value(ch.value);
+        ch.version = ++global_version_;
+        ++slot.revision;
+        return;
+    }
+    auto combined = apply_retention(ch.reducer(ch.value, value), ch.lifecycle);
+    normalize_channel_value(combined);
+    if (provider_histories_.contains(it->first)) {
+        const auto synced_it = provider_history_synced_versions_.find(it->first);
+        const bool projection_in_sync =
+            synced_it != provider_history_synced_versions_.end() && synced_it->second == ch.version;
+        const bool builtin_unbounded_append =
+            ch.reducer_type == ReducerType::APPEND &&
+            ch.lifecycle.retention == ChannelRetentionPolicy::Unbounded &&
+            detail::is_builtin_append_reducer(ch.reducer);
+        update_provider_history_locked(it->first, ch.value, value, combined, {},
+                                       projection_in_sync, builtin_unbounded_append);
+        ch.value = std::move(combined);
+        ch.version = ++global_version_;
+        ++slot.revision;
+        provider_history_synced_versions_[it->first] = ch.version;
+    } else {
+        ch.value = std::move(combined);
+        ch.version = ++global_version_;
+        ++slot.revision;
     }
 }
 
@@ -639,17 +796,44 @@ void GraphState::write(const std::string& channel, const json& value) {
             "definition's \"channels\" block before writing. "
             "See docs/troubleshooting.md \"Write to unknown channel\".");
     }
-    auto& ch  = it->second;
-    auto combined = apply_retention(ch.reducer(ch.value, value), ch.lifecycle);
-    detach_if_view(combined);
-    if (provider_histories_.contains(channel))
-        update_provider_history_locked(channel, ch.value, value, combined, {});
-    ch.value = std::move(combined);
-    ch.version = ++global_version_;
+    write_locked(it, value);
 }
 
 void GraphState::apply_writes(const std::vector<ChannelWrite>& writes) {
     std::unique_lock lock(mutex_);
+    struct DirtyFreezeGuard {
+        std::vector<ChannelSlot*> slots;
+        explicit DirtyFreezeGuard(std::size_t reserve_count) { slots.reserve(reserve_count); }
+        void mark(ChannelSlot* slot) noexcept {
+            if (std::find(slots.begin(), slots.end(), slot) == slots.end()) {
+                slots.push_back(slot);
+            }
+        }
+        void flush(ChannelSlot* slot) {
+            auto pos = std::find(slots.begin(), slots.end(), slot);
+            if (pos != slots.end()) {
+                normalize_channel_value((*pos)->channel.value);
+                *pos = slots.back();
+                slots.pop_back();
+            }
+        }
+        void finish() {
+            while (!slots.empty()) {
+                ChannelSlot* slot = slots.back();
+                slots.pop_back();
+                normalize_channel_value(slot->channel.value);
+            }
+        }
+        ~DirtyFreezeGuard() {
+            for (ChannelSlot* slot : slots) {
+                try {
+                    normalize_channel_value(slot->channel.value);
+                } catch (...) {
+                }
+            }
+        }
+    } dirty_guard(std::min<std::size_t>(writes.size(), channels_.size()));
+
     for (const auto& w : writes) {
         auto it = channels_.find(w.channel);
         if (it == channels_.end()) {
@@ -660,33 +844,62 @@ void GraphState::apply_writes(const std::vector<ChannelWrite>& writes) {
                 "definition's \"channels\" block before writing. "
                 "See docs/troubleshooting.md \"Write to unknown channel\".");
         }
-        auto& ch = it->second;
+        auto& slot = it->second;
+        auto& ch   = slot.channel;
+        const bool is_overwrite = (w.mode == ChannelWrite::Mode::Overwrite);
+        if (!is_overwrite && !w.native_messages && !provider_histories_.contains(w.channel) &&
+            ch.reducer_type == ReducerType::APPEND &&
+            detail::is_builtin_append_reducer(ch.reducer)) {
+            dirty_guard.mark(&slot);
+            apply_builtin_append_with_retention(ch.value, w.value, ch.lifecycle);
+            ch.version = ++global_version_;
+            ++slot.revision;
+            continue;
+        }
+        dirty_guard.flush(&slot);
         // The mode is the whole point of ChannelWrite::Mode (#91): Reduce keeps
         // the reducer as the law, Overwrite is an explicit, *recorded* escape
         // from it. Because the intent rides on the write, it lands in the write
         // log, survives checkpointing, and replays identically — which a
         // side-door GraphState::overwrite() could never do.
         // `combined` is a fresh value, so retention and the store below take
-        // it by move; a copy here would deep-copy the whole channel value
-        // (a yyjson document and its pools) twice per write.
-        auto retained = apply_retention((w.mode == ChannelWrite::Mode::Overwrite)
+        // it by move; a copy here would duplicate the whole channel value
+        // handle or trigger COW detach unnecessarily on each write.
+        auto retained = apply_retention(is_overwrite
                                             ? json(w.value)
                                             : ch.reducer(ch.value, w.value),
                                         ch.lifecycle);
-        detach_if_view(retained);
-        if (w.native_messages || provider_histories_.contains(w.channel))
+        normalize_channel_value(retained);
+        if (w.native_messages || provider_histories_.contains(w.channel)) {
+            const auto synced_it = provider_history_synced_versions_.find(w.channel);
+            const bool projection_in_sync =
+                !is_overwrite && provider_histories_.contains(w.channel) &&
+                synced_it != provider_history_synced_versions_.end() && synced_it->second == ch.version;
+            const bool builtin_unbounded_append =
+                !is_overwrite && ch.reducer_type == ReducerType::APPEND &&
+                ch.lifecycle.retention == ChannelRetentionPolicy::Unbounded &&
+                detail::is_builtin_append_reducer(ch.reducer);
             update_provider_history_locked(w.channel,
-                                           w.mode == ChannelWrite::Mode::Overwrite ? json::array() : ch.value,
-                                           w.value, retained, w.native_messages);
-        ch.value = std::move(retained);
-        ch.version = ++global_version_;
+                                           is_overwrite ? json::array() : ch.value,
+                                           w.value, retained, w.native_messages,
+                                           projection_in_sync, builtin_unbounded_append);
+            ch.value = std::move(retained);
+            ch.version = ++global_version_;
+            ++slot.revision;
+            provider_history_synced_versions_[w.channel] = ch.version;
+        } else {
+            ch.value = std::move(retained);
+            ch.version = ++global_version_;
+            ++slot.revision;
+        }
     }
+    dirty_guard.finish();
 }
 
 uint64_t GraphState::channel_version(const std::string& channel) const {
     std::shared_lock lock(mutex_);
     auto it = channels_.find(channel);
-    return it != channels_.end() ? it->second.version : 0;
+    return it != channels_.end() ? it->second.channel.version : 0;
 }
 
 uint64_t GraphState::global_version() const {
@@ -703,8 +916,10 @@ std::pair<json, std::shared_ptr<const NativeGraphCheckpoint>> GraphState::checkp
     };
     json data = channel_snapshot(channels_, global_version_, /*skip_ephemeral=*/true);
     bool requires_native = false;
-    for (const auto& [channel, history] : provider_histories_) {
-        if (channels_.at(channel).lifecycle.persistence == ChannelPersistencePolicy::Ephemeral) continue;
+    for (const auto& [channel, history_ptr] : provider_histories_) {
+        if (!history_ptr) continue;
+        if (channels_.at(channel).channel.lifecycle.persistence == ChannelPersistencePolicy::Ephemeral) continue;
+        const auto& history = *history_ptr;
         ensure_native().histories_.emplace(channel, history);
         json item;
         item["portable_projection"] = history.projection;
@@ -772,8 +987,8 @@ json GraphState::serialize_runtime_locked(bool include_budget) const {
 
 void GraphState::restore_runtime(const json& data) {
     std::unique_lock lock(mutex_);
-    for (const auto& [name, channel] : channels_) {
-        if (channel.lifecycle.persistence == ChannelPersistencePolicy::Ephemeral &&
+    for (const auto& [name, slot] : channels_) {
+        if (slot.channel.lifecycle.persistence == ChannelPersistencePolicy::Ephemeral &&
             (!data.contains("channels") ||
              !data["channels"].contains(name) ||
              !data["channels"][name].is_object() ||
@@ -788,21 +1003,24 @@ void GraphState::restore_runtime(const json& data) {
         for (const auto& [name, ch_data] : data["channels"].items()) {
             auto it = channels_.find(name);
             if (it != channels_.end()) {
-                it->second.value   = ch_data["value"];
-                it->second.version = ch_data.value("version", uint64_t(0));
+                it->second.channel.value   = ch_data["value"];
+                normalize_channel_value(it->second.channel.value);
+                it->second.channel.version = ch_data.value("version", uint64_t(0));
+                ++it->second.revision;
             }
         }
     }
     global_version_ = data.value("global_version", uint64_t(0));
+    state_id_       = next_state_id();
 }
 
 json GraphState::ephemeral_checkpoint_guard() const {
     std::shared_lock lock(mutex_);
     json guard;
-    for (const auto& [name, ch] : channels_) {
-        if (ch.lifecycle.persistence == ChannelPersistencePolicy::Ephemeral) {
+    for (const auto& [name, slot] : channels_) {
+        if (slot.channel.lifecycle.persistence == ChannelPersistencePolicy::Ephemeral) {
             if (guard.is_null()) guard = json::object();
-            guard[name] = ch.version != 0;
+            guard[name] = slot.channel.version != 0;
         }
     }
     return guard;
@@ -811,7 +1029,7 @@ json GraphState::ephemeral_checkpoint_guard() const {
 void GraphState::restore_checkpoint(const json& data, const json& guard,
     std::shared_ptr<const NativeGraphCheckpoint> native) {
     std::unique_lock lock(mutex_);
-    if (native && !yyjson_mut_equals(native->projection_.raw_val(), data.raw_val()))
+    if (native && !detail::checkpoint_custody_projections_equal(native->projection_, data))
         throw std::invalid_argument("In-memory checkpoint projection differs from original typed custody");
     if (!native && data.value("native_checkpoint_required", false))
         throw std::invalid_argument("Native checkpoint cannot be restored from JSON alone");
@@ -819,9 +1037,9 @@ void GraphState::restore_checkpoint(const json& data, const json& guard,
         has_budget_authority(provider_budget_->ceiling, provider_budget_->bank->authority_snapshot()))
         throw std::invalid_argument("Managed budget invocation requires original authenticated bank custody");
     json expected;
-    for (const auto& [name, ch] : channels_) {
-        if (ch.lifecycle.persistence == ChannelPersistencePolicy::Ephemeral) {
-            if (ch.version != 0)
+    for (const auto& [name, slot] : channels_) {
+        if (slot.channel.lifecycle.persistence == ChannelPersistencePolicy::Ephemeral) {
+            if (slot.channel.version != 0)
                 throw std::runtime_error(
                     "Cannot restore checkpoint into live ephemeral channel: " + name);
             if (expected.is_null()) expected = json::object();
@@ -838,33 +1056,44 @@ void GraphState::restore_checkpoint(const json& data, const json& guard,
     }
     if (native) {
         if (native->budget_) admit_budget_binding(*native->budget_, std::nullopt);
-        provider_histories_ = native->histories_;
+        provider_histories_.clear();
+        for (const auto& [channel, history] : native->histories_) {
+            auto copy = std::make_shared<ProviderHistory>(history);
+            normalize_channel_value(copy->projection);
+            provider_histories_.emplace(channel, std::move(copy));
+        }
+        provider_history_synced_versions_.clear();
         if (!provider_loops_) provider_loops_ = std::make_shared<ProviderLoopHistory>();
         for (const auto& [task, entry] : native->loops_)
             if (provider_loops_->get(task).turns <= entry.turns) provider_loops_->set(task, entry);
         if (!provider_outcomes_) provider_outcomes_ = std::make_shared<ProviderOutcomes>();
         if (provider_outcomes_->snapshot().empty())
             for (const auto& outcome : native->outcomes_) provider_outcomes_->add(outcome);
-    } else restore_provider_history_locked(data);
+    } else {
+        restore_provider_history_locked(data);
+    }
     if (data.contains("channels")) {
         for (const auto& [name, ch_data] : data["channels"].items()) {
             auto it = channels_.find(name);
             if (it != channels_.end() &&
-                it->second.lifecycle.persistence != ChannelPersistencePolicy::Ephemeral) {
-                it->second.value   = ch_data["value"];
-                it->second.version = ch_data.value("version", uint64_t(0));
+                it->second.channel.lifecycle.persistence != ChannelPersistencePolicy::Ephemeral) {
+                it->second.channel.value   = ch_data["value"];
+                normalize_channel_value(it->second.channel.value);
+                it->second.channel.version = ch_data.value("version", uint64_t(0));
+                ++it->second.revision;
             }
         }
     }
     global_version_ = data.value("global_version", uint64_t(0));
+    state_id_       = next_state_id();
 }
 
 void GraphState::restore(const json& data) {
     std::unique_lock lock(mutex_);
     if (data.value("native_checkpoint_required", false))
         throw std::invalid_argument("Native checkpoint cannot be restored from JSON alone");
-    for (const auto& [name, channel] : channels_) {
-        if (channel.lifecycle.persistence == ChannelPersistencePolicy::Ephemeral)
+    for (const auto& [name, slot] : channels_) {
+        if (slot.channel.lifecycle.persistence == ChannelPersistencePolicy::Ephemeral)
             throw std::runtime_error(
                 "Cannot restore ephemeral channel without a checkpoint guard: " + name);
     }
@@ -873,13 +1102,16 @@ void GraphState::restore(const json& data) {
         for (const auto& [name, ch_data] : data["channels"].items()) {
             auto it = channels_.find(name);
             if (it != channels_.end() &&
-                it->second.lifecycle.persistence != ChannelPersistencePolicy::Ephemeral) {
-                it->second.value   = ch_data["value"];
-                it->second.version = ch_data.value("version", uint64_t(0));
+                it->second.channel.lifecycle.persistence != ChannelPersistencePolicy::Ephemeral) {
+                it->second.channel.value   = ch_data["value"];
+                normalize_channel_value(it->second.channel.value);
+                it->second.channel.version = ch_data.value("version", uint64_t(0));
+                ++it->second.revision;
             }
         }
     }
     global_version_ = data.value("global_version", uint64_t(0));
+    state_id_       = next_state_id();
 }
 
 std::vector<std::string> GraphState::channel_names() const {
@@ -895,6 +1127,205 @@ bool GraphState::has_channel(const std::string& channel) const {
     std::shared_lock lock(mutex_);
     return channels_.find(channel) != channels_.end();
 }
+
+namespace detail {
+
+json GraphStateInternalAccess::prepare_initial_value(const json& value,
+                                                     const ChannelLifecyclePolicy& lifecycle) {
+    if (lifecycle.retention == ChannelRetentionPolicy::Bounded &&
+        lifecycle.retention_limit == 0) {
+        throw std::invalid_argument(
+            "bounded channel retention requires a positive retention_limit");
+    }
+    json initial = apply_retention(value, lifecycle);
+    normalize_channel_value(initial);
+    return initial;
+}
+
+void GraphStateInternalAccess::init_channels_resolved(
+    GraphState& state,
+    const std::vector<ResolvedChannelSpec>& specs) {
+    if (specs.empty()) return;
+    std::unique_lock lock(state.mutex_);
+    const bool was_empty = state.channels_.empty();
+    bool replaced_existing = false;
+    for (const auto& spec : specs) {
+        if (spec.lifecycle.retention == ChannelRetentionPolicy::Bounded &&
+            spec.lifecycle.retention_limit == 0) {
+            throw std::invalid_argument(
+                "bounded channel retention requires a positive retention_limit");
+        }
+        if (!was_empty) state.provider_history_synced_versions_.erase(spec.name);
+        json initial = spec.initial_value;
+        normalize_channel_value(initial);
+        auto it = state.channels_.lower_bound(spec.name);
+        if (it == state.channels_.end() || state.channels_.key_comp()(spec.name, it->first)) {
+            state.channels_.emplace_hint(
+                it,
+                spec.name,
+                GraphState::ChannelSlot{
+                    Channel{spec.name, spec.type, spec.reducer, spec.lifecycle,
+                            std::move(initial), 0},
+                    0});
+        } else {
+            it->second.channel = Channel{spec.name, spec.type, spec.reducer, spec.lifecycle,
+                                         std::move(initial), 0};
+            ++it->second.revision;
+            replaced_existing = true;
+        }
+    }
+    if (replaced_existing) state.state_id_ = GraphState::next_state_id();
+}
+
+void GraphStateInternalAccess::clone_runtime_from(GraphState& dst, const GraphState& src) {
+    if (&dst == &src) return;
+    std::shared_lock src_lock(src.mutex_, std::defer_lock);
+    std::unique_lock dst_lock(dst.mutex_, std::defer_lock);
+    std::lock(src_lock, dst_lock);
+    dst.channels_ = src.channels_;
+    dst.global_version_ = src.global_version_;
+    // Cloned runtime state starts an independent object lineage so delta stores
+    // never reuse parent checkpoint state_id tracking for a clone.
+    dst.state_id_ = GraphState::next_state_id();
+    dst.provider_histories_ = src.provider_histories_;
+    dst.provider_history_synced_versions_ = src.provider_history_synced_versions_;
+    dst.native_history_archive_ = src.native_history_archive_;
+    dst.portable_provider_history_without_archive_ =
+        src.portable_provider_history_without_archive_;
+    dst.provider_loops_ = src.provider_loops_;
+    dst.provider_outcomes_ = src.provider_outcomes_;
+    dst.provider_budget_ = src.provider_budget_;
+    dst.defer_budget_authority_ = false;
+    dst.deferred_budget_authority_.reset();
+    dst.deferred_budget_bank_.reset();
+}
+
+void GraphStateInternalAccess::apply_input_known(GraphState& state, const json& input) {
+    const auto root = neograph::detail::JsonTree::root(input);
+    if (!root.is_object()) return;
+    std::unique_lock lock(state.mutex_);
+    for (const auto member : root.members()) {
+        const auto it = state.channels_.find(member.name());
+        if (it == state.channels_.end()) continue;
+        const json incoming = neograph::detail::JsonTree::detached_view(input, member.value());
+        state.write_locked(it, incoming);
+    }
+}
+
+void GraphStateInternalAccess::capture_checkpoint_snapshot(
+    const GraphState& state,
+    bool native_custody,
+    json& out_channel_values,
+    std::shared_ptr<const NativeGraphCheckpoint>& out_native_history,
+    std::uint64_t& out_state_id,
+    DurableChannelRevisions& out_durable_revisions) {
+    std::shared_lock lock(state.mutex_);
+    out_state_id = state.state_id_;
+    out_durable_revisions.clear();
+    for (const auto& [name, slot] : state.channels_) {
+        if (slot.channel.lifecycle.persistence == ChannelPersistencePolicy::Ephemeral) continue;
+        out_durable_revisions.push_back(name, slot.channel.version, slot.revision);
+    }
+    if (!native_custody) {
+        out_channel_values = channel_snapshot(state.channels_, state.global_version_, /*skip_ephemeral=*/true);
+        state.save_provider_history_locked(out_channel_values);
+        out_native_history.reset();
+        return;
+    }
+    std::shared_ptr<NativeGraphCheckpoint> native;
+    const auto ensure_native = [&]() -> NativeGraphCheckpoint& {
+        if (!native) native.reset(new NativeGraphCheckpoint);
+        return *native;
+    };
+    json data = channel_snapshot(state.channels_, state.global_version_, /*skip_ephemeral=*/true);
+    bool requires_native = false;
+    for (const auto& [channel, history_ptr] : state.provider_histories_) {
+        if (!history_ptr) continue;
+        if (state.channels_.at(channel).channel.lifecycle.persistence == ChannelPersistencePolicy::Ephemeral) continue;
+        const auto& history = *history_ptr;
+        ensure_native().histories_.emplace(channel, history);
+        json item;
+        item["portable_projection"] = history.projection;
+        item["projection"]          = json::array();
+        for (const auto& message : history.messages) {
+            item["projection"].push_back(provider_codec::encode_message(message));
+            requires_native = requires_native || bool(message.native);
+        }
+        data["provider_histories"][channel] = std::move(item);
+    }
+    auto loops = state.provider_loops_ ? state.provider_loops_->snapshot()
+                                       : std::map<std::string, ProviderLoopHistory::Entry>{};
+    for (const auto& [task, entry] : loops) {
+        sp::Completion completion;
+        completion.messages = entry.messages;
+        data["provider_loops"][task] = {
+            {"turns", entry.turns},
+            {"client_calls_ready", entry.client_calls_ready},
+            {"outcome", provider_codec::observe_outcome(sp::Outcome(std::move(completion)))}};
+        for (const auto& message : entry.messages) requires_native = requires_native || bool(message.native);
+    }
+    if (!loops.empty()) ensure_native().loops_ = std::move(loops);
+    auto outcomes = state.provider_outcomes_ ? state.provider_outcomes_->snapshot()
+                                             : std::vector<sp::runtime::Result>{};
+    if (!outcomes.empty()) data["provider_outcomes"] = json::array();
+    for (const auto& outcome : outcomes) {
+        data["provider_outcomes"].push_back(provider_codec::observe_outcome(*outcome));
+        for (const auto& message : outcome_messages(*outcome))
+            requires_native = requires_native || bool(message.native);
+    }
+    if (!outcomes.empty()) ensure_native().outcomes_ = std::move(outcomes);
+    if (data.contains("provider_histories") || data.contains("provider_loops") ||
+        data.contains("provider_outcomes"))
+        data["provider_history_durable"] = false;
+    auto budget = state.managed_budget_projection_locked();
+    if (!budget.is_null()) {
+        ensure_native().budget_      = state.provider_budget_;
+        data["provider_managed_budget"] = {{"data", std::move(budget)}};
+        requires_native                 = true;
+    }
+    if (requires_native) data["native_checkpoint_required"] = true;
+    if (native) native->projection_ = data;
+    out_channel_values = std::move(data);
+    out_native_history = std::move(native);
+}
+
+void GraphStateInternalAccess::capture_restored_revisions(
+    const GraphState& state,
+    const json& restored_channel_values,
+    std::uint64_t& out_state_id,
+    DurableChannelRevisions& out_durable_revisions) {
+    using neograph::detail::JsonNode;
+    using neograph::detail::JsonTree;
+    std::shared_lock lock(state.mutex_);
+    out_state_id = state.state_id_;
+    out_durable_revisions.clear();
+    const JsonNode root = JsonTree::root(restored_channel_values);
+    if (!root.is_object()) return;
+    const JsonNode chs = root.member("channels");
+    if (!chs.is_object()) return;
+    for (const auto& [name, slot] : state.channels_) {
+        if (slot.channel.lifecycle.persistence == ChannelPersistencePolicy::Ephemeral) continue;
+        const JsonNode entry = chs.member(name);
+        if (!entry.is_object() || !entry.member("value").is_valid()) continue;
+        const JsonNode version_node = entry.member("version");
+        if (!version_node.is_valid()) continue;
+        std::uint64_t restored_ver = 0;
+        if (version_node.is_unsigned()) {
+            restored_ver = version_node.as_unsigned();
+        } else if (version_node.is_signed()) {
+            const auto signed_ver = version_node.as_signed();
+            if (signed_ver < 0) continue;
+            restored_ver = static_cast<std::uint64_t>(signed_ver);
+        } else {
+            continue;
+        }
+        if (restored_ver == slot.channel.version) {
+            out_durable_revisions.push_back(name, slot.channel.version, slot.revision);
+        }
+    }
+}
+
+}  // namespace detail
 
 // v1.0 (9d): run_cancel_token smuggling channel is gone; cancel flows
 // through RunContext::cancel_token instead.

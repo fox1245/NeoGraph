@@ -1,6 +1,7 @@
 #include <neograph/artifact_provider.h>
 
 #include <neograph/async/run_sync.h>
+#include <neograph/provider.h>
 
 #include "host_timer.h"
 
@@ -219,6 +220,7 @@ ArtifactProvider::execute_unbound(ArtifactRequest request, ArtifactEventCallback
     const auto mode = request.mode;
     const auto poll = request.poll;
     auto cancel = request.cancel_token;
+    co_await ::neograph::detail::ensure_effect_durability_barrier_async(nullptr);
     auto operation = co_await do_start(std::move(request), std::move(on_event));
 
     if (mode != ArtifactExecutionMode::LongRunning) {
@@ -242,6 +244,7 @@ ArtifactProvider::execute_unbound(ArtifactRequest request, ArtifactEventCallback
         co_await timer.async_wait(asio::use_awaitable);
         if (cancel) cancel->throw_if_cancelled("Artifact operation poll");
 
+        co_await ::neograph::detail::ensure_effect_durability_barrier_async(nullptr);
         operation = co_await do_poll(std::move(operation));
         if (operation.terminal()) {
             co_return operation;

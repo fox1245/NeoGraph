@@ -298,12 +298,18 @@ public:
     const JoinSpecs& join_specs() const { return join_specs_; }
 
 private:
+    struct AdjacencyIndex;
+    friend struct SchedulerPlanAccess;
+    const std::vector<std::string>* direct_targets_if_unconditional(
+        const std::string& node, bool& has_conditional) const noexcept;
+
     const std::vector<Edge>& edges_;
     const std::vector<ConditionalEdge>& conditional_edges_;
     BarrierSpecs barrier_specs_;
     JoinSpecs join_specs_;
     std::shared_ptr<const GraphRegistry> registry_;
     std::map<std::string, std::string> failure_targets_;
+    std::shared_ptr<const AdjacencyIndex> adjacency_;
 };
 
 } // namespace neograph::graph

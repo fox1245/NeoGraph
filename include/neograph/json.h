@@ -1,36 +1,35 @@
 /**
  * @file json.h
- * @brief Thin C++ RAII wrapper around yyjson with nlohmann-compatible API.
+ * @brief Value-semantic JSON handle with lazy copy-on-write storage.
  *
- * Replaces nlohmann/json in NeoGraph. Uses yyjson (C) for parsing and
- * serialization while preserving value semantics and a subset of the
- * nlohmann API that NeoGraph actually uses:
+ * Preserves NeoGraph's public nlohmann-compatible surface without exposing any
+ * parser or backend header in the public API:
  *
  *   - Type queries: is_null / is_bool / is_number / is_string / is_array / is_object
  *   - Factories: json::object(), json::array(), json::parse(), initializer-list ctor
  *   - Access: operator[], at(), value(), get<T>(), contains(), size(), empty()
- *   - Mutation: operator[] assignment, push_back()
- *   - Iteration: range-based for, items() (for structured bindings)
+ *   - Mutation: operator[] assignment, push_back(), erase()
+ *   - Iteration: range-based for, find(), items() (for structured bindings)
  *   - Serialization: dump()
  *   - ADL helpers: to_json / from_json
  *
- * Value semantics: copy constructor performs a deep copy. operator[] returns
- * a json handle that shares the underlying yyjson document, allowing write-
- * through via rvalue operator= (the `j["key"] = value` pattern).
+ * Copy construction yields an independent copy (backed by copy-on-write for
+ * parsed values). Non-const operator[]/at()/front()/back() return reference
+ * handles that write through to the owning document; const accessors return
+ * independent read views.
  */
 #pragma once
 
 #include <neograph/api.h>
 
-#include <yyjson.h>
-
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <initializer_list>
 #include <iosfwd>
-#include <ostream>
 #include <map>
 #include <memory>
+#include <ostream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -42,27 +41,39 @@ namespace neograph {
 
 namespace detail {
 class JsonBuilder;
-}
+struct JsonImmDoc;
+class JsonNode;
+struct JsonAccess;
+struct JsonMutBox;
+struct JsonMutPath;
+struct JsonTree;
+}  // namespace detail
 
 class NEOGRAPH_API json {
 public:
     // ----- Exceptions -----
-    class exception : public std::runtime_error {
+#if !defined(NEOGRAPH_STATIC_BUILD) && !defined(_WIN32) && !defined(__CYGWIN__) && defined(__GNUC__) && __GNUC__ >= 4
+#define NEOGRAPH_JSON_EXC_API __attribute__((visibility("default")))
+#else
+#define NEOGRAPH_JSON_EXC_API
+#endif
+    class NEOGRAPH_JSON_EXC_API exception : public std::runtime_error {
     public:
         using std::runtime_error::runtime_error;
     };
-    class parse_error : public exception {
+    class NEOGRAPH_JSON_EXC_API parse_error : public exception {
     public:
         using exception::exception;
     };
-    class type_error : public exception {
+    class NEOGRAPH_JSON_EXC_API type_error : public exception {
     public:
         using exception::exception;
     };
-    class out_of_range : public exception {
+    class NEOGRAPH_JSON_EXC_API out_of_range : public exception {
     public:
         using exception::exception;
     };
+#undef NEOGRAPH_JSON_EXC_API
 
     // ----- Construction -----
     json();                                      // null
@@ -191,15 +202,17 @@ public:
     // ----- Iteration -----
     class NEOGRAPH_API iterator {
     public:
-        iterator() = default;
+        iterator() noexcept;
+        iterator(const iterator& other);
+        iterator(iterator&& other) noexcept;
+        iterator& operator=(const iterator& other);
+        iterator& operator=(iterator&& other) noexcept;
+        ~iterator();
+
         json operator*() const;
         iterator& operator++();
         bool operator!=(const iterator& o) const { return !(*this == o); }
-        bool operator==(const iterator& o) const {
-            // Two iterators at end() compare equal regardless of idx_.
-            if (done_ && o.done_) return parent_ == o.parent_;
-            return parent_ == o.parent_ && idx_ == o.idx_ && done_ == o.done_;
-        }
+        bool operator==(const iterator& o) const;
 
         // For .items() structured binding support
         std::string key() const;
@@ -207,81 +220,79 @@ public:
 
     private:
         friend class json;
-        std::shared_ptr<yyjson_mut_doc> doc_;
-        yyjson_mut_val* parent_ = nullptr;
-        std::vector<yyjson_mut_val*> keys_;   // populated for objects
-        std::vector<yyjson_mut_val*> vals_;   // populated for both
-        size_t idx_ = 0;
-        bool is_object_ = false;
-        bool done_ = true;
+        friend struct detail::JsonAccess;
+        // Placement storage for the backend const iterator (keepalive_ keeps any heap/COW container alive).
+        std::shared_ptr<const void>                   keepalive_;
+        std::shared_ptr<const detail::JsonImmDoc>     imm_keepalive_;
+        const void*                                   node_ = nullptr;
+        alignas(8) unsigned char                      iter_[16]{};
+        std::shared_ptr<detail::JsonMutBox>           mut_box_;
+        std::shared_ptr<const detail::JsonMutPath>    base_path_;
+        std::shared_ptr<const std::vector<std::string>> keys_;
+        std::uint64_t                                 doc_id_ = 0;
+        std::uint64_t                                 base_epoch_ = 0;
+        const void*                                   parent_id_ = nullptr;
+        size_t                                        idx_ = 0;
+        size_t                                        count_ = 0;
+        bool                                          is_object_ = false;
+        bool                                          done_ = true;
+        bool                                          native_fast_ = false;
     };
 
+    iterator begin();
+    iterator end();
     iterator begin() const;
     iterator end() const;
 
     // find (for .find(key) != .end() idiom)
+    iterator find(const std::string& key);
+    iterator find(const char* key);
     iterator find(const std::string& key) const;
     iterator find(const char* key) const;
 
     // items() for structured binding iteration — defined after class body.
     class items_proxy;
-    items_proxy items() const;
-
-    // ----- Internal helpers (public for ADL callers) -----
-    yyjson_mut_doc* raw_doc() const { return doc_.get(); }
-    yyjson_mut_val* raw_val() const { return val_; }
+    items_proxy items() &;
+    items_proxy items() const &;
+    items_proxy items() &&;
+    items_proxy items() const &&;
 
 private:
-    // Doc shared via custom deleter; val_ points into doc_.
-    std::shared_ptr<yyjson_mut_doc> doc_;
-    yyjson_mut_val* val_ = nullptr;
+    struct cow_share_tag {};
+    struct mut_share_tag {};
 
-    // Write-through target (set only for handles returned by operator[]).
-    // When operator= is called on an rvalue with a parent set, the assignment
-    // replaces the corresponding key/index in the parent container.
-    yyjson_mut_val* parent_ = nullptr;
-    bool parent_is_array_ = false;
-    std::string parent_key_;
-    size_t parent_idx_ = 0;
+    // Inline placement storage for the backend JSON value (16 bytes, alignof 8).
+    // Holds the value whenever box_ == nullptr; when box_ != nullptr and
+    // path_ == nullptr and view_node_ == nullptr, the value lives in box_->root.
+    alignas(8) unsigned char storage_[16]{};
+    std::shared_ptr<const detail::JsonImmDoc> imm_;
+    std::shared_ptr<detail::JsonMutBox> box_;
+    mutable std::atomic<detail::JsonMutBox*> box_raw_{nullptr};
+    std::shared_ptr<const detail::JsonMutPath> path_;
+    void* view_node_ = nullptr;
+    std::uint64_t doc_id_ = 0;
+    std::uint64_t handle_epoch_ = 0;
+    std::uint8_t path_depth_ = 0;
+    bool is_subview_ = false;
+    bool write_through_assign_ = false;
+    bool inline_native_ = true;
 
-    // ----- Private constructors -----
-    json(std::shared_ptr<yyjson_mut_doc> doc, yyjson_mut_val* val);
-
-    // Private ctor used by operator[] to create a "reference" handle.
-    struct ref_tag {};
-    json(ref_tag,
-         std::shared_ptr<yyjson_mut_doc> doc,
-         yyjson_mut_val* val,
-         yyjson_mut_val* parent,
-         std::string key);
-    json(ref_tag,
-         std::shared_ptr<yyjson_mut_doc> doc,
-         yyjson_mut_val* val,
-         yyjson_mut_val* parent,
-         size_t idx);
-
-    // Helper: ensure this handle has its own doc and root val.
-    void ensure_own_doc();
-
-    // Helper: write a value into parent at the stored key/idx.
-    // src_val is a mut_val owned by some doc; we deep-copy into parent's doc.
-    void write_through(yyjson_mut_val* src_val, yyjson_mut_doc* src_doc);
-
-    // Helper: take a plain mut_val and install it as this json's own root.
-    void reset_to(yyjson_mut_val* v);
-
-    // Factory helpers
-    static std::shared_ptr<yyjson_mut_doc> make_doc();
+    json(cow_share_tag, const json& other);
+    json(mut_share_tag, json& other);
 
     friend void to_json_forwarding(json& j, const json& v);
-    // Builds values in one document and hands it over (#478).
+    friend struct detail::JsonAccess;
     friend class detail::JsonBuilder;
+    friend class detail::JsonNode;
+    friend struct detail::JsonTree;
+    friend class items_proxy;
 };
 
 // ----- items() proxy (defined outside json so it can hold a json member) -----
 class NEOGRAPH_API json::items_proxy {
 public:
-    explicit items_proxy(const json& j) : j_(j) {}
+    explicit items_proxy(json owned, bool is_mutable = false) noexcept
+        : owned_(std::move(owned)), is_mutable_(is_mutable) {}
     class NEOGRAPH_API iterator {
     public:
         iterator() = default;
@@ -295,13 +306,28 @@ public:
         friend class items_proxy;
         json::iterator it_;
     };
-    iterator begin() const { iterator it; it.it_ = j_.begin(); return it; }
-    iterator end()   const { iterator it; it.it_ = j_.end();   return it; }
+    iterator begin() const {
+        iterator it;
+        it.it_ = is_mutable_ ? owned_.begin() : static_cast<const json&>(owned_).begin();
+        return it;
+    }
+    iterator end() const {
+        iterator it;
+        it.it_ = is_mutable_ ? owned_.end() : static_cast<const json&>(owned_).end();
+        return it;
+    }
 private:
-    json j_;
+    mutable json owned_;
+    bool is_mutable_ = false;
 };
 
-inline json::items_proxy json::items() const { return items_proxy{*this}; }
+inline json::items_proxy json::items() &        { return items_proxy{json(mut_share_tag{}, *this), !is_subview_}; }
+inline json::items_proxy json::items() const &  { return items_proxy{json(cow_share_tag{}, *this), false}; }
+inline json::items_proxy json::items() && {
+    const bool mut = (box_raw_.load(std::memory_order_acquire) != nullptr && !is_subview_);
+    return items_proxy{std::move(*this), mut};
+}
+inline json::items_proxy json::items() const && { return items_proxy{json(cow_share_tag{}, *this), false}; }
 
 // ----- ADL-style helpers used in types.h — extensible via argument-dependent lookup -----
 inline void to_json(json& j, const json& v) { j = v; }
@@ -354,4 +380,4 @@ inline std::string json::value(const std::string& key, const char* default_val) 
     return value<std::string>(key, std::string(default_val));
 }
 
-} // namespace neograph
+}  // namespace neograph

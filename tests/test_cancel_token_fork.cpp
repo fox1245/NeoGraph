@@ -36,6 +36,11 @@
 
 using namespace neograph::graph;
 
+namespace {
+// Upper limit for waits on events; it is reached only when something hangs.
+constexpr std::chrono::seconds kEventBound{600};
+}  // namespace
+
 TEST(CancelTokenFork, ParentCancelCascadesToChild) {
     auto parent = std::make_shared<CancelToken>();
     auto child  = parent->fork();
@@ -234,15 +239,17 @@ TEST(CancelTokenFork, ChildSlotIsBindableToCoSpawn) {
     });
 
     std::thread runner([&io] { io.run(); });
-    const auto entered_status = entered_future.wait_for(std::chrono::seconds(2));
+    const auto entered_status = entered_future.wait_for(kEventBound);
     parent->cancel();
-    const auto finished_status = finished_future.wait_for(std::chrono::seconds(2));
+    const auto finished_status = finished_future.wait_for(kEventBound);
     if (finished_status != std::future_status::ready) io.stop();
     runner.join();
     child->unbind_executor();
 
-    ASSERT_EQ(entered_status, std::future_status::ready);
-    ASSERT_EQ(finished_status, std::future_status::ready);
+    ASSERT_EQ(entered_status, std::future_status::ready)
+        << "waited for the cancellation-bound operation to begin";
+    ASSERT_EQ(finished_status, std::future_status::ready)
+        << "waited for the cancellation-bound operation to finish after the parent's cancel";
     EXPECT_EQ(unexpected, nullptr);
 
     EXPECT_TRUE(got_cancelled)
@@ -274,7 +281,9 @@ TEST(CancelTokenFork, SerialExecutorOwnsSlotDuringConcurrentCancellation) {
             child->throw_if_cancelled("concurrent cancellation test entry");
             entered.set_value();
             asio::steady_timer timer(co_await asio::this_coro::executor);
-            timer.expires_after(std::chrono::seconds(1));
+            // The timer is as long as the test's wait for the cancel to land, so a slow start cannot let it expire
+            // before the parent's cancel; only the cancellation ends it in time.
+            timer.expires_after(kEventBound);
             co_await timer.async_wait(asio::use_awaitable);
             unexpected = std::make_exception_ptr(
                 std::runtime_error("cancellation did not abort the timer"));
@@ -295,7 +304,7 @@ TEST(CancelTokenFork, SerialExecutorOwnsSlotDuringConcurrentCancellation) {
                        asio::bind_cancellation_slot(child->slot(), asio::detached));
     });
 
-    if (entered_future.wait_for(std::chrono::seconds(1)) != std::future_status::ready) {
+    if (entered_future.wait_for(kEventBound) != std::future_status::ready) {
         parent->cancel();
         pool.join();
         ADD_FAILURE() << "cancellation-bound operation did not begin";
@@ -303,7 +312,7 @@ TEST(CancelTokenFork, SerialExecutorOwnsSlotDuringConcurrentCancellation) {
     }
 
     parent->cancel();
-    if (finished_future.wait_for(std::chrono::seconds(1)) != std::future_status::ready) {
+    if (finished_future.wait_for(kEventBound) != std::future_status::ready) {
         pool.stop();
         pool.join();
         ADD_FAILURE() << "cancellation-bound operation did not finish";

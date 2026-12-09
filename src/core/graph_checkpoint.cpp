@@ -1,4 +1,8 @@
 #include <neograph/graph/checkpoint.h>
+#include "checkpoint_blob_variants.h"
+#include "checkpoint_delta_internal.h"
+#include "json_builder.h"
+#include "json_tree.h"
 #include <neograph/async/host_loop.h>
 #include <neograph/async/run_sync.h>
 #include "loop_handoff.h"
@@ -14,6 +18,7 @@
 #include <asio/use_awaitable.hpp>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <exception>
 #include <iomanip>
@@ -27,6 +32,7 @@
 #include <condition_variable>
 #include <type_traits>
 #include <typeinfo>
+#include <unordered_map>
 
 namespace neograph::graph {
 
@@ -86,6 +92,15 @@ CheckpointWriteFenceError::CheckpointWriteFenceError(CheckpointWriteFenceRefusal
     : CheckpointException(message.empty() ? format_fence_refusal_message(refusal) : std::move(message)),
       refusal_(std::move(refusal)) {}
 
+CheckpointStoredValueDamaged::CheckpointStoredValueDamaged(std::string thread_id, std::string channel,
+                                                           std::int64_t version)
+    : CheckpointException("checkpoint store: the stored text of the channel value at thread '" + thread_id +
+                          "', channel '" + channel + "', version " + std::to_string(version) +
+                          " is not JSON text; nothing was saved"),
+      thread_id_(std::move(thread_id)),
+      channel_(std::move(channel)),
+      version_(version) {}
+
 namespace {
 
 asio::thread_pool& blocking_checkpoint_pool() {
@@ -98,7 +113,7 @@ asio::thread_pool& blocking_checkpoint_pool() {
     return pool.get([] {
         const auto hardware = std::thread::hardware_concurrency();
         return std::make_unique<asio::thread_pool>(std::max<std::size_t>(
-            2, std::min<std::size_t>(hardware == 0 ? 4 : hardware, 16)));
+            2, std::min<std::size_t>(hardware == 0 ? 4 : hardware, 4)));
     });
 }
 
@@ -766,7 +781,8 @@ void CheckpointStore::save(const Checkpoint& cp, const CheckpointWriteFence& fen
     save(cp);
 }
 asio::awaitable<void> CheckpointStore::save_async(const Checkpoint& cp) {
-    co_await run_blocking_checkpoint([this, cp] { save(cp); });
+    auto shared_cp = std::make_shared<Checkpoint>(cp);
+    co_await run_blocking_checkpoint([this, shared_cp = std::move(shared_cp)] { save(*shared_cp); });
 }
 asio::awaitable<void> CheckpointStore::save_async(const Checkpoint& cp,
                                                   CheckpointWriteFence fence) {
@@ -775,7 +791,10 @@ asio::awaitable<void> CheckpointStore::save_async(const Checkpoint& cp,
         co_await save_async(cp);
         co_return;
     }
-    co_await run_blocking_checkpoint([this, cp, resolved] { save(cp, resolved); });
+    auto shared_cp = std::make_shared<Checkpoint>(cp);
+    co_await run_blocking_checkpoint([this, shared_cp = std::move(shared_cp), resolved] {
+        save(*shared_cp, resolved);
+    });
 }
 
 std::optional<Checkpoint>
@@ -851,9 +870,10 @@ asio::awaitable<void> CheckpointStore::put_writes_async(
     const std::string& thread_id,
     const std::string& parent_checkpoint_id,
     const PendingWrite& write) {
+    auto shared_write = std::make_shared<PendingWrite>(write);
     co_await run_blocking_checkpoint(
-        [this, thread_id, parent_checkpoint_id, write] {
-            put_writes(thread_id, parent_checkpoint_id, write);
+        [this, thread_id, parent_checkpoint_id, shared_write = std::move(shared_write)] {
+            put_writes(thread_id, parent_checkpoint_id, *shared_write);
         });
 }
 asio::awaitable<void> CheckpointStore::put_writes_async(
@@ -866,9 +886,10 @@ asio::awaitable<void> CheckpointStore::put_writes_async(
         co_await put_writes_async(thread_id, parent_checkpoint_id, write);
         co_return;
     }
+    auto shared_write = std::make_shared<PendingWrite>(write);
     co_await run_blocking_checkpoint(
-        [this, thread_id, parent_checkpoint_id, write, resolved] {
-            put_writes(thread_id, parent_checkpoint_id, write, resolved);
+        [this, thread_id, parent_checkpoint_id, shared_write = std::move(shared_write), resolved] {
+            put_writes(thread_id, parent_checkpoint_id, *shared_write, resolved);
         });
 }
 asio::awaitable<std::vector<PendingWrite>> CheckpointStore::get_writes_async(
@@ -900,6 +921,113 @@ asio::awaitable<void> CheckpointStore::clear_writes_async(
         [this, thread_id, parent_checkpoint_id, resolved] {
             clear_writes(thread_id, parent_checkpoint_id, resolved);
         });
+}
+
+void CheckpointStore::commit_step(
+    const Checkpoint& checkpoint,
+    const std::shared_ptr<OwnedManagedBudgetLease>& managed_budget_lease,
+    const std::string& clear_writes_parent_id) {
+    if (managed_budget_lease) {
+        publish_managed_budget_checkpoint(managed_budget_lease, checkpoint);
+    } else {
+        save(checkpoint);
+    }
+    if (!clear_writes_parent_id.empty()) {
+        clear_writes(checkpoint.thread_id, clear_writes_parent_id);
+    }
+}
+void CheckpointStore::commit_step(
+    const Checkpoint& checkpoint,
+    const std::shared_ptr<OwnedManagedBudgetLease>& managed_budget_lease,
+    const std::string& clear_writes_parent_id,
+    const CheckpointWriteFence& fence) {
+    const auto resolved = resolve_store_write_fence(supports_write_fence(), fence);
+    if (!resolved.active()) {
+        commit_step(checkpoint, managed_budget_lease, clear_writes_parent_id);
+        return;
+    }
+    if (managed_budget_lease) {
+        publish_managed_budget_checkpoint(managed_budget_lease, checkpoint, resolved);
+    } else {
+        save(checkpoint, resolved);
+    }
+    if (!clear_writes_parent_id.empty()) {
+        clear_writes(checkpoint.thread_id, clear_writes_parent_id, resolved);
+    }
+}
+asio::awaitable<void> CheckpointStore::commit_step_async(
+    Checkpoint checkpoint,
+    std::shared_ptr<OwnedManagedBudgetLease> managed_budget_lease,
+    std::string clear_writes_parent_id) {
+    const std::string thread_id = checkpoint.thread_id;
+    if (managed_budget_lease) {
+        co_await publish_managed_budget_checkpoint_async(
+            std::move(managed_budget_lease), std::move(checkpoint));
+    } else {
+        co_await save_async(checkpoint);
+    }
+    if (!clear_writes_parent_id.empty()) {
+        co_await clear_writes_async(thread_id, clear_writes_parent_id);
+    }
+}
+asio::awaitable<void> CheckpointStore::commit_step_async(
+    Checkpoint checkpoint,
+    std::shared_ptr<OwnedManagedBudgetLease> managed_budget_lease,
+    std::string clear_writes_parent_id,
+    CheckpointWriteFence fence) {
+    const auto resolved = resolve_store_write_fence(supports_write_fence(), fence);
+    if (!resolved.active()) {
+        co_await commit_step_async(
+            std::move(checkpoint), std::move(managed_budget_lease),
+            std::move(clear_writes_parent_id));
+        co_return;
+    }
+    const std::string thread_id = checkpoint.thread_id;
+    if (managed_budget_lease) {
+        co_await publish_managed_budget_checkpoint_async(
+            std::move(managed_budget_lease), std::move(checkpoint), resolved);
+    } else {
+        co_await save_async(checkpoint, resolved);
+    }
+    if (!clear_writes_parent_id.empty()) {
+        co_await clear_writes_async(thread_id, clear_writes_parent_id, resolved);
+    }
+}
+
+void CheckpointStore::commit_step_interior(
+    const Checkpoint& checkpoint,
+    const std::shared_ptr<OwnedManagedBudgetLease>& managed_budget_lease,
+    const std::string& clear_writes_parent_id) {
+    commit_step(checkpoint, managed_budget_lease, clear_writes_parent_id);
+}
+void CheckpointStore::commit_step_interior(
+    const Checkpoint& checkpoint,
+    const std::shared_ptr<OwnedManagedBudgetLease>& managed_budget_lease,
+    const std::string& clear_writes_parent_id,
+    const CheckpointWriteFence& fence) {
+    commit_step(checkpoint, managed_budget_lease, clear_writes_parent_id, fence);
+}
+asio::awaitable<void> CheckpointStore::commit_step_interior_async(
+    Checkpoint checkpoint,
+    std::shared_ptr<OwnedManagedBudgetLease> managed_budget_lease,
+    std::string clear_writes_parent_id) {
+    co_await commit_step_async(
+        std::move(checkpoint), std::move(managed_budget_lease),
+        std::move(clear_writes_parent_id));
+}
+asio::awaitable<void> CheckpointStore::commit_step_interior_async(
+    Checkpoint checkpoint,
+    std::shared_ptr<OwnedManagedBudgetLease> managed_budget_lease,
+    std::string clear_writes_parent_id,
+    CheckpointWriteFence fence) {
+    co_await commit_step_async(
+        std::move(checkpoint), std::move(managed_budget_lease),
+        std::move(clear_writes_parent_id), std::move(fence));
+}
+void CheckpointStore::sync_barrier() {}
+asio::awaitable<void> CheckpointStore::sync_barrier_async() {
+    if (durability() == CheckpointDurability::PerStep) co_return;
+    co_await run_blocking_checkpoint([this] { sync_barrier(); });
 }
 
 std::uint64_t CheckpointStore::raise_fence(const std::string&, const std::string&, std::uint64_t) {
@@ -1380,6 +1508,81 @@ asio::awaitable<void> FencedCheckpointStore::clear_writes_async(
     co_await inner_->clear_writes_async(thread_id, parent_checkpoint_id, effective_fence(fence));
 }
 
+void FencedCheckpointStore::commit_step(
+    const Checkpoint& checkpoint,
+    const std::shared_ptr<OwnedManagedBudgetLease>& managed_budget_lease,
+    const std::string& clear_writes_parent_id) {
+    inner_->commit_step(
+        checkpoint, managed_budget_lease, clear_writes_parent_id, effective_fence());
+}
+void FencedCheckpointStore::commit_step(
+    const Checkpoint& checkpoint,
+    const std::shared_ptr<OwnedManagedBudgetLease>& managed_budget_lease,
+    const std::string& clear_writes_parent_id,
+    const CheckpointWriteFence& fence) {
+    inner_->commit_step(
+        checkpoint, managed_budget_lease, clear_writes_parent_id, effective_fence(fence));
+}
+asio::awaitable<void> FencedCheckpointStore::commit_step_async(
+    Checkpoint checkpoint,
+    std::shared_ptr<OwnedManagedBudgetLease> managed_budget_lease,
+    std::string clear_writes_parent_id) {
+    co_await inner_->commit_step_async(
+        std::move(checkpoint), std::move(managed_budget_lease),
+        std::move(clear_writes_parent_id), effective_fence());
+}
+asio::awaitable<void> FencedCheckpointStore::commit_step_async(
+    Checkpoint checkpoint,
+    std::shared_ptr<OwnedManagedBudgetLease> managed_budget_lease,
+    std::string clear_writes_parent_id,
+    CheckpointWriteFence fence) {
+    co_await inner_->commit_step_async(
+        std::move(checkpoint), std::move(managed_budget_lease),
+        std::move(clear_writes_parent_id), effective_fence(fence));
+}
+bool FencedCheckpointStore::commits_step_atomically() const noexcept {
+    return inner_->commits_step_atomically();
+}
+CheckpointDurability FencedCheckpointStore::durability() const noexcept {
+    return inner_->durability();
+}
+void FencedCheckpointStore::commit_step_interior(
+    const Checkpoint& checkpoint,
+    const std::shared_ptr<OwnedManagedBudgetLease>& managed_budget_lease,
+    const std::string& clear_writes_parent_id) {
+    inner_->commit_step_interior(
+        checkpoint, managed_budget_lease, clear_writes_parent_id, effective_fence());
+}
+void FencedCheckpointStore::commit_step_interior(
+    const Checkpoint& checkpoint,
+    const std::shared_ptr<OwnedManagedBudgetLease>& managed_budget_lease,
+    const std::string& clear_writes_parent_id,
+    const CheckpointWriteFence& fence) {
+    inner_->commit_step_interior(
+        checkpoint, managed_budget_lease, clear_writes_parent_id, effective_fence(fence));
+}
+asio::awaitable<void> FencedCheckpointStore::commit_step_interior_async(
+    Checkpoint checkpoint,
+    std::shared_ptr<OwnedManagedBudgetLease> managed_budget_lease,
+    std::string clear_writes_parent_id) {
+    co_await inner_->commit_step_interior_async(
+        std::move(checkpoint), std::move(managed_budget_lease),
+        std::move(clear_writes_parent_id), effective_fence());
+}
+asio::awaitable<void> FencedCheckpointStore::commit_step_interior_async(
+    Checkpoint checkpoint,
+    std::shared_ptr<OwnedManagedBudgetLease> managed_budget_lease,
+    std::string clear_writes_parent_id,
+    CheckpointWriteFence fence) {
+    co_await inner_->commit_step_interior_async(
+        std::move(checkpoint), std::move(managed_budget_lease),
+        std::move(clear_writes_parent_id), effective_fence(fence));
+}
+void FencedCheckpointStore::sync_barrier() { inner_->sync_barrier(); }
+asio::awaitable<void> FencedCheckpointStore::sync_barrier_async() {
+    co_await inner_->sync_barrier_async();
+}
+
 std::uint64_t FencedCheckpointStore::raise_fence(const std::string& owner_scope,
                                                  const std::string& run_id,
                                                  std::uint64_t min_fence) {
@@ -1618,10 +1821,11 @@ std::string Checkpoint::generate_id() {
 // shell that retains only `version` per channel. On `load_*()` the
 // shell is rehydrated by joining the pointers back with the blob map.
 //
-// Why this is safe: `Channel::version` is the per-channel monotonic
-// counter (assigned from a global write counter, see graph_state.cpp),
-// so the same `(thread, channel, version)` triple uniquely identifies
-// one value. Duplicate puts at the same key are no-ops.
+// A key can meet two values: a second line of history in a thread counts
+// the versions of its channels from the checkpoint it continues, and
+// reaches a number the first line used. A value that is the same as the
+// one at its key (detail::checkpoint_blob_values_equal) shares it; another
+// value is kept beside it in `blob_variants_`, and the shell names its place.
 //
 // Why this is helpful: a typical super-step touches only a handful of
 // channels; the rest carry over unchanged at the same version. Without
@@ -1634,34 +1838,138 @@ std::string Checkpoint::generate_id() {
 // rather than mutating in place. The cost is one extra deep copy per cp
 // transition; in exchange we keep blob dedup on the persistence path.
 
-Checkpoint InMemoryCheckpointStore::split_blobs_locked(Checkpoint cp) {
-    if (!cp.channel_values.is_object()) return cp;
-    if (!cp.channel_values.contains("channels")) return cp;
-    json channels_in = cp.channel_values["channels"];
+Checkpoint InMemoryCheckpointStore::split_blobs_locked(
+    Checkpoint cp, const detail::CheckpointSaveDelta* delta) {
+    using neograph::detail::JsonBuilder;
+    using neograph::detail::JsonNode;
+    using neograph::detail::JsonTree;
+    const JsonNode root = JsonTree::root(cp.channel_values);
+    if (!root.is_object()) return cp;
+    const JsonNode channels_in = root.member("channels");
     if (!channels_in.is_object()) return cp;
 
-    json shell_channels = json::object();
-    for (auto [name, ch] : channels_in.items()) {
-        if (!ch.is_object() || !ch.contains("version")) {
-            // Unknown shape — pass through verbatim so we don't lose data.
-            shell_channels[name] = ch;
-            continue;
+    JsonNode parent_channels{};
+    bool     lineage_ok = false;
+    if (delta != nullptr && delta->parent_token != 0 &&
+        !delta->inherited_channels.empty() && cp.parent_id == delta->parent_id) {
+        const auto parent_it = by_id_.find(delta->parent_id);
+        if (parent_it != by_id_.end() &&
+            parent_it->second.save_token == delta->parent_token &&
+            parent_it->second.cp.thread_id == cp.thread_id) {
+            const JsonNode p_root = JsonTree::root(parent_it->second.cp.channel_values);
+            if (p_root.is_object()) {
+                parent_channels = p_root.member("channels");
+                if (parent_channels.is_object()) lineage_ok = true;
+            }
         }
-        uint64_t ver = ch["version"].get<uint64_t>();
-        if (ch.contains("value")) {
-            auto key = std::make_tuple(cp.thread_id, name, ver);
-            // try_emplace: first writer wins, identical re-puts are no-ops.
-            // Same (thread, channel, version) implies same value because
-            // version is monotonic per write — see graph_state.cpp.
-            blobs_.try_emplace(key, ch["value"]);
-        }
-        json entry = json::object();
-        entry["version"] = ver;
-        shell_channels[name] = entry;
     }
 
-    cp.channel_values["channels"] = std::move(shell_channels);
+    JsonBuilder        b;
+    JsonBuilder::Value shell_channels = b.object();
+    std::string        lookup_name;
+    // The other values this save finds, stored after the loop: a save that throws in it stores none of
+    // them. Allocated only when one is found.
+    std::vector<std::pair<std::tuple<std::string, std::string, uint64_t>, json>> found_others;
+    for (const auto member : channels_in.members()) {
+        const std::string_view name_sv = member.name();
+        const JsonNode         ch      = member.value();
+        const JsonNode         version_node = ch.is_object() ? ch.member("version") : JsonNode{};
+        if (!version_node.is_valid()) {
+            // Unknown shape — pass through verbatim so we don't lose data.
+            b.add(shell_channels, name_sv, b.copy(ch));
+            continue;
+        }
+        const JsonNode value_node = ch.member("value");
+        if (!value_node.is_valid()) {
+            // A version and no value: nothing to keep apart. The shell holds the channel as it was saved,
+            // as the object its "variant" names (the shell of a stored value names a number there).
+            const JsonBuilder::Value kept = b.object();
+            b.add(kept, "version", b.copy(version_node));
+            b.add(kept, "variant", b.copy(ch));
+            b.add(shell_channels, name_sv, kept);
+            continue;
+        }
+        const uint64_t ver = version_node.is_unsigned()
+                                 ? version_node.as_unsigned()
+                                 : (version_node.is_signed()
+                                        ? static_cast<uint64_t>(version_node.as_signed())
+                                        : JsonTree::view(cp.channel_values, version_node).get<uint64_t>());
+
+        if (lineage_ok) {
+            lookup_name.assign(name_sv);
+            if (delta->inherited_channels.contains(lookup_name)) {
+                const JsonNode parent_ch = parent_channels.member(name_sv);
+                if (parent_ch.is_object() && !parent_ch.member("value").is_valid()) {
+                    const JsonNode p_ver_node = parent_ch.member("version");
+                    bool           ver_match  = false;
+                    if (p_ver_node.is_valid()) {
+                        if (p_ver_node.is_unsigned()) {
+                            ver_match = (p_ver_node.as_unsigned() == ver);
+                        } else if (p_ver_node.is_signed()) {
+                            const auto s = p_ver_node.as_signed();
+                            ver_match    = (s >= 0 && static_cast<uint64_t>(s) == ver);
+                        }
+                    }
+                    if (ver_match) {
+                        const JsonNode p_var_node = parent_ch.member("variant");
+                        if (!p_var_node.is_valid()) {
+                            const JsonBuilder::Value entry = b.object();
+                            b.add(entry, "version", b.make(static_cast<unsigned long long>(ver)));
+                            b.add(shell_channels, name_sv, entry);
+                            continue;
+                        }
+                        if (p_var_node.is_unsigned() || p_var_node.is_signed()) {
+                            const JsonBuilder::Value entry = b.object();
+                            b.add(entry, "version", b.make(static_cast<unsigned long long>(ver)));
+                            b.add(entry, "variant", b.copy(p_var_node));
+                            b.add(shell_channels, name_sv, entry);
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+
+        uint64_t   place  = 0;
+        auto       key    = std::make_tuple(cp.thread_id, std::string(name_sv), ver);
+        const auto stored = blobs_.lower_bound(key);
+        if (stored == blobs_.end() || stored->first != key) {
+            blobs_.emplace_hint(stored, std::move(key), JsonTree::detached_view(cp.channel_values, value_node));
+        } else {
+            ++blob_comparisons_;
+            if (!detail::checkpoint_blob_values_equal_nodes(
+                    JsonTree::root(stored->second), value_node, &blob_values_walked_)) {
+                const auto        others = blob_variants_.find(key);
+                const std::size_t kept   = others == blob_variants_.end() ? 0 : others->second.size();
+                for (std::size_t index = 0; index < kept && place == 0; ++index) {
+                    ++blob_comparisons_;
+                    if (detail::checkpoint_blob_values_equal_nodes(
+                            JsonTree::root(others->second[index]), value_node,
+                            &blob_values_walked_)) {
+                        place = index + 1;
+                    }
+                }
+                if (place == 0) {
+                    place = kept + 1;
+                    found_others.emplace_back(std::move(key),
+                                              JsonTree::detached_view(cp.channel_values, value_node));
+                }
+            }
+        }
+        const JsonBuilder::Value entry = b.object();
+        b.add(entry, "version", b.make(static_cast<unsigned long long>(ver)));
+        if (place != 0) b.add(entry, "variant", b.make(static_cast<unsigned long long>(place)));
+        b.add(shell_channels, name_sv, entry);
+    }
+    for (auto& [key, value] : found_others) blob_variants_[key].push_back(std::move(value));
+
+    JsonTree::append_member(cp.channel_values, "channels", std::move(b).finish(shell_channels));
     return cp;
+}
+
+bool InMemoryCheckpointStore::same_blob_value_locked(const json& stored, const json& value) {
+    ++blob_comparisons_;
+    return detail::checkpoint_blob_values_equal(stored, value, &blob_values_walked_);
 }
 
 Checkpoint InMemoryCheckpointStore::join_blobs_locked(Checkpoint cp) const {
@@ -1676,6 +1984,11 @@ Checkpoint InMemoryCheckpointStore::join_blobs_locked(Checkpoint cp) const {
             full_channels[name] = ch;
             continue;
         }
+        if (!ch.contains("value") && ch.contains("variant") && ch["variant"].is_object()) {
+            // A channel saved with a version and no value, as it was saved.
+            full_channels[name] = ch["variant"];
+            continue;
+        }
         json entry = json::object();
         entry["version"] = ch["version"];
         if (ch.contains("value")) {
@@ -1685,17 +1998,42 @@ Checkpoint InMemoryCheckpointStore::join_blobs_locked(Checkpoint cp) const {
         } else {
             uint64_t ver = ch["version"].get<uint64_t>();
             auto key = std::make_tuple(cp.thread_id, name, ver);
-            auto it = blobs_.find(key);
             // Defensive: missing blob yields null, never throws. Indicates
             // store corruption (cp shell present, blob evicted) — caller
             // sees a deserializable but stale value rather than a crash.
-            entry["value"] = (it != blobs_.end()) ? it->second : json();
+            if (ch.contains("variant")) {
+                // Another value stored at the key: "variant" n is the n-th.
+                const uint64_t place = ch["variant"].get<uint64_t>();
+                auto it = blob_variants_.find(key);
+                entry["value"] = (it != blob_variants_.end() && place >= 1 && place <= it->second.size())
+                                     ? it->second[place - 1] : json();
+            } else {
+                auto it = blobs_.find(key);
+                entry["value"] = (it != blobs_.end()) ? it->second : json();
+            }
         }
         full_channels[name] = entry;
     }
 
     cp.channel_values["channels"] = std::move(full_channels);
     return cp;
+}
+
+void InMemoryCheckpointStore::erase_thread_blobs_locked(const std::string& thread_id) {
+    for (auto bit = blobs_.begin(); bit != blobs_.end(); ) {
+        if (std::get<0>(bit->first) == thread_id) {
+            bit = blobs_.erase(bit);
+        } else {
+            ++bit;
+        }
+    }
+    for (auto bit = blob_variants_.begin(); bit != blob_variants_.end(); ) {
+        if (std::get<0>(bit->first) == thread_id) {
+            bit = blob_variants_.erase(bit);
+        } else {
+            ++bit;
+        }
+    }
 }
 
 void InMemoryCheckpointStore::set_write_guard(WriteGuard write_guard) {
@@ -1798,57 +2136,40 @@ asio::awaitable<std::uint64_t> InMemoryCheckpointStore::load_fence_async(
 }
 
 void InMemoryCheckpointStore::save(const Checkpoint& cp) {
-    std::lock_guard lock(mutex_);
-    // Ordinary new rows never advance the trusted current branch. Replacing
-    // that exact ID with edited content or custody permanently invalidates it.
-    const auto previous = by_id_.find(cp.id);
-    const bool resaved  = previous != by_id_.end();
-    if (resaved) {
-        if (const auto branch = managed_budget_branch_heads_.find(previous->second.thread_id);
-            branch != managed_budget_branch_heads_.end() && branch->second.checkpoint_id == cp.id &&
-            (branch->second.commitment != managed_budget_checkpoint_commitment(cp) ||
-             branch->second.native_history != cp.native_history))
-            branch->second.valid = false;
-    }
-    if (detail::ManagedBudgetJournalAccess::checkpoint_requires_obligation(cp))
-        managed_budget_obligations_.insert(cp.thread_id);
-    Checkpoint shell = split_blobs_locked(cp);
-    by_id_[shell.id] = shell;
-    // A thread's history is its save order, newest last, one entry per ID:
-    // load_latest returns the checkpoint saved last, and a re-saved ID moves
-    // to the newest position, as in the SQLite and PostgreSQL stores.
-    auto& history = by_thread_[shell.thread_id];
-    if (resaved) {
-        const auto stale = std::find_if(history.begin(), history.end(),
-            [&](const Checkpoint& saved) { return saved.id == shell.id; });
-        if (stale != history.end()) {
-            *stale = std::move(shell);
-            std::rotate(stale, stale + 1, history.end());
-            return;
-        }
-    }
-    history.push_back(std::move(shell));
+    (void)save_with_delta_impl(cp, nullptr, nullptr);
 }
 
 void InMemoryCheckpointStore::save(const Checkpoint& cp,
                                    const CheckpointWriteFence& fence) {
-    fence.validate();
-    invoke_before_write_hook(fence);
-    std::lock_guard write_lock(write_mutex_);
-    if (!is_exact_in_memory_store(*this)) {
-        {
-            std::lock_guard lock(mutex_);
-            check_and_upsert_fence_locked(fence);
+    (void)save_with_delta_impl(cp, &fence, nullptr);
+}
+
+std::uint64_t InMemoryCheckpointStore::save_with_delta_impl(
+    const Checkpoint& cp,
+    const CheckpointWriteFence* fence,
+    const detail::CheckpointSaveDelta* delta) {
+    std::optional<std::lock_guard<std::mutex>> write_lock;
+    if (fence) {
+        fence->validate();
+        invoke_before_write_hook(*fence);
+        write_lock.emplace(write_mutex_);
+        if (!is_exact_in_memory_store(*this)) {
+            {
+                std::lock_guard lock(mutex_);
+                check_and_upsert_fence_locked(*fence);
+            }
+            this->save(cp);
+            return 0;
         }
-        this->save(cp);
-        return;
     }
     std::lock_guard lock(mutex_);
-    check_and_upsert_fence_locked(fence);
-    const auto previous = by_id_.find(cp.id);
-    const bool resaved  = previous != by_id_.end();
+    if (fence) check_and_upsert_fence_locked(*fence);
+    // Ordinary new rows never advance the trusted current branch. Replacing
+    // that exact ID with edited content or custody permanently invalidates it.
+    const auto previous = by_id_.lower_bound(cp.id);
+    const bool resaved  = previous != by_id_.end() && previous->first == cp.id;
     if (resaved) {
-        if (const auto branch = managed_budget_branch_heads_.find(previous->second.thread_id);
+        if (const auto branch = managed_budget_branch_heads_.find(previous->second.cp.thread_id);
             branch != managed_budget_branch_heads_.end() && branch->second.checkpoint_id == cp.id &&
             (branch->second.commitment != managed_budget_checkpoint_commitment(cp) ||
              branch->second.native_history != cp.native_history))
@@ -1856,19 +2177,30 @@ void InMemoryCheckpointStore::save(const Checkpoint& cp,
     }
     if (detail::ManagedBudgetJournalAccess::checkpoint_requires_obligation(cp))
         managed_budget_obligations_.insert(cp.thread_id);
-    Checkpoint shell = split_blobs_locked(cp);
-    by_id_[shell.id] = shell;
+    Checkpoint          shell = split_blobs_locked(cp, delta);
+    const std::uint64_t token = next_save_token_++;
+    if (resaved) {
+        previous->second.cp         = shell;
+        previous->second.save_token = token;
+    } else {
+        by_id_.emplace_hint(previous, shell.id, StoredCheckpoint{shell, token});
+    }
+    // A thread's history is its save order, newest last, one entry per ID:
+    // load_latest returns the checkpoint saved last, and a re-saved ID moves
+    // to the newest position, as in the SQLite and PostgreSQL stores.
     auto& history = by_thread_[shell.thread_id];
+    bool  replaced = false;
     if (resaved) {
         const auto stale = std::find_if(history.begin(), history.end(),
             [&](const Checkpoint& saved) { return saved.id == shell.id; });
         if (stale != history.end()) {
             *stale = std::move(shell);
             std::rotate(stale, stale + 1, history.end());
-            return;
+            replaced = true;
         }
     }
-    history.push_back(std::move(shell));
+    if (!replaced) history.push_back(std::move(shell));
+    return token;
 }
 
 std::optional<Checkpoint> InMemoryCheckpointStore::load_latest(
@@ -1884,7 +2216,7 @@ std::optional<Checkpoint> InMemoryCheckpointStore::load_by_id(
     std::lock_guard lock(mutex_);
     auto it = by_id_.find(id);
     if (it == by_id_.end()) return std::nullopt;
-    return join_blobs_locked(it->second);
+    return join_blobs_locked(it->second.cp);
 }
 
 std::vector<Checkpoint> InMemoryCheckpointStore::list(
@@ -1919,13 +2251,7 @@ void InMemoryCheckpointStore::delete_thread(const std::string& thread_id) {
     }
     // Drop blobs for the thread. Linear scan; acceptable because
     // delete_thread is administrative, not on the hot path.
-    for (auto bit = blobs_.begin(); bit != blobs_.end(); ) {
-        if (std::get<0>(bit->first) == thread_id) {
-            bit = blobs_.erase(bit);
-        } else {
-            ++bit;
-        }
-    }
+    erase_thread_blobs_locked(thread_id);
 }
 
 void InMemoryCheckpointStore::delete_thread(const std::string& thread_id,
@@ -1952,13 +2278,7 @@ void InMemoryCheckpointStore::delete_thread(const std::string& thread_id,
         }
         by_thread_.erase(it);
     }
-    for (auto bit = blobs_.begin(); bit != blobs_.end(); ) {
-        if (std::get<0>(bit->first) == thread_id) {
-            bit = blobs_.erase(bit);
-        } else {
-            ++bit;
-        }
-    }
+    erase_thread_blobs_locked(thread_id);
 }
 
 asio::awaitable<void> InMemoryCheckpointStore::save_async(const Checkpoint& cp) {
@@ -2078,6 +2398,48 @@ asio::awaitable<void> InMemoryCheckpointStore::clear_writes_async(
         co_return;
     }
     clear_writes(thread_id, parent_checkpoint_id, fence);
+}
+
+asio::awaitable<void> InMemoryCheckpointStore::commit_step_async(
+    Checkpoint checkpoint,
+    std::shared_ptr<OwnedManagedBudgetLease> managed_budget_lease,
+    std::string clear_writes_parent_id) {
+    if (!is_exact_in_memory_store(*this)) {
+        co_await CheckpointStore::commit_step_async(
+            std::move(checkpoint), std::move(managed_budget_lease), std::move(clear_writes_parent_id));
+        co_return;
+    }
+    commit_step(checkpoint, managed_budget_lease, clear_writes_parent_id);
+}
+
+asio::awaitable<void> InMemoryCheckpointStore::commit_step_async(
+    Checkpoint checkpoint,
+    std::shared_ptr<OwnedManagedBudgetLease> managed_budget_lease,
+    std::string clear_writes_parent_id,
+    CheckpointWriteFence fence) {
+    if (!is_exact_in_memory_store(*this)) {
+        co_await CheckpointStore::commit_step_async(
+            std::move(checkpoint), std::move(managed_budget_lease), std::move(clear_writes_parent_id),
+            std::move(fence));
+        co_return;
+    }
+    commit_step(checkpoint, managed_budget_lease, clear_writes_parent_id, fence);
+}
+asio::awaitable<void> InMemoryCheckpointStore::commit_step_interior_async(
+    Checkpoint checkpoint,
+    std::shared_ptr<OwnedManagedBudgetLease> managed_budget_lease,
+    std::string clear_writes_parent_id) {
+    co_await commit_step_async(
+        std::move(checkpoint), std::move(managed_budget_lease), std::move(clear_writes_parent_id));
+}
+asio::awaitable<void> InMemoryCheckpointStore::commit_step_interior_async(
+    Checkpoint checkpoint,
+    std::shared_ptr<OwnedManagedBudgetLease> managed_budget_lease,
+    std::string clear_writes_parent_id,
+    CheckpointWriteFence fence) {
+    co_await commit_step_async(
+        std::move(checkpoint), std::move(managed_budget_lease), std::move(clear_writes_parent_id),
+        std::move(fence));
 }
 
 bool InMemoryCheckpointStore::requires_managed_budget(const std::string& thread_id) {
@@ -2210,9 +2572,9 @@ InMemoryCheckpointStore::authenticate_managed_budget_branch_locked(
     if (branch == managed_budget_branch_heads_.end() || !branch->second.valid ||
         branch->second.checkpoint_id != source.id || branch->second.commitment != commitment ||
         branch->second.native_history != source.native_history || stored == by_id_.end() ||
-        stored->second.thread_id != source.thread_id || stored->second.native_history != source.native_history ||
+        stored->second.cp.thread_id != source.thread_id || stored->second.cp.native_history != source.native_history ||
         managed_budget_checkpoint_commitment(source) != commitment ||
-        managed_budget_checkpoint_commitment(join_blobs_locked(stored->second)) != commitment)
+        managed_budget_checkpoint_commitment(join_blobs_locked(stored->second.cp)) != commitment)
         throw std::invalid_argument("Managed-bank source is not the actual trusted current branch head");
     return branch->second;
 }
@@ -2255,7 +2617,7 @@ std::shared_ptr<OwnedManagedBudgetLease> InMemoryCheckpointStore::acquire_manage
         const auto source = by_id_.find(id);
         if (source == by_id_.end())
             throw std::invalid_argument("Managed-bank source checkpoint is missing");
-        auto complete_source = join_blobs_locked(source->second);
+        auto complete_source = join_blobs_locked(source->second.cp);
         const auto& branch = authenticate_managed_budget_branch_locked(complete_source, commitment);
         if (branch.financial_storage_thread_id != key)
             throw std::invalid_argument("Managed-bank branch changed its original financial namespace");
@@ -2341,6 +2703,12 @@ void InMemoryCheckpointStore::publish_managed_budget_checkpoint(
 void InMemoryCheckpointStore::publish_managed_budget_checkpoint(
     const std::shared_ptr<OwnedManagedBudgetLease>& lease, const Checkpoint& checkpoint,
     const CheckpointWriteFence& fence) {
+    (void)publish_managed_budget_with_delta_impl(lease, checkpoint, fence, nullptr);
+}
+
+std::uint64_t InMemoryCheckpointStore::publish_managed_budget_with_delta_impl(
+    const std::shared_ptr<OwnedManagedBudgetLease>& lease, const Checkpoint& checkpoint,
+    const CheckpointWriteFence& fence, const detail::CheckpointSaveDelta* delta) {
     fence.validate();
     if (!lease) throw std::invalid_argument("Managed-bank checkpoint requires an owned lease");
     invoke_before_write_hook(fence);
@@ -2358,10 +2726,10 @@ void InMemoryCheckpointStore::publish_managed_budget_checkpoint(
         if (source == by_id_.end())
             throw std::invalid_argument("Managed-bank publication source was removed");
         const auto& current = authenticate_managed_budget_branch_locked(
-            join_blobs_locked(source->second), lease->head_commitment());
+            join_blobs_locked(source->second.cp), lease->head_commitment());
         if (current.financial_storage_thread_id != key ||
             current.execution_thread_id != lease->execution_thread_id() ||
-            source->second.thread_id != execution_key)
+            source->second.cp.thread_id != execution_key)
             throw std::invalid_argument("Managed-bank publication changed its trusted execution branch");
     } else if (branch != managed_budget_branch_heads_.end() ||
                by_thread_.contains(execution_key) || execution_key != key) {
@@ -2369,7 +2737,7 @@ void InMemoryCheckpointStore::publish_managed_budget_checkpoint(
     }
     auto candidate = head->second;
     detail::ManagedBudgetJournalAccess::publish(candidate, lease, checkpoint);
-    auto shell = split_blobs_locked(checkpoint);
+    auto shell = split_blobs_locked(checkpoint, delta);
     if (managed_budget_checkpoint_commitment(join_blobs_locked(shell)) !=
         managed_budget_checkpoint_commitment(checkpoint))
         throw std::invalid_argument("Managed-bank checkpoint cannot preserve its complete source state");
@@ -2379,10 +2747,12 @@ void InMemoryCheckpointStore::publish_managed_budget_checkpoint(
     bool created_history = false;
     bool inserted_checkpoint = false;
     bool inserted_branch = false;
+    std::uint64_t token = 0;
     try {
         auto [history, created] = by_thread_.try_emplace(execution_key);
         created_history = created;
-        by_id_.emplace(checkpoint.id, shell);
+        token = next_save_token_++;
+        by_id_.emplace(checkpoint.id, StoredCheckpoint{shell, token});
         inserted_checkpoint = true;
         if (!existing_branch) {
             managed_budget_branch_heads_.emplace(execution_key, std::move(next_branch));
@@ -2398,6 +2768,7 @@ void InMemoryCheckpointStore::publish_managed_budget_checkpoint(
     if (existing_branch) branch->second = std::move(next_branch);
     head->second = std::move(candidate);
     detail::ManagedBudgetJournalAccess::refresh(lease, head->second);
+    return token;
 }
 
 void InMemoryCheckpointStore::publish_managed_budget_fork(
@@ -2429,16 +2800,18 @@ void InMemoryCheckpointStore::publish_managed_budget_fork(
         (pending_target != pending_.end() && pending_target->first.first == forked.thread_id))
         throw std::invalid_argument("Managed-bank fork target namespace or checkpoint ID is not fresh");
 
-    // Keep this one structural checkpoint inline until its first real branch
-    // publication, so a failed fork cannot leave partial target channel blobs.
-    auto shell = forked;
     const auto fork_commitment = managed_budget_checkpoint_commitment(forked);
     ManagedBudgetBranchHead branch{source_branch.financial_storage_thread_id, execution_thread,
         forked.id, fork_commitment, forked.native_history, true};
     // All real authority records commit under this store lock. If allocation
-    // fails, no target head/alias/obligation is left authoritative.
+    // fails, no target head/alias/obligation is left authoritative. The fork's
+    // channel values are kept at their keys, as every save keeps them. Its
+    // target thread is fresh (checked above), so no checkpoint names a value
+    // stored under that thread, and a fork that fails removes them all and
+    // leaves no part of itself.
     try {
-        by_id_.emplace(shell.id, shell);
+        auto shell = split_blobs_locked(forked);
+        by_id_.emplace(shell.id, StoredCheckpoint{shell, next_save_token_++});
         by_thread_.emplace(forked.thread_id, std::vector<Checkpoint>{std::move(shell)});
         managed_budget_branch_heads_.emplace(forked.thread_id, std::move(branch));
         managed_budget_obligations_.insert(forked.thread_id);
@@ -2447,6 +2820,7 @@ void InMemoryCheckpointStore::publish_managed_budget_fork(
         by_thread_.erase(forked.thread_id);
         managed_budget_branch_heads_.erase(forked.thread_id);
         managed_budget_obligations_.erase(forked.thread_id);
+        erase_thread_blobs_locked(forked.thread_id);
         throw;
     }
     // Structural fork grants no currency: the original financial generation,
@@ -2482,7 +2856,24 @@ size_t InMemoryCheckpointStore::size() const {
 
 size_t InMemoryCheckpointStore::blob_count() const {
     std::lock_guard lock(mutex_);
-    return blobs_.size();
+    size_t count = blobs_.size();
+    for (const auto& [key, values] : blob_variants_) count += values.size();
+    return count;
+}
+
+std::uint64_t InMemoryCheckpointStore::blob_comparisons_for_test() const {
+    std::lock_guard lock(mutex_);
+    return blob_comparisons_;
+}
+
+std::uint64_t InMemoryCheckpointStore::blob_values_walked_for_test() const {
+    std::lock_guard lock(mutex_);
+    return blob_values_walked_;
+}
+
+void detail::InMemoryCheckpointStoreTestAccess::erase_other_values(InMemoryCheckpointStore& store) {
+    std::lock_guard lock(store.mutex_);
+    store.blob_variants_.clear();
 }
 
 // =========================================================================
@@ -2560,5 +2951,478 @@ size_t InMemoryCheckpointStore::pending_writes_count(
     if (it == pending_.end()) return 0;
     return it->second.size();
 }
+
+namespace {
+
+struct DeltaStoreEntry {
+    const std::type_info*             type = nullptr;
+    const detail::CheckpointDeltaOps* ops  = nullptr;
+};
+
+std::array<std::atomic<const DeltaStoreEntry*>, 8>& delta_store_registry() noexcept {
+    static std::array<std::atomic<const DeltaStoreEntry*>, 8> slots{};
+    return slots;
+}
+
+const detail::CheckpointDeltaOps* find_delta_ops(const CheckpointStore& store) noexcept {
+    const std::type_info& target = typeid(store);
+    const auto&           slots  = delta_store_registry();
+    for (const auto& slot : slots) {
+        const DeltaStoreEntry* entry = slot.load(std::memory_order_acquire);
+        if (entry == nullptr) break;
+        if (entry->type != nullptr && *entry->type == target && entry->ops != nullptr) {
+            return entry->ops;
+        }
+    }
+    return nullptr;
+}
+
+}  // namespace
+
+namespace detail {
+
+std::pair<CheckpointStore*, CheckpointWriteFence> CheckpointDeltaAccess::unwrap_fenced_sync(
+    CheckpointStore& store, CheckpointWriteFence fence) {
+    CheckpointStore* cur = &store;
+    while (cur != nullptr && typeid(*cur) == typeid(FencedCheckpointStore)) {
+        auto& fenced = static_cast<FencedCheckpointStore&>(*cur);
+        fence        = fenced.effective_fence(fence);
+        cur          = fenced.inner_.get();
+    }
+    return {cur, std::move(fence)};
+}
+
+std::pair<std::shared_ptr<CheckpointStore>, CheckpointWriteFence>
+CheckpointDeltaAccess::unwrap_fenced_async(
+    std::shared_ptr<CheckpointStore> store, CheckpointWriteFence fence) {
+    while (store) {
+        CheckpointStore* raw = store.get();
+        if (typeid(*raw) != typeid(FencedCheckpointStore)) break;
+        auto& fenced = static_cast<FencedCheckpointStore&>(*raw);
+        fence        = fenced.effective_fence(fence);
+        store        = fenced.inner_;
+    }
+    return {std::move(store), std::move(fence)};
+}
+
+CheckpointWriteStoreError::~CheckpointWriteStoreError() noexcept = default;
+
+void CheckpointDeltaAccess::register_store_ops(
+    const std::type_info& type, const CheckpointDeltaOps* ops) noexcept {
+    if (ops == nullptr) return;
+    auto& slots = delta_store_registry();
+    for (auto& slot : slots) {
+        const DeltaStoreEntry* cur = slot.load(std::memory_order_acquire);
+        if (cur != nullptr) {
+            if (cur->type != nullptr && *cur->type == type) return;
+            continue;
+        }
+        auto* created = new (std::nothrow) DeltaStoreEntry{&type, ops};
+        if (created == nullptr) return;
+        const DeltaStoreEntry* expected = nullptr;
+        if (slot.compare_exchange_strong(expected, created,
+                std::memory_order_release, std::memory_order_acquire)) {
+            return;
+        }
+        delete created;
+        if (expected != nullptr && expected->type != nullptr && *expected->type == type) {
+            return;
+        }
+    }
+}
+
+std::pair<std::optional<Checkpoint>, std::uint64_t> CheckpointDeltaAccess::load_latest_with_token(
+    CheckpointStore& store, const std::string& thread_id) {
+    auto [cur, ignored_fence] = unwrap_fenced_sync(store, CheckpointWriteFence{});
+    (void)ignored_fence;
+    if (cur != nullptr) {
+        if (typeid(*cur) == typeid(InMemoryCheckpointStore)) {
+            auto&           inmem = static_cast<InMemoryCheckpointStore&>(*cur);
+            std::lock_guard lock(inmem.mutex_);
+            const auto      it = inmem.by_thread_.find(thread_id);
+            if (it == inmem.by_thread_.end() || it->second.empty()) return {std::nullopt, 0};
+            const auto&         shell  = it->second.back();
+            const auto          id_it  = inmem.by_id_.find(shell.id);
+            const std::uint64_t token  = (id_it != inmem.by_id_.end()) ? id_it->second.save_token : 0;
+            return {inmem.join_blobs_locked(shell), token};
+        }
+        if (const auto* ops = find_delta_ops(*cur); ops != nullptr && ops->load_latest != nullptr) {
+            return ops->load_latest(*cur, thread_id);
+        }
+    }
+    return {store.load_latest(thread_id), 0};
+}
+
+asio::awaitable<std::pair<std::optional<Checkpoint>, std::uint64_t>>
+CheckpointDeltaAccess::load_latest_with_token_async(
+    std::shared_ptr<CheckpointStore> store, std::string thread_id) {
+    auto [cur, ignored_fence] = unwrap_fenced_async(store, CheckpointWriteFence{});
+    (void)ignored_fence;
+    if (cur) {
+        CheckpointStore* raw = cur.get();
+        if (typeid(*raw) == typeid(InMemoryCheckpointStore)) {
+            co_return load_latest_with_token(*raw, thread_id);
+        }
+        if (const auto* ops = find_delta_ops(*raw); ops != nullptr && ops->load_latest_async != nullptr) {
+            co_return co_await ops->load_latest_async(std::move(cur), std::move(thread_id));
+        }
+    }
+    co_return std::pair<std::optional<Checkpoint>, std::uint64_t>{
+        co_await store->load_latest_async(thread_id), 0};
+}
+
+asio::awaitable<std::pair<std::optional<Checkpoint>, std::uint64_t>>
+CheckpointDeltaAccess::load_by_id_with_token_async(
+    std::shared_ptr<CheckpointStore> store, std::string checkpoint_id) {
+    auto [cur, ignored_fence] = unwrap_fenced_async(store, CheckpointWriteFence{});
+    (void)ignored_fence;
+    if (cur) {
+        CheckpointStore* raw = cur.get();
+        if (typeid(*raw) == typeid(InMemoryCheckpointStore)) {
+            auto&           inmem = static_cast<InMemoryCheckpointStore&>(*raw);
+            std::lock_guard lock(inmem.mutex_);
+            const auto it = inmem.by_id_.find(checkpoint_id);
+            if (it == inmem.by_id_.end()) co_return std::pair<std::optional<Checkpoint>, std::uint64_t>{std::nullopt, 0};
+            co_return std::pair<std::optional<Checkpoint>, std::uint64_t>{
+                inmem.join_blobs_locked(it->second.cp), it->second.save_token};
+        }
+        if (const auto* ops = find_delta_ops(*raw); ops != nullptr && ops->load_by_id_async != nullptr) {
+            co_return co_await ops->load_by_id_async(std::move(cur), std::move(checkpoint_id));
+        }
+    }
+    co_return std::pair<std::optional<Checkpoint>, std::uint64_t>{
+        co_await store->load_by_id_async(checkpoint_id), 0};
+}
+
+asio::awaitable<std::optional<CheckpointIdentityMetadata>> CheckpointDeltaAccess::load_metadata_by_id_async(
+    std::shared_ptr<CheckpointStore> store, std::string checkpoint_id) {
+    auto [cur, ignored_fence] = unwrap_fenced_async(store, CheckpointWriteFence{});
+    (void)ignored_fence;
+    if (cur) {
+        CheckpointStore* raw = cur.get();
+        if (typeid(*raw) == typeid(InMemoryCheckpointStore)) {
+            auto&           inmem = static_cast<InMemoryCheckpointStore&>(*raw);
+            std::lock_guard lock(inmem.mutex_);
+            const auto      it = inmem.by_id_.find(checkpoint_id);
+            if (it == inmem.by_id_.end()) co_return std::nullopt;
+            co_return CheckpointIdentityMetadata{
+                it->second.cp.thread_id, it->second.cp.id, it->second.cp.schema_version};
+        }
+        if (const auto* ops = find_delta_ops(*raw);
+            ops != nullptr && ops->load_metadata_by_id_async != nullptr) {
+            co_return co_await ops->load_metadata_by_id_async(
+                std::move(cur), std::move(checkpoint_id));
+        }
+    }
+    const auto cp = co_await store->load_by_id_async(checkpoint_id);
+    if (!cp) co_return std::nullopt;
+    co_return CheckpointIdentityMetadata{cp->thread_id, cp->id, cp->schema_version};
+}
+
+std::optional<CheckpointIdentityMetadata> CheckpointDeltaAccess::peek_saved_metadata(
+    const std::shared_ptr<CheckpointStore>& store,
+    const std::string& checkpoint_id,
+    const std::string& expected_thread_id) {
+    if (!store || checkpoint_id.empty() || expected_thread_id.empty()) return std::nullopt;
+    auto [cur, ignored_fence] = unwrap_fenced_async(store, CheckpointWriteFence{});
+    (void)ignored_fence;
+    if (!cur) return std::nullopt;
+    CheckpointStore* raw = cur.get();
+    if (typeid(*raw) == typeid(InMemoryCheckpointStore)) {
+        auto&           inmem = static_cast<InMemoryCheckpointStore&>(*raw);
+        std::lock_guard lock(inmem.mutex_);
+        const auto      it = inmem.by_id_.find(checkpoint_id);
+        if (it == inmem.by_id_.end() || it->second.cp.thread_id != expected_thread_id) {
+            return std::nullopt;
+        }
+        return CheckpointIdentityMetadata{
+            it->second.cp.thread_id, it->second.cp.id, it->second.cp.schema_version};
+    }
+    if (const auto* ops = find_delta_ops(*raw); ops != nullptr && ops->peek_saved_metadata != nullptr) {
+        return ops->peek_saved_metadata(*raw, checkpoint_id, expected_thread_id);
+    }
+    return std::nullopt;
+}
+
+void CheckpointDeltaAccess::note_fresh_unmanaged_thread(
+    const std::shared_ptr<CheckpointStore>& store,
+    const std::string& thread_id) {
+    if (!store || thread_id.empty()) return;
+    auto [cur, ignored_fence] = unwrap_fenced_async(store, CheckpointWriteFence{});
+    (void)ignored_fence;
+    if (!cur) return;
+    CheckpointStore* raw = cur.get();
+    if (const auto* ops = find_delta_ops(*raw); ops != nullptr && ops->note_fresh_unmanaged_thread != nullptr) {
+        ops->note_fresh_unmanaged_thread(*raw, thread_id);
+    }
+}
+
+InMemoryCheckpointStore* CheckpointDeltaAccess::unwrap_in_memory_sync(
+    CheckpointStore& store, std::optional<CheckpointWriteFence>& out_fence) {
+    if (typeid(store) == typeid(InMemoryCheckpointStore)) {
+        return &static_cast<InMemoryCheckpointStore&>(store);
+    }
+    if (typeid(store) == typeid(FencedCheckpointStore)) {
+        auto [cur, fence] = unwrap_fenced_sync(store, CheckpointWriteFence{});
+        if (cur != nullptr && typeid(*cur) == typeid(InMemoryCheckpointStore)) {
+            if (fence.active()) out_fence.emplace(std::move(fence));
+            return &static_cast<InMemoryCheckpointStore&>(*cur);
+        }
+    }
+    return nullptr;
+}
+
+std::uint64_t CheckpointDeltaAccess::save_with_delta(
+    CheckpointStore& store, const Checkpoint& cp, const CheckpointSaveDelta* delta) {
+    if (delta != nullptr && delta->inherited_channels.empty()) delta = nullptr;
+    auto [cur, fence] = unwrap_fenced_sync(store, CheckpointWriteFence{});
+    if (cur != nullptr) {
+        if (typeid(*cur) == typeid(InMemoryCheckpointStore)) {
+            return static_cast<InMemoryCheckpointStore&>(*cur).save_with_delta_impl(
+                cp, fence.active() ? &fence : nullptr, delta);
+        }
+        if (const auto* ops = find_delta_ops(*cur); ops != nullptr && ops->save != nullptr) {
+            return ops->save(*cur, cp, fence, delta);
+        }
+    }
+    store.save(cp);
+    return 0;
+}
+
+bool CheckpointDeltaAccess::try_save_with_delta_inline(
+    CheckpointStore& store,
+    const Checkpoint& cp,
+    const CheckpointSaveDelta* delta,
+    std::uint64_t& out_token) {
+    std::optional<CheckpointWriteFence> fence;
+    auto* inmem = unwrap_in_memory_sync(store, fence);
+    if (!inmem) return false;
+    if (delta != nullptr && delta->inherited_channels.empty()) delta = nullptr;
+    out_token = inmem->save_with_delta_impl(cp, fence ? &*fence : nullptr, delta);
+    return true;
+}
+
+asio::awaitable<std::uint64_t> CheckpointDeltaAccess::save_with_delta_async(
+    std::shared_ptr<CheckpointStore> store,
+    Checkpoint cp,
+    std::shared_ptr<const CheckpointSaveDelta> delta) {
+    if (delta && delta->inherited_channels.empty()) delta.reset();
+    auto [cur, fence] = unwrap_fenced_async(store, CheckpointWriteFence{});
+    if (cur) {
+        CheckpointStore* raw = cur.get();
+        if (typeid(*raw) == typeid(InMemoryCheckpointStore)) {
+            co_return static_cast<InMemoryCheckpointStore&>(*raw).save_with_delta_impl(
+                cp, fence.active() ? &fence : nullptr, delta.get());
+        }
+        if (const auto* ops = find_delta_ops(*raw); ops != nullptr && ops->save_async != nullptr) {
+            co_return co_await ops->save_async(
+                std::move(cur), std::move(cp), std::move(fence), std::move(delta));
+        }
+    }
+    co_await store->save_async(cp);
+    co_return 0;
+}
+
+std::uint64_t CheckpointDeltaAccess::commit_step_with_delta(
+    CheckpointStore& store,
+    const Checkpoint& cp,
+    const std::shared_ptr<OwnedManagedBudgetLease>& lease,
+    const std::string& clear_writes_parent_id,
+    const CheckpointSaveDelta* delta,
+    bool barrier) {
+    if (delta != nullptr && delta->inherited_channels.empty()) delta = nullptr;
+    auto [cur, fence] = unwrap_fenced_sync(store, CheckpointWriteFence{});
+    if (cur != nullptr) {
+        if (typeid(*cur) == typeid(InMemoryCheckpointStore)) {
+            auto&               inmem     = static_cast<InMemoryCheckpointStore&>(*cur);
+            const std::uint64_t token     = lease
+                ? inmem.publish_managed_budget_with_delta_impl(lease, cp, fence, delta)
+                : inmem.save_with_delta_impl(cp, fence.active() ? &fence : nullptr, delta);
+            if (!clear_writes_parent_id.empty()) {
+                if (fence.active()) {
+                    inmem.clear_writes(cp.thread_id, clear_writes_parent_id, fence);
+                } else {
+                    inmem.clear_writes(cp.thread_id, clear_writes_parent_id);
+                }
+            }
+            return token;
+        }
+        if (const auto* ops = find_delta_ops(*cur); ops != nullptr) {
+            if (ops->commit_step != nullptr) {
+                return ops->commit_step(
+                    *cur, cp, lease, clear_writes_parent_id, fence, delta, barrier);
+            }
+            const auto fallback_save = lease ? nullptr : ops->save;
+            const auto fallback_pub  = lease ? ops->publish_managed_budget : nullptr;
+            if (lease ? (fallback_pub != nullptr) : (fallback_save != nullptr)) {
+                const std::string   thread_id = cp.thread_id;
+                const std::uint64_t token     = lease
+                    ? fallback_pub(*cur, lease, cp, fence, delta)
+                    : fallback_save(*cur, cp, fence, delta);
+                if (!clear_writes_parent_id.empty()) {
+                    if (fence.active()) {
+                        cur->clear_writes(thread_id, clear_writes_parent_id, fence);
+                    } else {
+                        cur->clear_writes(thread_id, clear_writes_parent_id);
+                    }
+                }
+                return token;
+            }
+        }
+    }
+    if (barrier) {
+        store.commit_step(cp, lease, clear_writes_parent_id);
+    } else {
+        store.commit_step_interior(cp, lease, clear_writes_parent_id);
+    }
+    return 0;
+}
+
+bool CheckpointDeltaAccess::try_commit_step_with_delta_inline(
+    CheckpointStore& store,
+    const Checkpoint& cp,
+    const std::shared_ptr<OwnedManagedBudgetLease>& lease,
+    const std::string& clear_writes_parent_id,
+    const CheckpointSaveDelta* delta,
+    std::uint64_t& out_token) {
+    std::optional<CheckpointWriteFence> fence;
+    auto* inmem = unwrap_in_memory_sync(store, fence);
+    if (!inmem) return false;
+    if (delta != nullptr && delta->inherited_channels.empty()) delta = nullptr;
+    static const CheckpointWriteFence kNoFence{};
+    out_token = lease
+        ? inmem->publish_managed_budget_with_delta_impl(lease, cp, fence ? *fence : kNoFence, delta)
+        : inmem->save_with_delta_impl(cp, fence ? &*fence : nullptr, delta);
+    if (!clear_writes_parent_id.empty()) {
+        if (fence) {
+            inmem->clear_writes(cp.thread_id, clear_writes_parent_id, *fence);
+        } else {
+            inmem->clear_writes(cp.thread_id, clear_writes_parent_id);
+        }
+    }
+    return true;
+}
+
+asio::awaitable<std::uint64_t> CheckpointDeltaAccess::commit_step_with_delta_async(
+    std::shared_ptr<CheckpointStore> store,
+    Checkpoint cp,
+    std::shared_ptr<OwnedManagedBudgetLease> lease,
+    std::string clear_writes_parent_id,
+    std::shared_ptr<const CheckpointSaveDelta> delta,
+    bool barrier) {
+    if (delta && delta->inherited_channels.empty()) delta.reset();
+    auto [cur, fence] = unwrap_fenced_async(store, CheckpointWriteFence{});
+    if (cur) {
+        CheckpointStore* raw = cur.get();
+        if (typeid(*raw) == typeid(InMemoryCheckpointStore)) {
+            auto&               inmem     = static_cast<InMemoryCheckpointStore&>(*raw);
+            const std::uint64_t token     = lease
+                ? inmem.publish_managed_budget_with_delta_impl(lease, cp, fence, delta.get())
+                : inmem.save_with_delta_impl(cp, fence.active() ? &fence : nullptr, delta.get());
+            if (!clear_writes_parent_id.empty()) {
+                if (fence.active()) {
+                    inmem.clear_writes(cp.thread_id, clear_writes_parent_id, fence);
+                } else {
+                    inmem.clear_writes(cp.thread_id, clear_writes_parent_id);
+                }
+            }
+            co_return token;
+        }
+        if (const auto* ops = find_delta_ops(*raw); ops != nullptr) {
+            if (ops->commit_step_async != nullptr) {
+                co_return co_await ops->commit_step_async(
+                    std::move(cur), std::move(cp), std::move(lease),
+                    std::move(clear_writes_parent_id), std::move(fence), std::move(delta), barrier);
+            }
+            const bool have_op = lease ? (ops->publish_managed_budget_async != nullptr)
+                                       : (ops->save_async != nullptr);
+            if (have_op) {
+                const std::string   thread_id = cp.thread_id;
+                const std::uint64_t token     = lease
+                    ? co_await ops->publish_managed_budget_async(
+                          cur, std::move(lease), std::move(cp), fence, std::move(delta))
+                    : co_await ops->save_async(
+                          cur, std::move(cp), fence, std::move(delta));
+                if (!clear_writes_parent_id.empty()) {
+                    if (fence.active()) {
+                        co_await cur->clear_writes_async(thread_id, clear_writes_parent_id, fence);
+                    } else {
+                        co_await cur->clear_writes_async(thread_id, clear_writes_parent_id);
+                    }
+                }
+                co_return token;
+            }
+        }
+    }
+    if (barrier) {
+        co_await store->commit_step_async(
+            std::move(cp), std::move(lease), std::move(clear_writes_parent_id));
+    } else {
+        co_await store->commit_step_interior_async(
+            std::move(cp), std::move(lease), std::move(clear_writes_parent_id));
+    }
+    co_return 0;
+}
+
+std::uint64_t CheckpointDeltaAccess::publish_managed_budget_with_delta(
+    CheckpointStore& store,
+    const std::shared_ptr<OwnedManagedBudgetLease>& lease,
+    const Checkpoint& cp,
+    const CheckpointSaveDelta* delta) {
+    if (delta != nullptr && delta->inherited_channels.empty()) delta = nullptr;
+    auto [cur, fence] = unwrap_fenced_sync(store, CheckpointWriteFence{});
+    if (cur != nullptr) {
+        if (typeid(*cur) == typeid(InMemoryCheckpointStore)) {
+            return static_cast<InMemoryCheckpointStore&>(*cur).publish_managed_budget_with_delta_impl(
+                lease, cp, fence, delta);
+        }
+        if (const auto* ops = find_delta_ops(*cur); ops != nullptr && ops->publish_managed_budget != nullptr) {
+            return ops->publish_managed_budget(*cur, lease, cp, fence, delta);
+        }
+    }
+    store.publish_managed_budget_checkpoint(lease, cp);
+    return 0;
+}
+
+bool CheckpointDeltaAccess::try_publish_managed_budget_with_delta_inline(
+    CheckpointStore& store,
+    const std::shared_ptr<OwnedManagedBudgetLease>& lease,
+    const Checkpoint& cp,
+    const CheckpointSaveDelta* delta,
+    std::uint64_t& out_token) {
+    std::optional<CheckpointWriteFence> fence;
+    auto* inmem = unwrap_in_memory_sync(store, fence);
+    if (!inmem) return false;
+    if (delta != nullptr && delta->inherited_channels.empty()) delta = nullptr;
+    static const CheckpointWriteFence kNoFence{};
+    out_token = inmem->publish_managed_budget_with_delta_impl(
+        lease, cp, fence ? *fence : kNoFence, delta);
+    return true;
+}
+
+asio::awaitable<std::uint64_t> CheckpointDeltaAccess::publish_managed_budget_with_delta_async(
+    std::shared_ptr<CheckpointStore> store,
+    std::shared_ptr<OwnedManagedBudgetLease> lease,
+    Checkpoint cp,
+    std::shared_ptr<const CheckpointSaveDelta> delta) {
+    if (delta && delta->inherited_channels.empty()) delta.reset();
+    auto [cur, fence] = unwrap_fenced_async(store, CheckpointWriteFence{});
+    if (cur) {
+        CheckpointStore* raw = cur.get();
+        if (typeid(*raw) == typeid(InMemoryCheckpointStore)) {
+            co_return static_cast<InMemoryCheckpointStore&>(*raw).publish_managed_budget_with_delta_impl(
+                lease, cp, fence, delta.get());
+        }
+        if (const auto* ops = find_delta_ops(*raw); ops != nullptr && ops->publish_managed_budget_async != nullptr) {
+            co_return co_await ops->publish_managed_budget_async(
+                std::move(cur), std::move(lease), std::move(cp), std::move(fence), std::move(delta));
+        }
+    }
+    co_await store->publish_managed_budget_checkpoint_async(
+        std::move(lease), std::move(cp));
+    co_return 0;
+}
+
+}  // namespace detail
 
 } // namespace neograph::graph

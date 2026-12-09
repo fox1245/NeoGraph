@@ -361,6 +361,8 @@ private:
     /// The engine's count of dispatched attempts still running; its
     /// destructor hands them its nodes. Null outside an engine.
     std::shared_ptr<detail::AttemptQuiescence> attempt_quiescence_;
+    struct ResolvedChannels;
+    std::shared_ptr<const ResolvedChannels> resolved_channels_;
 };
 
 /**

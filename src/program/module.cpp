@@ -2,14 +2,19 @@
 
 #include "canonical_json.h"
 #include "lock_audit.h"
+#include "record_v3_typed.h"
 
 #include <algorithm>
+#include <charconv>
 #include <limits>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <stdexcept>
 #include <tuple>
+#include <unordered_map>
+#include <unordered_set>
 #include <utility>
 
 namespace neograph::program {
@@ -60,7 +65,7 @@ void require_array(const json& value, std::string_view field) {
     if (!value.is_array()) throw std::invalid_argument(std::string(field) + " must be an array");
 }
 
-std::vector<std::string> parse_strings(const json& value, std::string_view field) {
+std::vector<std::string> read_string_list(const json& value, std::string_view field) {
     require_array(value, field);
     std::vector<std::string> result;
     for (const auto& item : value) {
@@ -70,9 +75,18 @@ std::vector<std::string> parse_strings(const json& value, std::string_view field
         detail::validate_utf8(string_value);
         result.push_back(std::move(string_value));
     }
-    std::sort(result.begin(), result.end());
-    if (std::adjacent_find(result.begin(), result.end()) != result.end())
+    return result;
+}
+
+void sort_and_reject_duplicates(std::vector<std::string>& values, std::string_view field) {
+    std::sort(values.begin(), values.end());
+    if (std::adjacent_find(values.begin(), values.end()) != values.end())
         throw std::invalid_argument(std::string(field) + " contains a duplicate");
+}
+
+std::vector<std::string> parse_strings(const json& value, std::string_view field) {
+    auto result = read_string_list(value, field);
+    sort_and_reject_duplicates(result, field);
     return result;
 }
 
@@ -88,26 +102,35 @@ json encode_budget(const BudgetLimits& budget) {
                 {"max_total_children", budget.max_total_children}};
 }
 
-BudgetLimits parse_budget(const json& value, std::uint32_t max_supported_child_depth) {
+BudgetLimits read_budget(const json& value) {
     require_object(value, "child budget");
     detail::reject_unknown_fields(
         value, "child budget",
         {"wall_time_ms", "model_tokens", "monetary_microunits", "max_concurrency",
          "max_program_operations", "max_core_steps", "max_dynamic_compiles", "max_child_depth",
          "max_total_children"});
-    const BudgetLimits result{required_u64(value, "wall_time_ms"),
-                              required_u64(value, "model_tokens"),
-                              required_u64(value, "monetary_microunits"),
-                              required_u32(value, "max_concurrency"),
-                              required_u64(value, "max_program_operations"),
-                              required_u64(value, "max_core_steps"),
-                              required_u32(value, "max_dynamic_compiles"),
-                              required_u32(value, "max_child_depth"),
-                              required_u64(value, "max_total_children")};
-    if (result.max_concurrency == 0 || result.max_program_operations == 0 ||
-        result.max_core_steps == 0 || result.max_child_depth > max_supported_child_depth) {
+    return BudgetLimits{required_u64(value, "wall_time_ms"),
+                        required_u64(value, "model_tokens"),
+                        required_u64(value, "monetary_microunits"),
+                        required_u32(value, "max_concurrency"),
+                        required_u64(value, "max_program_operations"),
+                        required_u64(value, "max_core_steps"),
+                        required_u32(value, "max_dynamic_compiles"),
+                        required_u32(value, "max_child_depth"),
+                        required_u64(value, "max_total_children")};
+}
+
+void validate_child_budget_limits(const BudgetLimits& budget,
+                                  std::uint32_t       max_supported_child_depth) {
+    if (budget.max_concurrency == 0 || budget.max_program_operations == 0 ||
+        budget.max_core_steps == 0 || budget.max_child_depth > max_supported_child_depth) {
         throw std::invalid_argument("Child budget must contain positive finite limits");
     }
+}
+
+BudgetLimits parse_budget(const json& value, std::uint32_t max_supported_child_depth) {
+    const auto result = read_budget(value);
+    validate_child_budget_limits(result, max_supported_child_depth);
     return result;
 }
 
@@ -359,13 +382,6 @@ std::string contract_identity(const ContractRecord& contract) {
                                    detail::canonical_json_bytes(contract_body(contract)));
 }
 
-bool contains_all(const std::vector<std::string>& available,
-                  const std::vector<std::string>& requested) {
-    return std::all_of(requested.begin(), requested.end(), [&](const auto& value) {
-        return std::find(available.begin(), available.end(), value) != available.end();
-    });
-}
-
 bool budget_leq(const BudgetLimits& lhs, const BudgetLimits& rhs) {
     return lhs.wall_time_ms <= rhs.wall_time_ms &&
            lhs.model_tokens <= rhs.model_tokens &&
@@ -416,29 +432,110 @@ bool budget_covers_requirements(const BudgetLimits& budget,
     return true;
 }
 
-json link_body(const ModuleLinkReceiptData& data, std::string_view id) {
-    return json{{"format", "neograph-program-module-link"},
-                {"storage_schema_version", ModuleLinkReceipt::STORAGE_SCHEMA_VERSION},
-                {"id", std::string(id)},
-                {"owner_scope", data.owner_scope},
-                {"parent_module_id", data.parent_module_id},
-                {"dependency_merkle_root", data.dependency_merkle_root},
-                {"child_name", data.child_name},
-                {"child_program_version_id", data.child_program_version_id},
-                {"child_bundle_id", data.child_bundle_id},
-                {"child_input_contract_fingerprint", data.child_input_contract_fingerprint},
-                {"child_output_contract_fingerprint", data.child_output_contract_fingerprint},
-                {"granted_capabilities", data.granted_capabilities},
-                {"granted_effects", data.granted_effects},
-                {"budget", encode_budget(data.budget)},
-                {"minimum_execution_guarantee",
-                 std::string(to_string(data.minimum_execution_guarantee))}};
+bool is_plain_canonical_ascii(std::string_view value) noexcept {
+    for (const unsigned char ch : value) {
+        if (ch < 0x20u || ch >= 0x7fu || ch == '"' || ch == '\\') return false;
+    }
+    return true;
 }
 
-std::string link_identity(const ModuleLinkReceiptData& data) {
-    return detail::sha256_identity(
-        "program-module-link/v1",
-        detail::canonical_json_bytes(link_body(data, "")));
+void append_canonical_string(std::string& out, std::string_view value) {
+    if (is_plain_canonical_ascii(value)) {
+        out.push_back('"');
+        out.append(value);
+        out.push_back('"');
+        return;
+    }
+    out.append(detail::canonical_json_bytes(json(std::string(value))));
+}
+
+void append_u64(std::string& out, std::uint64_t value) {
+    char buf[32];
+    const auto [ptr, ec] = std::to_chars(buf, buf + sizeof(buf), value);
+    (void)ec;
+    out.append(buf, static_cast<std::size_t>(ptr - buf));
+}
+
+void append_string_array(std::string& out, const std::vector<std::string>& items) {
+    out.push_back('[');
+    for (std::size_t i = 0; i < items.size(); ++i) {
+        if (i != 0) out.push_back(',');
+        append_canonical_string(out, items[i]);
+    }
+    out.push_back(']');
+}
+
+void assemble_link_id_and_canonical(const ModuleLinkReceiptData&     data,
+                                    std::optional<std::string_view>  expected_id,
+                                    std::string&                     out_id,
+                                    std::string&                     out_canonical) {
+    std::string for_hash;
+    for_hash.reserve(800 + data.child_name.size() + data.owner_scope.size());
+    for_hash.append("{\"budget\":{\"max_child_depth\":");
+    append_u64(for_hash, data.budget.max_child_depth);
+    for_hash.append(",\"max_concurrency\":");
+    append_u64(for_hash, data.budget.max_concurrency);
+    for_hash.append(",\"max_core_steps\":");
+    append_u64(for_hash, data.budget.max_core_steps);
+    for_hash.append(",\"max_dynamic_compiles\":");
+    append_u64(for_hash, data.budget.max_dynamic_compiles);
+    for_hash.append(",\"max_program_operations\":");
+    append_u64(for_hash, data.budget.max_program_operations);
+    for_hash.append(",\"max_total_children\":");
+    append_u64(for_hash, data.budget.max_total_children);
+    for_hash.append(",\"model_tokens\":");
+    append_u64(for_hash, data.budget.model_tokens);
+    for_hash.append(",\"monetary_microunits\":");
+    append_u64(for_hash, data.budget.monetary_microunits);
+    for_hash.append(",\"wall_time_ms\":");
+    append_u64(for_hash, data.budget.wall_time_ms);
+    for_hash.append("},\"child_bundle_id\":");
+    append_canonical_string(for_hash, data.child_bundle_id);
+    for_hash.append(",\"child_input_contract_fingerprint\":");
+    append_canonical_string(for_hash, data.child_input_contract_fingerprint);
+    for_hash.append(",\"child_name\":");
+    append_canonical_string(for_hash, data.child_name);
+    for_hash.append(",\"child_output_contract_fingerprint\":");
+    append_canonical_string(for_hash, data.child_output_contract_fingerprint);
+    for_hash.append(",\"child_program_version_id\":");
+    append_canonical_string(for_hash, data.child_program_version_id);
+    for_hash.append(",\"dependency_merkle_root\":");
+    append_canonical_string(for_hash, data.dependency_merkle_root);
+    for_hash.append(",\"format\":");
+    append_canonical_string(for_hash, detail::kModuleLinkReceiptFormat);
+    for_hash.append(",\"granted_capabilities\":");
+    append_string_array(for_hash, data.granted_capabilities);
+    for_hash.append(",\"granted_effects\":");
+    append_string_array(for_hash, data.granted_effects);
+    for_hash.append(",\"id\":\"");
+    const std::size_t id_insert_pos = for_hash.size();
+    for_hash.append("\",\"minimum_execution_guarantee\":");
+    append_canonical_string(for_hash, to_string(data.minimum_execution_guarantee));
+    for_hash.append(",\"owner_scope\":");
+    append_canonical_string(for_hash, data.owner_scope);
+    for_hash.append(",\"parent_module_id\":");
+    append_canonical_string(for_hash, data.parent_module_id);
+    for_hash.append(",\"storage_schema_version\":");
+    append_u64(for_hash, ModuleLinkReceipt::STORAGE_SCHEMA_VERSION);
+    for_hash.push_back('}');
+
+    if (neograph::detail::canonical_json_text_charge_bound(for_hash.size()) >
+        neograph::detail::MAX_JSON_BYTES) {
+        neograph::detail::validate_canonical_json_text_limits(for_hash);
+    }
+    out_id = detail::sha256_identity("program-module-link/v1", for_hash);
+    if (expected_id && out_id != *expected_id)
+        throw std::invalid_argument("Stored ModuleLinkReceipt id does not match its body");
+
+    out_canonical.clear();
+    out_canonical.reserve(for_hash.size() + out_id.size());
+    out_canonical.append(for_hash, 0, id_insert_pos);
+    out_canonical.append(out_id);
+    out_canonical.append(for_hash, id_insert_pos, for_hash.size() - id_insert_pos);
+    if (neograph::detail::canonical_json_text_charge_bound(out_canonical.size()) >
+        neograph::detail::MAX_JSON_BYTES) {
+        neograph::detail::validate_canonical_json_text_limits(out_canonical);
+    }
 }
 
 void validate_link_data(ModuleLinkReceiptData& data) {
@@ -677,8 +774,9 @@ void validate_module_resolution(const ModuleResolution& resolution) {
 }
 
 struct VerifiedModuleResolver::Impl {
-    ModuleResolution                         resolution;
-    std::map<std::string, ModuleCoordinate>  coordinates;
+    ModuleResolution                             resolution;
+    std::map<std::string, ModuleCoordinate>      coordinates;
+    std::unordered_map<std::string, std::string> receipt_identities;
 };
 
 VerifiedModuleResolver::VerifiedModuleResolver(ModuleResolution resolution)
@@ -688,8 +786,11 @@ VerifiedModuleResolver::VerifiedModuleResolver(ModuleResolution resolution)
         throw std::invalid_argument(
             "VerifiedModuleResolver requires non-empty ModuleResolution receipts");
     impl_->resolution = std::move(resolution);
+    impl_->receipt_identities.reserve(impl_->resolution.receipts.size());
     for (const auto& module : impl_->resolution.modules)
         impl_->coordinates.emplace(module.coordinate().qualified_name(), module.coordinate());
+    for (const auto& receipt : impl_->resolution.receipts)
+        impl_->receipt_identities.emplace(receipt.dependency_id, receipt.content_identity);
 }
 
 VerifiedModuleResolver::VerifiedModuleResolver(VerifiedModuleResolver&&) noexcept = default;
@@ -704,11 +805,9 @@ const ModuleResolution& VerifiedModuleResolver::resolution() const noexcept {
 std::optional<ModuleCoordinate> VerifiedModuleResolver::resolve(std::string_view source_id) const {
     const auto found = impl_->coordinates.find(std::string(source_id));
     if (found == impl_->coordinates.end()) return std::nullopt;
-    const auto receipt = std::find_if(
-        impl_->resolution.receipts.begin(), impl_->resolution.receipts.end(),
-        [&](const auto& value) { return value.dependency_id == source_id; });
-    if (receipt == impl_->resolution.receipts.end() ||
-        receipt->content_identity != found->second.content_identity)
+    const auto receipt = impl_->receipt_identities.find(found->first);
+    if (receipt == impl_->receipt_identities.end() ||
+        receipt->second != found->second.content_identity)
         return std::nullopt;
     return found->second;
 }
@@ -925,10 +1024,32 @@ private:
             case Kind::Await:
             case Kind::Checkpoint:
                 return operation.body() ? visit(target(operation.body(), "body")) : BudgetLimits{};
+            case Kind::ExpandTaskGraph:
+                break;
         }
         throw std::invalid_argument("Whole Program composition operation is unsupported");
     }
 };
+
+struct ValidatedModuleLinkContext {
+    const ModuleResolution*       resolution = nullptr;
+    const ProgramModule*          parent     = nullptr;
+    std::string                   dependency_merkle_root;
+    std::vector<ModuleCoordinate> coordinates;
+};
+
+bool contains_all_sorted(const std::vector<std::string>& sorted_available,
+                         const std::vector<std::string>& requested) {
+    return std::all_of(requested.begin(), requested.end(), [&](const auto& value) {
+        return std::binary_search(sorted_available.begin(), sorted_available.end(), value);
+    });
+}
+
+ModuleLinkReceipt link_module_child_with_context(const ValidatedModuleLinkContext& ctx,
+                                                 std::string_view                  child_name,
+                                                 const ProgramBundle&              child_bundle,
+                                                 const ProgramVersion&             child,
+                                                 const PolicySnapshot*             preloaded_child_policy);
 
 void validate_program_composition_impl(const ProgramBundle&                parent_bundle,
                                        const ProgramComposition&           composition,
@@ -938,16 +1059,24 @@ void validate_program_composition_impl(const ProgramBundle&                paren
         throw std::invalid_argument("Cannot compose a non-active parent module");
     if (composition.resolution.root != composition.parent.coordinate())
         throw std::invalid_argument("Composition resolution root does not match its parent module");
-    if (parent_bundle.module_dependency_merkle_root() !=
-        composition.resolution.dependency_merkle_root())
+    const auto dependency_merkle_root = composition.resolution.dependency_merkle_root();
+    if (parent_bundle.module_dependency_merkle_root() != dependency_merkle_root)
         throw std::invalid_argument("Parent bundle does not pin the module dependency closure");
-    if (!composition.resolution.receipts.empty() &&
-        parent_bundle.module_coordinates() != composition.resolution.coordinates())
-        throw std::invalid_argument("Parent bundle module coordinates differ from the resolution");
+    std::vector<ModuleCoordinate> resolution_coordinates;
+    if (!composition.resolution.receipts.empty()) {
+        resolution_coordinates = composition.resolution.coordinates();
+        if (parent_bundle.module_coordinates() != resolution_coordinates)
+            throw std::invalid_argument("Parent bundle module coordinates differ from the resolution");
+    }
     const auto& parent_closure = parent_bundle.capability_effect_closure();
-    if (!contains_all(composition.parent.allowed_capabilities(), parent_closure.capabilities) ||
-        !contains_all(composition.parent.declared_effects(), parent_closure.effects))
+    if (!contains_all_sorted(composition.parent.allowed_capabilities(), parent_closure.capabilities) ||
+        !contains_all_sorted(composition.parent.declared_effects(), parent_closure.effects))
         throw std::invalid_argument("Parent executable closure exceeds module authority");
+
+    const ValidatedModuleLinkContext link_ctx{&composition.resolution, &composition.parent,
+                                              dependency_merkle_root,
+                                              std::move(resolution_coordinates)};
+    bool verified_parent_in_resolution = false;
 
     std::optional<std::uint32_t> resolved_depth_ceiling = caller_depth_ceiling;
 
@@ -962,6 +1091,19 @@ void validate_program_composition_impl(const ProgramBundle&                paren
             throw std::invalid_argument("Composition contains a child identity collision");
         if (child.bundle.id() != child.version.bundle_id())
             throw std::invalid_argument("Composition child version is bound to another bundle");
+        if (!verified_parent_in_resolution) {
+            const auto parent_it = std::find_if(
+                composition.resolution.modules.begin(), composition.resolution.modules.end(),
+                [&](const ProgramModule& module) {
+                    return module.id() == composition.parent.id();
+                });
+            if (parent_it == composition.resolution.modules.end())
+                throw std::invalid_argument("Module resolution does not contain the parent module");
+            if (parent_it->owner_scope() != composition.parent.owner_scope() ||
+                parent_it->lifecycle() != composition.parent.lifecycle())
+                throw std::invalid_argument("Module resolution parent differs from supplied module");
+            verified_parent_in_resolution = true;
+        }
         const auto child_policy  = child.version.policy_snapshot();
         const auto child_ceiling = child_policy.max_supported_child_depth();
         if (!caller_depth_ceiling) {
@@ -969,9 +1111,8 @@ void validate_program_composition_impl(const ProgramBundle&                paren
                                          ? std::max(*resolved_depth_ceiling, child_ceiling)
                                          : std::optional<std::uint32_t>{child_ceiling};
         }
-        const auto receipt = link_module_child(
-            composition.resolution, composition.parent, child.child_name, child.bundle,
-            child.version);
+        const auto receipt = link_module_child_with_context(
+            link_ctx, child.child_name, child.bundle, child.version, &child_policy);
         if (resolved_depth_ceiling && receipt.budget().max_child_depth > *resolved_depth_ceiling) {
             throw std::invalid_argument("Child depth exceeds the supported hard ceiling");
         }
@@ -1053,6 +1194,7 @@ void validate_program_composition(const ProgramBundle&      parent_bundle,
 struct ModuleLinkReceipt::Impl {
     ModuleLinkReceiptData data;
     std::string           id;
+    std::string           canonical_bytes;
 };
 
 ModuleLinkReceipt::ModuleLinkReceipt(std::shared_ptr<const Impl> impl)
@@ -1060,10 +1202,29 @@ ModuleLinkReceipt::ModuleLinkReceipt(std::shared_ptr<const Impl> impl)
 
 ModuleLinkReceipt ModuleLinkReceipt::create(ModuleLinkReceiptData data) {
     validate_link_data(data);
-    const auto computed = link_identity(data);
-    auto       result   = std::make_shared<Impl>();
-    result->id          = computed;
-    result->data        = std::move(data);
+    auto result = std::make_shared<Impl>();
+    assemble_link_id_and_canonical(data, std::nullopt, result->id, result->canonical_bytes);
+    result->data = std::move(data);
+    return ModuleLinkReceipt(std::move(result));
+}
+
+ModuleLinkReceipt ModuleLinkReceipt::seal_parsed(
+    std::uint32_t         storage_schema_version,
+    std::string_view      stored_id,
+    ModuleLinkReceiptData data,
+    std::string_view      minimum_execution_guarantee) {
+    if (storage_schema_version != STORAGE_SCHEMA_VERSION)
+        throw std::invalid_argument("Stored ModuleLinkReceipt schema version is unsupported");
+    require_digest(stored_id, "Stored ModuleLinkReceipt id");
+    sort_and_reject_duplicates(data.granted_capabilities, "granted_capabilities");
+    sort_and_reject_duplicates(data.granted_effects, "granted_effects");
+    validate_child_budget_limits(data.budget, MAX_REPRESENTABLE_CHILD_DEPTH);
+    data.minimum_execution_guarantee =
+        execution_guarantee_from_string(minimum_execution_guarantee);
+    validate_link_data(data);
+    auto result = std::make_shared<Impl>();
+    assemble_link_id_and_canonical(data, stored_id, result->id, result->canonical_bytes);
+    result->data = std::move(data);
     return ModuleLinkReceipt(std::move(result));
 }
 
@@ -1076,9 +1237,10 @@ ModuleLinkReceipt ModuleLinkReceipt::parse(std::string_view stored_bytes) {
          "dependency_merkle_root", "child_name", "child_program_version_id", "child_bundle_id",
          "child_input_contract_fingerprint", "child_output_contract_fingerprint",
          "granted_capabilities", "granted_effects", "budget", "minimum_execution_guarantee"});
-    if (required_string(value, "format") != "neograph-program-module-link")
+    if (required_string(value, "format") != detail::kModuleLinkReceiptFormat)
         throw std::invalid_argument("Stored ModuleLinkReceipt has unknown format");
-    if (required_u32(value, "storage_schema_version") != STORAGE_SCHEMA_VERSION)
+    const auto storage_schema_version = required_u32(value, "storage_schema_version");
+    if (storage_schema_version != STORAGE_SCHEMA_VERSION)
         throw std::invalid_argument("Stored ModuleLinkReceipt schema version is unsupported");
     const auto stored_id = required_string(value, "id");
     require_digest(stored_id, "Stored ModuleLinkReceipt id");
@@ -1093,16 +1255,28 @@ ModuleLinkReceipt ModuleLinkReceipt::parse(std::string_view stored_bytes) {
         required_string(value, "child_input_contract_fingerprint");
     data.child_output_contract_fingerprint =
         required_string(value, "child_output_contract_fingerprint");
-    data.granted_capabilities = parse_strings(value.at("granted_capabilities"),
-                                               "granted_capabilities");
-    data.granted_effects = parse_strings(value.at("granted_effects"), "granted_effects");
-    data.budget = parse_budget(value.at("budget"), MAX_REPRESENTABLE_CHILD_DEPTH);
-    data.minimum_execution_guarantee =
-        execution_guarantee_from_string(required_string(value, "minimum_execution_guarantee"));
-    auto result = create(std::move(data));
-    if (result.id() != stored_id)
-        throw std::invalid_argument("Stored ModuleLinkReceipt id does not match its body");
-    return result;
+    data.granted_capabilities = read_string_list(value.at("granted_capabilities"),
+                                                 "granted_capabilities");
+    data.granted_effects = read_string_list(value.at("granted_effects"), "granted_effects");
+    data.budget = read_budget(value.at("budget"));
+    const auto minimum_execution_guarantee =
+        required_string(value, "minimum_execution_guarantee");
+    return seal_parsed(storage_schema_version, stored_id, std::move(data),
+                       minimum_execution_guarantee);
+}
+
+ModuleLinkReceipt detail::ModuleLinkReceiptAccess::seal_parsed(
+    std::uint32_t         storage_schema_version,
+    std::string_view      stored_id,
+    ModuleLinkReceiptData data,
+    std::string_view      minimum_execution_guarantee) {
+    return ModuleLinkReceipt::seal_parsed(storage_schema_version, stored_id, std::move(data),
+                                          minimum_execution_guarantee);
+}
+
+std::string_view detail::ModuleLinkReceiptAccess::canonical_bytes(
+    const ModuleLinkReceipt& receipt) noexcept {
+    return receipt.impl_->canonical_bytes;
 }
 
 const std::string& ModuleLinkReceipt::owner_scope() const noexcept {
@@ -1141,8 +1315,119 @@ ExecutionGuarantee ModuleLinkReceipt::minimum_execution_guarantee() const noexce
 }
 const std::string& ModuleLinkReceipt::id() const noexcept { return impl_->id; }
 std::string ModuleLinkReceipt::serialize_canonical() const {
-    return detail::canonical_json_bytes(link_body(impl_->data, impl_->id));
+    return impl_->canonical_bytes;
 }
+
+namespace {
+
+ModuleLinkReceipt link_module_child_with_context(const ValidatedModuleLinkContext& ctx,
+                                                 std::string_view                  child_name,
+                                                 const ProgramBundle&              child_bundle,
+                                                 const ProgramVersion&             child,
+                                                 const PolicySnapshot*             preloaded_child_policy) {
+    const auto& resolution = *ctx.resolution;
+    const auto& parent     = *ctx.parent;
+    if (child.ownership_scope() != parent.owner_scope())
+        throw std::invalid_argument("Child Program owner_scope differs from parent module");
+    if (child_bundle.id() != child.bundle_id())
+        throw std::invalid_argument("Child Program bundle identity does not match its version");
+    if (child_bundle.module_dependency_merkle_root() != ctx.dependency_merkle_root)
+        throw std::invalid_argument("Child Program module dependency closure is not pinned");
+    if (!resolution.receipts.empty() && child_bundle.module_coordinates() != ctx.coordinates)
+        throw std::invalid_argument("Child Program module coordinates differ from the resolution");
+
+    const auto& children      = parent.children();
+    const auto  descriptor_it = std::lower_bound(
+        children.begin(), children.end(), child_name,
+        [](const ChildProgramDescriptor& candidate, std::string_view target) {
+            return candidate.name < target;
+        });
+    if (descriptor_it == children.end() || descriptor_it->name != child_name)
+        throw std::invalid_argument("Unknown child descriptor: " + std::string(child_name));
+    const auto& descriptor = *descriptor_it;
+    if (descriptor.program_version_id != child.id())
+        throw std::invalid_argument("Child Program version does not match its descriptor");
+    if (execution_guarantee_rank(child.execution_guarantee()) <
+        execution_guarantee_rank(descriptor.minimum_execution_guarantee)) {
+        throw std::invalid_argument(
+            "Child Program guarantee falls below the module descriptor floor");
+    }
+    if (descriptor.inputs.size() != 1 || descriptor.outputs.size() != 1)
+        throw std::invalid_argument("Module links require exactly one input and output port");
+
+    const auto child_input     = child_bundle.input_contract();
+    const auto child_output    = child_bundle.output_contract();
+    const auto input_identity  = contract_identity(child_input);
+    const auto output_identity = contract_identity(child_output);
+    const auto& desc_input     = descriptor.inputs.front().contract;
+    if ((desc_input.schema_version != child_input.schema_version ||
+         desc_input.schema != child_input.schema) &&
+        contract_identity(desc_input) != input_identity) {
+        throw std::invalid_argument("Child input port contract does not match its bundle");
+    }
+    const auto& desc_output = descriptor.outputs.front().contract;
+    if ((desc_output.schema_version != child_output.schema_version ||
+         desc_output.schema != child_output.schema) &&
+        contract_identity(desc_output) != output_identity) {
+        throw std::invalid_argument("Child output port contract does not match its bundle");
+    }
+
+    const auto& closure = child_bundle.capability_effect_closure();
+    if (!contains_all_sorted(descriptor.required_capabilities, closure.capabilities) ||
+        !contains_all_sorted(descriptor.required_effects, closure.effects))
+        throw std::invalid_argument("Child descriptor does not cover its executable closure");
+    if (!contains_all_sorted(parent.allowed_capabilities(), descriptor.required_capabilities))
+        throw std::invalid_argument("Child capabilities exceed parent authority");
+    if (!contains_all_sorted(parent.declared_effects(), descriptor.required_effects))
+        throw std::invalid_argument("Child effects exceed parent authority");
+    const PolicySnapshot& child_policy =
+        preloaded_child_policy ? *preloaded_child_policy : child.policy_snapshot();
+    if (!contains_all_sorted(child_policy.allowed_capabilities(), closure.capabilities) ||
+        !contains_all_sorted(child_policy.allowed_effects(), closure.effects))
+        throw std::invalid_argument("Child policy does not cover its executable closure");
+    if (!contains_all_sorted(parent.allowed_capabilities(), child_policy.allowed_capabilities()) ||
+        !contains_all_sorted(parent.declared_effects(), child_policy.allowed_effects()))
+        throw std::invalid_argument("Child policy authority exceeds the parent module authority");
+    if (!resolution.receipts.empty()) {
+        const auto allowed_modules = child_policy.allowed_module_digests();
+        if (resolution.modules.size() > 8 && allowed_modules.size() > 8) {
+            std::unordered_set<std::string_view> allowed_set;
+            allowed_set.reserve(allowed_modules.size());
+            for (const auto& digest : allowed_modules) allowed_set.insert(digest);
+            for (const auto& module : resolution.modules)
+                if (!allowed_set.contains(module.id()))
+                    throw std::invalid_argument(
+                        "Child policy does not pin its module dependency closure");
+        } else {
+            for (const auto& module : resolution.modules)
+                if (!contains(allowed_modules, module.id()))
+                    throw std::invalid_argument(
+                        "Child policy does not pin its module dependency closure");
+        }
+    }
+    if (!budget_positive(descriptor.budget, child_policy.max_supported_child_depth()) ||
+        !budget_leq(descriptor.budget, child_policy.budget_ceiling()) ||
+        !budget_covers_requirements(descriptor.budget,
+                                    child_bundle.declared_budget_requirements()))
+        throw std::invalid_argument("Child budget exceeds policy or declared requirements");
+
+    ModuleLinkReceiptData data;
+    data.owner_scope = parent.owner_scope();
+    data.parent_module_id = parent.id();
+    data.dependency_merkle_root = ctx.dependency_merkle_root;
+    data.child_name = descriptor.name;
+    data.child_program_version_id = child.id();
+    data.child_bundle_id = child_bundle.id();
+    data.child_input_contract_fingerprint = input_identity;
+    data.child_output_contract_fingerprint = output_identity;
+    data.granted_capabilities = descriptor.required_capabilities;
+    data.granted_effects = descriptor.required_effects;
+    data.budget = descriptor.budget;
+    data.minimum_execution_guarantee = descriptor.minimum_execution_guarantee;
+    return ModuleLinkReceipt::create(std::move(data));
+}
+
+}  // namespace
 
 ModuleLinkReceipt link_module_child(const ModuleResolution& resolution,
                                     const ProgramModule&    parent,
@@ -1170,83 +1455,9 @@ ModuleLinkReceipt link_module_child(const ModuleResolution& resolution,
     if (parent_it->owner_scope() != parent.owner_scope() ||
         parent_it->lifecycle() != parent.lifecycle())
         throw std::invalid_argument("Module resolution parent differs from supplied module");
-    if (child.ownership_scope() != parent.owner_scope())
-        throw std::invalid_argument("Child Program owner_scope differs from parent module");
-    if (child_bundle.id() != child.bundle_id())
-        throw std::invalid_argument("Child Program bundle identity does not match its version");
-    if (child_bundle.module_dependency_merkle_root() != resolution.dependency_merkle_root())
-        throw std::invalid_argument("Child Program module dependency closure is not pinned");
-    if (!resolution.receipts.empty() &&
-        child_bundle.module_coordinates() != resolution.coordinates())
-        throw std::invalid_argument("Child Program module coordinates differ from the resolution");
-
-    const auto descriptor_it = std::find_if(
-        parent.children().begin(), parent.children().end(),
-        [&](const ChildProgramDescriptor& descriptor) { return descriptor.name == child_name; });
-    if (descriptor_it == parent.children().end())
-        throw std::invalid_argument("Unknown child descriptor: " + std::string(child_name));
-    const auto& descriptor = *descriptor_it;
-    if (descriptor.program_version_id != child.id())
-        throw std::invalid_argument("Child Program version does not match its descriptor");
-    if (execution_guarantee_rank(child.execution_guarantee()) <
-        execution_guarantee_rank(descriptor.minimum_execution_guarantee)) {
-        throw std::invalid_argument(
-            "Child Program guarantee falls below the module descriptor floor");
-    }
-    if (descriptor.inputs.size() != 1 || descriptor.outputs.size() != 1)
-        throw std::invalid_argument("Module links require exactly one input and output port");
-
-    const auto child_input = child_bundle.input_contract();
-    const auto child_output = child_bundle.output_contract();
-    const auto input_identity = contract_identity(child_input);
-    const auto output_identity = contract_identity(child_output);
-    if (contract_identity(descriptor.inputs.front().contract) != input_identity)
-        throw std::invalid_argument("Child input port contract does not match its bundle");
-    if (contract_identity(descriptor.outputs.front().contract) != output_identity)
-        throw std::invalid_argument("Child output port contract does not match its bundle");
-
-    const auto& closure = child_bundle.capability_effect_closure();
-    if (!contains_all(descriptor.required_capabilities, closure.capabilities) ||
-        !contains_all(descriptor.required_effects, closure.effects))
-        throw std::invalid_argument("Child descriptor does not cover its executable closure");
-    if (!contains_all(parent.allowed_capabilities(), descriptor.required_capabilities))
-        throw std::invalid_argument("Child capabilities exceed parent authority");
-    if (!contains_all(parent.declared_effects(), descriptor.required_effects))
-        throw std::invalid_argument("Child effects exceed parent authority");
-    const auto child_policy = child.policy_snapshot();
-    if (!contains_all(child_policy.allowed_capabilities(), closure.capabilities) ||
-        !contains_all(child_policy.allowed_effects(), closure.effects))
-        throw std::invalid_argument("Child policy does not cover its executable closure");
-    if (!contains_all(parent.allowed_capabilities(), child_policy.allowed_capabilities()) ||
-        !contains_all(parent.declared_effects(), child_policy.allowed_effects()))
-        throw std::invalid_argument("Child policy authority exceeds the parent module authority");
-    if (!resolution.receipts.empty()) {
-        const auto allowed_modules = child_policy.allowed_module_digests();
-        for (const auto& module : resolution.modules)
-            if (!contains(allowed_modules, module.id()))
-                throw std::invalid_argument(
-                    "Child policy does not pin its module dependency closure");
-    }
-    if (!budget_positive(descriptor.budget, child_policy.max_supported_child_depth()) ||
-        !budget_leq(descriptor.budget, child_policy.budget_ceiling()) ||
-        !budget_covers_requirements(descriptor.budget,
-                                    child_bundle.declared_budget_requirements()))
-        throw std::invalid_argument("Child budget exceeds policy or declared requirements");
-
-    ModuleLinkReceiptData data;
-    data.owner_scope = parent.owner_scope();
-    data.parent_module_id = parent.id();
-    data.dependency_merkle_root = resolution.dependency_merkle_root();
-    data.child_name = descriptor.name;
-    data.child_program_version_id = child.id();
-    data.child_bundle_id = child_bundle.id();
-    data.child_input_contract_fingerprint = input_identity;
-    data.child_output_contract_fingerprint = output_identity;
-    data.granted_capabilities = descriptor.required_capabilities;
-    data.granted_effects = descriptor.required_effects;
-    data.budget = descriptor.budget;
-    data.minimum_execution_guarantee = descriptor.minimum_execution_guarantee;
-    return ModuleLinkReceipt::create(std::move(data));
+    ValidatedModuleLinkContext ctx{&resolution, &parent, resolution.dependency_merkle_root(), {}};
+    if (!resolution.receipts.empty()) ctx.coordinates = resolution.coordinates();
+    return link_module_child_with_context(ctx, child_name, child_bundle, child, nullptr);
 }
 struct InMemoryModuleStore::Impl {
     mutable std::mutex mutex;
@@ -1300,10 +1511,13 @@ namespace {
 
 // What one resolution accumulates while it walks the dependency closure.
 struct ModuleWalk {
-    const ModuleStore*                                   store = nullptr;
-    const PolicySnapshot*                                policy = nullptr;
-    std::map<std::string, ProgramModule, std::less<>>*   resolved = nullptr;
-    std::set<std::string, std::less<>>*                  visiting = nullptr;
+    const ModuleStore*                                 store = nullptr;
+    const PolicySnapshot*                              policy = nullptr;
+    std::unordered_set<std::string>                    allowed_module_digests;
+    std::unordered_set<std::string>                    allowed_capabilities;
+    std::unordered_set<std::string>                    allowed_effects;
+    std::map<std::string, ProgramModule, std::less<>>* resolved = nullptr;
+    std::set<std::string, std::less<>>*                visiting = nullptr;
 };
 
 // One recursive coroutine. The coordinate is taken by value, and the walk's own state lives in the frame of
@@ -1320,20 +1534,17 @@ asio::awaitable<void> visit_module(const ModuleWalk& walk, ModuleCoordinate coor
         throw std::invalid_argument("Pinned module coordinate does not match its content identity");
     if (module->owner_scope() != policy.owner_scope())
         throw std::invalid_argument("Module owner scope differs from the admitting policy");
-    {
-        const auto allowed = policy.allowed_module_digests();
-        if (std::find(allowed.begin(), allowed.end(), module->id()) == allowed.end())
-            throw std::invalid_argument("Module digest is not allowed by the policy snapshot");
-    }
+    if (!walk.allowed_module_digests.contains(module->id()))
+        throw std::invalid_argument("Module digest is not allowed by the policy snapshot");
     if (module->lifecycle() == ModuleLifecycle::Revoked ||
         module->lifecycle() == ModuleLifecycle::Quarantined ||
         module->lifecycle() == ModuleLifecycle::Deprecated)
         throw std::invalid_argument("Module lifecycle is not admissible");
     for (const auto& capability : module->allowed_capabilities())
-        if (!contains(policy.allowed_capabilities(), capability))
+        if (!walk.allowed_capabilities.contains(capability))
             throw std::invalid_argument("Module capability exceeds the policy authority");
     for (const auto& effect : module->declared_effects())
-        if (!contains(policy.allowed_effects(), effect))
+        if (!walk.allowed_effects.contains(effect))
             throw std::invalid_argument("Module effect exceeds the policy authority");
     for (const auto& child : module->children())
         if (!budget_positive(child.budget, policy.max_supported_child_depth()))
@@ -1365,7 +1576,16 @@ asio::awaitable<ModuleResolution> ModuleResolver::resolve_async(ModuleCoordinate
     if (policy.owner_scope().empty()) throw std::invalid_argument("Module resolution requires an owner");
     std::map<std::string, ProgramModule, std::less<>> resolved;
     std::set<std::string, std::less<>> visiting;
-    const ModuleWalk walk{store_.get(), &policy, &resolved, &visiting};
+    const auto allowed_digests      = policy.allowed_module_digests();
+    const auto allowed_capabilities = policy.allowed_capabilities();
+    const auto allowed_effects      = policy.allowed_effects();
+    ModuleWalk walk{store_.get(),
+                    &policy,
+                    {allowed_digests.begin(), allowed_digests.end()},
+                    {allowed_capabilities.begin(), allowed_capabilities.end()},
+                    {allowed_effects.begin(), allowed_effects.end()},
+                    &resolved,
+                    &visiting};
     co_await visit_module(walk, root);
     ModuleResolution result;
     result.root = root;

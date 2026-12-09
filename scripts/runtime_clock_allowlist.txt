@@ -5,3 +5,5 @@
 # time through src/core/runtime_clock.h, so that a test's simulated clock drives deadlines, timeouts and timestamps.
 # One per line: path-glob<TAB>reason, with the same rules as scripts/host_timer_allowlist.txt. An entry that excuses
 # no direct clock read is an error.
+src/program/postgres_transition_store.cpp	Lost-commit recovery bounds real libpq pg_stat_activity polling against server_wait_bound with wall-clock sleep_for; it is not built for WebAssembly and must not freeze under a simulated clock.
+src/program/transition_store.cpp	RuntimePublicationCoalescer::drain_batches runs on a dedicated OS thread under NEOGRAPH_BUILD_THREADS and bounds real condition_variable::wait_until microsecond batch-coalescing windows with steady_clock; it is not built for WebAssembly and must not freeze under a simulated clock.

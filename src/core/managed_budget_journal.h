@@ -41,6 +41,9 @@ public:
         const std::shared_ptr<OwnedManagedBudgetLease>& lease, const json& actual_owned_head);
     static bool retains_native_checkpoint(const std::shared_ptr<OwnedManagedBudgetLease>& lease);
     static void release(json& head, const std::shared_ptr<OwnedManagedBudgetLease>& lease);
+    // Throws exactly when refresh() with the same arguments would, and changes nothing.
+    // A caller that refreshes after a durable commit runs it before the commit.
+    static void validate_refresh(const std::shared_ptr<OwnedManagedBudgetLease>& lease, const json& head);
     static void refresh(const std::shared_ptr<OwnedManagedBudgetLease>& lease, const json& head);
 
     // Transport carries an untrusted receipt claim, not authority. Every real

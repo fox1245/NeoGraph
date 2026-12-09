@@ -1,0 +1,6 @@
+{
+  "mount_root": "/neograph_nodefs",
+  "database_filename": "neograph.sqlite",
+  "memory_path": ":memory:",
+  "default_journal_mode": "rollback"
+}

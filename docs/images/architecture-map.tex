@@ -116,7 +116,7 @@
 \node[font=\sffamily\footnotesize\bfseries,text=black!70,anchor=south east,inner sep=2pt] at (rtframe.north east) {run lifecycle (page 2)};
 % source: include/neograph/program/transition_store.h; src/program/transition_store.cpp
 \node[master,text width=19.6cm] (t_if) at (31.0,23.7) {\textbf{ProgramTransitionStore}: \cn{compare_publish(owner, expected_journal_head, publication)} $\to$ Published | AlreadyPresent | Conflict. One publication = run record, journal record, events, effect outbox, command entries, lineage + generation, context + hook outbox, child synthesis records; committed all or nothing.};
-% source: src/program/transition_store.cpp
+% source: src/program/memory_transition_store.cpp
 \node[master] (t_mem) at (21.6,21.1) {\textbf{memory}\\\cn{InMemoryProgram}\\\cn{TransitionStore}};
 % source: src/program/sqlite_transition_store.cpp
 \node[master] (t_sq) at (26.3,21.1) {\textbf{SQLite}\\\cn{SQLiteProgram}\\\cn{TransitionStore}};

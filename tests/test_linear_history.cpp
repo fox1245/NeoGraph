@@ -15,17 +15,11 @@
 // row of the attempt whose pause it resumes. The cases of the pending-writes
 // sections of this file pin that, and run by default.
 //
-// Channel values: the channel-value half of #604 is open. The cases named
-// Defect... state what a store has to do when two checkpoints of a thread use
-// the same channel version, and fail on the stores of this tree. They are
-// skipped unless NEOGRAPH_TEST_LINEAR_HISTORY is set to 1, so that CI stays
-// green while the stores keep one value per (thread, channel, version):
-//
-//     NEOGRAPH_TEST_LINEAR_HISTORY=1 ./neograph_linear_history_tests
-//
-// The change that fixes the channel values deletes REQUIRE_LINEAR_HISTORY_FIX()
-// and the helper behind it, which turns those cases on. The other cases pass
-// today and have to keep passing: they pin the behaviour of a thread that only
+// Channel values: a store keeps the value of every checkpoint, also when two
+// checkpoints of a thread hold the same channel version with different values.
+// The cases named Defect... reproduce what the stores did when they kept one
+// value per (thread, channel, version): a checkpoint of the second line read the
+// value of the first. The other cases pin the behaviour of a thread that only
 // grows and of a fork, which is the supported way to branch.
 
 #include "fixtures/checkpoint_backends.h"
@@ -41,7 +35,6 @@
 #include <gtest/gtest.h>
 
 #include <atomic>
-#include <cstdlib>
 #include <functional>
 #include <map>
 #include <memory>
@@ -56,19 +49,6 @@ using namespace neograph;
 using namespace neograph::graph;
 
 namespace {
-
-bool linear_history_cases_enabled() {
-    const char* value = std::getenv("NEOGRAPH_TEST_LINEAR_HISTORY");
-    return value != nullptr && std::string(value) == "1";
-}
-
-#define REQUIRE_LINEAR_HISTORY_FIX()                                                   \
-    do {                                                                               \
-        if (!linear_history_cases_enabled())                                           \
-            GTEST_SKIP() << "#604: the channel-value half is open (the stores keep "   \
-                            "one value per channel version); set "                     \
-                            "NEOGRAPH_TEST_LINEAR_HISTORY=1 to run";                   \
-    } while (false)
 
 std::mutex&                 runs_mutex() { static std::mutex m; return m; }
 std::map<std::string, int>& runs_map() { static std::map<std::string, int> m; return m; }
@@ -599,7 +579,6 @@ TEST_P(LinearHistory, AResumeOfACompletedCheckpointReplaysTheNewestRowOfATaskId)
 // ── Channel values: a version that two branches of a thread both use ────────
 
 TEST_P(LinearHistory, DefectAReusedVersionKeepsTheValueOfEachCheckpoint) {
-    REQUIRE_LINEAR_HISTORY_FIX();
     // The smallest form of the defect, with no engine: two checkpoints of one
     // thread that are not on one line both hold channel x at version 7.
     auto backend = store();
@@ -615,7 +594,6 @@ TEST_P(LinearHistory, DefectAReusedVersionKeepsTheValueOfEachCheckpoint) {
 }
 
 TEST_P(LinearHistory, DefectASavedAgainCheckpointReadsBackItsNewValue) {
-    REQUIRE_LINEAR_HISTORY_FIX();
     // CheckpointStore::save: saving an ID the thread already holds replaces that
     // checkpoint. Its channel keeps its version when only the value changes.
     auto backend = store();
@@ -641,7 +619,6 @@ TEST_P(LinearHistory, DeletingAThreadKeepsTheValuesOfTheOtherThreads) {
 }
 
 TEST_P(LinearHistory, DefectARunWithoutResumeIfExistsKeepsItsOwnValues) {
-    REQUIRE_LINEAR_HISTORY_FIX();
     // The steps of #604: a run pauses; another run starts on the same thread
     // without resume_if_exists and pauses; the second pause is resumed. The
     // second run counts its channel versions from 0 again, so its "turn" is at
@@ -666,7 +643,6 @@ TEST_P(LinearHistory, DefectARunWithoutResumeIfExistsKeepsItsOwnValues) {
 }
 
 TEST_P(LinearHistory, DefectTwoAnswersToOnePauseKeepTheirOwnResults) {
-    REQUIRE_LINEAR_HISTORY_FIX();
     // Time travel: the same pause is resumed by its ID with two answers. Both
     // branches continue from the one checkpoint, so they write "results" at the
     // same version.
@@ -708,7 +684,6 @@ TEST_P(LinearHistory, AnOlderPauseResumedByIdAfterAContinuedTurnKeepsItsOwnValue
 }
 
 TEST_P(LinearHistory, DefectANewTurnThenAnOlderPauseResumedByIdKeepsEachResult) {
-    REQUIRE_LINEAR_HISTORY_FIX();
     // The second case of #604: a new turn is run on the thread (without
     // resume_if_exists, so it counts from 0 again) and an older pause is then
     // resumed by its ID. Each resumed run returns the right result; the
@@ -741,7 +716,6 @@ TEST_P(LinearHistory, DefectANewTurnThenAnOlderPauseResumedByIdKeepsEachResult) 
 }
 
 TEST_P(LinearHistory, DefectTheNextTurnContinuesFromTheBranchThatWasResumedLast) {
-    REQUIRE_LINEAR_HISTORY_FIX();
     // The thread goes on after a time-travel resume: the next turn seeds its
     // state from the latest checkpoint, the branch that was resumed last.
     const auto probe  = unique_probe("goes-on");
@@ -794,7 +768,6 @@ TEST_P(LinearHistory, APerInvocationSubgraphKeepsTheValuesOfASecondParentRun) {
 }
 
 TEST_P(LinearHistory, DefectALegacySubgraphKeepsTheValuesOfASecondParentRun) {
-    REQUIRE_LINEAR_HISTORY_FIX();
     // The second parent run starts the child again on the child's thread of the
     // first run, which holds checkpoints, so the collision is in the child.
     const auto probe  = unique_probe("sub-legacy");
@@ -987,6 +960,99 @@ TEST_P(LinearHistoryAttempts, ARetriedStepStillReplaysItsOwnFinishedSibling) {
     ASSERT_EQ(done.status(), RunStatus::Completed);
     EXPECT_EQ(runs(probe, "calm"), 2) << "the finished sibling is replayed, not run again";
     EXPECT_EQ(results_of(done).count("calm@t2"), 1U);
+}
+
+// ── Probe: a fresh run on a thread that already has checkpoints ─────────────
+// Not gated: each case states what the later run stored and reads it back.
+
+namespace {
+
+std::string probe_channel(const json& channel_values, const char* channel) {
+    const auto entry = channel_values["channels"][channel];
+    return "value=" + entry["value"].dump() + " version=" +
+           (entry.contains("version") ? entry["version"].dump() : std::string("none"));
+}
+
+}  // namespace
+
+TEST_P(LinearHistory, ProbeCoreValuesAFreshRunPausedBeforeItsFirstNodeReadsBackItsOwnInput) {
+    const auto probe      = unique_probe("probe-before");
+    json       definition = define("linear_history_probe_before",
+                                   json{{"first", typed(probe, "linear_history.plain")}},
+                                   json::array({edge("__start__", "first"), edge("first", "__end__")}));
+    definition["interrupt_before"] = json::array({"first"});
+    auto engine = build(definition, store());
+
+    const auto run1 = run_turn(*engine, "t", "x", false);
+    ASSERT_EQ(run1.status(), RunStatus::Interrupted);
+    const auto run2 = run_turn(*engine, "t", "y", false);
+    ASSERT_EQ(run2.status(), RunStatus::Interrupted);
+    ASSERT_EQ(runs(probe, "first"), 0);
+    ASSERT_EQ(run2.output["channels"]["turn"]["value"], json("y")) << "control: the run's own state";
+
+    const auto p1 = saved(run1.checkpoint_id);
+    const auto p2 = saved(run2.checkpoint_id);
+    const auto where = std::string(test_support::backend_name(GetParam())) + " run1 pause " +
+                       to_string(p1.interrupt_phase) + " " + probe_channel(p1.channel_values, "turn") +
+                       "; run2 pause " + to_string(p2.interrupt_phase) + " " +
+                       probe_channel(p2.channel_values, "turn");
+    ASSERT_EQ(p1.channel_values["channels"]["turn"]["value"], json("x")) << "control: " << where;
+    EXPECT_EQ(p2.channel_values["channels"]["turn"]["value"], json("y"))
+        << "load_by_id of the later run's pause: " << where;
+
+    const auto latest = store()->load_latest("t");
+    ASSERT_TRUE(latest);
+    ASSERT_EQ(latest->id, run2.checkpoint_id) << "control: the later pause is the latest";
+    EXPECT_EQ(latest->channel_values["channels"]["turn"]["value"], json("y"))
+        << "load_latest: " << probe_channel(latest->channel_values, "turn") << " (" << where << ")";
+    const auto state = engine->get_state("t");
+    ASSERT_TRUE(state);
+    EXPECT_EQ((*state)["channels"]["turn"]["value"], json("y"))
+        << "get_state: " << probe_channel(*state, "turn") << " (" << where << ")";
+
+    const auto done = answer(*engine, "t", "go");
+    ASSERT_EQ(done.status(), RunStatus::Completed);
+    EXPECT_EQ(results_of(done), (std::multiset<std::string>{"first@y"}))
+        << "resume of the later pause: " << probe_channel(done.output, "results") << " (" << where << ")";
+}
+
+TEST_P(LinearHistory, ProbeCoreValuesAHostThatRunsEachTurnWithoutResumeReadsBackEachTurn) {
+    const auto probe  = unique_probe("probe-turns");
+    auto       engine = build(define("linear_history_probe_turns",
+                                     json{{"reply", typed(probe, "linear_history.plain")}},
+                                     json::array({edge("__start__", "reply"), edge("reply", "__end__")})),
+                              store());
+
+    const auto turn1 = run_turn(*engine, "t", "hello", false);
+    ASSERT_EQ(turn1.status(), RunStatus::Completed);
+    const auto turn2 = run_turn(*engine, "t", "bye", false);
+    ASSERT_EQ(turn2.status(), RunStatus::Completed);
+    ASSERT_EQ(results_of(turn2), (std::multiset<std::string>{"reply@bye"})) << "control: the run's own state";
+
+    const auto c1 = saved(turn1.checkpoint_id);
+    const auto c2 = saved(turn2.checkpoint_id);
+    const auto where = std::string(test_support::backend_name(GetParam())) + " turn1 " +
+                       probe_channel(c1.channel_values, "turn") + " results " +
+                       probe_channel(c1.channel_values, "results") + "; turn2 " +
+                       probe_channel(c2.channel_values, "turn") + " results " +
+                       probe_channel(c2.channel_values, "results");
+    ASSERT_EQ(results_in(c1.channel_values), (std::multiset<std::string>{"reply@hello"})) << "control: " << where;
+    EXPECT_EQ(results_in(c2.channel_values), (std::multiset<std::string>{"reply@bye"}))
+        << "load_by_id of turn 2: " << where;
+
+    const auto latest = store()->load_latest("t");
+    ASSERT_TRUE(latest);
+    ASSERT_EQ(latest->id, turn2.checkpoint_id) << "control: turn 2 is the latest";
+    const auto state = engine->get_state("t");
+    ASSERT_TRUE(state);
+    EXPECT_EQ(results_in(*state), (std::multiset<std::string>{"reply@bye"}))
+        << "get_state: " << probe_channel(*state, "results") << " (" << where << ")";
+
+    // A next turn that asks to continue the thread is seeded from its latest checkpoint.
+    const auto turn3 = run_turn(*engine, "t", "again", true);
+    ASSERT_EQ(turn3.status(), RunStatus::Completed);
+    EXPECT_EQ(results_of(turn3), (std::multiset<std::string>{"reply@bye", "reply@again"}))
+        << "turn 3 with resume_if_exists: " << probe_channel(turn3.output, "results") << " (" << where << ")";
 }
 
 INSTANTIATE_TEST_SUITE_P(Stores, LinearHistory, ::testing::ValuesIn(test_support::backends()),

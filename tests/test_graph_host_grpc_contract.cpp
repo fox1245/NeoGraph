@@ -1519,8 +1519,13 @@ TEST(GraphHostGRPCContract, NonFencingPeerAllowsInitialFenceUnfencedAndRejectsHi
 
     PendingWrite pw;
     pw.task_id = "task-initial";
+    pw.task_path = "s1:node";
     pw.node_name = "node";
     pw.writes = json::array({{{"channel", "v"}, {"value", 2}}});
+    pw.command = nullptr;
+    pw.sends = json::array();
+    pw.step = 1;
+    pw.timestamp = 1;
     EXPECT_NO_THROW(store.put_writes(
         "thread-non-fencing",
         "cp-initial-fence",
@@ -1544,4 +1549,242 @@ TEST(GraphHostGRPCContract, NonFencingPeerAllowsInitialFenceUnfencedAndRejectsHi
 
     server->Shutdown(std::chrono::system_clock::now() + 2s);
     server->Wait();
+}
+
+namespace {
+struct CountedCacheStats {
+    std::atomic<int> compiles{0};
+    std::atomic<int> live_nodes{0};
+};
+
+class CountedCacheNode final : public GraphNode {
+public:
+    CountedCacheNode(std::string name, std::shared_ptr<CountedCacheStats> stats)
+        : name_(std::move(name)), stats_(std::move(stats)) {
+        stats_->live_nodes.fetch_add(1, std::memory_order_relaxed);
+    }
+    ~CountedCacheNode() override { stats_->live_nodes.fetch_sub(1, std::memory_order_relaxed); }
+
+    asio::awaitable<NodeOutput> run(NodeInput) override {
+        NodeOutput output;
+        output.writes.push_back(ChannelWrite{"response", json(name_)});
+        co_return output;
+    }
+    std::string get_name() const override { return name_; }
+
+private:
+    std::string                        name_;
+    std::shared_ptr<CountedCacheStats> stats_;
+};
+
+std::shared_ptr<CountedCacheStats> register_counted_cache_node(const std::string& type_name) {
+    static std::mutex                                                 mu;
+    static std::unordered_map<std::string, std::shared_ptr<CountedCacheStats>> registry;
+    std::shared_ptr<CountedCacheStats>                                stats;
+    bool                                                              inserted = false;
+    {
+        std::lock_guard lock(mu);
+        auto [it, added] = registry.emplace(type_name, nullptr);
+        if (added) {
+            it->second = std::make_shared<CountedCacheStats>();
+            inserted   = true;
+        }
+        stats = it->second;
+    }
+    stats->compiles.store(0, std::memory_order_relaxed);
+    stats->live_nodes.store(0, std::memory_order_relaxed);
+    if (inserted) {
+        NodeFactory::instance().register_type(
+            type_name, [stats](const std::string& name, const json&, const NodeContext&) {
+                stats->compiles.fetch_add(1, std::memory_order_relaxed);
+                return std::make_unique<CountedCacheNode>(name, stats);
+            });
+    }
+    return stats;
+}
+
+::grpc::Status run_grpc_def(pb::GraphService::Stub& stub,
+                            const std::string&      thread_id,
+                            const std::string&      graph_def_json) {
+    ::grpc::ClientContext context;
+    context.set_deadline(std::chrono::system_clock::now() + 5s);
+    pb::RunGraphRequest request;
+    request.set_thread_id(thread_id);
+    request.set_input_json(json{{"prompt", "ping"}}.dump());
+    if (!graph_def_json.empty()) request.set_graph_def_json(graph_def_json);
+    pb::RunGraphResponse response;
+    return stub.RunGraph(&context, request, &response);
+}
+}  // namespace
+
+TEST(GraphHostGRPCContract, CompileCacheDeduplicatesCanonicalEquivalentDefinitions) {
+    const auto stats = register_counted_cache_node("grpc_counted_cache_dedup_node");
+    const auto graph = definition("grpc-cache-dedup", "grpc_counted_cache_dedup_node");
+    const std::string compact = graph.dump();
+    const std::string padded  = " \n\t " + compact + "\n  ";
+    const std::string reordered =
+        R"({"edges":)" + graph.at("edges").dump() + R"(,"nodes":)" + graph.at("nodes").dump() +
+        R"(,"channels":)" + graph.at("channels").dump() + R"(,"name":"grpc-cache-dedup"})";
+
+    {
+        auto service = neograph::grpc::make_graph_service(NodeContext{}, "", {}, 0, 8);
+        ::grpc::ServerBuilder builder;
+        int                   port = 0;
+        builder.AddListeningPort("127.0.0.1:0", ::grpc::InsecureServerCredentials(), &port);
+        builder.RegisterService(service.get());
+        auto server = builder.BuildAndStart();
+        auto stub   = pb::GraphService::NewStub(
+            ::grpc::CreateChannel("127.0.0.1:" + std::to_string(port),
+                                  ::grpc::InsecureChannelCredentials()));
+
+        EXPECT_TRUE(run_grpc_def(*stub, "dedup-1", compact).ok());
+        EXPECT_TRUE(run_grpc_def(*stub, "dedup-2", padded).ok());
+        EXPECT_TRUE(run_grpc_def(*stub, "dedup-3", reordered).ok());
+        EXPECT_EQ(stats->compiles.load(), 1);
+        EXPECT_EQ(stats->live_nodes.load(), 1);
+
+        server->Shutdown(std::chrono::system_clock::now() + 2s);
+        server->Wait();
+    }
+    EXPECT_EQ(stats->live_nodes.load(), 0);
+}
+
+TEST(GraphHostGRPCContract, CompileCacheEvictsLeastRecentlyUsedAndDestroysEngine) {
+    const auto        stats = register_counted_cache_node("grpc_counted_cache_lru_node");
+    const std::string g1    = definition("grpc-cache-g1", "grpc_counted_cache_lru_node").dump();
+    const std::string g2    = definition("grpc-cache-g2", "grpc_counted_cache_lru_node").dump();
+    const std::string g3    = definition("grpc-cache-g3", "grpc_counted_cache_lru_node").dump();
+
+    {
+        auto service = neograph::grpc::make_graph_service(NodeContext{}, "", {}, 0, 2);
+        ::grpc::ServerBuilder builder;
+        int                   port = 0;
+        builder.AddListeningPort("127.0.0.1:0", ::grpc::InsecureServerCredentials(), &port);
+        builder.RegisterService(service.get());
+        auto server = builder.BuildAndStart();
+        auto stub   = pb::GraphService::NewStub(
+            ::grpc::CreateChannel("127.0.0.1:" + std::to_string(port),
+                                  ::grpc::InsecureChannelCredentials()));
+
+        EXPECT_TRUE(run_grpc_def(*stub, "lru-1", g1).ok());
+        EXPECT_EQ(stats->compiles.load(), 1);
+        EXPECT_EQ(stats->live_nodes.load(), 1);
+
+        EXPECT_TRUE(run_grpc_def(*stub, "lru-2", g2).ok());
+        EXPECT_EQ(stats->compiles.load(), 2);
+        EXPECT_EQ(stats->live_nodes.load(), 2);
+
+        // Touch g1 so g2 becomes LRU.
+        EXPECT_TRUE(run_grpc_def(*stub, "lru-3", g1).ok());
+        EXPECT_EQ(stats->compiles.load(), 2);
+        EXPECT_EQ(stats->live_nodes.load(), 2);
+
+        // Inserting g3 must evict and destroy g2, keeping g1 and g3.
+        EXPECT_TRUE(run_grpc_def(*stub, "lru-4", g3).ok());
+        EXPECT_EQ(stats->compiles.load(), 3);
+        EXPECT_EQ(stats->live_nodes.load(), 2);
+
+        // g1 must still be cached; g2 must recompile and evict g3.
+        EXPECT_TRUE(run_grpc_def(*stub, "lru-5", g1).ok());
+        EXPECT_EQ(stats->compiles.load(), 3);
+
+        EXPECT_TRUE(run_grpc_def(*stub, "lru-6", g2).ok());
+        EXPECT_EQ(stats->compiles.load(), 4);
+        EXPECT_EQ(stats->live_nodes.load(), 2);
+
+        server->Shutdown(std::chrono::system_clock::now() + 2s);
+        server->Wait();
+    }
+    EXPECT_EQ(stats->live_nodes.load(), 0);
+}
+
+TEST(GraphHostGRPCContract, CompileCacheZeroDisablesNonDefaultCachingAndKeepsDefault) {
+    const auto stats   = register_counted_cache_node("grpc_counted_cache_zero_node");
+    const auto def_obj = definition("grpc-cache-default", "grpc_counted_cache_zero_node");
+    const std::string def_json = def_obj.dump();
+    const std::string def_pad  = "  " + def_json + "  ";
+    const std::string other    = definition("grpc-cache-other", "grpc_counted_cache_zero_node").dump();
+
+    {
+        auto default_engine =
+            std::shared_ptr<GraphEngine>(GraphEngine::compile(def_obj, NodeContext{}).release());
+        ASSERT_EQ(stats->compiles.load(), 1);
+        ASSERT_EQ(stats->live_nodes.load(), 1);
+
+        auto service = neograph::grpc::make_graph_service(
+            NodeContext{}, def_json, std::move(default_engine), 0, 0);
+        ::grpc::ServerBuilder builder;
+        int                   port = 0;
+        builder.AddListeningPort("127.0.0.1:0", ::grpc::InsecureServerCredentials(), &port);
+        builder.RegisterService(service.get());
+        auto server = builder.BuildAndStart();
+        auto stub   = pb::GraphService::NewStub(
+            ::grpc::CreateChannel("127.0.0.1:" + std::to_string(port),
+                                  ::grpc::InsecureChannelCredentials()));
+
+        EXPECT_TRUE(run_grpc_def(*stub, "zero-def-empty", "").ok());
+        EXPECT_TRUE(run_grpc_def(*stub, "zero-def-pad", def_pad).ok());
+        EXPECT_EQ(stats->compiles.load(), 1);
+        EXPECT_EQ(stats->live_nodes.load(), 1);
+
+        EXPECT_TRUE(run_grpc_def(*stub, "zero-other-1", other).ok());
+        EXPECT_TRUE(run_grpc_def(*stub, "zero-other-2", other).ok());
+        EXPECT_EQ(stats->compiles.load(), 3);
+        EXPECT_EQ(stats->live_nodes.load(), 1);
+
+        server->Shutdown(std::chrono::system_clock::now() + 2s);
+        server->Wait();
+    }
+    EXPECT_EQ(stats->live_nodes.load(), 0);
+}
+
+TEST(GraphHostGRPCContract, CompileCacheDefaultSurvivesEvictionAndInvalidRequestsDoNotEvict) {
+    const auto stats   = register_counted_cache_node("grpc_counted_cache_default_node");
+    const auto def_obj = definition("grpc-cache-survive-def", "grpc_counted_cache_default_node");
+    const std::string def_json = def_obj.dump();
+    const std::string g1       = definition("grpc-cache-s1", "grpc_counted_cache_default_node").dump();
+    const std::string g2       = definition("grpc-cache-s2", "grpc_counted_cache_default_node").dump();
+    const std::string dup_keys =
+        R"({"name":"dup","name":"dup2","channels":{"prompt":{"reducer":"overwrite"}},"nodes":{"worker":{"type":"grpc_counted_cache_default_node"}},"edges":[]})";
+
+    {
+        auto default_engine =
+            std::shared_ptr<GraphEngine>(GraphEngine::compile(def_obj, NodeContext{}).release());
+        ASSERT_EQ(stats->compiles.load(), 1);
+
+        auto service = neograph::grpc::make_graph_service(
+            NodeContext{}, def_json, std::move(default_engine), 0, 1);
+        ::grpc::ServerBuilder builder;
+        int                   port = 0;
+        builder.AddListeningPort("127.0.0.1:0", ::grpc::InsecureServerCredentials(), &port);
+        builder.RegisterService(service.get());
+        auto server = builder.BuildAndStart();
+        auto stub   = pb::GraphService::NewStub(
+            ::grpc::CreateChannel("127.0.0.1:" + std::to_string(port),
+                                  ::grpc::InsecureChannelCredentials()));
+
+        EXPECT_TRUE(run_grpc_def(*stub, "survive-g1", g1).ok());
+        EXPECT_EQ(stats->compiles.load(), 2);
+
+        EXPECT_EQ(run_grpc_def(*stub, "survive-bad-json", "{invalid").error_code(),
+                  ::grpc::StatusCode::INVALID_ARGUMENT);
+        EXPECT_EQ(run_grpc_def(*stub, "survive-dup-keys", dup_keys).error_code(),
+                  ::grpc::StatusCode::INVALID_ARGUMENT);
+
+        // g1 must still be cached despite invalid requests above.
+        EXPECT_TRUE(run_grpc_def(*stub, "survive-g1-hit", g1).ok());
+        EXPECT_EQ(stats->compiles.load(), 2);
+
+        // Evict g1 with g2, then verify default engine remained un-evicted and un-recompiled.
+        EXPECT_TRUE(run_grpc_def(*stub, "survive-g2", g2).ok());
+        EXPECT_EQ(stats->compiles.load(), 3);
+        EXPECT_TRUE(run_grpc_def(*stub, "survive-def", "").ok());
+        EXPECT_TRUE(run_grpc_def(*stub, "survive-def-text", def_json).ok());
+        EXPECT_EQ(stats->compiles.load(), 3);
+        EXPECT_EQ(stats->live_nodes.load(), 2);
+
+        server->Shutdown(std::chrono::system_clock::now() + 2s);
+        server->Wait();
+    }
+    EXPECT_EQ(stats->live_nodes.load(), 0);
 }

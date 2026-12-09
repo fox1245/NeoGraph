@@ -518,7 +518,7 @@ creation.
 ## Streamable HTTP
 
 Remote transport is opt-in so the existing stdio-only target remains small and
-does not silently gain an HTTP/OpenSSL dependency:
+does not silently gain an HTTP server dependency:
 
 ```bash
 cmake -S . -B build-harness-http \

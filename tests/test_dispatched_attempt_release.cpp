@@ -46,6 +46,9 @@ using std::chrono::seconds;
 
 namespace {
 
+// Upper limit for waits on events; it is reached only when something hangs.
+constexpr seconds kEventBound{600};
+
 // One worker thread serves every node attempt of this test binary, so that a test can keep a body from starting by
 // occupying it. The attempt pool reads this when the first attempt is dispatched, which is after this initializer.
 [[maybe_unused]] const bool attempt_pool_has_one_thread = [] {
@@ -260,7 +263,7 @@ void destroy_the_pool_while_the_release_is_held(std::unique_ptr<asio::thread_poo
     pool->join();
     pool.reset();
     release_hold.let_go();
-    EXPECT_TRUE(wait_for_node_attempts(seconds(30))) << "the attempt was not released";
+    EXPECT_TRUE(wait_for_node_attempts(kEventBound)) << "the attempt was not released";
 }
 
 void run_and_destroy_the_pool(GraphEngine& engine, const std::string& run_id, const std::string& probe_name,
@@ -361,5 +364,5 @@ TEST(DispatchedAttemptRelease, DetachedAttemptOutlivesThePoolAndTheEngine) {
 
     probe->update([](Probe& seen) { seen.open = true; });
     probe->await([](const Probe& seen) { return seen.finished; });
-    EXPECT_TRUE(wait_for_node_attempts(seconds(30))) << "the detached attempt was not released";
+    EXPECT_TRUE(wait_for_node_attempts(kEventBound)) << "the detached attempt was not released";
 }

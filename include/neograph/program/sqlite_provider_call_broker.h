@@ -5,6 +5,7 @@
 #include <neograph/program/result.h>
 #include <neograph/types.h>
 #include <neograph/provider.h>
+#include <neograph/store_opened_in_another_process.h>
 #include <core/native_archive.h>
 #include <runtime/client.h>
 
@@ -17,6 +18,10 @@
 #include <string>
 #include <string_view>
 #include <vector>
+
+#if defined(NEOGRAPH_PROGRAM_TESTING)
+struct sqlite3;
+#endif
 
 namespace neograph::program {
 
@@ -156,6 +161,10 @@ private:
  * stays as it was and a Dispatched record that was restarted does not read as
  * uncertain. The row of such a call carries a marker (Record::opens_upload_session)
  * that lets reconcile_success() refuse an answer a resume could not continue.
+ * A child made by fork opens a journal of its own: the copy it inherited and any
+ * broker bound to it refuse every operation with StoreOpenedInAnotherProcess,
+ * including a call that was under way when the child was made, and destroying
+ * them leaves the parent's connection alone.
  */
 class NEOGRAPH_PROGRAM_API SQLiteProgramProviderCallJournal final {
 public:
@@ -285,6 +294,10 @@ public:
      */
     void reconcile_success(std::string_view owner_scope, std::string_view dispatch_id,
                            std::string evidence_identity, sp::runtime::Result completion);
+#if defined(NEOGRAPH_PROGRAM_TESTING)
+    /// The journal's database connection, for tests that watch what it does with it.
+    sqlite3* connection_for_testing() const noexcept;
+#endif
 
     struct Impl;
 private:

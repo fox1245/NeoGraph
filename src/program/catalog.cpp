@@ -5,10 +5,12 @@
 #include <neograph/program/store_call.h>
 #include <neograph/program/replay.h>
 
+#include "bundle_access.h"
 #include "canonical_json.h"
 #include "node_retry_budget.h"
 #include "catalog_access.h"
 #include "operation_lock.h"
+#include "record_v3_typed.h"
 #include "registry_access.h"
 
 #include <algorithm>
@@ -25,6 +27,7 @@
 #include <string_view>
 #include <tuple>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -258,25 +261,41 @@ std::map<std::uint32_t, detail::AdmittedNativeControlBinding> seal_native_bindin
     const RegistrySnapshot&                      registry,
     const std::vector<ExecutableIdentity>&       closure,
     const std::vector<CapabilityBindingReceipt>& receipts) {
+    auto sorted_closure = closure;
+    std::sort(sorted_closure.begin(), sorted_closure.end(), identity_less);
+    std::vector<const CapabilityBindingReceipt*> sorted_receipts;
+    sorted_receipts.reserve(receipts.size());
+    for (const auto& receipt : receipts) sorted_receipts.push_back(&receipt);
+    std::stable_sort(sorted_receipts.begin(), sorted_receipts.end(),
+                     [](const CapabilityBindingReceipt* lhs, const CapabilityBindingReceipt* rhs) {
+                         return identity_less(lhs->executable, rhs->executable);
+                     });
+
     std::map<std::uint32_t, detail::AdmittedNativeControlBinding> result;
     for (auto native : detail::RegistrySnapshotAccess::native_bindings(registry)) {
-        if (!contains_identity(closure, native.executable)) continue;
-        const auto manifest = registry.find(native.executable.kind, native.executable.name);
+        if (!std::binary_search(sorted_closure.begin(), sorted_closure.end(), native.executable,
+                                identity_less)) {
+            continue;
+        }
+        const auto* manifest = detail::RegistrySnapshotAccess::find_manifest(
+            registry, native.executable.kind, native.executable.name);
         if (!manifest || manifest->identity != native.executable ||
             manifest->effect_mode != EffectMode::TrustedNative) {
             throw std::logic_error(
                 "In-process native control bindings require a TrustedNative executable");
         }
-        const auto receipt = std::find_if(receipts.begin(), receipts.end(),
-                                          [&](const CapabilityBindingReceipt& candidate) {
-                                              return candidate.executable == native.executable;
-                                          });
-        if (receipt == receipts.end() || !native.binding.valid()) {
+        const auto receipt_it = std::lower_bound(
+            sorted_receipts.begin(), sorted_receipts.end(), native.executable,
+            [](const CapabilityBindingReceipt* candidate, const ExecutableIdentity& target) {
+                return identity_less(candidate->executable, target);
+            });
+        if (receipt_it == sorted_receipts.end() ||
+            (*receipt_it)->executable != native.executable || !native.binding.valid()) {
             throw std::logic_error(
                 "Admitted native control binding lacks its exact capability receipt");
         }
         const auto [ignored, inserted] = result.emplace(
-            native.import_slot, detail::AdmittedNativeControlBinding{native.import_slot, *receipt,
+            native.import_slot, detail::AdmittedNativeControlBinding{native.import_slot, **receipt_it,
                                                                      std::move(native.binding)});
         (void)ignored;
         if (!inserted) {
@@ -610,6 +629,16 @@ bool valid_orchestration_plan(const OrchestrationPlanRecord& plan,
     }
 
     bool has_execution = false;
+    std::unordered_set<std::string> awaited_bodies;
+    awaited_bodies.reserve(operations.size());
+    for (const auto& [op_id, operation] : operations) {
+        (void)op_id;
+        if (operation.contains("op") && operation["op"].is_string() &&
+            operation["op"].get<std::string_view>() == "await" &&
+            operation.contains("body") && operation["body"].is_string()) {
+            awaited_bodies.insert(operation["body"].get<std::string>());
+        }
+    }
     for (const auto& [id, operation] : operations) {
         const auto op = operation["op"].get<std::string>();
         if (op != "call_core" && op != "sequence" && op != "branch" && op != "loop" &&
@@ -676,17 +705,7 @@ bool valid_orchestration_plan(const OrchestrationPlanRecord& plan,
             if (!operation.contains("child_binding") || !operation["child_binding"].is_string() ||
                 operation["child_binding"].get<std::string>().empty())
                 return fail("spawn child binding is missing or malformed", id, "child_binding");
-            bool directly_joined = false;
-            for (const auto& candidate : operations) {
-                if (candidate.second["op"] == "await" &&
-                    candidate.second.contains("body") &&
-                    candidate.second["body"].is_string() &&
-                    candidate.second["body"].get<std::string>() == id) {
-                    directly_joined = true;
-                    break;
-                }
-            }
-            if (!directly_joined)
+            if (!awaited_bodies.contains(id))
                 return fail("spawn is not directly joined by await", id, "child_binding");
             has_execution = true;
         } else if (op == "await") {
@@ -985,7 +1004,7 @@ struct ProgramCatalog::Impl {
         recorded_capability_binder;
     graph::FailureTextRedactor failure_text_redactor;
 
-    // Held across store calls and suspensions by every operation that reads or fills `materialized`.
+    // Protects `materialized` lookups and insertions; never held across hot-path store awaits.
     mutable detail::OperationLock lock;
     std::unordered_map<std::string, std::shared_ptr<const detail::MaterializedProgram>>
         materialized;
@@ -1080,8 +1099,10 @@ asio::awaitable<ProgramVersion> ProgramCatalog::admit_composed_async(
             co_await impl_->program_store->get_bundle(admission.owner_scope, child_bundle_id);
         if (!stored_bundle) stored_bundle = co_await impl_->program_store->get_bundle(child_bundle_id);
         if (!stored_version || !stored_bundle ||
-            stored_version->serialize_canonical() != child.version.serialize_canonical() ||
-            stored_bundle->serialize_canonical() != child.bundle.serialize_canonical())
+            detail::ProgramVersionAccess::canonical_bytes(*stored_version) !=
+                detail::ProgramVersionAccess::canonical_bytes(child.version) ||
+            detail::ProgramBundleAccess::canonical_bytes(*stored_bundle) !=
+                detail::ProgramBundleAccess::canonical_bytes(child.bundle))
             throw std::invalid_argument("Composed child is not an exact admitted catalog value");
     }
     const auto receipts = composition.resolution.receipts;
@@ -1106,7 +1127,7 @@ asio::awaitable<ProgramVersion> ProgramCatalog::materialize_async(
     std::shared_ptr<const detail::MaterializedProgram>* isolated_materialization) {
     ProgramBundle bundle = [&]() {
         try {
-            return ProgramBundle::parse(input_bundle.serialize_canonical());
+            return ProgramBundle::parse(detail::ProgramBundleAccess::canonical_bytes(input_bundle));
         } catch (const std::exception& error) {
             AdmissionDiagnostics diagnostics("catalog");
             diagnostics.add("P_ADMIT_BUNDLE", "", "Program bundle failed canonical reparse",
@@ -1310,8 +1331,8 @@ asio::awaitable<ProgramVersion> ProgramCatalog::materialize_async(
         }
     }
 
-    const auto input_contract  = bundle.input_contract();
-    const auto output_contract = bundle.output_contract();
+    const auto& input_contract  = detail::ProgramBundleAccess::input_contract_ref(bundle);
+    const auto& output_contract = detail::ProgramBundleAccess::output_contract_ref(bundle);
     try {
         validate_contract_schema(input_contract, "/input_contract/schema");
     } catch (const std::exception& error) {
@@ -1435,22 +1456,32 @@ asio::awaitable<ProgramVersion> ProgramCatalog::materialize_async(
                      {"recomputed", std::string(to_string(expected_execution_guarantee))}});
         }
 
-        const auto profile_executables = admission.profile.allowed_executables();
+        auto       sorted_profile_executables = admission.profile.allowed_executables();
+        std::sort(sorted_profile_executables.begin(), sorted_profile_executables.end(),
+                  identity_less);
         const auto profile_modes       = admission.profile.allowed_effect_modes();
         const auto policy_capabilities = admission.policy.allowed_capabilities();
         const auto policy_effects      = admission.policy.allowed_effects();
         for (const auto& identity : closure->identities) {
-            if (!contains_identity(profile_executables, identity)) {
+            if (!std::binary_search(sorted_profile_executables.begin(),
+                                    sorted_profile_executables.end(), identity, identity_less)) {
                 diagnostics.add("P_ADMIT_POLICY", "/executable_registry_identities",
                                 "Exact executable identity is denied by the admission profile",
                                 identity_json(identity));
             }
         }
+        auto sorted_closure_identities = closure->identities;
+        std::sort(sorted_closure_identities.begin(), sorted_closure_identities.end(),
+                  identity_less);
         for (const auto& native :
              detail::RegistrySnapshotAccess::native_bindings(impl_->registry)) {
-            if (!contains_identity(closure->identities, native.executable)) continue;
-            const auto manifest =
-                impl_->registry.find(native.executable.kind, native.executable.name);
+            if (!std::binary_search(sorted_closure_identities.begin(),
+                                    sorted_closure_identities.end(), native.executable,
+                                    identity_less)) {
+                continue;
+            }
+            const auto* manifest = detail::RegistrySnapshotAccess::find_manifest(
+                impl_->registry, native.executable.kind, native.executable.name);
             if (!manifest || manifest->identity != native.executable ||
                 manifest->effect_mode != EffectMode::TrustedNative) {
                 diagnostics.add(
@@ -1482,7 +1513,8 @@ asio::awaitable<ProgramVersion> ProgramCatalog::materialize_async(
         }
         if (!impl_->host_identity.empty()) {
             for (const auto& identity : closure->identities) {
-                const auto manifest = impl_->registry.find(identity.kind, identity.name);
+                const auto* manifest = detail::RegistrySnapshotAccess::find_manifest(
+                    impl_->registry, identity.kind, identity.name);
                 if (!manifest || manifest->identity != identity) continue;
                 if (manifest->effect_mode == EffectMode::TrustedNative &&
                     manifest->attestation_id != impl_->host_identity) {
@@ -1495,18 +1527,42 @@ asio::awaitable<ProgramVersion> ProgramCatalog::materialize_async(
                 }
             }
         }
-        for (const auto& capability : closure->closure.capabilities) {
-            if (!contains_string(policy_capabilities, capability)) {
-                diagnostics.add("P_ADMIT_POLICY", "/capability_effect_closure/capabilities",
-                                "Required capability is denied by the policy snapshot",
-                                json{{"capability", capability}});
+        if (policy_capabilities.size() > 8 && closure->closure.capabilities.size() > 8) {
+            std::unordered_set<std::string_view> cap_set(policy_capabilities.begin(),
+                                                         policy_capabilities.end());
+            for (const auto& capability : closure->closure.capabilities) {
+                if (!cap_set.contains(capability)) {
+                    diagnostics.add("P_ADMIT_POLICY", "/capability_effect_closure/capabilities",
+                                    "Required capability is denied by the policy snapshot",
+                                    json{{"capability", capability}});
+                }
+            }
+        } else {
+            for (const auto& capability : closure->closure.capabilities) {
+                if (!contains_string(policy_capabilities, capability)) {
+                    diagnostics.add("P_ADMIT_POLICY", "/capability_effect_closure/capabilities",
+                                    "Required capability is denied by the policy snapshot",
+                                    json{{"capability", capability}});
+                }
             }
         }
-        for (const auto& effect : closure->closure.effects) {
-            if (!contains_string(policy_effects, effect)) {
-                diagnostics.add("P_ADMIT_POLICY", "/capability_effect_closure/effects",
-                                "Required effect is denied by the policy snapshot",
-                                json{{"effect", effect}});
+        if (policy_effects.size() > 8 && closure->closure.effects.size() > 8) {
+            std::unordered_set<std::string_view> eff_set(policy_effects.begin(),
+                                                         policy_effects.end());
+            for (const auto& effect : closure->closure.effects) {
+                if (!eff_set.contains(effect)) {
+                    diagnostics.add("P_ADMIT_POLICY", "/capability_effect_closure/effects",
+                                    "Required effect is denied by the policy snapshot",
+                                    json{{"effect", effect}});
+                }
+            }
+        } else {
+            for (const auto& effect : closure->closure.effects) {
+                if (!contains_string(policy_effects, effect)) {
+                    diagnostics.add("P_ADMIT_POLICY", "/capability_effect_closure/effects",
+                                    "Required effect is denied by the policy snapshot",
+                                    json{{"effect", effect}});
+                }
             }
         }
     }
@@ -1569,7 +1625,8 @@ asio::awaitable<ProgramVersion> ProgramCatalog::materialize_async(
         }
     }();
     if (expected_version &&
-        expected_version->serialize_canonical() != version.serialize_canonical()) {
+        detail::ProgramVersionAccess::canonical_bytes(*expected_version) !=
+            detail::ProgramVersionAccess::canonical_bytes(version)) {
         AdmissionDiagnostics mismatch(bundle.id());
         mismatch.add("P_RESOLVE_BINDING", "/core_materialization_receipt",
                      "Stored ProgramVersion does not match the current exact materialization",
@@ -1582,8 +1639,10 @@ asio::awaitable<ProgramVersion> ProgramCatalog::materialize_async(
     const auto catalog_lock = co_await impl_->lock.lock_async();
     const auto existing     = impl_->materialized.find(version.id());
     if (!isolate_binding && existing != impl_->materialized.end()) {
-        if (existing->second->version.serialize_canonical() != version.serialize_canonical() ||
-            existing->second->bundle.serialize_canonical() != bundle.serialize_canonical()) {
+        if (detail::ProgramVersionAccess::canonical_bytes(existing->second->version) !=
+                detail::ProgramVersionAccess::canonical_bytes(version) ||
+            detail::ProgramBundleAccess::canonical_bytes(existing->second->bundle) !=
+                detail::ProgramBundleAccess::canonical_bytes(bundle)) {
             AdmissionDiagnostics collision(bundle.id());
             collision.add("P_ADMIT_SEMANTIC_MISMATCH", "/id",
                           "Catalog identity collision has different canonical bytes");
@@ -1603,8 +1662,10 @@ asio::awaitable<ProgramVersion> ProgramCatalog::materialize_async(
         auto stored_bundle = co_await impl_->program_store->get_bundle(version_scope, bundle_id);
         if (!stored_bundle) stored_bundle = co_await impl_->program_store->get_bundle(bundle_id);
         if (!stored_version || !stored_bundle ||
-            stored_version->serialize_canonical() != version.serialize_canonical() ||
-            stored_bundle->serialize_canonical() != bundle.serialize_canonical()) {
+            detail::ProgramVersionAccess::canonical_bytes(*stored_version) !=
+                detail::ProgramVersionAccess::canonical_bytes(version) ||
+            detail::ProgramBundleAccess::canonical_bytes(*stored_bundle) !=
+                detail::ProgramBundleAccess::canonical_bytes(bundle)) {
             try {
                 co_await impl_->program_store->publish_admitted(bundle, version);
             } catch (const std::exception& error) {
@@ -1723,8 +1784,38 @@ asio::awaitable<ProgramVersion> ProgramCatalog::materialize_async(
 
     auto native_bindings =
         seal_native_bindings(impl_->registry, closure->identities, binding.receipts);
-    auto materialized = std::make_shared<detail::MaterializedProgram>(
-        detail::MaterializedProgram{bundle, version, generation, std::move(native_bindings)});
+    const bool  has_dynamic_expansion =
+        bundle.program_schema_version() >= PROGRAM_SCHEMA_VERSION_V4 &&
+        std::any_of(bundle.typed_orchestration_plan().nodes().begin(),
+                    bundle.typed_orchestration_plan().nodes().end(),
+                    [](const auto& node) {
+                        return node.operation() == ProgramOperationKind::ExpandTaskGraph;
+                    });
+    const auto  policy              = version.policy_snapshot();
+    const auto  policy_capabilities = policy.allowed_capabilities();
+    const auto  policy_effects      = policy.allowed_effects();
+    const auto& bundle_closure      = bundle.capability_effect_closure();
+    const auto  covers              = [](const std::vector<std::string>& available,
+                           const std::vector<std::string>& required) {
+        if (available.size() > 8 && required.size() > 8) {
+            std::unordered_set<std::string_view> allowed(available.begin(), available.end());
+            return std::all_of(required.begin(), required.end(),
+                               [&](const auto& item) { return allowed.contains(item); });
+        }
+        return std::all_of(required.begin(), required.end(),
+                           [&](const auto& item) { return contains_string(available, item); });
+    };
+    const bool policy_covers_closure = covers(policy_capabilities, bundle_closure.capabilities) &&
+                                       covers(policy_effects, bundle_closure.effects);
+    auto materialized = std::make_shared<detail::MaterializedProgram>(detail::MaterializedProgram{
+        bundle,
+        version,
+        generation,
+        std::move(native_bindings),
+        detail::ProgramBundleAccess::contract_record_fingerprint(input_contract),
+        detail::ProgramBundleAccess::contract_record_fingerprint(output_contract),
+        has_dynamic_expansion,
+        policy_covers_closure});
     if (isolate_binding) {
         if (isolated_materialization) *isolated_materialization = materialized;
     } else {
@@ -1893,45 +1984,35 @@ asio::awaitable<std::optional<ProgramVersion>> ProgramCatalog::resolve_version_w
                                                   std::move(binding));
 }
 
-asio::awaitable<std::optional<ProgramVersion>> ProgramCatalog::resolve_version_impl_async(
-    std::string                                         owner_scope,
-    std::string                                         id,
-    std::optional<CatalogCapabilityBinding>             supplied_binding,
-    std::shared_ptr<const detail::MaterializedProgram>* isolated_materialization) {
-    detail::validate_token(owner_scope, "Program resolve owner_scope");
-    const auto stored_value = co_await impl_->program_store->get_version(owner_scope, id);
-    if (!stored_value) co_return std::nullopt;
-    if (stored_value->ownership_scope() != owner_scope) co_return std::nullopt;
+namespace {
 
-    const auto stored_id    = stored_value->id();
-    const auto stored_bytes = stored_value->serialize_canonical();
+struct StoredProgramTuple {
+    ProgramVersion version;
+    ProgramBundle  bundle;
+};
 
-    // The version is the owner-bearing authority record. A bounded adapter
-    // may expose only its one immutable bundle; after the exact owner-
-    // qualified version has been established, that hash-addressed bundle is
-    // safe to load through the legacy view as a compatibility fallback.
+asio::awaitable<std::optional<StoredProgramTuple>> load_stored_program_tuple_async(
+    ProgramStore& store, const std::string& owner_scope, const std::string& id) {
+    auto stored_value = co_await store.get_version(owner_scope, id);
+    if (!stored_value || stored_value->ownership_scope() != owner_scope) {
+        co_return std::nullopt;
+    }
+
+    const std::string stored_id        = stored_value->id();
     const std::string stored_bundle_id = stored_value->bundle_id();
-    auto bundle_value = co_await impl_->program_store->get_bundle(owner_scope, stored_bundle_id);
-    if (!bundle_value) bundle_value = co_await impl_->program_store->get_bundle(stored_bundle_id);
+    auto              bundle_value     = co_await store.get_bundle(owner_scope, stored_bundle_id);
+    if (!bundle_value) bundle_value = co_await store.get_bundle(stored_bundle_id);
     if (!bundle_value) {
         AdmissionDiagnostics diagnostics(stored_id);
         diagnostics.add("P_RESOLVE_STORE", "/bundle_id",
                         "Stored ProgramVersion references a missing ProgramBundle",
-                        json{{"bundle_id", stored_value->bundle_id()}});
+                        json{{"bundle_id", stored_bundle_id}});
         diagnostics.throw_error();
     }
-    const auto bundle_bytes = bundle_value->serialize_canonical();
+    co_return StoredProgramTuple{std::move(*stored_value), std::move(*bundle_value)};
+}
 
-    if (!supplied_binding) {
-        const auto lock  = co_await impl_->lock.lock_async();
-        const auto known = impl_->materialized.find(stored_id);
-        if (known != impl_->materialized.end() &&
-            known->second->version.serialize_canonical() == stored_bytes &&
-            known->second->bundle.serialize_canonical() == bundle_bytes) {
-            co_return known->second->version;
-        }
-    }
-
+StoredProgramTuple parse_stored_program_tuple(std::string_view stored_bytes, std::string_view bundle_bytes) {
     ProgramVersion stored = [&]() {
         try {
             return ProgramVersion::parse(stored_bytes);
@@ -1943,8 +2024,6 @@ asio::awaitable<std::optional<ProgramVersion>> ProgramCatalog::resolve_version_i
             diagnostics.throw_error();
         }
     }();
-    if (stored.ownership_scope() != owner_scope) co_return std::nullopt;
-
     ProgramBundle bundle = [&]() {
         try {
             return ProgramBundle::parse(bundle_bytes);
@@ -1956,6 +2035,36 @@ asio::awaitable<std::optional<ProgramVersion>> ProgramCatalog::resolve_version_i
             diagnostics.throw_error();
         }
     }();
+    return StoredProgramTuple{std::move(stored), std::move(bundle)};
+}
+
+}  // namespace
+
+asio::awaitable<std::optional<ProgramVersion>> ProgramCatalog::resolve_version_impl_async(
+    std::string                                         owner_scope,
+    std::string                                         id,
+    std::optional<CatalogCapabilityBinding>             supplied_binding,
+    std::shared_ptr<const detail::MaterializedProgram>* isolated_materialization) {
+    detail::validate_token(owner_scope, "Program resolve owner_scope");
+    const auto loaded = co_await load_stored_program_tuple_async(*impl_->program_store, owner_scope, id);
+    if (!loaded) co_return std::nullopt;
+
+    const auto             stored_id    = loaded->version.id();
+    const std::string_view stored_bytes = detail::ProgramVersionAccess::canonical_bytes(loaded->version);
+    const std::string_view bundle_bytes = detail::ProgramBundleAccess::canonical_bytes(loaded->bundle);
+
+    if (!supplied_binding) {
+        const auto lock  = co_await impl_->lock.lock_async();
+        const auto known = impl_->materialized.find(stored_id);
+        if (known != impl_->materialized.end() &&
+            detail::ProgramVersionAccess::canonical_bytes(known->second->version) == stored_bytes &&
+            detail::ProgramBundleAccess::canonical_bytes(known->second->bundle) == bundle_bytes) {
+            co_return known->second->version;
+        }
+    }
+
+    auto [stored, bundle] = parse_stored_program_tuple(stored_bytes, bundle_bytes);
+    if (stored.ownership_scope() != owner_scope) co_return std::nullopt;
 
     ProgramAdmission admission{stored.ownership_scope(), stored.admission_profile(),
                                stored.policy_snapshot(), stored.dependency_receipts()};
@@ -1973,15 +2082,20 @@ std::optional<ProgramVersion> ProgramCatalog::find_version(std::string_view id) 
 
 asio::awaitable<std::optional<ProgramVersion>> ProgramCatalog::find_version_async(
     std::string id) const {
-    const auto lock  = co_await impl_->lock.lock_async();
-    const auto known = impl_->materialized.find(id);
-    if (known == impl_->materialized.end()) co_return std::nullopt;
-    const std::string known_scope = known->second->version.ownership_scope();
+    std::shared_ptr<const detail::MaterializedProgram> entry;
+    {
+        const auto lock  = co_await impl_->lock.lock_async();
+        const auto known = impl_->materialized.find(id);
+        if (known == impl_->materialized.end()) co_return std::nullopt;
+        entry = known->second;
+    }
+    const std::string known_scope = entry->version.ownership_scope();
     const auto        stored      = co_await impl_->program_store->get_version(known_scope, id);
-    if (!stored || stored->serialize_canonical() != known->second->version.serialize_canonical()) {
+    if (!stored || detail::ProgramVersionAccess::canonical_bytes(*stored) !=
+                       detail::ProgramVersionAccess::canonical_bytes(entry->version)) {
         co_return std::nullopt;
     }
-    co_return known->second->version;
+    co_return entry->version;
 }
 
 std::optional<ProgramVersion> ProgramCatalog::find_version(std::string_view owner_scope,
@@ -1994,15 +2108,20 @@ std::optional<ProgramVersion> ProgramCatalog::find_version(std::string_view owne
 asio::awaitable<std::optional<ProgramVersion>> ProgramCatalog::find_version_async(
     std::string owner_scope, std::string id) const {
     detail::validate_token(owner_scope, "Program find owner_scope");
-    const auto lock  = co_await impl_->lock.lock_async();
-    const auto known = impl_->materialized.find(id);
-    if (known == impl_->materialized.end() ||
-        known->second->version.ownership_scope() != owner_scope)
-        co_return std::nullopt;
+    std::shared_ptr<const detail::MaterializedProgram> entry;
+    {
+        const auto lock  = co_await impl_->lock.lock_async();
+        const auto known = impl_->materialized.find(id);
+        if (known == impl_->materialized.end() ||
+            known->second->version.ownership_scope() != owner_scope)
+            co_return std::nullopt;
+        entry = known->second;
+    }
     const auto stored = co_await impl_->program_store->get_version(owner_scope, id);
-    if (!stored || stored->serialize_canonical() != known->second->version.serialize_canonical())
+    if (!stored || detail::ProgramVersionAccess::canonical_bytes(*stored) !=
+                       detail::ProgramVersionAccess::canonical_bytes(entry->version))
         co_return std::nullopt;
-    co_return known->second->version;
+    co_return entry->version;
 }
 
 // ---- What the runtime uses to pin an admitted version ----
@@ -2024,7 +2143,6 @@ asio::awaitable<std::optional<ProgramVersion>> detail::CatalogRuntimeAccess::loa
     const ProgramCatalog& catalog, std::string owner_scope, std::string version_id) {
     detail::validate_token(owner_scope, "Program version owner_scope");
     detail::validate_token(version_id, "Program version id");
-    const auto lock = co_await catalog.impl_->lock.lock_async();
     co_return co_await catalog.impl_->program_store->get_version(owner_scope, version_id);
 }
 
@@ -2036,25 +2154,75 @@ std::shared_ptr<const detail::MaterializedProgram> detail::CatalogRuntimeAccess:
 
 asio::awaitable<std::shared_ptr<const detail::MaterializedProgram>>
 detail::CatalogRuntimeAccess::pin_async(const ProgramCatalog& catalog, ProgramVersion version) {
-    const auto lock  = co_await catalog.impl_->lock.lock_async();
-    const auto found = catalog.impl_->materialized.find(version.id());
-    if (found == catalog.impl_->materialized.end() ||
-        found->second->version.serialize_canonical() != version.serialize_canonical()) {
-        throw ProgramDiagnosticError(start_not_admitted(version.id()));
+    std::shared_ptr<const detail::MaterializedProgram> entry;
+    {
+        const auto lock  = co_await catalog.impl_->lock.lock_async();
+        const auto found = catalog.impl_->materialized.find(version.id());
+        if (found == catalog.impl_->materialized.end() ||
+            detail::ProgramVersionAccess::canonical_bytes(found->second->version) !=
+                detail::ProgramVersionAccess::canonical_bytes(version)) {
+            throw ProgramDiagnosticError(start_not_admitted(version.id()));
+        }
+        entry = found->second;
     }
     const std::string version_scope = version.ownership_scope();
     const std::string version_id    = version.id();
-    const std::string bundle_id     = found->second->bundle.id();
+    const std::string bundle_id     = entry->bundle.id();
     const auto        stored_version =
         co_await catalog.impl_->program_store->get_version(version_scope, version_id);
     auto stored_bundle = co_await catalog.impl_->program_store->get_bundle(version_scope, bundle_id);
     if (!stored_bundle) stored_bundle = co_await catalog.impl_->program_store->get_bundle(bundle_id);
     if (!stored_version || !stored_bundle ||
-        stored_version->serialize_canonical() != found->second->version.serialize_canonical() ||
-        stored_bundle->serialize_canonical() != found->second->bundle.serialize_canonical()) {
+        detail::ProgramVersionAccess::canonical_bytes(*stored_version) !=
+            detail::ProgramVersionAccess::canonical_bytes(entry->version) ||
+        detail::ProgramBundleAccess::canonical_bytes(*stored_bundle) !=
+            detail::ProgramBundleAccess::canonical_bytes(entry->bundle)) {
         throw ProgramDiagnosticError(start_not_admitted(version.id()));
     }
-    co_return found->second;
+    co_return entry;
+}
+
+asio::awaitable<std::shared_ptr<const detail::MaterializedProgram>>
+detail::CatalogRuntimeAccess::resolve_and_pin_async(ProgramCatalog& catalog,
+                                                    std::string     owner_scope,
+                                                    std::string     version_id) {
+    detail::validate_token(owner_scope, "Program resolve owner_scope");
+    const auto loaded =
+        co_await load_stored_program_tuple_async(*catalog.impl_->program_store, owner_scope, version_id);
+    if (!loaded) co_return nullptr;
+
+    const auto             stored_id    = loaded->version.id();
+    const std::string_view stored_bytes = detail::ProgramVersionAccess::canonical_bytes(loaded->version);
+    const std::string_view bundle_bytes = detail::ProgramBundleAccess::canonical_bytes(loaded->bundle);
+
+    {
+        const auto lock  = co_await catalog.impl_->lock.lock_async();
+        const auto known = catalog.impl_->materialized.find(stored_id);
+        if (known != catalog.impl_->materialized.end() &&
+            detail::ProgramVersionAccess::canonical_bytes(known->second->version) == stored_bytes &&
+            detail::ProgramBundleAccess::canonical_bytes(known->second->bundle) == bundle_bytes) {
+            co_return known->second;
+        }
+    }
+
+    auto [stored, bundle] = parse_stored_program_tuple(stored_bytes, bundle_bytes);
+    if (stored.ownership_scope() != owner_scope) co_return nullptr;
+
+    ProgramAdmission admission{stored.ownership_scope(), stored.admission_profile(),
+                               stored.policy_snapshot(), stored.dependency_receipts()};
+    const auto       guarantee = stored.execution_guarantee();
+    const auto       materialized_version = co_await catalog.materialize_async(
+        std::move(bundle), std::move(admission), std::nullopt, std::move(stored), false, guarantee, nullptr);
+    {
+        const auto lock  = co_await catalog.impl_->lock.lock_async();
+        const auto known = catalog.impl_->materialized.find(materialized_version.id());
+        if (known != catalog.impl_->materialized.end() &&
+            detail::ProgramVersionAccess::canonical_bytes(known->second->version) == stored_bytes &&
+            detail::ProgramBundleAccess::canonical_bytes(known->second->bundle) == bundle_bytes) {
+            co_return known->second;
+        }
+    }
+    throw ProgramDiagnosticError(start_not_admitted(version_id));
 }
 
 std::shared_ptr<const detail::MaterializedProgram> detail::CatalogRuntimeAccess::pin_with_binding(

@@ -19,6 +19,10 @@
 
 namespace neograph::program {
 
+namespace detail {
+class ForkCompatibilityAccess;
+}  // namespace detail
+
 /** Exact source coordinate. An empty/latest-checkpoint reference is never accepted. */
 struct ExactProgramCheckpointReference {
     std::string source_run_id;
@@ -110,7 +114,8 @@ struct ForkInitialResumeBinding {
 class NEOGRAPH_PROGRAM_API ForkCompatibilityReceipt {
 
 public:
-    static constexpr std::uint32_t STORAGE_SCHEMA_VERSION = 2;
+    static constexpr std::uint32_t MIN_STORAGE_SCHEMA_VERSION = 1;
+    static constexpr std::uint32_t STORAGE_SCHEMA_VERSION     = 2;
 
     explicit ForkCompatibilityReceipt(ForkCompatibilityReceiptData data);
     static ForkCompatibilityReceipt parse(std::string_view stored_bytes);
@@ -134,6 +139,8 @@ public:
 private:
     struct Impl;
     explicit ForkCompatibilityReceipt(std::shared_ptr<const Impl> impl);
+    static ForkCompatibilityReceipt parse_json(const json& value);
+    friend class detail::ForkCompatibilityAccess;
     std::shared_ptr<const Impl> impl_;
 };
 

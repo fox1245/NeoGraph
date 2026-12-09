@@ -182,6 +182,17 @@ After a chunk of tasks settles, a task whose child failed with a failure the nod
 - The retry happens at the next scan of the graph, like any task that becomes ready: a task that depends on the retried one waits, and under the `fail_fast` policy a retryable failure does not cancel the other tasks.
 - A crash before the next attempt starts relaunches the same attempt; its child already holds the failure, so the decision is made again the same way.
 
+## A task whose child pauses
+
+When a task's child pauses (`Interrupted`) or ends `AmbiguousEffect`, the task stays `active` in the fragment record with its `child_run_id`, attempt number and attempt identity, unless the ranking below cancels it, and it is never retried with a new child. At the end of the chunk, the expansion ranks its tasks by the join rule:
+
+- Cancellation ranks first, except that cancelling a run while an awaited child is `AmbiguousEffect` is refused: a cancellation of the run, of an ancestor, or of the expansion's scope that arrives while the expansion runs ends it, with its non-ambiguous paused tasks recorded `cancelled` and their children cancelled while any `AmbiguousEffect` task and its child are kept. Cancelling a paused run without `AmbiguousEffect` descendants cancels the children it waits on.
+- Under `fail_fast` beside a failed task, an ordinary question is not asked: that task is recorded `cancelled` (`P_TASK_FAIL_FAST`) and its child is cancelled, and so are the tasks that have not started. A task paused on an uncertain effect (`kind == "tool_effect_reconciliation"`) is never cancelled by `fail_fast`: the expansion pauses only on such tasks and, once they have settled, ends `Failed` unless a task's child ended `AmbiguousEffect`.
+- Otherwise the expansion pauses on every paused task. Under `collect` it does so even beside a failure, and, once every task has settled, it reports the failure unless a task's child ended `AmbiguousEffect`.
+- When the expansion pauses, the parent ends `Interrupted`, and resuming or reconciling the parent is refused with `P_CHILD_INTERRUPTED`; `witness.child_run_ids` lists the children the expansion still waits on. An uncertain effect is reported before an ordinary question, whatever the fragment task order.
+- A task whose child ended `AmbiguousEffect`, when the expansion pauses on no task, ends the parent `AmbiguousEffect`, records its awaited children, and keeps the child; resuming or reconciling that parent is likewise refused with `P_CHILD_INTERRUPTED`.
+- Once every child the expansion waits on has ended, the runtime continues the parent from `Interrupted` or `AmbiguousEffect`, and each paused task rejoins its existing child with the same attempt.
+
 ## Plan repair
 
 A model's first plan is often invalid. Plan repair asks again, with the violations in the prompt, a bounded number of times. It is a pattern over existing mechanisms, not a new plan operation: a Core graph `plan -> intake -> (plan again)` where `intake` is a registered pure node. The run's budgets, the provider call journal and the Core checkpoints give the loop what it needs: bounded attempts, a ceiling on tokens and money, a deadline, and a recorded state, so a resumed run does not ask the model again for an answer it already has.

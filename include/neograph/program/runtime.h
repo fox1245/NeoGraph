@@ -206,6 +206,7 @@ struct ProgramExecutorIdentity {
       /// Host-owned SDK custody for native provider histories and outcomes.
       /// Null never enables a portable/native fallback during durable restore.
       std::shared_ptr<sp::NativeArchive> native_history_archive;
+      bool portable_provider_history_without_archive = false;
       /// #543: a fork repeats the provider calls its paused invocation made, and
       /// a durable journal replays them (SQLiteProgramProviderCallJournal). When
       /// the journal has the source's call at the same position but can neither

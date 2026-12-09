@@ -1,6 +1,7 @@
 #include <neograph/a2a/a2a_caller_node.h>
 
 #include <neograph/graph/state.h>
+#include <neograph/provider.h>
 
 #include <atomic>
 #include <cstdint>
@@ -71,6 +72,8 @@ asio::awaitable<NodeOutput> A2ACallerNode::run(NodeInput in) {
         params.message.task_id = task_id_val.get<std::string>();
     if (context_id_val.is_string() && !context_id_val.get<std::string>().empty())
         params.message.context_id = context_id_val.get<std::string>();
+
+    co_await ::neograph::detail::ensure_effect_durability_barrier_async(nullptr);
 
     auto task = co_await client_->send_message_async(params);
 

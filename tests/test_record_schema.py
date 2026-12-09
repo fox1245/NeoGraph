@@ -11,8 +11,10 @@ table set of tests/fixtures/record_schema/sparse generates.
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import importlib.util
+import io
 import json
 import os
 import shutil
@@ -336,6 +338,29 @@ def _write_with_texts(path: Path, placements: Sequence[Tuple[Sequence[Any], str,
     path.write_text(written + "\n", encoding="utf-8")
 
 
+def _run_cli_in_process(argv: Sequence[str]) -> subprocess.CompletedProcess:
+    out_buf = io.StringIO()
+    err_buf = io.StringIO()
+    rc = 0
+    with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
+        try:
+            rc = record_schema.main(list(argv))
+        except SystemExit as exc:
+            if exc.code is None:
+                rc = 0
+            elif isinstance(exc.code, int):
+                rc = exc.code
+            else:
+                print(str(exc.code), file=err_buf)
+                rc = 1
+    return subprocess.CompletedProcess(
+        args=[str(SCRIPT), *argv],
+        returncode=rc,
+        stdout=out_buf.getvalue(),
+        stderr=err_buf.getvalue(),
+    )
+
+
 class RecordSchemaTests(unittest.TestCase):
     maxDiff = None
 
@@ -352,29 +377,28 @@ class RecordSchemaTests(unittest.TestCase):
         self, schema_dir: Path, json_schema_dir: Path, out_cpp: Path, env: Optional[Dict[str, str]] = None,
         extra: Sequence[str] = (),
     ) -> subprocess.CompletedProcess:
+        argv = [
+            "generate",
+            "--schema-dir",
+            str(schema_dir),
+            "--json-schema-dir",
+            str(json_schema_dir),
+            "--output",
+            str(out_cpp),
+            *extra,
+        ]
+        if env is None:
+            return _run_cli_in_process(argv)
         return subprocess.run(
-            [
-                sys.executable,
-                str(SCRIPT),
-                "generate",
-                "--schema-dir",
-                str(schema_dir),
-                "--json-schema-dir",
-                str(json_schema_dir),
-                "--output",
-                str(out_cpp),
-                *extra,
-            ],
+            [sys.executable, str(SCRIPT), *argv],
             capture_output=True,
             text=True,
             env=env,
         )
 
     def _run_check_records(self, db_path: Path, schema_dir: Path = SCHEMA_DIR) -> subprocess.CompletedProcess:
-        return subprocess.run(
+        return _run_cli_in_process(
             [
-                sys.executable,
-                str(SCRIPT),
                 "check-records",
                 "--schema-dir",
                 str(schema_dir),
@@ -382,9 +406,7 @@ class RecordSchemaTests(unittest.TestCase):
                 str(COLUMNS_FILE),
                 "--db",
                 str(db_path),
-            ],
-            capture_output=True,
-            text=True,
+            ]
         )
 
     def _apply(self, s_dir: Path, js_dir: Path, edits: Sequence[Edit]) -> None:

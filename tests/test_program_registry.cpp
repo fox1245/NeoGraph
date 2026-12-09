@@ -442,3 +442,71 @@ TEST(RegistrySnapshotTest, CopiedCallableSurvivesBuilderAndCallerMutation) {
     EXPECT_EQ(graph.nodes.size(), 1U);
     EXPECT_EQ(calls.load(), 1);
 }
+
+TEST(RegistrySnapshotTest, Scale1000ExecutablesLookupAndFingerprintParity) {
+    auto build_large = [](bool reverse) {
+        RegistrySnapshotBuilder builder;
+        auto add_group = [&](int i) {
+            const std::string suffix =
+                std::string(3 - std::min<std::size_t>(3, std::to_string(i).size()), '0') +
+                std::to_string(i);
+            const auto prov_manifest = executable(
+                ExecutableKind::Provider, "prov-" + suffix, "1.0.0", digest('a'), "attestation:p");
+            const auto tool_manifest = executable(
+                ExecutableKind::Tool, "tool-" + suffix, "1.0.0", digest('b'), "attestation:t",
+                EffectMode::Brokered, {"cap:a"}, {"eff:b"}, {prov_manifest.identity});
+            const auto red_manifest = executable(
+                ExecutableKind::Reducer, "red-" + suffix, "1.0.0", digest('c'), "attestation:r");
+            const auto imp_manifest = executable(
+                ExecutableKind::Imported, "imp-" + suffix, "1.0.0", digest('b'),
+                "attestation:imp");
+            builder.add_provider(prov_manifest, ProviderMetadata{json::object(), json::object()});
+            builder.add_tool(tool_manifest, ToolMetadata{json::object(), json::object()});
+            builder.add_reducer(red_manifest,
+                                [](const json&, const json& incoming) { return json(incoming); });
+            builder.add_imported(
+                imp_manifest, ImportedExecutableMetadata{"mod", "imp-" + suffix, digest('d'),
+                                                         tool_manifest.identity});
+        };
+        if (reverse) {
+            for (int i = 249; i >= 0; --i) add_group(i);
+        } else {
+            for (int i = 0; i < 250; ++i) add_group(i);
+        }
+        return std::move(builder).build();
+    };
+
+    const auto asc = build_large(false);
+    const auto rev = build_large(true);
+    EXPECT_EQ(asc.identities().size(), 1000U);
+    EXPECT_EQ(asc.fingerprint(), rev.fingerprint());
+    EXPECT_EQ(asc.serialize_canonical(), rev.serialize_canonical());
+
+    for (const int idx : {0, 1, 123, 249}) {
+        const std::string suffix =
+            std::string(3 - std::min<std::size_t>(3, std::to_string(idx).size()), '0') +
+            std::to_string(idx);
+        const auto tool = asc.find(ExecutableKind::Tool, "tool-" + suffix);
+        ASSERT_TRUE(tool.has_value());
+        const auto* tool_ptr = neograph::program::detail::RegistrySnapshotAccess::find_manifest(
+            asc, ExecutableKind::Tool, "tool-" + suffix);
+        ASSERT_NE(tool_ptr, nullptr);
+        EXPECT_EQ(tool_ptr->identity, tool->identity);
+
+        const auto& imp_ref = neograph::program::detail::RegistrySnapshotAccess::require_manifest(
+            asc, ExecutableKind::Imported, "imp-" + suffix);
+        EXPECT_EQ(imp_ref.required_capabilities, std::vector<std::string>{"cap:a"});
+        EXPECT_EQ(imp_ref.declared_effects, std::vector<std::string>{"eff:b"});
+    }
+
+    EXPECT_FALSE(asc.find(ExecutableKind::Tool, "tool-999").has_value());
+    EXPECT_FALSE(asc.find(ExecutableKind::Node, "tool-000").has_value());
+    EXPECT_EQ(
+        neograph::program::detail::RegistrySnapshotAccess::find_manifest(
+            asc, ExecutableKind::Tool, "missing"),
+        nullptr);
+    EXPECT_THROW(
+        (void)neograph::program::detail::RegistrySnapshotAccess::require_manifest(
+            asc, ExecutableKind::Tool, "missing"),
+        std::out_of_range);
+}

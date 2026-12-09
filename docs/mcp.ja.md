@@ -1,4 +1,4 @@
-<!-- neograph-i18n: source=docs/mcp.md locale=ja source_sha256=b9bf9962a4940a79256307c271914555f4c900c6f3ae49155c71703f8c96c16e -->
+<!-- neograph-i18n: source=docs/mcp.md locale=ja source_sha256=6dc09368cd1d61b3fb195bd3d4927a0ea2eefaf839ccaff4717ed33c15059b65 -->
 # MCP: グラフをツールとして公開する、ツールを使うグラフを作る
 
 **Languages:** [English](mcp.md) | [한국어](mcp.ko.md) | [日本語](mcp.ja.md) | [简体中文](mcp.zh-CN.md)
@@ -16,6 +16,8 @@ Model Context Protocol(MCP)は、クライアントがサーバーのツール�
 | Streamable HTTP サーバー | `neograph::mcp_http_server` | `NEOGRAPH_BUILD_MCP_HTTP_SERVER`(**オフ**) | なし |
 
 `NEOGRAPH_BUILD_MCP`(オン)が、クライアントと stdio サーバーのオプションの既定値を決めます。HTTP サーバーは自分で有効にする必要があります。Python パッケージには MCP サーバーがありません。Python でサーバーを作るには、公式の MCP Python SDK を使い、ツール関数の中でコンパイル済みのエンジンを呼び出してください。
+
+すべての MCP ターゲット（`neograph::mcp`、`neograph::mcp_server`、`neograph::mcp_http_server`、`<neograph/mcp/json_schema.h>`）は `neomcp` に委譲されます（MCP を有効にしたオフラインビルドでは `NEOGRAPH_NEOMCP_SOURCE_DIR` と `NEOGRAPH_FETCH_NEOMCP=OFF` を設定してください）。`neograph::mcp`（`NEOGRAPH_BUILD_MCP_CLIENT`）は `libcurl >= 8.5.0` 上で Streamable HTTP を実行し、標準のプロキシ環境変数（`http_proxy`、`https_proxy`、`ALL_PROXY`、`NO_PROXY`）に従い、TLS 証明書検証を常に有効に保ち、`307`/`308` リダイレクトはエンドポイントのオリジン内でのみ追跡します。`NEOGRAPH_BUILD_ASYNC` も OpenSSL も不要であり、`neograph::mcp_http_server` も同様にどちらも必要としません。JSON Schema の `pattern` 制約は線形時間の RE2 を使用します（後方参照や先読み・後読みなど RE2 が未対応のパターンはスキーマのコンパイル時に拒否されます）。
 
 ## プロトコルのバージョン
 

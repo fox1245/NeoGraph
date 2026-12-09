@@ -10,12 +10,17 @@ and `LICENSE` when redistributing the engine or Python wheels.
 | Component | Source or upstream license | License | Distribution / use |
 |---|---|---|---|
 | SchemaProvider | [SDK LICENSE](https://github.com/fox1245/SchemaProvider/blob/main/LICENSE) | MIT, Copyright (c) 2026 fox1245 | SDK implementation linked into NeoGraph |
-| yyjson | [`deps/yyjson/LICENSE`](deps/yyjson/LICENSE) | MIT | Vendored C implementation compiled into the engine |
+| neojson | [Upstream LICENSE](https://github.com/fox1245/neojson/blob/main/LICENSE) | MIT, Copyright (c) 2026 fox1245 | JSON DOM implementation linked into NeoGraph |
+| neomcp | [Upstream LICENSE](https://github.com/fox1245/neomcp/blob/v0.4.0/LICENSE), [NOTICE](https://github.com/fox1245/neomcp/blob/v0.4.0/NOTICE) | MIT, Copyright (c) 2026 fox1245 (includes MCP specification & ext-tasks derived schemas under MIT / Apache 2.0) | MCP protocol implementation wired into `neograph::mcp*` targets |
+| RE2 | [Upstream LICENSE](https://github.com/google/re2/blob/2025-11-05/LICENSE) | BSD 3-Clause | Linear-time regular expression matcher linked via `neomcp::schema` |
+| Abseil C++ | [Upstream LICENSE](https://github.com/abseil/abseil-cpp/blob/20260817.0/LICENSE) | Apache 2.0 | Base C++ libraries reached by RE2 via `neomcp::schema` |
+| yyjson | [`deps/yyjson/LICENSE`](deps/yyjson/LICENSE) | MIT | Vendored C implementation used by SchemaProvider (`YYJSON_ROOT`) and canonical-JSON test oracle |
 | standalone Asio | [`COPYING`](deps/asio/COPYING), [`LICENSE_1_0.txt`](deps/asio/LICENSE_1_0.txt) | Boost Software License 1.0 | Vendored headers for the engine and SDK coroutine / network runtime |
 | cpp-httplib | [Upstream LICENSE](https://github.com/yhirose/cpp-httplib/blob/master/LICENSE); `deps/httplib.h` | MIT | Vendored headers for NeoGraph HTTP transports; both upstream and vendored-header copyright notices are retained |
 | moodycamel::ConcurrentQueue | [`deps/concurrentqueue.h`](deps/concurrentqueue.h) | BSD 2-Clause, also offered under Boost 1.0 | Vendored queue; BSD notice reproduced in the full notices |
 | QuickJS | [`deps/quickjs/LICENSE`](deps/quickjs/LICENSE), source-file headers | MIT | Vendored engine for the optional JavaScript Program control runtime; includes per-file attributions |
 | Unicode data | [Unicode License V3](https://www.unicode.org/license.txt) | Unicode-3.0 | Generated Unicode tables in QuickJS |
+| Zstandard (zstd) | [`deps/zstd/LICENSE`](deps/zstd/LICENSE); `deps/zstd/lib/dictBuilder/divsufsort.c` | BSD 3-Clause, also offered under GPL 2.0 (`divsufsort` MIT) | Vendored C library for optional Program binary record compression (BSD selected; dictionary builder linked only by tests); notices reproduced in Section 23 of the full notices |
 | pybind11 | [Upstream LICENSE](https://github.com/pybind/pybind11/blob/v3.1.0/LICENSE) | BSD 3-Clause | Header code compiled into the Python extension; release Python build dependency pinned to 3.1.0, matching the direct-CMake fallback; selected headers in rebuilt artifacts must be verified |
 | SHA-Intrinsics adaptation | [Pinned source notice](https://github.com/noloader/SHA-Intrinsics/blob/d03795497f3e4576083fc2cd8fe0b924f24d0bb2/sha256-x86.c) | Public domain | SHA intrinsic register layout in `src/core/sha256.cpp`; attribution to Jeffrey Walton, Intel and Sean Gulley / miTLS |
 | cppdotenv | [`deps/cppdotenv/LICENSE`](deps/cppdotenv/LICENSE) | MIT | Vendored example `.env` reader |
@@ -37,7 +42,7 @@ linking alone does not determine whether it is distributed.
 
 | Component | Upstream license | License | Use |
 |---|---|---|---|
-| curl / libcurl | [curl 8.22.0 COPYING](https://github.com/curl/curl/blob/curl-8_22_0/COPYING) | curl license | SchemaProvider HTTP transport and optional NeoGraph HTTP/2 pool |
+| curl / libcurl | [curl 8.22.0 COPYING](https://github.com/curl/curl/blob/curl-8_22_0/COPYING) | curl license | SchemaProvider HTTP transport, neograph::mcp Streamable HTTP client, and optional NeoGraph HTTP/2 pool |
 | nghttp2 | [COPYING](https://github.com/nghttp2/nghttp2/blob/master/COPYING) | MIT | HTTP/2 support in libcurl |
 | OpenSSL 3 | [LICENSE.txt](https://github.com/openssl/openssl/blob/openssl-3.5/LICENSE.txt) | Apache 2.0 | SDK cryptography, TLS in libcurl and NeoGraph transports |
 | PostgreSQL / libpq | [COPYRIGHT](https://github.com/postgres/postgres/blob/REL_17_STABLE/COPYRIGHT) | PostgreSQL license | `neograph::postgres` checkpoint storage |

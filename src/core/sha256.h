@@ -9,6 +9,9 @@
 
 namespace neograph::detail {
 
+// The length of a SHA-256 digest, in bytes.
+inline constexpr std::size_t SHA256_DIGEST_BYTES = 32;
+
 // Internal selectors support independent correctness checks without mutable
 // process-wide overrides. This header is not part of the installed SDK.
 enum class Sha256Backend { Automatic, Portable, X86Sha, Arm64Sha };
@@ -26,7 +29,7 @@ constexpr bool sha256_x86_features_supported(std::uint32_t maximum_leaf,
 NEOGRAPH_API bool sha256_backend_available(Sha256Backend backend) noexcept;
 // True when any hardware backend (X86Sha or Arm64Sha) is available; Automatic then uses it.
 NEOGRAPH_API bool sha256_hardware_available() noexcept;
-NEOGRAPH_API std::array<std::uint8_t, 32> sha256_digest(
+NEOGRAPH_API std::array<std::uint8_t, SHA256_DIGEST_BYTES> sha256_digest(
     std::string_view input, Sha256Backend backend = Sha256Backend::Automatic);
 
 // SHA-256 of input given in pieces of any size, so a large file is hashed without being held in memory.
@@ -35,7 +38,7 @@ class NEOGRAPH_API Sha256Stream {
 public:
     explicit Sha256Stream(Sha256Backend backend = Sha256Backend::Automatic);
     void update(std::string_view input);
-    std::array<std::uint8_t, 32> finish();
+    std::array<std::uint8_t, SHA256_DIGEST_BYTES> finish();
 
 private:
     using Compressor = void (*)(std::uint32_t*, const std::uint8_t*, std::size_t) noexcept;

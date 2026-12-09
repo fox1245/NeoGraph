@@ -264,6 +264,8 @@ Python `LocalProgramHost` destruction releases the caller's GIL while `ProgramRu
 
 **Recorded replay accounting.** Captured command replay durably reserves only new CPU wall-time and Core work before execution, then publishes measured work and any newly produced Core checkpoint through the result CAS. It consumes no new model, money or Program-operation allowance and does not redispatch captured external effects. An unreconciled reservation remains debited. Await channel receive, timer wait/cancel and handoff wait initiation and release are serialized on their owning executors or strands.
 
+**Program event sink durable outbox.** A `ProgramEventSink` attached to a `ProgramRuntime` call (`start`, `resume`, `reconcile`, `fork`, `replace`, `replay_recorded`, `migrate_graph`, and child launches) receives events only after the transition publication that made them durable has committed (`Published` or `AlreadyPresent`), serialized per control in strictly increasing `sequence` order, at most once per sequence number, and matching the stored `ProgramEvent`. Events staged during an attempt (typed plan or JavaScript control) that belong to a taken-over, conflicting, transiently failed, or `P_TRANSITION_TOO_LARGE`-refused publication are never delivered; a reduced terminal record published after a document-limit refusal delivers its newly durable events through `Terminal`. When another path publishes the run's end (a recovering `reconnect()`, which attaches no sink, or an externally committed record-side cancellation whose stored `Terminal` event is exposed via `ProgramHandle::events_after`), the superseded attempt's sink receives only the durable events its own attempt committed. Throwing from `on_event` detaches the sink: before terminal commit (`Started`, or after an intermediate durable publication) it ends the attempt `Failed` with `P_EVENT_SINK`; after terminal commit it leaves the committed terminal result untouched. Direct Core `GraphEngine::run_stream` / `GraphStreamCallback` delivery is unaffected.
+
 ```cpp
 #include <neograph/types.h>
 
@@ -634,7 +636,7 @@ Every path that runs a model's tool calls applies the same rules: `dispatch_tool
 | `NodeInterrupt` from a `ToolGate` or from tool code | The run pauses; `llm::Agent` throws it to its caller. |
 | Unknown tool, or a gate's `Deny` | A tool result with status `rejected`. |
 | The call would start at or after the run's deadline (`RunContext::deadline`, `ToolExecutionContext::deadline`) | A tool result with status `expired` and error `run deadline elapsed before the tool started`. Neither the tool nor its Hooks run. |
-| A request the tool's service refused before running it: an MCP JSON-RPC error `-32700`, `-32600`, `-32601` or `-32602`, an MCP `isError` result marked `NG.InvalidRequest`, a gRPC `ToolService` status `NOT_FOUND` or `INVALID_ARGUMENT`, or a `ToolRequestRejected` thrown by tool code | A tool result with status `failed`, `retryable` false and `effect_uncertain` false, whatever the execution policy says: nothing ran. |
+| A request the tool's service refused before running it: an MCP JSON-RPC error `-32700`, `-32600`, `-32601` or `-32602`, an MCP `isError` result marked `NG.InvalidRequest`, a gRPC `ToolService` status `NOT_FOUND` or `INVALID_ARGUMENT`, a `ToolRequestRejected` thrown by tool code, or `SynchronousToolUnavailable`, a synchronous tool's refusal in a build without threads | A tool result with status `failed`, `retryable` false and `effect_uncertain` false, whatever the execution policy says: nothing ran. |
 | Any other exception from tool code or its lookup (C++, Python, any other MCP `isError` result or JSON-RPC error, such as `-32603`), unparseable arguments, or an output over the policy's `output_limit_bytes` | A tool result with status `failed`, or `reconciliation_required` when the call had started and its execution policy does not rule out an effect (it is neither `ReadOnly` nor `ExternalRead` nor `Idempotent`). |
 | A typed controller status such as `timed_out`, `expired`, `killed` or `input_required` | A tool result with that status. An MCP call or `GrpcRemoteTool` RPC stopped by the run's deadline or by its request timeout is `timed_out`. |
 | A tool result with an uncertain effect, under a `ToolEffectBroker` | The run pauses with a `NodeInterrupt` whose payload `kind` is `tool_effect_reconciliation`. |
@@ -1511,11 +1513,85 @@ struct RunConfig {
 | `usage` | `std::shared_ptr<UsageAccumulator>` | `nullptr` | Optional token accumulator. The engine creates one when omitted and exposes the active accumulator as `in.ctx.usage` |
 | `resume_if_exists` | `bool` | `false` | If `true` and a checkpoint exists for `thread_id`, seed from it before applying `input` (multi-turn chat shape) |
 
-**Known checkpoint limitation:** fresh non-resuming runs that reuse an existing
-thread can collide with channel-version blob keys in `InMemoryCheckpointStore`
-and subsequently restore stale values. This is a pre-existing fresh-run defect,
-not fixed by the subgraph persistence changes. Use a new thread ID for a fresh
-history, or `resume_if_exists=true` for an intentional continuing-thread turn.
+**A thread with more than one line of history.** A run without
+`resume_if_exists` on a thread that has checkpoints, `resume_from` of an older
+checkpoint, and a legacy subgraph run twice each start a second line of history
+in the thread, and its channel versions count from the checkpoint it continues,
+so they can equal the versions of the first line. Every checkpoint reads back
+the channel values it saved, on `InMemoryCheckpointStore`,
+`SqliteCheckpointStore` and `PostgresCheckpointStore`: a value that is not the
+same as the value stored at its `(thread, channel, version)` is stored beside
+it, and reads back as it was saved: another member order, `1.0` for `1`, or
+`-0.0` for `0.0` is another value. A checkpoint written by an earlier release on such a line can hold the value of another
+line; it cannot be repaired, because the value it should hold was never stored.
+Use a new thread ID, or `fork`, for a history that is independent of the first,
+and `resume_if_exists=true` for a turn that continues the thread.
+
+**Stored data and older binaries.** SQLite and PostgreSQL create the table
+`neograph_checkpoint_blob_variants` when a store opens. A checkpoint that holds
+another value is stored with the shape schema
+`neograph.checkpoint-state-shape/v2`; every other checkpoint is stored as
+before, with `neograph.checkpoint-state-shape/v1`. Checkpoints of a thread that
+only grows are stored exactly as before and are read by older binaries. Upgrade
+every process that shares a database before you create branches of a thread's
+history (`resume_from` of an older checkpoint, a new run on a used thread, a
+second answer to one pause): a binary of 0.13.0 or later from before this
+change refuses the checkpoints that carry another value, cannot read a thread
+whose latest checkpoint is such a checkpoint, fails a `list()` whose page holds
+one, and still drops a branch's values when it writes. A binary before 0.13.0
+does not know stored shapes and reads the first value at the key without an
+error, so do not open a database written by this version with one. An earlier
+binary that deletes a thread leaves the other values of the thread behind.
+Nothing is migrated. `SqliteCheckpointStore` needs SQLite 3.35.0
+or later: an older SQLite fails the configure, and an older library loaded at
+run time makes the constructor throw `SqliteLibraryTooOld`.
+
+**Writing a checkpoint store that keeps channel values apart from the checkpoint
+row.** A store may deduplicate a channel value under `(thread, channel,
+version)`, but a checkpoint must read back as it was saved whatever else its
+thread holds, including another value at the same version, and a checkpoint
+saved again under the same ID must read back its last value. A key of
+`(thread, channel, version)` alone does not do this. Three steps do, on any
+database:
+
+1. Insert the value at the base key `(thread, channel, version)` only if the key
+   is absent, and never overwrite it; learn in the same operation whether the key
+   holds another value. The in-tree SQL stores use an upsert whose conflict branch
+   changes nothing and acts only when the stored text differs, and returns that
+   row, so that a thread that only grows runs no more statements.
+2. If the base key holds a value that is not the same as the new value, store
+   the new value at a second address, the base key plus an algorithm-tagged id
+   of the exact text the store keeps for it. Write it once, never rewrite it, and
+   record the id in the row of the checkpoint itself. A checkpoint whose row
+   names no id reads the base key.
+3. Read the address the row names.
+
+Two values are the same when their texts are the same bytes, or when they are
+equal under an ordered, typed comparison: numbers by kind and exact value (an
+integer and a real are other values even when the number is equal; two integers
+are the same when their value is, two reals when their bits are, so `0.0` and
+`-0.0` differ), strings by their bytes, arrays and objects member by member in
+order, repeated member names included. Nothing else is the same, and a version
+alone decides nothing: a checkpoint may keep its parent's version for a channel
+and hold another value. The comparison has no limit of depth, size or text
+encoding, so the value at a key never makes a save fail. The id is computed by
+the saving process from the text the row stores (the text alone), never by the
+database; the in-tree stores use `sha256:` and the SHA-256 identity of that
+text. Two values that are not the same have different texts, so they never
+share an id. A PostgreSQL row written before its text was kept has only its
+JSONB, and its value is what that JSONB text parses to: a save is the same value
+as such a row only when the ordered, typed comparison says so against that
+value, and only then does the row take the text of the save; another value is
+stored beside the row, which is left as it is. Write the value before the
+checkpoint row: no transaction is needed for correctness, because an interrupted
+save leaves a value that no row names, never a row that names a missing value.
+Keep the raw payload as text or bytes, because a database JSON type may
+normalise member order, number formats or repeated names. A store that keeps
+whole checkpoints inline needs nothing. The store-level cases of
+`neograph_linear_history_tests` check what each checkpoint reads back; a new
+backend runs them by being added to the list in
+`tests/fixtures/checkpoint_backends.h`. How many values a store keeps is checked
+for the in-tree stores only.
 
 ### RunContext (v0.4, exposed to nodes via `NodeInput.ctx`)
 
@@ -3216,7 +3292,10 @@ Two transports are available:
   endpoint and is used as given, path and query included; nothing is appended
   (an older client appended `/mcp`). Discovered tools retain the originating
   Streamable HTTP session, including `Mcp-Session-Id`, negotiated protocol
-  version, timeout, and custom headers.
+  version, timeout, and custom headers. Backed by `neomcp` over
+  `libcurl >= 8.5.0` (honoring standard proxy environment variables, keeping
+  TLS verification enabled, and following `307`/`308` redirects only on the
+  endpoint origin), requiring neither `NEOGRAPH_BUILD_ASYNC` nor OpenSSL.
 - **stdio** — `MCPClient({"python", "server.py"})`. The client resolves `PATH`
   before `fork`, executes the subprocess with `execve`, wires bidirectional
   pipes, and exchanges newline-delimited JSON-RPC
@@ -3441,7 +3520,9 @@ empty object, the old default, is read as `{"type": "object"}`), a schema that
 is not JSON Schema 2020-12 the validator supports, and a name outside SEP-986's
 1 to 128 characters of `A-Za-z0-9_.-`. Arguments are validated with a JSON
 Schema 2020-12 validator (`$ref`, `anyOf`, `minimum`, an integral `1.0` as an
-integer, and the rest of the core, applicator and validation vocabularies).
+integer, linear-time RE2 matching for `pattern`—refusing unsupported
+constructs such as backreferences and lookarounds at compile time—and the rest
+of the core, applicator and validation vocabularies).
 An unknown tool is JSON-RPC error `-32602`, and an error response carries the
 request's id when it could be read and no id otherwise, never `null`.
 `MCPHttpServer` (`<neograph/mcp/http_server.h>`) serves the same over
@@ -3892,14 +3973,48 @@ These general NeoGraph HTTP/SSE/WebSocket helpers remain available for non-provi
 `<neograph/graph/sqlite_checkpoint.h>`
 `PostgresCheckpointStore` — libpq-based, 3-table schema (`neograph_*`)
 with channel-blob deduplication keyed on
-`(thread_id, channel, version)`; LangGraph `PostgresSaver` parity. Async
+`(thread_id, channel, version)` (another value at one key is stored under the
+identity of its text in `neograph_checkpoint_blob_variants`);
+LangGraph `PostgresSaver` parity. Async
 initial/replacement connections use one global deadline across all hosts:
 positive `connect_timeout` written directly in the connection string (minimum
 2s), otherwise a 30s safety default. Environment and service-file timeout
 values are not available before initial connection setup and use that default.
 Synchronous libpq connection timeout behavior is unchanged.
 `SqliteCheckpointStore` — same shape, single-file backend, fits the
-edge / single-host deployments. Requires SQLite 3.35.0 or later (enforced by CMake configure, installed package metadata, and the runtime constructor check throwing `SqliteLibraryTooOld`).
+edge / single-host deployments.
+Its asynchronous pending writes and step commits that callers issue while an
+earlier write of the store commits share one transaction and one flush (the
+commit queue, on with every constructor; at most
+`CommitQueueOptions::kDefaultMaxBatchMembers` writes and
+`kDefaultMaxBatchBytes` of payload per transaction). A lone write commits at
+once, alone. `SqliteCheckpointStore::CommitQueueOptions::off()` (C++) or
+`commit_queue=False` (Python) opens a store without it, which commits every
+write alone and starts no thread.
+
+Declared durability is configured via `CheckpointDurability`
+(`PerStep`, the default, or `AtBarriers` via
+`SqliteCheckpointStore::Options::durability` in C++ and
+`SqliteCheckpointStore(..., durability=CheckpointDurability.AtBarriers)` in
+Python). Under `PerStep`, every commit syncs before returning and no extra
+`PRAGMA synchronous` statements are issued after open. Under `AtBarriers` in
+SQLite WAL mode, interior step-boundary commits without a barrier execute under
+`PRAGMA synchronous = NORMAL` while every durability barrier (run completion,
+step limit, budget exhaustion, interrupts, captured safe points,
+`HookPhase::CheckpointPublished` hooks, managed-budget or brokered/direct
+external effects, `BeforeToolExecution`/`BeforeProviderRequest` hooks, A2A
+calls, and `ArtifactProvider` start/poll) and every non-interior store write
+(lease lifecycle, fence raises, pending writes, interrupt saves, deletes, and
+explicit `CheckpointStore::sync_barrier()` / `sync_barrier_async()`) syncs under
+`PRAGMA synchronous = FULL`. Between barriers, a kernel or power crash can lose
+a contiguous tail of unsynced interior steps back to the last synced
+checkpoint while already-gated steps and brokered/managed effects survive.
+`ProgramRuntime` requires `CheckpointDurability::PerStep` and throws
+`std::invalid_argument` if constructed with an `AtBarriers` store.
+`InMemoryCheckpointStore`, `PostgresCheckpointStore`, `GrpcCheckpointStore`,
+WebAssembly/JavaScript host checkpoint stores, and `SqliteCheckpointStore`
+instances not running in WAL mode (such as `JournalMode::Rollback` or
+`:memory:`) always report `CheckpointDurability::PerStep`.
 **Public headers:**
 [`PostgresCheckpointStore`](../include/neograph/graph/postgres_checkpoint.h) ·
 [`SqliteCheckpointStore`](../include/neograph/graph/sqlite_checkpoint.h).

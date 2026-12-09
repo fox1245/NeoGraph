@@ -5,7 +5,7 @@
 // The Program answers the prompt, stops before its second model call and waits, then continues the conversation with what
 // the person answered. The answer comes from `--answer`, or from a line typed at the prompt; an empty answer cancels the run.
 // The base url is the origin of an OpenAI-compatible Chat Completions endpoint, and the path is its route. The module is the
-// build's wasm/ directory (neograph.mjs, stores.mjs, neograph_module.mjs, neograph_module.wasm); NEOGRAPH_WASM_DIR names another one.
+// build's wasm/ directory (neograph.mjs, stores.mjs, pglite_stores.mjs, neograph_module.mjs, neograph_module.wasm); NEOGRAPH_WASM_DIR names another one.
 //
 // A run's budget bounds the model tokens it may spend, and a call is only sent when its worst case fits what is left. The
 // worst case is the model's input limit plus its output limit, which the SDK reads from its model catalogue. A model that

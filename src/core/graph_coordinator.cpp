@@ -2,16 +2,36 @@
 #include <neograph/graph/state.h>
 #include <neograph/hook_runtime.h>
 
+#include "canonical_json.h"
 #include "channel_write_codec.h"
+#include "checkpoint_delta_internal.h"
+#include "coordinator_delta_internal.h"
+#include "graph_state_internal.h"
 #include "run_context_runtime.h"
 #include "managed_budget_journal.h"
 
 #include <chrono>
 #include <limits>
+#include <mutex>
 #include <stdexcept>
+#include <typeinfo>
 #include <unordered_set>
 
 namespace neograph::graph {
+
+namespace detail {
+
+struct CoordinatorDeltaState {
+    std::mutex mutex;
+    std::string parent_id;
+    std::uint64_t parent_token = 0;
+    std::uint64_t state_id     = 0;
+    DurableChannelRevisions durable_revisions;
+    std::string last_loaded_id;
+    std::uint64_t last_loaded_token = 0;
+};
+
+}  // namespace detail
 
 json detail::managed_budget_scope_metadata(const std::shared_ptr<OwnedManagedBudgetLease>& lease) {
     if (!lease) throw std::invalid_argument("Managed budget scope requires an owned lease");
@@ -25,6 +45,50 @@ json detail::managed_budget_scope_metadata(const std::shared_ptr<OwnedManagedBud
 
 namespace {
 
+bool is_fenced_checkpoint_store(const CheckpointStore* store) noexcept {
+    return store != nullptr && typeid(*store) == typeid(FencedCheckpointStore);
+}
+
+template <typename Fn>
+decltype(auto) run_checkpoint_store_write(const CheckpointStore* store, Fn&& fn) {
+    if (!is_fenced_checkpoint_store(store)) {
+        return std::forward<Fn>(fn)();
+    }
+    try {
+        return std::forward<Fn>(fn)();
+    } catch (...) {
+        detail::rethrow_as_checkpoint_write_store_error_if_transient(store);
+    }
+}
+
+}  // namespace
+
+[[noreturn]] void detail::rethrow_as_checkpoint_write_store_error_if_transient(
+    const CheckpointStore* store) {
+    try {
+        throw;
+    } catch (const CheckpointWriteFenceError&) {
+        throw;
+    } catch (const detail::CheckpointWriteStoreError&) {
+        throw;
+    } catch (const CancelledException&) {
+        throw;
+    } catch (const ::neograph::detail::JsonLimitExceeded&) {
+        throw;
+    } catch (const std::logic_error&) {
+        throw;
+    } catch (const std::bad_alloc&) {
+        throw;
+    } catch (const std::exception& error) {
+        if (!is_fenced_checkpoint_store(store)) throw;
+        throw detail::CheckpointWriteStoreError(error.what());
+    } catch (...) {
+        throw;
+    }
+}
+
+namespace {
+
 // ── PendingWrite <-> NodeResult serialization ─────────────────────────
 // These helpers previously lived as file-local inlines inside
 // graph_engine.cpp. They are the wire format between an in-memory
@@ -32,10 +96,11 @@ namespace {
 // only the coordinator drives both directions now.
 
 inline json serialize_command(const std::optional<Command>& cmd, const std::shared_ptr<sp::NativeArchive>& archive,
-                              bool native_custody = false) {
+                              bool native_custody = false, bool portable_without_archive = false) {
     if (!cmd) return json();
     return {{"goto_node", cmd->goto_node},
-            {"updates", detail::serialize_channel_writes(cmd->updates, archive, native_custody)}};
+            {"updates", detail::serialize_channel_writes(
+                cmd->updates, archive, native_custody, portable_without_archive)}};
 }
 inline std::optional<Command> deserialize_command(const json& j, const std::shared_ptr<sp::NativeArchive>& archive) {
     if (j.is_null() || !j.is_object()) return std::nullopt;
@@ -69,13 +134,14 @@ inline PendingWrite make_pending_write(const std::string& task_id,
                                        const std::string& task_path,
                                        const std::string& node_name,
                                        const NodeResult&  nr,
-                                       int step, const std::shared_ptr<sp::NativeArchive>& archive, bool native_custody) {
+                                       int step, const std::shared_ptr<sp::NativeArchive>& archive,
+                                       bool native_custody, bool portable_without_archive = false) {
     PendingWrite pw;
     pw.task_id   = task_id;
     pw.task_path = task_path;
     pw.node_name = node_name;
-    pw.writes = detail::serialize_channel_writes(nr.writes, archive, native_custody);
-    pw.command = serialize_command(nr.command, archive, native_custody);
+    pw.writes = detail::serialize_channel_writes(nr.writes, archive, native_custody, portable_without_archive);
+    pw.command = serialize_command(nr.command, archive, native_custody, portable_without_archive);
     if (native_custody) pw.native_result = std::make_shared<const NodeResult>(nr);
     pw.sends     = serialize_sends(nr.sends);
     pw.step      = step;
@@ -329,19 +395,103 @@ asio::awaitable<void> copy_resume_pending_writes_async(std::shared_ptr<Checkpoin
     for (const auto& write : rows) co_await store->put_writes_async(target.thread_id, target.id, write);
 }
 
+namespace detail {
+
+namespace {
+
+void record_loaded_lineage(const std::shared_ptr<CoordinatorDeltaState>& delta_state,
+                           const std::string& checkpoint_id,
+                           std::uint64_t token) {
+    if (!delta_state) return;
+    std::lock_guard lock(delta_state->mutex);
+    if (token != 0 && !checkpoint_id.empty()) {
+        delta_state->last_loaded_id    = checkpoint_id;
+        delta_state->last_loaded_token = token;
+    } else {
+        delta_state->last_loaded_id.clear();
+        delta_state->last_loaded_token = 0;
+    }
+}
+
+void record_saved_lineage(
+    const std::shared_ptr<CoordinatorDeltaState>& delta_state,
+    std::string checkpoint_id,
+    std::uint64_t token,
+    std::uint64_t state_id,
+    DurableChannelRevisions&& revisions) {
+    if (!delta_state) return;
+    std::lock_guard lock(delta_state->mutex);
+    if (token != 0 && !checkpoint_id.empty()) {
+        delta_state->parent_id         = std::move(checkpoint_id);
+        delta_state->parent_token      = token;
+        delta_state->state_id          = state_id;
+        delta_state->durable_revisions = std::move(revisions);
+    } else {
+        delta_state->parent_id.clear();
+        delta_state->parent_token = 0;
+        delta_state->durable_revisions.clear();
+    }
+}
+
+struct PreparedCoordinatorSave {
+    Checkpoint checkpoint;
+    std::uint64_t state_id = 0;
+    DurableChannelRevisions revisions;
+    std::shared_ptr<const CheckpointSaveDelta> delta;
+    bool has_subgraph_journal = false;
+    std::size_t journal_committed_count = 0;
+};
+
+}  // namespace
+
+std::uint64_t CoordinatorDeltaAccess::last_loaded_token(
+    const CheckpointCoordinator& coordinator,
+    const std::string& checkpoint_id) noexcept {
+    if (!coordinator.delta_state_ || checkpoint_id.empty()) return 0;
+    std::lock_guard lock(coordinator.delta_state_->mutex);
+    if (coordinator.delta_state_->last_loaded_id == checkpoint_id) {
+        return coordinator.delta_state_->last_loaded_token;
+    }
+    return 0;
+}
+
+void CoordinatorDeltaAccess::note_restored_checkpoint(
+    const CheckpointCoordinator& coordinator,
+    const GraphState& state,
+    const std::string& checkpoint_id,
+    std::uint64_t token,
+    const json& restored_channel_values) {
+    if (!coordinator.delta_state_ || checkpoint_id.empty() || token == 0) return;
+    std::uint64_t state_id = 0;
+    DurableChannelRevisions revisions;
+    GraphStateInternalAccess::capture_restored_revisions(
+        state, restored_channel_values, state_id, revisions);
+    std::lock_guard lock(coordinator.delta_state_->mutex);
+    coordinator.delta_state_->parent_id         = checkpoint_id;
+    coordinator.delta_state_->parent_token      = token;
+    coordinator.delta_state_->state_id          = state_id;
+    coordinator.delta_state_->durable_revisions = std::move(revisions);
+}
+
+}  // namespace detail
+
 // =========================================================================
 // CheckpointCoordinator
 // =========================================================================
 
 CheckpointCoordinator::CheckpointCoordinator(std::shared_ptr<CheckpointStore> store,
-                                              std::string                      thread_id,
-                                              std::shared_ptr<::neograph::HookRuntime> hook_runtime,
-                                              CheckpointHookContext hook_context,
-                                              std::shared_ptr<sp::NativeArchive> native_archive,
-                                              std::shared_ptr<detail::SubgraphWriteJournal> native_journal)
+                                             std::string                      thread_id,
+                                             std::shared_ptr<::neograph::HookRuntime> hook_runtime,
+                                             CheckpointHookContext hook_context,
+                                             std::shared_ptr<sp::NativeArchive> native_archive,
+                                             std::shared_ptr<detail::SubgraphWriteJournal> native_journal,
+                                             bool portable_provider_history_without_archive)
     : store_(std::move(store)), thread_id_(std::move(thread_id)),
       hook_runtime_(std::move(hook_runtime)), hook_context_(std::move(hook_context)),
-      native_archive_(std::move(native_archive)), native_journal_(std::move(native_journal)),
+      native_archive_(std::move(native_archive)),
+      portable_provider_history_without_archive_(portable_provider_history_without_archive),
+      native_journal_(std::move(native_journal)),
+      delta_state_(enabled() ? std::make_shared<detail::CoordinatorDeltaState>() : nullptr),
       native_memory_(store_ && store_->retains_native_checkpoint()) {}
 
 void CheckpointCoordinator::set_managed_budget_lease(std::shared_ptr<OwnedManagedBudgetLease> lease) {
@@ -366,6 +516,153 @@ void CheckpointCoordinator::capture_state(Checkpoint& checkpoint, const GraphSta
         checkpoint.metadata["_neograph_managed_budget_scope"] = detail::managed_budget_scope_metadata(managed_budget_lease_);
     }
 }
+
+namespace {
+
+void mark_journal_persisted(const std::shared_ptr<detail::SubgraphWriteJournal>& journal,
+                            bool has_subgraph_journal,
+                            const std::string& checkpoint_id,
+                            std::size_t committed_count) {
+    if (!journal || !has_subgraph_journal || checkpoint_id.empty()) return;
+    if (committed_count > journal->writes.size()) return;
+    journal->persisted_checkpoint_id = checkpoint_id;
+    journal->persisted_write_count   = committed_count;
+}
+
+detail::PreparedCoordinatorSave prepare_save(
+    const std::string& thread_id,
+    bool native_memory,
+    const std::shared_ptr<detail::SubgraphWriteJournal>& native_journal,
+    const std::shared_ptr<OwnedManagedBudgetLease>& managed_budget_lease,
+    const std::shared_ptr<detail::CoordinatorDeltaState>& delta_state,
+    const GraphState& state,
+    const std::string& current_node,
+    const std::vector<std::string>& next_nodes,
+    CheckpointPhase phase,
+    int step,
+    const std::string& parent_id,
+    const BarrierState& barrier_state,
+    const json& metadata) {
+    detail::PreparedCoordinatorSave out;
+    Checkpoint& cp     = out.checkpoint;
+    cp.id              = Checkpoint::generate_id();
+    cp.thread_id       = thread_id;
+    cp.metadata        = with_ephemeral_guard(metadata, state);
+    const bool native_custody = managed_budget_lease
+        ? detail::ManagedBudgetJournalAccess::retains_native_checkpoint(managed_budget_lease)
+        : native_memory;
+    detail::GraphStateInternalAccess::capture_checkpoint_snapshot(
+        state, native_custody, cp.channel_values, cp.native_history, out.state_id, out.revisions);
+    if (native_journal) {
+        const bool has_ns =
+            cp.metadata.is_object() && cp.metadata.contains("_neograph") &&
+            cp.metadata["_neograph"].is_object();
+        const json ns = has_ns ? cp.metadata["_neograph"] : json();
+        if (has_ns && (ns.contains("subgraph_write_journal_version") ||
+                       ns.contains("subgraph_write_journal") ||
+                       ns.contains("subgraph_write_journal_base"))) {
+            if (!ns.contains("subgraph_write_journal_version") ||
+                !ns["subgraph_write_journal_version"].is_number_integer() ||
+                !ns.contains("subgraph_write_journal") ||
+                !ns["subgraph_write_journal"].is_array()) {
+                throw std::runtime_error("Subgraph write journal metadata is malformed");
+            }
+            const auto version = ns["subgraph_write_journal_version"].get<std::int64_t>();
+            std::size_t begin_index = 0;
+            if (version == 2) {
+                if (!ns.contains("subgraph_write_journal_base") ||
+                    !ns["subgraph_write_journal_base"].is_string() ||
+                    native_journal->persisted_checkpoint_id.empty() ||
+                    ns["subgraph_write_journal_base"].get<std::string>() !=
+                        native_journal->persisted_checkpoint_id ||
+                    native_journal->persisted_write_count > native_journal->writes.size()) {
+                    throw std::runtime_error(
+                        "v2 subgraph write journal metadata does not match coordinator journal state");
+                }
+                begin_index = native_journal->persisted_write_count;
+            } else if (version == 1) {
+                if (ns.contains("subgraph_write_journal_base")) {
+                    throw std::runtime_error(
+                        "v1 subgraph write journal metadata cannot carry a base checkpoint");
+                }
+            } else {
+                throw std::runtime_error("Unsupported subgraph write journal version");
+            }
+            const std::size_t expected_count = native_journal->writes.size() - begin_index;
+            if (ns["subgraph_write_journal"].size() != expected_count) {
+                throw std::runtime_error(
+                    "Subgraph write journal slice length does not match coordinator journal state");
+            }
+            if (native_custody) {
+                const auto first = native_journal->writes.begin() +
+                                   static_cast<std::ptrdiff_t>(begin_index);
+                cp.native_subgraph_writes = std::make_shared<const std::vector<ChannelWrite>>(
+                    first, native_journal->writes.end());
+            }
+            out.has_subgraph_journal    = true;
+            out.journal_committed_count = native_journal->writes.size();
+        } else if (native_custody) {
+            cp.native_subgraph_writes =
+                std::make_shared<const std::vector<ChannelWrite>>(native_journal->writes);
+        }
+    }
+    if (managed_budget_lease) {
+        if (cp.metadata.is_null()) cp.metadata = json::object();
+        if (!cp.metadata.is_object() || cp.metadata.contains("_neograph_managed_budget_scope")) {
+            throw std::invalid_argument("Checkpoint metadata conflicts with original managed budget scope");
+        }
+        cp.metadata["_neograph_managed_budget_scope"] =
+            detail::managed_budget_scope_metadata(managed_budget_lease);
+    }
+    cp.parent_id       = parent_id;
+    cp.current_node    = current_node;
+    cp.next_nodes      = next_nodes;
+    cp.interrupt_phase = phase;
+    cp.barrier_state   = barrier_state;
+    cp.step            = step;
+    cp.timestamp       = now_ms();
+
+    if (delta_state && !parent_id.empty()) {
+        std::lock_guard lock(delta_state->mutex);
+        if (delta_state->parent_id == parent_id &&
+            delta_state->parent_token != 0 &&
+            out.state_id == delta_state->state_id) {
+            std::shared_ptr<detail::CheckpointSaveDelta> delta;
+            const auto& prev   = delta_state->durable_revisions;
+            const std::size_t cur_n  = out.revisions.size();
+            const std::size_t prev_n = prev.size();
+            std::size_t i = 0;
+            std::size_t j = 0;
+            while (i < cur_n && j < prev_n) {
+                const auto& cur_item  = out.revisions[i];
+                const auto& prev_item = prev[j];
+                if (cur_item.name < prev_item.name) {
+                    ++i;
+                } else if (prev_item.name < cur_item.name) {
+                    ++j;
+                } else {
+                    if (cur_item.version == prev_item.version &&
+                        cur_item.revision == prev_item.revision) {
+                        if (!delta) {
+                            delta = std::make_shared<detail::CheckpointSaveDelta>();
+                            delta->parent_id    = parent_id;
+                            delta->parent_token = delta_state->parent_token;
+                        }
+                        delta->inherited_channels.insert(cur_item.name);
+                    }
+                    ++i;
+                    ++j;
+                }
+            }
+            if (delta) {
+                out.delta = std::move(delta);
+            }
+        }
+    }
+    return out;
+}
+
+}  // namespace
 
 asio::awaitable<void> CheckpointCoordinator::publish_checkpoint_async(
     const Checkpoint& checkpoint) const {
@@ -402,30 +699,37 @@ std::string CheckpointCoordinator::save_super_step(const GraphState&            
                                                    const BarrierState& barrier_state) const {
     if (!enabled()) return {};
 
-    Checkpoint cp;
-    cp.id              = Checkpoint::generate_id();
-    cp.thread_id       = thread_id_;
-    cp.metadata        = with_ephemeral_guard(json(), state);
-    capture_state(cp, state);
-    cp.parent_id       = parent_id;
-    cp.current_node    = current_node;
-    cp.next_nodes      = next_nodes;
-    cp.interrupt_phase = phase;
-    cp.barrier_state   = barrier_state;
-    cp.step            = step;
-    cp.timestamp       = now_ms();
-
-    if (managed_budget_lease_) store_->publish_managed_budget_checkpoint(managed_budget_lease_, cp);
-    else store_->save(cp);
-    return cp.id;
+    auto prepared = prepare_save(thread_id_, native_memory_, native_journal_,
+                                 managed_budget_lease_, delta_state_, state, current_node,
+                                 next_nodes, phase, step, parent_id, barrier_state, json());
+    std::uint64_t token = run_checkpoint_store_write(store_.get(), [&]() -> std::uint64_t {
+        if (phase == CheckpointPhase::After) {
+            return detail::CheckpointDeltaAccess::commit_step_with_delta(
+                *store_, prepared.checkpoint, managed_budget_lease_, parent_id, prepared.delta.get());
+        }
+        if (managed_budget_lease_) {
+            return detail::CheckpointDeltaAccess::publish_managed_budget_with_delta(
+                *store_, managed_budget_lease_, prepared.checkpoint, prepared.delta.get());
+        }
+        return detail::CheckpointDeltaAccess::save_with_delta(
+            *store_, prepared.checkpoint, prepared.delta.get());
+    });
+    detail::record_saved_lineage(delta_state_, prepared.checkpoint.id, token, prepared.state_id,
+                                 std::move(prepared.revisions));
+    mark_journal_persisted(native_journal_, prepared.has_subgraph_journal,
+                           prepared.checkpoint.id, prepared.journal_committed_count);
+    return prepared.checkpoint.id;
 }
 
 ResumeContext CheckpointCoordinator::load_for_resume() const {
     ResumeContext ctx;
     if (!enabled()) return ctx;
 
-    auto cp_opt = store_->load_latest(thread_id_);
+    auto [cp_opt, loaded_token] =
+        detail::CheckpointDeltaAccess::load_latest_with_token(*store_, thread_id_);
     if (!cp_opt) return ctx;
+
+    detail::record_loaded_lineage(delta_state_, cp_opt->id, loaded_token);
 
     ctx.have_cp        = true;
     ctx.checkpoint_id  = cp_opt->id;
@@ -469,15 +773,23 @@ void CheckpointCoordinator::record_pending_write(const std::string& parent_cp_id
     // anyway. Recording a leak-by-design bucket keyed at parent="" was
     // the source of a single dead row per thread observed in PG.
     if (parent_cp_id.empty()) return;
-    store_->put_writes(thread_id_, parent_cp_id,
-                       make_pending_write(task_id, task_path, node_name, nr, step, native_archive_,
-                           managed_budget_lease_ ? detail::ManagedBudgetJournalAccess::retains_native_checkpoint(managed_budget_lease_) : native_memory_));
+    auto write = make_pending_write(
+        task_id, task_path, node_name, nr, step, native_archive_,
+        managed_budget_lease_
+            ? detail::ManagedBudgetJournalAccess::retains_native_checkpoint(managed_budget_lease_)
+            : native_memory_,
+        portable_provider_history_without_archive_);
+    run_checkpoint_store_write(store_.get(), [&] {
+        store_->put_writes(thread_id_, parent_cp_id, write);
+    });
 }
 
 void CheckpointCoordinator::clear_pending_writes(const std::string& parent_cp_id) const {
     if (!enabled()) return;
     if (parent_cp_id.empty()) return;
-    store_->clear_writes(thread_id_, parent_cp_id);
+    run_checkpoint_store_write(store_.get(), [&] {
+        store_->clear_writes(thread_id_, parent_cp_id);
+    });
 }
 
 // ── Async peers (Sem 3.6 incremental) ────────────────────────────────
@@ -507,27 +819,65 @@ asio::awaitable<std::string> CheckpointCoordinator::save_super_step_async(
     int                             step,
     const std::string&              parent_id,
     const BarrierState&             barrier_state,
-    const json&                     metadata) const {
+    const json&                     metadata,
+    bool*                           store_committed) const {
     if (!enabled()) co_return std::string{};
 
-    Checkpoint cp;
-    cp.id              = Checkpoint::generate_id();
-    cp.thread_id       = thread_id_;
-    cp.metadata = with_ephemeral_guard(metadata, state);
-    capture_state(cp, state);
-    cp.parent_id       = parent_id;
-    cp.current_node    = current_node;
-    cp.next_nodes      = next_nodes;
-    cp.interrupt_phase = phase;
-    cp.barrier_state   = barrier_state;
-    cp.step            = step;
-    cp.timestamp       = now_ms();
-
-    auto      id = cp.id;
-    if (managed_budget_lease_)
-        co_await store_->publish_managed_budget_checkpoint_async(managed_budget_lease_, cp);
-    else co_await store_->save_async(cp);
-    if (hook_runtime_) co_await publish_checkpoint_async(cp);
+    auto prepared = prepare_save(thread_id_, native_memory_, native_journal_,
+                                 managed_budget_lease_, delta_state_, state, current_node,
+                                 next_nodes, phase, step, parent_id, barrier_state, metadata);
+    auto id          = prepared.checkpoint.id;
+    auto delta_state = delta_state_;
+    auto native_journal = native_journal_;
+    const bool has_subgraph_journal = prepared.has_subgraph_journal;
+    const std::size_t journal_committed_count = prepared.journal_committed_count;
+    std::uint64_t token = 0;
+    try {
+        if (phase == CheckpointPhase::After) {
+            if (!detail::CheckpointDeltaAccess::try_commit_step_with_delta_inline(
+                    *store_, prepared.checkpoint, managed_budget_lease_, parent_id,
+                    prepared.delta.get(), token)) {
+                if (hook_runtime_) {
+                    token = co_await detail::CheckpointDeltaAccess::commit_step_with_delta_async(
+                        store_, prepared.checkpoint, managed_budget_lease_, parent_id, prepared.delta);
+                } else {
+                    token = co_await detail::CheckpointDeltaAccess::commit_step_with_delta_async(
+                        store_, std::move(prepared.checkpoint), managed_budget_lease_, parent_id,
+                        std::move(prepared.delta));
+                }
+            }
+        } else if (managed_budget_lease_) {
+            if (!detail::CheckpointDeltaAccess::try_publish_managed_budget_with_delta_inline(
+                    *store_, managed_budget_lease_, prepared.checkpoint, prepared.delta.get(), token)) {
+                if (hook_runtime_) {
+                    token = co_await detail::CheckpointDeltaAccess::publish_managed_budget_with_delta_async(
+                        store_, managed_budget_lease_, prepared.checkpoint, prepared.delta);
+                } else {
+                    token = co_await detail::CheckpointDeltaAccess::publish_managed_budget_with_delta_async(
+                        store_, managed_budget_lease_, std::move(prepared.checkpoint),
+                        std::move(prepared.delta));
+                }
+            }
+        } else {
+            if (!detail::CheckpointDeltaAccess::try_save_with_delta_inline(
+                    *store_, prepared.checkpoint, prepared.delta.get(), token)) {
+                if (hook_runtime_) {
+                    token = co_await detail::CheckpointDeltaAccess::save_with_delta_async(
+                        store_, prepared.checkpoint, prepared.delta);
+                } else {
+                    token = co_await detail::CheckpointDeltaAccess::save_with_delta_async(
+                        store_, std::move(prepared.checkpoint), std::move(prepared.delta));
+                }
+            }
+        }
+    } catch (...) {
+        detail::rethrow_as_checkpoint_write_store_error_if_transient(store_.get());
+    }
+    if (store_committed) *store_committed = true;
+    detail::record_saved_lineage(delta_state, id, token, prepared.state_id,
+                                 std::move(prepared.revisions));
+    mark_journal_persisted(native_journal, has_subgraph_journal, id, journal_committed_count);
+    if (hook_runtime_) co_await publish_checkpoint_async(prepared.checkpoint);
     co_return id;
 }
 
@@ -538,31 +888,78 @@ asio::awaitable<Checkpoint> CheckpointCoordinator::commit_super_step_async(
     int                             step,
     const std::string&              parent_id,
     const BarrierState&             barrier_state,
-    const json&                     metadata) const {
+    const json&                     metadata,
+    bool*                           store_committed,
+    bool                            barrier) const {
+    Checkpoint  committed;
+    std::string checkpoint_id;
+    co_await commit_super_step_id_async(state, current_node, next_nodes, step, parent_id, barrier_state,
+                                        metadata, store_committed, checkpoint_id, &committed, barrier);
+    co_return committed;
+}
+
+asio::awaitable<void> CheckpointCoordinator::commit_super_step_id_async(
+    const GraphState&               state,
+    const std::string&              current_node,
+    const std::vector<std::string>& next_nodes,
+    int                             step,
+    const std::string&              parent_id,
+    const BarrierState&             barrier_state,
+    const json&                     metadata,
+    bool*                           store_committed,
+    std::string&                    checkpoint_id,
+    Checkpoint*                     retained,
+    bool                            barrier) const {
+    // The id is assigned before the parent id is last read: one string for both would clear the wrong parent.
+    if (&parent_id == &checkpoint_id) {
+        throw std::logic_error(
+            "Completed super-step commit requires separate strings for the parent id and the checkpoint id");
+    }
     if (!enabled()) {
         throw std::logic_error(
             "Completed super-step commit requires a checkpoint store and thread id");
     }
 
-    Checkpoint checkpoint;
-    checkpoint.id              = Checkpoint::generate_id();
-    checkpoint.thread_id       = thread_id_;
-    checkpoint.metadata = with_ephemeral_guard(metadata, state);
-    capture_state(checkpoint, state);
-    checkpoint.parent_id       = parent_id;
-    checkpoint.current_node    = current_node;
-    checkpoint.next_nodes      = next_nodes;
-    checkpoint.interrupt_phase = CheckpointPhase::Completed;
-    checkpoint.barrier_state   = barrier_state;
-    checkpoint.step            = step;
-    checkpoint.timestamp       = now_ms();
-
-    if (managed_budget_lease_)
-        co_await store_->publish_managed_budget_checkpoint_async(managed_budget_lease_, checkpoint);
-    else co_await store_->save_async(checkpoint);
-    if (hook_runtime_) co_await publish_checkpoint_async(checkpoint);
-    co_await clear_pending_writes_async(parent_id);
-    co_return checkpoint;
+    auto prepared = prepare_save(thread_id_, native_memory_, native_journal_,
+                                 managed_budget_lease_, delta_state_, state, current_node,
+                                 next_nodes, CheckpointPhase::Completed, step, parent_id,
+                                 barrier_state, metadata);
+    checkpoint_id    = prepared.checkpoint.id;
+    auto delta_state = delta_state_;
+    auto native_journal = native_journal_;
+    const bool has_subgraph_journal = prepared.has_subgraph_journal;
+    const std::size_t journal_committed_count = prepared.journal_committed_count;
+    // B6: publishing to CheckpointPublished observers makes the checkpoint id
+    // visible outside the store, so it must be durable before hooks run.
+    const bool effective_barrier =
+        barrier || (hook_runtime_ && hook_runtime_->has_hooks_for(HookPhase::CheckpointPublished));
+    std::uint64_t token = 0;
+    try {
+        if (!detail::CheckpointDeltaAccess::try_commit_step_with_delta_inline(
+                *store_, prepared.checkpoint, managed_budget_lease_, parent_id,
+                prepared.delta.get(), token)) {
+            if (hook_runtime_ || retained) {
+                // The Hook and the caller read the checkpoint after the commit: the store gets a copy.
+                token = co_await detail::CheckpointDeltaAccess::commit_step_with_delta_async(
+                    store_, prepared.checkpoint, managed_budget_lease_, parent_id,
+                    std::move(prepared.delta), effective_barrier);
+            } else {
+                // Nothing reads the checkpoint after the commit: the store takes it as it was built.
+                token = co_await detail::CheckpointDeltaAccess::commit_step_with_delta_async(
+                    store_, std::move(prepared.checkpoint), managed_budget_lease_, parent_id,
+                    std::move(prepared.delta), effective_barrier);
+            }
+        }
+    } catch (...) {
+        detail::rethrow_as_checkpoint_write_store_error_if_transient(store_.get());
+    }
+    if (store_committed) *store_committed = true;
+    detail::record_saved_lineage(delta_state, checkpoint_id, token, prepared.state_id,
+                                 std::move(prepared.revisions));
+    mark_journal_persisted(native_journal, has_subgraph_journal, checkpoint_id,
+                           journal_committed_count);
+    if (hook_runtime_) co_await publish_checkpoint_async(prepared.checkpoint);
+    if (retained) *retained = std::move(prepared.checkpoint);
 }
 
 asio::awaitable<void> CheckpointCoordinator::record_pending_write_async(
@@ -573,23 +970,38 @@ asio::awaitable<void> CheckpointCoordinator::record_pending_write_async(
     const NodeResult&  nr,
     int                step) const {
     if (!records_pending_writes(parent_cp_id)) co_return;
-    co_await store_->put_writes_async(thread_id_, parent_cp_id,
-                                      make_pending_write(task_id, task_path, node_name, nr, step, native_archive_,
-                                          managed_budget_lease_ ? detail::ManagedBudgetJournalAccess::retains_native_checkpoint(managed_budget_lease_) : native_memory_));
+    auto write = make_pending_write(
+        task_id, task_path, node_name, nr, step, native_archive_,
+        managed_budget_lease_
+            ? detail::ManagedBudgetJournalAccess::retains_native_checkpoint(managed_budget_lease_)
+            : native_memory_,
+        portable_provider_history_without_archive_);
+    try {
+        co_await store_->put_writes_async(thread_id_, parent_cp_id, std::move(write));
+    } catch (...) {
+        detail::rethrow_as_checkpoint_write_store_error_if_transient(store_.get());
+    }
 }
 
 asio::awaitable<void> CheckpointCoordinator::clear_pending_writes_async(
     const std::string& parent_cp_id) const {
     if (!enabled() || parent_cp_id.empty()) co_return;
-    co_await store_->clear_writes_async(thread_id_, parent_cp_id);
+    try {
+        co_await store_->clear_writes_async(thread_id_, parent_cp_id);
+    } catch (...) {
+        detail::rethrow_as_checkpoint_write_store_error_if_transient(store_.get());
+    }
 }
 
 asio::awaitable<ResumeContext> CheckpointCoordinator::load_for_resume_async() const {
     ResumeContext ctx;
     if (!enabled()) co_return ctx;
 
-    auto cp_opt = co_await store_->load_latest_async(thread_id_);
+    auto [cp_opt, loaded_token] =
+        co_await detail::CheckpointDeltaAccess::load_latest_with_token_async(store_, thread_id_);
     if (!cp_opt) co_return ctx;
+
+    detail::record_loaded_lineage(delta_state_, cp_opt->id, loaded_token);
 
     ctx.have_cp        = true;
     ctx.checkpoint_id  = cp_opt->id;
@@ -615,7 +1027,8 @@ asio::awaitable<ResumeContext> CheckpointCoordinator::load_for_resume_by_id_asyn
     ResumeContext ctx;
     if (!enabled()) co_return ctx;
 
-    auto cp_opt = co_await store_->load_by_id_async(checkpoint_id);
+    auto [cp_opt, loaded_token] =
+        co_await detail::CheckpointDeltaAccess::load_by_id_with_token_async(store_, checkpoint_id);
     if (!cp_opt) co_return ctx;
     if (cp_opt->id != checkpoint_id) {
         throw std::runtime_error("Checkpoint store returned a different checkpoint id");
@@ -626,6 +1039,8 @@ asio::awaitable<ResumeContext> CheckpointCoordinator::load_for_resume_by_id_asyn
     if (cp_opt->schema_version != CHECKPOINT_SCHEMA_VERSION) {
         throw std::runtime_error("Checkpoint schema version is incompatible");
     }
+
+    detail::record_loaded_lineage(delta_state_, cp_opt->id, loaded_token);
 
     ctx.have_cp        = true;
     ctx.checkpoint_id  = cp_opt->id;

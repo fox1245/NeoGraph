@@ -1,13 +1,37 @@
 #include <neograph/program/transition_store.h>
 
+#include "checked_transitions.h"
 #include "command_publication_head.h"
+#include "publication_queue.h"
+#include "store_method_counters.h"
+#include "../core/loop_handoff.h"
 #include "lock_audit.h"
 
 #include "canonical_json.h"
 #include "node_retry_budget.h"
+#include "record_v3_typed.h"
 #include "transition_validator.h"
 
+#include <neograph/async/host_loop.h>
+
+#include <asio/associated_cancellation_slot.hpp>
+#include <asio/associated_executor.hpp>
+#include <asio/async_result.hpp>
+#include <asio/bind_executor.hpp>
+#include <asio/cancellation_type.hpp>
+#include <asio/error.hpp>
+#include <asio/executor_work_guard.hpp>
+#include <asio/post.hpp>
+#include <asio/this_coro.hpp>
+#include <asio/use_awaitable.hpp>
+
 #include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <deque>
+#include <exception>
+#include <thread>
 #include <functional>
 #include <iterator>
 #include <limits>
@@ -22,7 +46,6 @@ namespace neograph::program {
 namespace {
 constexpr std::string_view EFFECT_FORMAT      = "neograph-program-effect-outbox-entry",
                            PUBLICATION_FORMAT = "neograph-program-transition-publication";
-using detail::transition::Borrowed;
 using detail::transition::budget_is_empty;
 using detail::transition::fork_allocation_fits;
 void validate_context_publication(const ProgramContextPublication& context,
@@ -136,129 +159,6 @@ bool valid_hook_history_append(const std::vector<HookOutboxEntry>& old_entries,
     return true;
 }
 
-struct ProgramTransitionHistory final {
-    ProgramTransitionHistory(std::shared_ptr<const ProgramTransitionHistory> previous_history,
-                             std::vector<ProgramEvent>                     appended_events,
-                             std::vector<ProgramEffectOutboxEntry>         appended_effects)
-        : previous(std::move(previous_history)), events(std::move(appended_events)),
-          effects(std::move(appended_effects)),
-          event_count((previous ? previous->event_count : 0) + events.size()),
-          effect_count((previous ? previous->effect_count : 0) + effects.size()) {}
-
-    std::shared_ptr<const ProgramTransitionHistory> previous;
-    std::vector<ProgramEvent>                       events;
-    std::vector<ProgramEffectOutboxEntry>           effects;
-    std::size_t                                      event_count;
-    std::size_t                                      effect_count;
-};
-
-using ProgramTransitionHistoryPtr = std::shared_ptr<const ProgramTransitionHistory>;
-
-constexpr std::size_t TRANSITION_HISTORY_CHUNK_CAPACITY = 32;
-
-template <typename Entry>
-std::vector<Entry> append_entries(const std::vector<Entry>& existing,
-                                  std::vector<Entry>        additions) {
-    if (existing.empty()) return additions;
-
-    std::vector<Entry> entries;
-    entries.reserve(existing.size() + additions.size());
-    entries.insert(entries.end(), existing.begin(), existing.end());
-    entries.insert(entries.end(), std::make_move_iterator(additions.begin()),
-                   std::make_move_iterator(additions.end()));
-    return entries;
-}
-
-ProgramTransitionHistoryPtr append_history(
-    ProgramTransitionHistoryPtr                    previous,
-    std::vector<ProgramEvent>                      events,
-    std::vector<ProgramEffectOutboxEntry>          effects) {
-    if (events.empty() && effects.empty()) return previous;
-    if (!previous ||
-        previous->events.size() + events.size() > TRANSITION_HISTORY_CHUNK_CAPACITY ||
-        previous->effects.size() + effects.size() > TRANSITION_HISTORY_CHUNK_CAPACITY) {
-        return std::make_shared<const ProgramTransitionHistory>(
-            std::move(previous), std::move(events), std::move(effects));
-    }
-    return std::make_shared<const ProgramTransitionHistory>(
-        previous->previous, append_entries(previous->events, std::move(events)),
-        append_entries(previous->effects, std::move(effects)));
-}
-
-ProgramTransitionHistoryPtr begin_history(
-    const std::vector<ProgramEvent>&               events,
-    const std::vector<ProgramEffectOutboxEntry>&   effects,
-    std::vector<ProgramEvent>                      appended_events,
-    std::vector<ProgramEffectOutboxEntry>          appended_effects) {
-    return std::make_shared<const ProgramTransitionHistory>(
-        nullptr, append_entries(events, std::move(appended_events)),
-        append_entries(effects, std::move(appended_effects)));
-}
-
-template <typename Entry, typename Sequence>
-std::vector<Entry> entries_after(const std::vector<Entry>& entries,
-                                 std::uint64_t             after_sequence,
-                                 Sequence&&                sequence) {
-    if (entries.empty() || after_sequence >= sequence(entries.back())) return {};
-
-    std::vector<Entry> result;
-    if (!after_sequence) result.reserve(entries.size());
-    for (const auto& entry : entries) {
-        if (sequence(entry) > after_sequence) result.push_back(entry);
-    }
-    return result;
-}
-
-std::vector<ProgramEvent> event_entries_after(const ProgramTransitionHistoryPtr& history,
-                                              std::uint64_t after_sequence) {
-    if (!history || !history->event_count) return {};
-
-    std::vector<ProgramEvent> result;
-    if (!after_sequence) result.reserve(history->event_count);
-    for (auto current = history; current; current = current->previous) {
-        for (auto event = current->events.rbegin(); event != current->events.rend(); ++event) {
-            if (event->sequence > after_sequence) result.push_back(*event);
-        }
-    }
-    std::reverse(result.begin(), result.end());
-    return result;
-}
-
-std::vector<ProgramEffectOutboxEntry>
-effect_entries_after(const ProgramTransitionHistoryPtr& history,
-                     std::uint64_t                      after_sequence) {
-    if (!history || !history->effect_count) return {};
-
-    std::vector<ProgramEffectOutboxEntry> result;
-    if (!after_sequence) result.reserve(history->effect_count);
-    for (auto current = history; current; current = current->previous) {
-        for (auto effect = current->effects.rbegin(); effect != current->effects.rend(); ++effect) {
-            if (effect->sequence() > after_sequence) result.push_back(*effect);
-        }
-    }
-    std::reverse(result.begin(), result.end());
-    return result;
-}
-
-bool effect_history_contains(const std::vector<ProgramEffectOutboxEntry>& effects,
-                             const ProgramTransitionHistoryPtr&            history,
-                             std::string_view                              id) {
-    if (std::any_of(effects.begin(), effects.end(), [&](const auto& existing) {
-            return existing.effect().effect_id() == id;
-        })) {
-        return true;
-    }
-    for (auto current = history; current; current = current->previous) {
-        if (std::any_of(current->effects.begin(), current->effects.end(),
-                        [&](const auto& existing) {
-                            return existing.effect().effect_id() == id;
-                        })) {
-            return true;
-        }
-    }
-    return false;
-}
-
 bool fork_resume_binds_initial_target(const ForkCompatibilityReceipt& receipt,
                                       const ProgramRunRecord&         target) {
     if (receipt.storage_schema_version() < ForkCompatibilityReceipt::STORAGE_SCHEMA_VERSION) {
@@ -305,22 +205,6 @@ json rv(const json& v, std::string_view key) {
 }
 json nested(std::string bytes) {
     return detail::parse_json_strict(bytes);
-}
-std::string key(std::string_view owner, std::string_view run) {
-    std::string out;
-    out.reserve(owner.size() + run.size() + 1);
-    out.append(owner);
-    out.push_back('\0');
-    out.append(run);
-    return out;
-}
-std::string graph_migration_capsule_key(std::string_view owner,
-                                        std::string_view run,
-                                        std::string_view lineage_head) {
-    auto out = key(owner, run);
-    out.push_back('\0');
-    out.append(lineage_head);
-    return out;
 }
 void validate_pub(const ProgramTransitionPublication& publication, std::string_view owner) {
     // Child serializers validate their immutable identity and canonical body while
@@ -534,32 +418,56 @@ void validate_pub(const ProgramTransitionPublication& publication, std::string_v
     }
 }
 
-constexpr std::size_t MAX_CANONICAL_PUBLICATION_BYTES = 16u * 1024u * 1024u;
-
+// Stops the assembly as soon as the text outgrows the byte limit of a JSON document; publication_bytes checks the whole
+// text against the parser's limits when it is assembled.
 void append_publication_bytes(std::string& out, std::string_view bytes) {
-    if (bytes.size() > MAX_CANONICAL_PUBLICATION_BYTES - out.size()) {
-        throw std::invalid_argument("Program JSON exceeds the 16 MiB materialized limit");
+    if (bytes.size() > neograph::detail::MAX_JSON_BYTES - out.size()) {
+        throw neograph::detail::JsonLimitExceeded(neograph::detail::JsonLimit::Bytes,
+                                                  "Program JSON exceeds the 16 MiB materialized limit");
     }
     out.append(bytes);
 }
 
-json relation_part_json(const ProgramChildRelationPart& part) {
-    json out = json::object();
-    if (part.expected_epoch) out["expected_epoch"] = *part.expected_epoch;
-    if (part.spawn) {
-        out["spawn"] = json{{"parent_run_id", part.spawn->parent_run_id},
-                            {"parent_fence", part.spawn->parent_fence},
-                            {"child", nested(serialize_program_child_record(part.spawn->child))}};
-    }
+void append_relation_part_canonical(std::string& out, const ProgramChildRelationPart& part) {
+    append_publication_bytes(out, "{");
+    bool first = true;
+    const auto comma = [&] {
+        if (!first) append_publication_bytes(out, ",");
+        first = false;
+    };
     if (part.completion) {
-        json completion{{"parent_run_id", part.completion->parent_run_id},
-                        {"child_fence", part.completion->child_fence},
-                        {"child", nested(serialize_program_child_record(part.completion->child))}};
-        if (part.completion->expected_row_version)
-            completion["expected_row_version"] = *part.completion->expected_row_version;
-        out["completion"] = std::move(completion);
+        comma();
+        append_publication_bytes(out, "\"completion\":{\"child\":");
+        append_publication_bytes(out, serialize_program_child_record(part.completion->child));
+        append_publication_bytes(out, ",\"child_fence\":");
+        append_publication_bytes(out, std::to_string(part.completion->child_fence));
+        if (part.completion->expected_row_version) {
+            append_publication_bytes(out, ",\"expected_row_version\":");
+            append_publication_bytes(
+                out, std::to_string(*part.completion->expected_row_version));
+        }
+        append_publication_bytes(out, ",\"parent_run_id\":");
+        (void)neograph::detail::canonical_json_append_string(
+            out, part.completion->parent_run_id, out.size());
+        append_publication_bytes(out, "}");
     }
-    return out;
+    if (part.expected_epoch) {
+        comma();
+        append_publication_bytes(out, "\"expected_epoch\":");
+        append_publication_bytes(out, std::to_string(*part.expected_epoch));
+    }
+    if (part.spawn) {
+        comma();
+        append_publication_bytes(out, "\"spawn\":{\"child\":");
+        append_publication_bytes(out, serialize_program_child_record(part.spawn->child));
+        append_publication_bytes(out, ",\"parent_fence\":");
+        append_publication_bytes(out, std::to_string(part.spawn->parent_fence));
+        append_publication_bytes(out, ",\"parent_run_id\":");
+        (void)neograph::detail::canonical_json_append_string(
+            out, part.spawn->parent_run_id, out.size());
+        append_publication_bytes(out, "}");
+    }
+    append_publication_bytes(out, "}");
 }
 
 ProgramChildRelationPart parse_relation_part(const json& v) {
@@ -596,30 +504,33 @@ ProgramChildRelationPart parse_relation_part(const json& v) {
     return part;
 }
 
-std::string publication_bytes(const ProgramTransitionPublication& publication) {
+// The canonical text of `publication`, with its measure, taken by the walk that checks the text against the limits.
+std::pair<std::string, neograph::detail::CanonicalTextMeasure> publication_bytes_measured(
+    const ProgramTransitionPublication& publication) {
     std::string bytes;
     bytes.reserve(4096);
 
     append_publication_bytes(bytes, "{");
     if (publication.child_relations) {
         append_publication_bytes(bytes, "\"child_relations\":");
-        append_publication_bytes(bytes, detail::canonical_json_bytes(
-                                            relation_part_json(*publication.child_relations)));
+        append_relation_part_canonical(bytes, *publication.child_relations);
         append_publication_bytes(bytes, ",");
     }
     if (!publication.child_synthesis_records.empty()) {
         append_publication_bytes(bytes, "\"child_synthesis_records\":[");
         for (std::size_t i = 0; i < publication.child_synthesis_records.size(); ++i) {
             if (i) append_publication_bytes(bytes, ",");
-            append_publication_bytes(bytes,
-                                     publication.child_synthesis_records[i].serialize_canonical());
+            append_publication_bytes(
+                bytes, detail::ProgramChildSynthesisRecordAccess::canonical_bytes(
+                           publication.child_synthesis_records[i]));
         }
         append_publication_bytes(bytes, "],");
     }
     append_publication_bytes(bytes, "\"commands\":[");
     for (std::size_t index = 0; index < publication.commands.size(); ++index) {
         if (index != 0) append_publication_bytes(bytes, ",");
-        append_publication_bytes(bytes, publication.commands[index].serialize_canonical());
+        append_publication_bytes(
+            bytes, detail::CommandJournalEntryAccess::canonical_bytes(publication.commands[index]));
     }
 
     append_publication_bytes(bytes, "],\"context_publication\":");
@@ -642,7 +553,8 @@ std::string publication_bytes(const ProgramTransitionPublication& publication) {
     append_publication_bytes(bytes, ",\"effects\":[");
     for (std::size_t index = 0; index < publication.effects.size(); ++index) {
         if (index != 0) append_publication_bytes(bytes, ",");
-        append_publication_bytes(bytes, publication.effects[index].serialize_canonical());
+        append_publication_bytes(
+            bytes, detail::ProgramEffectOutboxEntryAccess::canonical_bytes(publication.effects[index]));
     }
 
     append_publication_bytes(bytes,
@@ -655,8 +567,8 @@ std::string publication_bytes(const ProgramTransitionPublication& publication) {
     append_publication_bytes(bytes, "]");
     if (publication.fork_source_lineage) {
         append_publication_bytes(bytes, ",\"fork_source_lineage\":");
-        append_publication_bytes(bytes,
-                                 publication.fork_source_lineage->serialize_canonical());
+        append_publication_bytes(
+            bytes, detail::RunLineageAccess::canonical_bytes(*publication.fork_source_lineage));
     }
     append_publication_bytes(bytes, ",\"format\":\"neograph-program-transition-publication\"");
     append_publication_bytes(bytes, ",\"hook_outbox_entries\":[");
@@ -680,21 +592,23 @@ std::string publication_bytes(const ProgramTransitionPublication& publication) {
             {"run_id", source.run_id}, {"run_record_id", source.run_record_id},
             {"journal_head", source.journal_head}, {"lineage_head_id", source.lineage_head_id}}));
         append_publication_bytes(bytes, ",\"recorded_replay_source_lineage\":");
-        append_publication_bytes(bytes,
-                                 publication.recorded_replay_source_lineage->serialize_canonical());
+        append_publication_bytes(
+            bytes, detail::RunLineageAccess::canonical_bytes(*publication.recorded_replay_source_lineage));
     }
     if (publication.run_lineage) {
         append_publication_bytes(bytes, ",\"run_generation\":");
         if (publication.run_generation) {
-            append_publication_bytes(bytes, publication.run_generation->serialize_canonical());
+            append_publication_bytes(
+                bytes, detail::RunGenerationAccess::canonical_bytes(*publication.run_generation));
         } else {
             append_publication_bytes(bytes, "null");
         }
         append_publication_bytes(bytes, ",\"run_lineage\":");
-        append_publication_bytes(bytes, publication.run_lineage->serialize_canonical());
+        append_publication_bytes(
+            bytes, detail::RunLineageAccess::canonical_bytes(*publication.run_lineage));
     }
     append_publication_bytes(bytes, ",\"run_record\":");
-    append_publication_bytes(bytes, publication.run_record.serialize_canonical());
+    append_publication_bytes(bytes, detail::RunRecordAccess::canonical_bytes(publication.run_record));
     // Each version is written only by the publications that need it; version 8 adds the child relation part.
     append_publication_bytes(bytes, publication.child_relations
         ? ",\"storage_schema_version\":8}"
@@ -702,7 +616,14 @@ std::string publication_bytes(const ProgramTransitionPublication& publication) {
         ? ",\"storage_schema_version\":7}"
         : publication.child_synthesis_records.empty()
             ? ",\"storage_schema_version\":5}" : ",\"storage_schema_version\":6}");
-    return bytes;
+    // Each part was checked on its own when it was written; the parts nest one or more levels inside this text and are
+    // charged together, so the text is checked as the parser reads it: a publication the writer accepts parses back.
+    const auto measure = neograph::detail::canonical_json_text_measure(bytes);
+    return {std::move(bytes), measure};
+}
+
+std::string publication_bytes(const ProgramTransitionPublication& publication) {
+    return publication_bytes_measured(publication).first;
 }
 }  // namespace
 bool is_valid_program_recorded_replay_allocation(
@@ -766,16 +687,36 @@ bool does_program_child_generation_result_bind(std::string_view            paren
 
 struct ProgramEffectOutboxEntry::Impl {
     Impl(std::uint64_t s, ProgramPendingEffect e) : sequence(s), effect(std::move(e)) {
-        auto b = json{{"format", std::string(EFFECT_FORMAT)},
-                      {"storage_schema_version", STORAGE_SCHEMA_VERSION},
-                      {"sequence", sequence},
-                      {"effect", nested(effect.serialize_canonical())}};
-        id     = detail::sha256_identity("program-effect-outbox-entry/v1",
-                                         detail::canonical_json_bytes(b));
+        const std::string effect_bytes = effect.serialize_canonical();
+        const std::string format_json =
+            detail::canonical_json_bytes(json(std::string(EFFECT_FORMAT)));
+        const std::string seq_str = std::to_string(sequence);
+        const std::string ver_str = std::to_string(STORAGE_SCHEMA_VERSION);
+        std::string       id_payload;
+        id_payload.reserve(64 + effect_bytes.size() + format_json.size() + seq_str.size() +
+                           ver_str.size());
+        id_payload.append("{\"effect\":");
+        id_payload.append(effect_bytes);
+        id_payload.append(",\"format\":");
+        id_payload.append(format_json);
+        const std::size_t id_insert_pos = id_payload.size();
+        id_payload.append(",\"sequence\":");
+        id_payload.append(seq_str);
+        id_payload.append(",\"storage_schema_version\":");
+        id_payload.append(ver_str);
+        id_payload.push_back('}');
+        id = detail::sha256_identity("program-effect-outbox-entry/v1", id_payload);
+        canonical_bytes.reserve(id_payload.size() + 8 + id.size());
+        canonical_bytes.append(id_payload, 0, id_insert_pos);
+        canonical_bytes.append(",\"id\":");
+        canonical_bytes.append(detail::canonical_json_bytes(json(id)));
+        canonical_bytes.append(id_payload, id_insert_pos, id_payload.size() - id_insert_pos);
+        neograph::detail::validate_canonical_json_text_limits(canonical_bytes);
     }
     std::uint64_t        sequence;
     ProgramPendingEffect effect;
     std::string          id;
+    std::string          canonical_bytes;
 };
 ProgramEffectOutboxEntry::ProgramEffectOutboxEntry(std::uint64_t s, ProgramPendingEffect e)
     : ProgramEffectOutboxEntry(std::make_shared<const Impl>(s, std::move(e))) {
@@ -794,40 +735,48 @@ const std::string& ProgramEffectOutboxEntry::id() const noexcept {
 }
 std::string ProgramEffectOutboxEntry::serialize_canonical() const {
     if (!impl_->sequence) throw std::invalid_argument("Program effect sequence must be positive");
-    auto b = json{{"format", std::string(EFFECT_FORMAT)},
-                  {"storage_schema_version", STORAGE_SCHEMA_VERSION},
-                  {"sequence", impl_->sequence},
-                  {"effect", nested(impl_->effect.serialize_canonical())}};
-    if (detail::sha256_identity("program-effect-outbox-entry/v1",
-                                detail::canonical_json_bytes(b)) != impl_->id)
-        throw std::invalid_argument("Program effect outbox id mismatch");
-    b["id"] = impl_->id;
-    return detail::canonical_json_bytes(b);
+    return impl_->canonical_bytes;
 }
-ProgramEffectOutboxEntry ProgramEffectOutboxEntry::parse(std::string_view bytes) {
-    auto v = detail::parse_json_strict(bytes);
+ProgramEffectOutboxEntry ProgramEffectOutboxEntry::parse_json(const json& v) {
     if (!v.is_object() || rs(v, "format") != EFFECT_FORMAT)
         throw std::invalid_argument("Stored Program effect outbox has unknown format");
     detail::reject_unknown_fields(v, "Stored Program effect outbox",
                                   {"format", "storage_schema_version", "id", "sequence", "effect"});
-    if (r32(v, "storage_schema_version") != STORAGE_SCHEMA_VERSION)
+    const auto schema_version = r32(v, "storage_schema_version");
+    if (schema_version < MIN_STORAGE_SCHEMA_VERSION || schema_version > STORAGE_SCHEMA_VERSION)
         throw std::invalid_argument("Stored Program effect schema unsupported");
     auto out = ProgramEffectOutboxEntry(
         ru(v, "sequence"),
-        ProgramPendingEffect::parse(detail::canonical_json_bytes(rv(v, "effect"))));
+        detail::ProgramPendingAccess::parse_effect_json(rv(v, "effect")));
     if (out.id() != rs(v, "id")) throw std::invalid_argument("Stored Program effect id mismatch");
     return out;
+}
+ProgramEffectOutboxEntry ProgramEffectOutboxEntry::parse(std::string_view bytes) {
+    return parse_json(detail::parse_json_strict(bytes));
+}
+ProgramEffectOutboxEntry detail::ProgramEffectOutboxEntryAccess::parse_json(const json& value) {
+    return ProgramEffectOutboxEntry::parse_json(value);
+}
+std::string_view detail::ProgramEffectOutboxEntryAccess::canonical_bytes(
+    const ProgramEffectOutboxEntry& entry) {
+    if (!entry.impl_->sequence) throw std::invalid_argument("Program effect sequence must be positive");
+    return entry.impl_->canonical_bytes;
 }
 std::string ProgramTransitionPublication::serialize_canonical() const {
     validate_pub(*this, run_record.owner_scope());
     return publication_bytes(*this);
 }
 ProgramTransitionPublication ProgramTransitionPublication::parse(std::string_view bytes) {
-    auto v = detail::parse_json_strict(bytes);
+    return parse_json(detail::parse_json_strict(bytes));
+}
+ProgramTransitionPublication ProgramTransitionPublication::parse_json(const json& v) {
     if (!v.is_object() || rs(v, "format") != PUBLICATION_FORMAT)
         throw std::invalid_argument("Stored Program publication has unknown format");
     const auto schema_version = r32(v, "storage_schema_version");
-    if (schema_version == 1) {
+    if (schema_version < MIN_STORAGE_SCHEMA_VERSION || schema_version > STORAGE_SCHEMA_VERSION) {
+        throw std::invalid_argument("Stored Program publication schema unsupported");
+    }
+    if (schema_version == MIN_STORAGE_SCHEMA_VERSION) {
         detail::reject_unknown_fields(
             v, "Stored Program publication",
             {"format", "storage_schema_version", "run_record", "journal_record", "events",
@@ -868,15 +817,13 @@ ProgramTransitionPublication ProgramTransitionPublication::parse(std::string_vie
              "effects", "commands", "migration_plan", "run_generation", "run_lineage",
              "fork_source_lineage", "context_publication", "hook_outbox_entries",
              "child_synthesis_records", "recorded_replay_source", "recorded_replay_source_lineage"});
-    } else if (schema_version == 8) {
+    } else {
         detail::reject_unknown_fields(v, "Stored Program publication",
             {"format", "storage_schema_version", "run_record", "journal_record", "events",
              "effects", "commands", "migration_plan", "run_generation", "run_lineage",
              "fork_source_lineage", "context_publication", "hook_outbox_entries",
              "child_synthesis_records", "recorded_replay_source", "recorded_replay_source_lineage",
              "child_relations"});
-    } else {
-        throw std::invalid_argument("Stored Program publication schema unsupported");
     }
     auto run = ProgramRunRecord::parse(detail::canonical_json_bytes(rv(v, "run_record")));
     auto journal =
@@ -892,7 +839,7 @@ ProgramTransitionPublication ProgramTransitionPublication::parse(std::string_vie
     for (const auto& e : fx)
         effects.push_back(ProgramEffectOutboxEntry::parse(detail::canonical_json_bytes(e)));
     std::vector<ProgramJavaScriptCommandJournalEntry> commands;
-    if (v.contains("commands")) {
+    {
         const auto& encoded_commands = rv(v, "commands");
         if (!encoded_commands.is_array())
             throw std::invalid_argument("Program command journal must be array");
@@ -902,7 +849,7 @@ ProgramTransitionPublication ProgramTransitionPublication::parse(std::string_vie
         }
     }
     std::optional<MigrationPlan> migration_plan;
-    if (v.contains("migration_plan")) {
+    {
         const auto& plan = rv(v, "migration_plan");
         if (!plan.is_null()) migration_plan = MigrationPlan::parse(detail::canonical_json_bytes(plan));
     }
@@ -997,8 +944,26 @@ ProgramTransitionPublication ProgramTransitionPublication::parse(std::string_vie
         out.recorded_replay_source_lineage = ProgramRunLineage::parse(
             detail::canonical_json_bytes(rv(v, "recorded_replay_source_lineage")));
     }
-    validate_pub(out, out.run_record.owner_scope());
-    return out;
+    return seal_parsed(std::move(out));
+}
+ProgramTransitionPublication ProgramTransitionPublication::seal_parsed(
+    ProgramTransitionPublication publication) {
+    validate_pub(publication, publication.run_record.owner_scope());
+    return publication;
+}
+detail::TransitionPublicationAccess::TextMeasure detail::TransitionPublicationAccess::measure(
+    const ProgramTransitionPublication& publication) {
+    validate_pub(publication, publication.run_record.owner_scope());
+    const auto measure = publication_bytes_measured(publication).second;
+    return TextMeasure{measure.charge, measure.depth};
+}
+
+ProgramTransitionPublication detail::TransitionPublicationAccess::parse_json(const json& value) {
+    return ProgramTransitionPublication::parse_json(value);
+}
+ProgramTransitionPublication detail::TransitionPublicationAccess::seal_parsed(
+    ProgramTransitionPublication publication) {
+    return ProgramTransitionPublication::seal_parsed(std::move(publication));
 }
 std::vector<ProgramJavaScriptCommandJournalEntry> SyncProgramTransitionStore::load_javascript_commands_sync(
     std::string_view, std::string_view, std::uint64_t) const {
@@ -1242,6 +1207,7 @@ bool is_valid_program_runtime_state_transfer(
 
 ProgramEffectiveRuntimeState SyncProgramTransitionStore::load_effective_runtime_state_sync(
     std::string_view owner_scope, std::string_view run_id) const {
+    detail::note_store_method(detail::StoreMethod::LoadEffectiveRuntimeState);
     ProgramEffectiveRuntimeState result;
     result.context_publications = load_context_publications_sync(owner_scope, run_id);
     result.hook_outbox_entries = load_hook_outbox_entries_sync(owner_scope, run_id);
@@ -1310,883 +1276,9 @@ SyncProgramTransitionStore::load_generation_initial_publication_sync(
         "ProgramTransitionStore does not support generation publication-history reads");
 }
 
-struct InMemoryProgramTransitionStore::Impl {
-    struct Stored {
-        ProgramRunRecord                         run;
-        ProgramJournalRecord                     journal;
-        std::vector<ProgramEvent>                events;
-        std::vector<ProgramEffectOutboxEntry>    effects;
-        std::vector<ProgramJavaScriptCommandJournalEntry> commands;
-        std::vector<ProgramContextPublication>             context_publications;
-        std::vector<HookOutboxEntry>                        hook_outbox_entries;
-        std::vector<ProgramChildSynthesisRecord>            child_syntheses;
-        ProgramTransitionHistoryPtr              history;
-        std::optional<MigrationPlan>             migration_plan;
-        std::optional<std::string>               lineage_id;
-        std::string                              bytes;
-    };
-    struct StoredLineage {
-        ProgramRunLineage                         head;
-        std::map<std::uint64_t, ProgramRunGeneration> generations;
-        std::map<std::uint64_t, std::string>          initial_publications;
-        std::map<std::string, ProgramRunLineage, std::less<>> heads;
-    };
-    /// One parent's relation head and rows. Changed in place under `mutex`; a change is staged first so that
-    /// committing it cannot throw.
-    struct RelationSet {
-        std::optional<ProgramChildRelationHead>                  head;
-        std::map<std::string, ProgramChildRelation, std::less<>> rows;
-    };
-    /// A relation change prepared by stage_relations(): every allocation is done, commit() cannot throw.
-    struct RelationStage {
-        std::string                                              set_key;
-        RelationSet*                                             set = nullptr;
-        std::map<std::string, RelationSet, std::less<>>          inserted_set;
-        std::map<std::string, ProgramChildRelation, std::less<>> inserted_row;
-        ProgramChildRelation*                                    replaced_row = nullptr;
-        std::optional<ProgramChildRelation>                      row;
-        std::optional<ProgramChildRelationHead>                  head;
-        RelationSet*                                             closed_set = nullptr;
-        std::optional<ProgramChildRelationHead>                  closed_head;
-    };
-    mutable std::mutex                                                mutex;
-    std::map<std::string, RelationSet, std::less<>>                   relations;
-    std::map<std::string, std::shared_ptr<const Stored>, std::less<>> runs;
-    std::map<std::string, std::shared_ptr<const StoredLineage>, std::less<>> lineages;
-    std::map<std::string, GraphMigrationCapsule, std::less<>> graph_migration_capsules;
-    std::map<std::string, ProgramExecutionLease, std::less<>> execution_leases;
-    std::optional<ProgramTransitionFaultPoint>                        fault;
-    class Reads;
-    /// Prepares the writes of a relation plan; throws before anything changed.
-    RelationStage stage_relations(std::string_view                                 owner,
-                                  const std::optional<ProgramChildRelation>&       row,
-                                  const std::optional<ProgramChildRelationHead>&   head,
-                                  const std::optional<ProgramChildRelationHead>&   closed_head);
-    void commit_relations(RelationStage& stage) noexcept;
-};
-
-// The stored state as the transition validator reads it. The caller holds `mutex`, so what
-// a read points into stays as it is until the publication is staged.
-class InMemoryProgramTransitionStore::Impl::Reads final
-    : public detail::transition::TransitionReads {
-public:
-    Reads(const Impl& impl, std::string_view owner_scope) : impl_(impl), owner_scope_(owner_scope) {}
-
-    std::optional<GraphMigrationCapsule> graph_migration_capsule(
-        std::string_view run_id, std::string_view lineage_head_id) override {
-        const auto found = impl_.graph_migration_capsules.find(
-            graph_migration_capsule_key(owner_scope_, run_id, lineage_head_id));
-        if (found == impl_.graph_migration_capsules.end()) return std::nullopt;
-        return found->second;
-    }
-    bool effect_id_published(std::string_view run_id, std::string_view effect_id) override {
-        const auto* run = stored(run_id);
-        return run && effect_history_contains(run->effects, run->history, effect_id);
-    }
-    Borrowed<std::vector<ProgramJavaScriptCommandJournalEntry>> command_log(
-        std::string_view run_id) override {
-        return history_of(stored(run_id), &Stored::commands);
-    }
-    std::optional<ProgramJavaScriptCommandJournalEntry> latest_command(
-        std::string_view run_id) override {
-        const auto* run = stored(run_id);
-        if (!run || run->commands.empty()) return std::nullopt;
-        return run->commands.back();
-    }
-    std::optional<ProgramRunRecord> run_record(std::string_view run_id, Lock) override {
-        const auto* run = stored(run_id);
-        if (!run) return std::nullopt;
-        return run->run;
-    }
-    std::optional<ProgramRunLineage> lineage_head(std::string_view lineage_id, Lock) override {
-        const auto* lineage = stored_lineage(lineage_id);
-        if (!lineage) return std::nullopt;
-        return lineage->head;
-    }
-    std::optional<ProgramRunGeneration> generation(std::string_view lineage_id,
-                                                   std::uint64_t    ordinal) override {
-        const auto* lineage = stored_lineage(lineage_id);
-        if (!lineage) return std::nullopt;
-        const auto found = lineage->generations.find(ordinal);
-        if (found == lineage->generations.end()) return std::nullopt;
-        return found->second;
-    }
-    std::optional<std::string> run_lineage_id(std::string_view run_id) override {
-        const auto* run = stored(run_id);
-        return run ? run->lineage_id : std::nullopt;
-    }
-    Borrowed<std::vector<ProgramContextPublication>> context_history(
-        std::string_view run_id) override {
-        return history_of(stored(run_id), &Stored::context_publications);
-    }
-    Borrowed<std::vector<ProgramChildSynthesisRecord>> synthesis_heads(
-        std::string_view run_id) override {
-        return history_of(stored(run_id), &Stored::child_syntheses);
-    }
-    Borrowed<std::vector<HookOutboxEntry>> hook_heads(std::string_view run_id,
-                                                      const ProgramRunRecord&) override {
-        return history_of(stored(run_id), &Stored::hook_outbox_entries);
-    }
-    std::optional<ProgramJournalRecord> journal_record(std::string_view run_id, Lock) override {
-        const auto* run = stored(run_id);
-        if (!run) return std::nullopt;
-        return run->journal;
-    }
-    std::optional<ProgramChildRelationHead> relation_head(std::string_view parent_run_id,
-                                                          Lock) override {
-        const auto found = impl_.relations.find(key(owner_scope_, parent_run_id));
-        if (found == impl_.relations.end()) return std::nullopt;
-        return found->second.head;
-    }
-    std::optional<ProgramChildRelation> relation_row(std::string_view parent_run_id,
-                                                      std::string_view child_run_id, Lock) override {
-        const auto set = impl_.relations.find(key(owner_scope_, parent_run_id));
-        if (set == impl_.relations.end()) return std::nullopt;
-        const auto row = set->second.rows.find(child_run_id);
-        if (row == set->second.rows.end()) return std::nullopt;
-        return row->second;
-    }
-
-private:
-    // One of the run's stored histories, or an empty one for a run that is not stored.
-    template <typename Entry>
-    static Borrowed<std::vector<Entry>> history_of(const Stored* run,
-                                                   std::vector<Entry> Stored::*history) {
-        if (!run) return Borrowed<std::vector<Entry>>(std::vector<Entry>{});
-        return Borrowed<std::vector<Entry>>(run->*history);
-    }
-    const Stored* stored(std::string_view run_id) const {
-        const auto found = impl_.runs.find(key(owner_scope_, run_id));
-        return found == impl_.runs.end() ? nullptr : found->second.get();
-    }
-    const StoredLineage* stored_lineage(std::string_view lineage_id) const {
-        const auto found = impl_.lineages.find(key(owner_scope_, lineage_id));
-        return found == impl_.lineages.end() ? nullptr : found->second.get();
-    }
-
-    const Impl&      impl_;
-    std::string_view owner_scope_;
-};
-InMemoryProgramTransitionStore::Impl::RelationStage InMemoryProgramTransitionStore::Impl::stage_relations(
-    std::string_view                               owner,
-    const std::optional<ProgramChildRelation>&     row,
-    const std::optional<ProgramChildRelationHead>& head,
-    const std::optional<ProgramChildRelationHead>& closed_head) {
-    RelationStage stage;
-    if (row && head) {
-        stage.set_key = key(owner, head->data().parent_run_id);
-        const auto found = relations.find(stage.set_key);
-        if (found == relations.end()) {
-            RelationSet set;
-            set.head = *head;
-            set.rows.emplace(row->child_run_id(), *row);
-            stage.inserted_set.emplace(stage.set_key, std::move(set));
-        } else {
-            stage.set = &found->second;
-            const auto existing = found->second.rows.find(row->child_run_id());
-            if (existing == found->second.rows.end())
-                stage.inserted_row.emplace(row->child_run_id(), *row);
-            else
-                stage.replaced_row = &existing->second;
-            stage.row = *row;
-        }
-        stage.head = *head;
-    }
-    if (closed_head) {
-        const auto found = relations.find(key(owner, closed_head->data().parent_run_id));
-        if (found != relations.end()) {
-            stage.closed_set  = &found->second;
-            stage.closed_head = *closed_head;
-        }
-    }
-    return stage;
-}
-
-void InMemoryProgramTransitionStore::Impl::commit_relations(RelationStage& stage) noexcept {
-    if (!stage.inserted_set.empty()) {
-        relations.merge(stage.inserted_set);
-    } else if (stage.set) {
-        if (!stage.inserted_row.empty()) stage.set->rows.merge(stage.inserted_row);
-        else if (stage.replaced_row) *stage.replaced_row = std::move(*stage.row);
-        stage.set->head = std::move(*stage.head);
-    }
-    if (stage.closed_set) stage.closed_set->head = std::move(*stage.closed_head);
-}
-
-InMemoryProgramTransitionStore::InMemoryProgramTransitionStore()
-    : impl_(std::make_unique<Impl>()) {}
-InMemoryProgramTransitionStore::~InMemoryProgramTransitionStore() = default;
-InMemoryProgramTransitionStore::InMemoryProgramTransitionStore(
-    InMemoryProgramTransitionStore&&) noexcept = default;
-InMemoryProgramTransitionStore& InMemoryProgramTransitionStore::operator=(
-    InMemoryProgramTransitionStore&&) noexcept = default;
-
-void InMemoryProgramTransitionStore::fail_next_publication_for_testing(
-    ProgramTransitionFaultPoint point) {
-    std::lock_guard lock(impl_->mutex);
-    impl_->fault = point;
-}
-
-std::optional<ProgramRunPublicationHead>
-InMemoryProgramTransitionStore::load_run_publication_head_sync(std::string_view owner,
-                                                         std::string_view run_id) const {
-    if (owner.empty() || run_id.empty()) return std::nullopt;
-    std::shared_ptr<const Impl::Stored> snapshot;
-    {
-        std::lock_guard lock(impl_->mutex);
-        const auto found = impl_->runs.find(key(owner, run_id));
-        if (found == impl_->runs.end()) return std::nullopt;
-        snapshot = found->second;
-    }
-    detail::validate_run_publication_head(snapshot->run, snapshot->journal, owner, run_id);
-    return ProgramRunPublicationHead{snapshot->run, snapshot->journal};
-}
-
-std::optional<ProgramCommandPublicationHead>
-InMemoryProgramTransitionStore::load_command_publication_head_sync(std::string_view owner,
-                                                             std::string_view run_id) const {
-    if (owner.empty() || run_id.empty()) return std::nullopt;
-    std::shared_ptr<const Impl::Stored> snapshot;
-    {
-        std::lock_guard lock(impl_->mutex);
-        const auto found = impl_->runs.find(key(owner, run_id));
-        if (found == impl_->runs.end()) return std::nullopt;
-        snapshot = found->second;
-    }
-    ProgramCommandPublicationHead head{
-        snapshot->run, snapshot->journal,
-        snapshot->commands.empty() ? std::nullopt
-                                   : std::optional<ProgramJavaScriptCommandJournalEntry>(snapshot->commands.back())};
-    detail::validate_command_publication_head(head, owner, run_id);
-    return head;
-}
-std::optional<ProgramRunRecord> InMemoryProgramTransitionStore::load_sync(std::string_view o,
-                                                                     std::string_view r) const {
-    if (o.empty() || r.empty()) return std::nullopt;
-    std::shared_ptr<const Impl::Stored> snapshot;
-    {
-        std::lock_guard lock(impl_->mutex);
-        const auto      found = impl_->runs.find(key(o, r));
-        if (found == impl_->runs.end()) return std::nullopt;
-        snapshot = found->second;
-    }
-    return snapshot->run;
-}
-std::optional<ProgramJournalRecord> InMemoryProgramTransitionStore::latest_sync(
-    std::string_view o, std::string_view r) const {
-    if (o.empty() || r.empty()) return std::nullopt;
-    std::shared_ptr<const Impl::Stored> snapshot;
-    {
-        std::lock_guard lock(impl_->mutex);
-        const auto      found = impl_->runs.find(key(o, r));
-        if (found == impl_->runs.end()) return std::nullopt;
-        snapshot = found->second;
-    }
-    return snapshot->journal;
-}
-std::vector<ProgramEvent> InMemoryProgramTransitionStore::load_events_sync(std::string_view o,
-                                                                      std::string_view r,
-                                                                      std::uint64_t    a) const {
-    std::shared_ptr<const Impl::Stored> snapshot;
-    {
-        std::lock_guard lock(impl_->mutex);
-        const auto      found = impl_->runs.find(key(o, r));
-        if (found == impl_->runs.end()) return {};
-        snapshot = found->second;
-    }
-    if (snapshot->history) return event_entries_after(snapshot->history, a);
-    return entries_after(snapshot->events, a,
-                         [](const ProgramEvent& event) { return event.sequence; });
-}
-std::vector<ProgramEffectOutboxEntry> InMemoryProgramTransitionStore::load_effects_sync(
-    std::string_view o, std::string_view r, std::uint64_t a) const {
-    std::shared_ptr<const Impl::Stored> snapshot;
-    {
-        std::lock_guard lock(impl_->mutex);
-        const auto      found = impl_->runs.find(key(o, r));
-        if (found == impl_->runs.end()) return {};
-        snapshot = found->second;
-    }
-    if (snapshot->history) return effect_entries_after(snapshot->history, a);
-    return entries_after(snapshot->effects, a,
-                         [](const ProgramEffectOutboxEntry& effect) {
-                         return effect.sequence();
-                         });
-}
-std::vector<ProgramJavaScriptCommandJournalEntry>
-InMemoryProgramTransitionStore::load_javascript_commands_sync(std::string_view o,
-                                                         std::string_view r,
-                                                         std::uint64_t    a) const {
-    std::shared_ptr<const Impl::Stored> snapshot;
-    {
-        std::lock_guard lock(impl_->mutex);
-        const auto      found = impl_->runs.find(key(o, r));
-        if (found == impl_->runs.end()) return {};
-        snapshot = found->second;
-    }
-    return entries_after(snapshot->commands, a,
-                          [](const ProgramJavaScriptCommandJournalEntry& command) {
-                              return command.sequence();
-                          });
-}
-std::vector<ProgramContextPublication> InMemoryProgramTransitionStore::load_context_publications_sync(
-    std::string_view o, std::string_view r, std::uint64_t after_sequence) const {
-    std::shared_ptr<const Impl::Stored> snapshot;
-    {
-        std::lock_guard lock(impl_->mutex);
-        const auto found = impl_->runs.find(key(o, r));
-        if (found == impl_->runs.end()) return {};
-        snapshot = found->second;
-    }
-    std::vector<ProgramContextPublication> result;
-    for (const auto& context : snapshot->context_publications) {
-        if (context.epoch.sequence() > after_sequence) result.push_back(context);
-    }
-    return result;
-}
-std::vector<ProgramChildSynthesisRecord> InMemoryProgramTransitionStore::load_child_syntheses_sync(
-    std::string_view owner_scope, std::string_view run_id) const {
-    std::lock_guard lock(impl_->mutex);
-    auto            found = impl_->runs.find(key(owner_scope, run_id));
-    if (found == impl_->runs.end()) return {};
-    return found->second->child_syntheses;
-}
-
-std::vector<HookOutboxEntry> InMemoryProgramTransitionStore::load_hook_outbox_entries_sync(
-    std::string_view o, std::string_view r) const {
-    std::shared_ptr<const Impl::Stored> snapshot;
-    { std::lock_guard lock(impl_->mutex); const auto found = impl_->runs.find(key(o, r));
-      if (found == impl_->runs.end()) return {}; snapshot = found->second; }
-    return snapshot->hook_outbox_entries;
-}
-std::optional<MigrationPlan> InMemoryProgramTransitionStore::load_migration_plan_sync(
-    std::string_view o, std::string_view r) const {
-    if (o.empty() || r.empty()) return std::nullopt;
-    std::shared_ptr<const Impl::Stored> snapshot;
-    {
-        std::lock_guard lock(impl_->mutex);
-        const auto      found = impl_->runs.find(key(o, r));
-        if (found == impl_->runs.end()) return std::nullopt;
-        snapshot = found->second;
-    }
-    return snapshot->migration_plan;
-}
 std::optional<ProgramRunLineage> SyncProgramTransitionStore::load_run_lineage_sync(
     std::string_view, std::string_view) const {
     return std::nullopt;
-}
-std::optional<ProgramRunLineage> InMemoryProgramTransitionStore::load_lineage_sync(
-    std::string_view owner, std::string_view lineage_id) const {
-    if (owner.empty() || lineage_id.empty()) return std::nullopt;
-    std::lock_guard lock(impl_->mutex);
-    const auto found = impl_->lineages.find(key(owner, lineage_id));
-    if (found == impl_->lineages.end()) return std::nullopt;
-    return found->second->head;
-}
-std::optional<ProgramRunLineage> InMemoryProgramTransitionStore::load_run_lineage_sync(
-    std::string_view owner, std::string_view run_id) const {
-    if (owner.empty() || run_id.empty()) return std::nullopt;
-    std::lock_guard lock(impl_->mutex);
-    const auto run = impl_->runs.find(key(owner, run_id));
-    if (run == impl_->runs.end() || !run->second->lineage_id) return std::nullopt;
-    const auto lineage = impl_->lineages.find(key(owner, *run->second->lineage_id));
-    if (lineage == impl_->lineages.end())
-        throw std::invalid_argument("Stored Program run lineage association is corrupt");
-    return lineage->second->head;
-}
-std::optional<ProgramRunLineage> InMemoryProgramTransitionStore::load_lineage_head_sync(
-    std::string_view owner, std::string_view lineage_id, std::string_view head_id) const {
-    if (owner.empty() || lineage_id.empty() || head_id.empty()) return std::nullopt;
-    std::lock_guard lock(impl_->mutex);
-    const auto lineage = impl_->lineages.find(key(owner, lineage_id));
-    if (lineage == impl_->lineages.end()) return std::nullopt;
-    const auto found = lineage->second->heads.find(head_id);
-    if (found == lineage->second->heads.end()) return std::nullopt;
-    return found->second;
-}
-std::optional<ProgramRunGeneration> InMemoryProgramTransitionStore::load_generation_sync(
-    std::string_view owner, std::string_view lineage_id, std::uint64_t generation) const {
-    if (owner.empty() || lineage_id.empty() || generation == 0) return std::nullopt;
-    std::lock_guard lock(impl_->mutex);
-    const auto lineage = impl_->lineages.find(key(owner, lineage_id));
-    if (lineage == impl_->lineages.end()) return std::nullopt;
-    const auto found = lineage->second->generations.find(generation);
-    if (found == lineage->second->generations.end()) return std::nullopt;
-    return found->second;
-}
-std::optional<ProgramTransitionPublication>
-InMemoryProgramTransitionStore::load_generation_initial_publication_sync(
-    std::string_view owner, std::string_view lineage_id, std::uint64_t generation) const {
-    if (owner.empty() || lineage_id.empty() || generation == 0) return std::nullopt;
-    std::string bytes;
-    {
-        std::lock_guard lock(impl_->mutex);
-        const auto lineage = impl_->lineages.find(key(owner, lineage_id));
-        if (lineage == impl_->lineages.end()) return std::nullopt;
-        const auto found = lineage->second->initial_publications.find(generation);
-        if (found == lineage->second->initial_publications.end()) return std::nullopt;
-        bytes = found->second;
-    }
-    return ProgramTransitionPublication::parse(bytes);
-}
-std::optional<GraphMigrationCapsule>
-InMemoryProgramTransitionStore::load_graph_migration_capsule_sync(
-    std::string_view owner, std::string_view run_id,
-    std::string_view source_lineage_head_id) const {
-    if (owner.empty() || run_id.empty() || source_lineage_head_id.empty()) return std::nullopt;
-    std::lock_guard lock(impl_->mutex);
-    const auto found = impl_->graph_migration_capsules.find(
-        graph_migration_capsule_key(owner, run_id, source_lineage_head_id));
-    return found == impl_->graph_migration_capsules.end()
-        ? std::nullopt : std::optional<GraphMigrationCapsule>{found->second};
-}
-std::optional<ProgramExecutionLease>
-InMemoryProgramTransitionStore::load_execution_lease_sync(
-    std::string_view owner, std::string_view run_id) const {
-    if (owner.empty() || run_id.empty()) return std::nullopt;
-    std::lock_guard lock(impl_->mutex);
-    const auto found = impl_->execution_leases.find(key(owner, run_id));
-    return found == impl_->execution_leases.end()
-        ? std::nullopt : std::optional<ProgramExecutionLease>{found->second};
-}
-std::optional<ProgramChildRelationHead> InMemoryProgramTransitionStore::load_child_relation_head_sync(
-    std::string_view owner, std::string_view parent_run_id) const {
-    if (owner.empty() || parent_run_id.empty()) return std::nullopt;
-    std::lock_guard lock(impl_->mutex);
-    const auto found = impl_->relations.find(key(owner, parent_run_id));
-    if (found == impl_->relations.end()) return std::nullopt;
-    return found->second.head;
-}
-std::optional<ProgramChildRelation> InMemoryProgramTransitionStore::load_child_relation_sync(
-    std::string_view owner, std::string_view parent_run_id, std::string_view child_run_id) const {
-    if (owner.empty() || parent_run_id.empty() || child_run_id.empty()) return std::nullopt;
-    std::lock_guard lock(impl_->mutex);
-    const auto set = impl_->relations.find(key(owner, parent_run_id));
-    if (set == impl_->relations.end()) return std::nullopt;
-    const auto row = set->second.rows.find(child_run_id);
-    if (row == set->second.rows.end()) return std::nullopt;
-    return row->second;
-}
-std::vector<ProgramChildRelation> InMemoryProgramTransitionStore::load_child_relations_sync(
-    std::string_view owner, std::string_view parent_run_id, bool open_only) const {
-    std::vector<ProgramChildRelation> rows;
-    if (owner.empty() || parent_run_id.empty()) return rows;
-    std::lock_guard lock(impl_->mutex);
-    const auto set = impl_->relations.find(key(owner, parent_run_id));
-    if (set == impl_->relations.end()) return rows;
-    rows.reserve(set->second.rows.size());
-    for (const auto& [id, row] : set->second.rows) {
-        (void)id;
-        if (!open_only || row.is_open()) rows.push_back(row);
-    }
-    std::sort(rows.begin(), rows.end(), [](const auto& lhs, const auto& rhs) {
-        return lhs.ordinal() < rhs.ordinal();
-    });
-    return rows;
-}
-ProgramChildRelationOutcome InMemoryProgramTransitionStore::insert_child_relation_sync(
-    std::string_view owner, std::string_view parent_run_id, std::uint64_t expected_parent_fence,
-    ProgramChildRecord child) {
-    if (owner.empty() || parent_run_id.empty())
-        return ProgramChildRelationOutcome{ProgramChildRelationStatus::Refused,
-                                           ProgramChildRelationRefusal::Invalid, std::nullopt,
-                                           std::nullopt};
-    std::lock_guard lock(impl_->mutex);
-    Impl::Reads     reads(*impl_, owner);
-    auto            planned = detail::transition::plan_relation_insert(
-        reads, owner, parent_run_id, expected_parent_fence, child, false);
-    if (planned.status == ProgramChildRelationStatus::Applied) {
-        auto stage = impl_->stage_relations(owner, planned.row, planned.head, std::nullopt);
-        impl_->commit_relations(stage);
-    }
-    return ProgramChildRelationOutcome{planned.status, planned.refusal, std::move(planned.row),
-                                       std::move(planned.head)};
-}
-ProgramChildRelationOutcome InMemoryProgramTransitionStore::update_child_relation_sync(
-    std::string_view owner, std::string_view parent_run_id, std::uint64_t expected_parent_fence,
-    std::optional<std::uint64_t> expected_row_version, ProgramChildRecord next) {
-    if (owner.empty() || parent_run_id.empty())
-        return ProgramChildRelationOutcome{ProgramChildRelationStatus::Refused,
-                                           ProgramChildRelationRefusal::Invalid, std::nullopt,
-                                           std::nullopt};
-    std::lock_guard lock(impl_->mutex);
-    Impl::Reads     reads(*impl_, owner);
-    auto            planned = detail::transition::plan_relation_update(
-        reads, owner, parent_run_id, expected_parent_fence, expected_row_version, next, nullptr);
-    if (planned.status == ProgramChildRelationStatus::Applied) {
-        auto stage = impl_->stage_relations(owner, planned.row, planned.head, std::nullopt);
-        impl_->commit_relations(stage);
-    }
-    return ProgramChildRelationOutcome{planned.status, planned.refusal, std::move(planned.row),
-                                       std::move(planned.head)};
-}
-ProgramTransitionPublishResult InMemoryProgramTransitionStore::compare_publish_sync(
-    std::string_view owner,
-    std::string_view expected,
-    std::uint64_t expected_fence,
-    ProgramTransitionPublication publication) {
-    return compare_publish_impl(owner, expected, expected_fence, std::move(publication), nullptr,
-                                nullptr, nullptr, nullptr);
-}
-ProgramTransitionPublishResult
-InMemoryProgramTransitionStore::compare_publish_execution_sync(
-    std::string_view owner,
-    std::string_view expected,
-    std::uint64_t expected_fence,
-    ProgramTransitionPublication publication,
-    std::optional<ProgramExecutionLease> expected_lease,
-    std::optional<ProgramExecutionLease> next_lease) {
-    return compare_publish_impl(owner, expected, expected_fence, std::move(publication), nullptr,
-                                nullptr, expected_lease ? &*expected_lease : nullptr,
-                                next_lease ? &*next_lease : nullptr);
-}
-ProgramTransitionPublishResult
-InMemoryProgramTransitionStore::compare_publish_graph_safe_point_sync(
-    std::string_view owner,
-    std::string_view expected,
-    std::uint64_t expected_fence,
-    ProgramTransitionPublication publication,
-    const ProgramGraphSafePointEvidence& evidence,
-    const GraphMigrationCapsule& capsule,
-    const ProgramExecutionLease& execution_lease) {
-    return compare_publish_impl(owner, expected, expected_fence, std::move(publication), &evidence,
-                                &capsule, &execution_lease, nullptr);
-}
-ProgramTransitionPublishResult
-InMemoryProgramTransitionStore::compare_publish_takeover_sync(
-    std::string_view owner,
-    std::string_view run_id,
-    std::string_view expected_journal_head,
-    std::uint64_t expected_fence) {
-    return compare_publish_takeover_impl(owner, run_id, expected_journal_head, expected_fence,
-                                         nullptr);
-}
-ProgramTransitionPublishResult
-InMemoryProgramTransitionStore::compare_publish_takeover_execution_sync(
-    std::string_view owner,
-    std::string_view run_id,
-    std::string_view expected_journal_head,
-    std::uint64_t expected_fence,
-    ProgramExecutionLease expected_lease) {
-    return compare_publish_takeover_impl(owner, run_id, expected_journal_head, expected_fence,
-                                         &expected_lease);
-}
-ProgramTransitionPublishResult
-InMemoryProgramTransitionStore::compare_publish_takeover_impl(
-    std::string_view owner,
-    std::string_view run_id,
-    std::string_view expected_journal_head,
-    std::uint64_t expected_fence,
-    const ProgramExecutionLease* expected_lease) {
-    if (!detail::transition::valid_takeover_request(owner, run_id, expected_journal_head,
-                                                    expected_fence))
-        return ProgramTransitionPublishResult::Conflict;
-    std::lock_guard lock(impl_->mutex);
-    const auto it = impl_->runs.find(key(owner, run_id));
-    if (it == impl_->runs.end()) return ProgramTransitionPublishResult::Conflict;
-    const auto& stored = *it->second;
-    const auto current_lease = impl_->execution_leases.find(key(owner, run_id));
-    if (!detail::transition::takeover_lease_binds(
-            owner, stored.run,
-            current_lease == impl_->execution_leases.end() ? nullptr : &current_lease->second,
-            expected_lease))
-        return ProgramTransitionPublishResult::Conflict;
-    std::optional<ProgramRunLineage> current_lineage_head;
-    auto lineage_it = impl_->lineages.end();
-    if (stored.lineage_id) {
-        lineage_it = impl_->lineages.find(key(owner, *stored.lineage_id));
-        if (lineage_it == impl_->lineages.end()) return ProgramTransitionPublishResult::Conflict;
-        current_lineage_head = lineage_it->second->head;
-    }
-    auto takeover = detail::transition::prepare_takeover(
-        owner, run_id, expected_journal_head, expected_fence, stored.run, stored.journal,
-        current_lineage_head);
-    if (!takeover) return ProgramTransitionPublishResult::Conflict;
-    std::shared_ptr<const Impl::StoredLineage> staged_lineage;
-    if (takeover->run_lineage) {
-        auto heads = lineage_it->second->heads;
-        heads.emplace(takeover->run_lineage->id(), *takeover->run_lineage);
-        staged_lineage = std::make_shared<const Impl::StoredLineage>(Impl::StoredLineage{
-            *takeover->run_lineage, lineage_it->second->generations,
-            lineage_it->second->initial_publications, std::move(heads)});
-    }
-    auto candidate = std::make_shared<const Impl::Stored>(Impl::Stored{
-        std::move(takeover->run_record), std::move(takeover->journal_record), stored.events,
-        stored.effects, stored.commands, stored.context_publications,
-        stored.hook_outbox_entries, stored.child_syntheses, stored.history,
-        stored.migration_plan, stored.lineage_id, {}});
-    it->second = std::move(candidate);
-    if (staged_lineage) lineage_it->second = std::move(staged_lineage);
-    // The lease the takeover was given ends with it: the new owner holds no lease.
-    if (expected_lease) impl_->execution_leases.erase(current_lease);
-    return ProgramTransitionPublishResult::Published;
-}
-ProgramTransitionPublishResult InMemoryProgramTransitionStore::compare_publish_impl(
-    std::string_view owner,
-    std::string_view expected,
-    std::uint64_t expected_fence,
-    ProgramTransitionPublication publication,
-    const ProgramGraphSafePointEvidence* safe_point_evidence,
-    const GraphMigrationCapsule* safe_point_capsule,
-    const ProgramExecutionLease* expected_lease,
-    const ProgramExecutionLease* next_lease) {
-    auto prepared = detail::transition::prepare_transition(
-        owner, expected, expected_fence, publication, safe_point_evidence, safe_point_capsule, expected_lease,
-        next_lease);
-    if (!prepared) return ProgramTransitionPublishResult::Conflict;
-    std::string publication_bytes = std::move(*prepared);
-
-    auto            storage_key = key(owner, publication.run_record.run_id());
-    std::lock_guard lock(impl_->mutex);
-    auto            current = impl_->runs.find(storage_key);
-    auto current_lease = impl_->execution_leases.find(storage_key);
-
-    std::optional<detail::transition::CurrentHead> head;
-    if (current != impl_->runs.end()) {
-        const auto& stored = *current->second;
-        head.emplace(detail::transition::CurrentHead{stored.run, stored.journal,
-                                                     stored.migration_plan, stored.bytes});
-    }
-    Impl::Reads                        reads(*impl_, owner);
-    detail::transition::TransitionPlan plan;
-    switch (detail::transition::validate_transition(
-        {owner, expected, expected_fence, publication, publication_bytes, safe_point_evidence,
-         safe_point_capsule, expected_lease, next_lease, true},
-        head ? &*head : nullptr,
-        current_lease == impl_->execution_leases.end() ? nullptr : &current_lease->second, reads,
-        plan)) {
-    case detail::transition::TransitionVerdict::Conflict:
-        return ProgramTransitionPublishResult::Conflict;
-    case detail::transition::TransitionVerdict::AlreadyPresent:
-        return ProgramTransitionPublishResult::AlreadyPresent;
-    case detail::transition::TransitionVerdict::Proceed:
-        break;
-    }
-
-    // The checks passed, so every lineage the publication names is stored (or is created by it).
-    const auto lineage_key = publication.run_lineage
-                                 ? key(owner, publication.run_lineage->lineage_id())
-                                 : std::string{};
-    auto current_lineage = publication.run_lineage ? impl_->lineages.find(lineage_key)
-                                                    : impl_->lineages.end();
-    std::string                                fork_source_key;
-    std::shared_ptr<const Impl::StoredLineage> fork_source_current;
-    if (publication.fork_source_lineage) {
-        fork_source_key = key(owner, publication.fork_source_lineage->lineage_id());
-        fork_source_current = impl_->lineages.find(fork_source_key)->second;
-    }
-    std::string replay_source_key;
-    std::shared_ptr<const Impl::StoredLineage> replay_source_current;
-    if (publication.recorded_replay_source) {
-        replay_source_key = key(owner, publication.recorded_replay_source_lineage->lineage_id());
-        replay_source_current = impl_->lineages.find(replay_source_key)->second;
-    }
-
-    const auto synthesis_heads = current == impl_->runs.end()
-                                     ? std::vector<ProgramChildSynthesisRecord>{}
-                                     : current->second->child_syntheses;
-    auto next_syntheses = synthesis_heads;
-    for (const auto& entry : publication.child_synthesis_records) {
-        auto found =
-            std::find_if(next_syntheses.begin(), next_syntheses.end(), [&](const auto& old) {
-                return old.data().proposal.id() == entry.data().proposal.id();
-            });
-        if (found == next_syntheses.end())
-            next_syntheses.push_back(entry);
-        else
-            *found = entry;
-    }
-
-    const auto maybe_fail = [&](ProgramTransitionFaultPoint point) {
-        if (impl_->fault && *impl_->fault == point) {
-            impl_->fault.reset();
-            throw std::runtime_error("injected in-memory Program transition failure");
-        }
-    };
-    auto staged_run = std::move(publication.run_record);
-    maybe_fail(ProgramTransitionFaultPoint::AfterRunSnapshot);
-    auto staged_journal = std::move(publication.journal_record);
-    maybe_fail(ProgramTransitionFaultPoint::AfterJournalSnapshot);
-
-    auto appended_events = std::move(publication.events);
-    maybe_fail(ProgramTransitionFaultPoint::AfterEventSnapshot);
-    auto appended_effects = std::move(publication.effects);
-    maybe_fail(ProgramTransitionFaultPoint::AfterEffectSnapshot);
-    auto appended_commands = std::move(publication.commands);
-    auto appended_context = std::move(publication.context_publication);
-    auto appended_hooks = std::move(publication.hook_outbox_entries);
-    maybe_fail(ProgramTransitionFaultPoint::AfterContextSnapshot);
-    maybe_fail(ProgramTransitionFaultPoint::AfterHookSnapshot);
-
-    std::shared_ptr<const Impl::StoredLineage> staged_lineage;
-    if (publication.run_lineage) {
-        std::map<std::uint64_t, ProgramRunGeneration> generations;
-        std::map<std::uint64_t, std::string>          initial_publications;
-        std::map<std::string, ProgramRunLineage, std::less<>> heads;
-        if (current_lineage != impl_->lineages.end()) {
-            generations = current_lineage->second->generations;
-            initial_publications = current_lineage->second->initial_publications;
-        }
-        if (current_lineage != impl_->lineages.end()) heads = current_lineage->second->heads;
-        if (publication.run_generation) {
-            generations.emplace(publication.run_generation->generation(),
-                                *publication.run_generation);
-            initial_publications.emplace(publication.run_generation->generation(),
-                                         publication_bytes);
-        }
-        heads.emplace(publication.run_lineage->id(), *publication.run_lineage);
-        staged_lineage = std::make_shared<const Impl::StoredLineage>(Impl::StoredLineage{
-            *publication.run_lineage, std::move(generations),
-            std::move(initial_publications), std::move(heads)});
-    }
-    std::shared_ptr<const Impl::StoredLineage> staged_fork_source;
-    if (publication.fork_source_lineage) {
-        auto heads = fork_source_current->heads;
-        heads.emplace(publication.fork_source_lineage->id(),
-                      *publication.fork_source_lineage);
-        staged_fork_source = std::make_shared<const Impl::StoredLineage>(Impl::StoredLineage{
-            *publication.fork_source_lineage, fork_source_current->generations,
-            fork_source_current->initial_publications,
-            std::move(heads)});
-    }
-    std::shared_ptr<const Impl::StoredLineage> staged_replay_source;
-    if (publication.recorded_replay_source_lineage) {
-        auto heads = replay_source_current->heads;
-        heads.emplace(publication.recorded_replay_source_lineage->id(),
-                      *publication.recorded_replay_source_lineage);
-        staged_replay_source = std::make_shared<const Impl::StoredLineage>(Impl::StoredLineage{
-            *publication.recorded_replay_source_lineage, replay_source_current->generations,
-            replay_source_current->initial_publications, std::move(heads)});
-    }
-    maybe_fail(ProgramTransitionFaultPoint::AfterLineageSnapshot);
-    auto relation_stage = impl_->stage_relations(owner, plan.relation_row, plan.relation_head,
-                                                 plan.closed_relation_head);
-    maybe_fail(ProgramTransitionFaultPoint::AfterRelationSnapshot);
-
-    std::vector<ProgramEvent>            events;
-    std::vector<ProgramEffectOutboxEntry> effects;
-    std::vector<ProgramJavaScriptCommandJournalEntry> commands;
-    std::vector<ProgramContextPublication>             context_publications;
-    std::vector<HookOutboxEntry>                        hook_outbox_entries;
-    ProgramTransitionHistoryPtr           history;
-    if (current == impl_->runs.end()) {
-        events  = std::move(appended_events);
-        effects = std::move(appended_effects);
-        commands = std::move(appended_commands);
-        if (appended_context) context_publications.push_back(std::move(*appended_context));
-        hook_outbox_entries = std::move(appended_hooks);
-    } else {
-        const auto& old = *current->second;
-        if (old.history) {
-            history =
-                append_history(old.history, std::move(appended_events), std::move(appended_effects));
-        } else if (appended_events.empty() && appended_effects.empty()) {
-            events  = old.events;
-            effects = old.effects;
-        } else {
-            history = begin_history(old.events, old.effects, std::move(appended_events),
-                                    std::move(appended_effects));
-        }
-        commands = append_entries(old.commands, std::move(appended_commands));
-        context_publications = old.context_publications;
-        if (appended_context) context_publications.push_back(std::move(*appended_context));
-        hook_outbox_entries = old.hook_outbox_entries;
-        for (auto& entry : appended_hooks) {
-            auto existing = std::find_if(hook_outbox_entries.begin(), hook_outbox_entries.end(),
-                [&](const auto& value) { return value.data().invocation.id() == entry.data().invocation.id(); });
-            if (existing == hook_outbox_entries.end()) hook_outbox_entries.push_back(std::move(entry));
-            else *existing = std::move(entry);
-        }
-    }
-
-    auto migration_plan = current == impl_->runs.end()
-                              ? std::move(publication.migration_plan)
-                              : current->second->migration_plan;
-    auto candidate      = std::make_shared<const Impl::Stored>(Impl::Stored{
-        std::move(staged_run), std::move(staged_journal), std::move(events), std::move(effects),
-        std::move(commands), std::move(context_publications), std::move(hook_outbox_entries),
-        std::move(next_syntheses), std::move(history), std::move(migration_plan),
-        publication.run_lineage ? std::optional<std::string>(publication.run_lineage->lineage_id())
-                                     : std::nullopt,
-        std::move(publication_bytes)});
-    if (staged_lineage || staged_fork_source || staged_replay_source || safe_point_capsule ||
-        expected_lease || next_lease) {
-        // Allocate only absent index nodes. Existing nodes already own their
-        // storage; their immutable handles can be swapped without allocating.
-        decltype(impl_->runs) inserted_runs;
-        if (current == impl_->runs.end())
-            inserted_runs.emplace(storage_key, std::move(candidate));
-        decltype(impl_->lineages) inserted_lineages;
-        if (staged_lineage && current_lineage == impl_->lineages.end())
-            inserted_lineages.emplace(lineage_key, std::move(staged_lineage));
-        const auto fork_source_position = staged_fork_source
-            ? impl_->lineages.find(fork_source_key) : impl_->lineages.end();
-        const auto replay_source_position = staged_replay_source
-            ? impl_->lineages.find(replay_source_key) : impl_->lineages.end();
-
-        decltype(impl_->graph_migration_capsules) inserted_capsules;
-        auto capsule_position = impl_->graph_migration_capsules.end();
-        std::optional<GraphMigrationCapsule> staged_capsule;
-        if (safe_point_capsule) {
-            staged_capsule = *safe_point_capsule;
-            auto capsule_key = graph_migration_capsule_key(
-                owner, safe_point_capsule->source_run_id(),
-                safe_point_capsule->source_lineage_head_id());
-            capsule_position = impl_->graph_migration_capsules.find(capsule_key);
-            if (capsule_position == impl_->graph_migration_capsules.end())
-                inserted_capsules.emplace(std::move(capsule_key), std::move(*staged_capsule));
-        }
-        decltype(impl_->execution_leases) inserted_leases;
-        std::optional<ProgramExecutionLease> staged_lease;
-        if (next_lease) {
-            staged_lease = *next_lease;
-            if (current_lease == impl_->execution_leases.end())
-                inserted_leases.emplace(storage_key, std::move(*staged_lease));
-        }
-
-        static_assert(noexcept(candidate.swap(candidate)) &&
-                      noexcept(staged_lineage.swap(staged_lineage)));
-        static_assert(std::is_nothrow_swappable_v<GraphMigrationCapsule> &&
-                      std::is_nothrow_swappable_v<ProgramExecutionLease>);
-        const auto commit_new_nodes = []<class Map>(Map& heads, Map& insertions) noexcept {
-            static_assert(std::allocator_traits<typename Map::allocator_type>::is_always_equal::value);
-            static_assert(std::is_nothrow_invocable_v<typename Map::key_compare,
-                                                    const typename Map::key_type&,
-                                                    const typename Map::key_type&>);
-            heads.merge(insertions);
-        };
-
-        maybe_fail(ProgramTransitionFaultPoint::BeforeCommit);
-        // Every potentially throwing operation is complete. The existing mutex
-        // keeps the multi-index commit indivisible to readers and competing writers;
-        // node transfer allocates nothing and immutable-handle swaps cannot throw.
-        // Retain replaced handles until all indexes agree, as the old map swaps did.
-        if (current != impl_->runs.end()) current->second.swap(candidate);
-        commit_new_nodes(impl_->runs, inserted_runs);
-        if (staged_lineage) current_lineage->second.swap(staged_lineage);
-        commit_new_nodes(impl_->lineages, inserted_lineages);
-        if (staged_fork_source) fork_source_position->second.swap(staged_fork_source);
-        if (staged_replay_source) replay_source_position->second.swap(staged_replay_source);
-        if (capsule_position != impl_->graph_migration_capsules.end())
-            std::swap(capsule_position->second, *staged_capsule);
-        commit_new_nodes(impl_->graph_migration_capsules, inserted_capsules);
-        if (next_lease && current_lease != impl_->execution_leases.end())
-            std::swap(current_lease->second, *staged_lease);
-        commit_new_nodes(impl_->execution_leases, inserted_leases);
-        if (expected_lease && !next_lease) {
-            const auto retired_lease = impl_->execution_leases.extract(current_lease);
-        }
-        impl_->commit_relations(relation_stage);
-    } else if (current == impl_->runs.end()) {
-        maybe_fail(ProgramTransitionFaultPoint::BeforeCommit);
-        impl_->runs.emplace(std::move(storage_key), std::move(candidate));
-        impl_->commit_relations(relation_stage);
-    } else {
-        maybe_fail(ProgramTransitionFaultPoint::BeforeCommit);
-        current->second = std::move(candidate);
-        impl_->commit_relations(relation_stage);
-    }
-    return ProgramTransitionPublishResult::Published;
 }
 
 // ---- ProgramTransitionStore : defaults of the awaitable interface (#556) ----
@@ -2622,6 +1714,10 @@ asio::awaitable<ProgramTransitionPublishResult> SyncProgramTransitionStore::comp
     std::uint64_t expected_fence,
     ProgramTransitionPublication publication) {
     detail::assert_no_pure_lock_held("ProgramTransitionStore::compare_publish");
+    if (auto* queue = publication_queue_; queue != nullptr && !detail::InlineStoreCalls::active())
+        co_return co_await queue->publish(ProgramPublicationCall{std::string(owner_scope), std::string(expected_journal_head),
+                                                                 expected_fence, std::move(publication), std::nullopt,
+                                                                 std::nullopt});
     if (!detail::offload_store_call(offloads())) co_return compare_publish_sync(owner_scope, expected_journal_head, expected_fence, std::move(publication));
     // The work runs on a pool thread and may outlive this frame: it owns its arguments.
     co_return co_await detail::offload_sync_call<ProgramTransitionPublishResult>([this, owner_scope = std::string(owner_scope), expected_journal_head = std::string(expected_journal_head), expected_fence, publication = std::move(publication)]() mutable -> ProgramTransitionPublishResult {
@@ -2637,6 +1733,10 @@ asio::awaitable<ProgramTransitionPublishResult> SyncProgramTransitionStore::comp
     std::optional<ProgramExecutionLease> expected_lease,
     std::optional<ProgramExecutionLease> next_lease) {
     detail::assert_no_pure_lock_held("ProgramTransitionStore::compare_publish_execution");
+    if (auto* queue = publication_queue_; queue != nullptr && !detail::InlineStoreCalls::active())
+        co_return co_await queue->publish(ProgramPublicationCall{std::string(owner_scope), std::string(expected_journal_head),
+                                                                 expected_fence, std::move(publication),
+                                                                 std::move(expected_lease), std::move(next_lease)});
     if (!detail::offload_store_call(offloads())) co_return compare_publish_execution_sync(owner_scope, expected_journal_head, expected_fence, std::move(publication), std::move(expected_lease), std::move(next_lease));
     // The work runs on a pool thread and may outlive this frame: it owns its arguments.
     co_return co_await detail::offload_sync_call<ProgramTransitionPublishResult>([this, owner_scope = std::string(owner_scope), expected_journal_head = std::string(expected_journal_head), expected_fence, publication = std::move(publication), expected_lease = std::move(expected_lease), next_lease = std::move(next_lease)]() mutable -> ProgramTransitionPublishResult {
@@ -2685,6 +1785,36 @@ asio::awaitable<ProgramTransitionPublishResult> SyncProgramTransitionStore::comp
     co_return co_await detail::offload_sync_call<ProgramTransitionPublishResult>([this, owner_scope = std::string(owner_scope), run_id = std::string(run_id), expected_journal_head = std::string(expected_journal_head), expected_fence, expected_lease = std::move(expected_lease)]() mutable -> ProgramTransitionPublishResult {
         return compare_publish_takeover_execution_sync(owner_scope, run_id, expected_journal_head, expected_fence, std::move(expected_lease));
     });
+}
+
+std::vector<ProgramPublicationMemberResult> SyncProgramTransitionStore::compare_publish_batch_sync(
+    std::vector<ProgramPublicationCall> calls) {
+    detail::note_store_method(detail::StoreMethod::ComparePublishBatch);
+    if (calls.empty()) throw std::invalid_argument("A publication batch needs at least one member");
+    std::set<std::pair<std::string, std::string>> runs;
+    for (const auto& call : calls) {
+        if (!runs.emplace(call.owner_scope, call.publication.run_record.run_id()).second)
+            throw std::invalid_argument("A publication batch publishes each run at most once");
+    }
+    if (calls.size() >= 2) {
+        if (auto batched = detail::try_dispatch_postgres_batch(*this, calls)) return std::move(*batched);
+    }
+    std::vector<ProgramPublicationMemberResult> results(calls.size());
+    for (std::size_t i = 0; i < calls.size(); ++i) {
+        auto& call = calls[i];
+        try {
+            results[i].result =
+                (call.expected_lease || call.next_lease)
+                    ? compare_publish_execution_sync(call.owner_scope, call.expected_journal_head, call.expected_fence,
+                                                     std::move(call.publication), std::move(call.expected_lease),
+                                                     std::move(call.next_lease))
+                    : compare_publish_sync(call.owner_scope, call.expected_journal_head, call.expected_fence,
+                                           std::move(call.publication));
+        } catch (...) {
+            results[i].error = std::current_exception();
+        }
+    }
+    return results;
 }
 
 BlockingProgramTransitionStore::BlockingProgramTransitionStore(std::shared_ptr<ProgramTransitionStore> store, BlockingStorePolicy policy)
@@ -2973,5 +2103,1145 @@ ProgramTransitionPublishResult BlockingProgramTransitionStore::compare_publish_t
     if (sync_) return sync_->compare_publish_takeover_execution_sync(owner_scope, run_id, expected_journal_head, expected_fence, std::move(expected_lease));
     return detail::block_on_store(store_->compare_publish_takeover_execution(owner_scope, run_id, expected_journal_head, expected_fence, std::move(expected_lease)), policy_, "ProgramTransitionStore::compare_publish_takeover_execution");
 }
+
+
+// ── The commit queue ─────────────────────────────────────────────────────────────────────────────────────────────
+//
+// Shape (the store's lock is the store's own, taken inside its batch call; the queue's lock is mutex_; no thread holds
+// both):
+//   - A caller queues its publication under the queue's lock. The one that finds nothing in flight sets "in flight"
+//     and, in the same critical section, starts the drain's thread if there is none (the first publication) and wakes
+//     it. It never waits for a thread, and after that unlock it touches nothing of the queue or the store.
+//   - The drain takes the publications queued so far, in arrival order, up to the caps and before a run that would
+//     repeat, and makes the store's batch call with copies of them. When the call returned (the store released its
+//     lock), it answers every member of the batch by a post, in member order. It repeats until it finds the queue
+//     empty, and then clears "in flight" under the queue's lock, so that a publication queued after that starts the
+//     drain again.
+
+namespace detail {
+
+struct PublicationQueue::Entry {
+    Entry(ProgramPublicationCall queued, record_v3::VouchedText text)
+        : call(std::move(queued)), vouched(std::move(text)), bytes(vouched.text().size()) {}
+
+    ProgramPublicationCall call;
+    record_v3::VouchedText vouched;  // made on the caller's thread; the batch does not make it again
+    std::size_t            bytes = 0;
+
+    // The answer (a verdict, or the error) and how the caller is resumed. A caller on a HostLoop gets a handoff; any
+    // other caller is resumed by a post to its executor, whose work its own frame keeps.
+    struct Outcome {
+        ProgramTransitionPublishResult result = ProgramTransitionPublishResult::Conflict;
+        std::exception_ptr             error;
+    };
+    std::shared_ptr<Outcome>                    outcome;
+    std::shared_ptr<async::detail::LoopHandoff> handoff;
+    asio::any_io_executor                       executor;
+    std::shared_ptr<async::detail::Resume>      resume;
+
+    // Who releases what the entry carries, agreed under this lock (never the queue's). A caller's frame that ends after
+    // its answer was marked takes it out of the entry and releases it on its own thread. A frame that ends before its
+    // answer marks the entry, and the queue, which then holds the last reference, keeps the entry and what it carries
+    // off the drain's thread (orphans_).
+    std::mutex             release_lock;
+    bool                   answered   = false;
+    bool                   frame_gone = false;
+    std::shared_ptr<Entry> next_orphan;
+};
+
+// What the frame's end takes out of an answered entry is moved under the entry's lock in a destructor: no move may throw.
+static_assert(std::is_nothrow_move_constructible_v<ProgramPublicationCall>);
+static_assert(std::is_nothrow_move_constructible_v<record_v3::VouchedText>);
+
+namespace {
+
+// Resumes a caller that is not on a HostLoop. As for a call handed to the pool: the poster drops its executor before the
+// caller may run, because the resumed coroutine may end its run and destroy the context.
+void post_queued_publication_answer(asio::any_io_executor& executor, std::shared_ptr<async::detail::Resume> resume) {
+    struct PostBarrier {
+        std::condition_variable cv;
+        std::mutex              mutex;
+        bool                    post_returned = false;
+    };
+    auto barrier = std::make_shared<PostBarrier>();
+    asio::post(executor, [resume = std::move(resume), barrier]() mutable {
+        std::unique_lock lock(barrier->mutex);
+        barrier->cv.wait(lock, [&] { return barrier->post_returned; });
+        lock.unlock();
+        (*resume)();
+    });
+    executor = {};
+    {
+        std::lock_guard lock(barrier->mutex);
+        barrier->post_returned = true;
+    }
+    barrier->cv.notify_one();
+}
+
+#if defined(NEOGRAPH_PROGRAM_TESTING)
+// A hook the drain calls where a throw would have no publication to answer it with: a throw ends the process, as the
+// hooks' documentation says.
+void call_queue_hook_that_must_not_throw(const std::function<void()>& hook) noexcept {
+    if (hook) hook();
+}
+
+void call_queue_hook_that_must_not_throw(const std::function<void(std::size_t)>& hook, std::size_t members) noexcept {
+    if (hook) hook(members);
+}
+
+void call_queue_hook_that_must_not_throw(const std::function<void(const ProgramPublicationCall&)>& hook,
+                                         const ProgramPublicationCall&                             call) noexcept {
+    if (hook) hook(call);
+}
+#endif
+
+}  // namespace
+
+PublicationQueue::PublicationQueue(SyncProgramTransitionStore& store, PublicationQueueCaps caps, PreparedBatch batch)
+    : store_(&store), caps_(caps), batch_(batch) {
+    if (batch == nullptr) throw std::invalid_argument("A commit queue needs the store's batch");
+    if (caps.max_batch_members == 0 || caps.max_batch_bytes == 0)
+        throw std::invalid_argument("A commit queue cap must be at least 1");
+#if defined(NEOGRAPH_PROGRAM_TESTING)
+    // A count per batch size, 1 to the member cap: the record never grows after this.
+    batch_size_counts_.assign(caps.max_batch_members, 0);
+#endif
+    closed_ = std::make_exception_ptr(ProgramTransitionStoreClosed());
+}
+
+PublicationQueue::~PublicationQueue() { close(); }
+
+void PublicationQueue::rebind(SyncProgramTransitionStore& store) noexcept {
+    if (opened_.inherited()) return;
+    std::lock_guard lock(mutex_);
+    store_ = &store;
+}
+
+asio::awaitable<ProgramTransitionPublishResult> PublicationQueue::publish(ProgramPublicationCall call) {
+    opened_.check("SQLiteProgramTransitionStore");
+    // The queue and the drain let go of the entry before they answer it, and this frame's end releases what the entry
+    // carries (the publication, its leases, its error) here, on the caller's side, never on the drain's thread or under
+    // the queue's lock.
+    // The checks a publication passes before any state is read, and its vouched text: made here, once. One refused here
+    // is answered as the batch would answer it (Conflict, nothing read) and never queued; a throw here is this caller's.
+#if defined(NEOGRAPH_PROGRAM_TESTING)
+    preparations_.fetch_add(1, std::memory_order_relaxed);
+#endif
+    auto vouched = transition::prepare_vouched_transition(
+        call.owner_scope, call.expected_journal_head, call.expected_fence, call.publication, nullptr, nullptr,
+        call.expected_lease ? &*call.expected_lease : nullptr, call.next_lease ? &*call.next_lease : nullptr);
+    if (!vouched) co_return ProgramTransitionPublishResult::Conflict;
+    auto entry = std::make_shared<Entry>(std::move(call), std::move(*vouched));
+    // When this frame ends (resumed with its answer, or destroyed by a HostLoop that was destroyed), before it lets go
+    // of the entry. An entry not yet answered is marked, so that the queue keeps it, and what it carries, off the
+    // drain's thread. From an answered entry this frame takes what it carries (the call, the vouched text, the entry's
+    // reference to the outcome) under the entry's lock and releases it here, after the unlock: the drain may still hold
+    // the entry and let go of it after this frame (a HostLoop destroyed the frame right after the answer was marked),
+    // and then releases an entry that holds none of it.
+    struct FrameEnd {
+        explicit FrameEnd(Entry& entry_of_frame) noexcept : ended(entry_of_frame) {}
+        Entry& ended;
+        ~FrameEnd() {
+            std::optional<ProgramPublicationCall> carried_call;
+            std::optional<record_v3::VouchedText> carried_text;
+            std::shared_ptr<Entry::Outcome>       carried_outcome;
+            const std::lock_guard                 lock(ended.release_lock);
+            if (!ended.answered) {
+                ended.frame_gone = true;
+                return;
+            }
+            carried_call.emplace(std::move(ended.call));
+            carried_text.emplace(std::move(ended.vouched));
+            carried_outcome = std::move(ended.outcome);
+        }
+        FrameEnd(const FrameEnd&)            = delete;
+        FrameEnd& operator=(const FrameEnd&) = delete;
+    };
+    const FrameEnd frame_end{*entry};
+    auto outcome   = std::make_shared<Entry::Outcome>();
+    entry->outcome = outcome;
+    auto caller_executor = co_await asio::this_coro::executor;
+    // As a call handed to the pool does: a native caller's context keeps running until its answer is posted; a
+    // HostLoop destroys this frame itself if it is closed first.
+    std::optional<asio::executor_work_guard<asio::any_io_executor>> caller_work;
+    if (!async::is_host_pumped(caller_executor)) caller_work.emplace(caller_executor);
+    auto completion_token = asio::bind_executor(caller_executor, asio::use_awaitable);
+    co_await asio::async_initiate<decltype(completion_token), void()>(
+        [this, &entry, caller_executor](auto handler) mutable {
+            if (async::is_host_pumped(caller_executor)) {
+                entry->handoff =
+                    async::detail::LoopHandoff::open(caller_executor, async::detail::Resume(std::move(handler)));
+            } else {
+                entry->executor = caller_executor;
+                entry->resume   = std::make_shared<async::detail::Resume>(std::move(handler));
+            }
+            enqueue(entry);
+        },
+        completion_token);
+    if (outcome->error) std::rethrow_exception(outcome->error);
+    co_return outcome->result;
+}
+
+void PublicationQueue::enqueue(std::shared_ptr<Entry> entry) {
+#if defined(NEOGRAPH_PROGRAM_TESTING)
+    std::function<void()> visible;
+    std::function<void()> enqueued;
+#endif
+    // What a failed start answers, declared before the lock so that nothing of it is released while the lock is held
+    // (the callers' frames hold those entries anyway). Empty unless the start fails.
+    std::optional<std::deque<std::shared_ptr<Entry>>> failed;
+    // The entries of frames that ended before their answer: taken under the lock, released by this thread after it.
+    std::shared_ptr<Entry> orphans;
+    {
+        // One critical section queues the publication, decides who leads, makes sure the drain's thread exists and
+        // wakes it. Once this lock is released the drain may take the publication and answer it, and its caller,
+        // resumed on another thread, may destroy the store: this thread touches nothing of the queue after the unlock.
+        std::lock_guard lock(mutex_);
+        orphans     = take_orphans();
+        bool queued = false;
+        try {
+#if defined(NEOGRAPH_PROGRAM_TESTING)
+            visible  = hooks_.visible;
+            enqueued = hooks_.enqueued;
+#endif
+            if (!closing_) {
+#if defined(NEOGRAPH_PROGRAM_TESTING)
+                if (hooks_.push) hooks_.push();
+#endif
+                queue_.push_back(std::move(entry));
+                queued = true;
+            }
+        } catch (...) {
+            // Nothing was queued (the queue's container could not grow, and is as it was): the publication is answered
+            // with that error, while the lock is held as after a failed start, and its caller resumes with it.
+            entry->outcome->error = std::current_exception();
+            answer(std::move(entry), hooks_);
+        }
+        if (entry) {
+            // The store is being destroyed and waits for the drain: this publication is answered with the closed error
+            // and starts nothing.
+            entry->outcome->error = closed_;
+            answer(std::move(entry), hooks_);
+        } else if (queued) {
+#if defined(NEOGRAPH_PROGRAM_TESTING)
+            call_queue_hook_that_must_not_throw(hooks_.queued, queue_.back()->call);
+#endif
+            if (!in_flight_) {
+                in_flight_ = true;
+                try {
+#if defined(NEOGRAPH_PROGRAM_TESTING)
+                    if (hooks_.start) hooks_.start();
+#endif
+                    if (!drain_.joinable()) drain_ = std::thread([this] { drain(); });
+                    // The wake-up and its seam belong together.
+                    wake_.notify_one();
+#if defined(NEOGRAPH_PROGRAM_TESTING)
+                    if (hooks_.woken) hooks_.woken();
+#endif
+                } catch (...) {
+                    // Nothing will take what is queued (while the queue is open, "in flight" is cleared only with the
+                    // queue empty, so that is this publication alone): it gets the error, and the next publication
+                    // starts the drain again. It is answered while the lock is held, so that its caller cannot destroy
+                    // the store before this thread is done.
+                    const auto error = std::current_exception();
+                    failed.emplace();
+                    failed->swap(queue_);
+                    in_flight_ = false;
+                    for (auto& unstarted : *failed) {
+                        unstarted->outcome->error = error;
+                        answer(std::move(unstarted), hooks_);
+                    }
+                }
+            }
+        }
+    }
+#if defined(NEOGRAPH_PROGRAM_TESTING)
+    if (visible) visible();
+#endif
+    release_orphans(std::move(orphans));
+#if defined(NEOGRAPH_PROGRAM_TESTING)
+    if (enqueued) enqueued();
+#endif
+}
+
+void PublicationQueue::drain() noexcept {
+    // Made when the drain starts, so that the close allocates nothing for the publications it answers but their posts.
+    std::deque<std::shared_ptr<Entry>> unstarted;
+    std::unique_lock                   lock(mutex_);
+    for (;;) {
+#if defined(NEOGRAPH_PROGRAM_TESTING)
+        if (!in_flight_ && !closing_) call_queue_hook_that_must_not_throw(hooks_.waiting);
+#endif
+        wake_.wait(lock, [&] { return in_flight_ || closing_; });
+        if (closing_) break;
+        lock.unlock();
+        drain_batches();
+        lock.lock();
+    }
+    // Closed: the batch in flight has ended; what is still queued never started. Each gets the one closed error.
+    unstarted.swap(queue_);
+    in_flight_       = false;
+    const Seams seams = hooks_;
+    lock.unlock();
+    for (auto& queued : unstarted) {
+        queued->outcome->error = closed_;
+        answer(std::move(queued), seams);
+    }
+}
+
+void PublicationQueue::drain_batches() noexcept {
+#if defined(NEOGRAPH_PROGRAM_TESTING)
+    std::function<void()> idle;
+#endif
+    std::vector<std::shared_ptr<Entry>> batch;
+    std::exception_ptr                  drain_error;
+    try {
+        for (;;) {
+#if defined(NEOGRAPH_PROGRAM_TESTING)
+            std::size_t queued = 0;
+#endif
+            {
+                std::lock_guard lock(mutex_);
+                // A closed queue is left to drain(), which answers what is still in it.
+                if (queue_.empty() || closing_) {
+                    in_flight_ = false;
+#if defined(NEOGRAPH_PROGRAM_TESTING)
+                    idle = hooks_.idle;
+#endif
+                    break;
+                }
+#if defined(NEOGRAPH_PROGRAM_TESTING)
+                drain_hooks_ = hooks_;
+                queued       = queue_.size();
+#endif
+            }
+#if defined(NEOGRAPH_PROGRAM_TESTING)
+            if (drain_hooks_.before_batch) drain_hooks_.before_batch(queued);
+#endif
+            {
+                // Only the drain takes from the queue, so it still holds at least the publication it saw.
+                std::lock_guard lock(mutex_);
+                if (closing_) {
+                    in_flight_ = false;
+                    break;
+                }
+                std::size_t                                   bytes = 0;
+                std::set<std::pair<std::string, std::string>> runs;
+                while (!queue_.empty() && batch.size() < caps_.max_batch_members) {
+                    const auto& next = *queue_.front();
+                    if (!batch.empty() &&
+                        (bytes > caps_.max_batch_bytes || next.bytes > caps_.max_batch_bytes - bytes))
+                        break;
+                    // A batch publishes each run at most once: it ends before a run that would repeat.
+                    if (!runs.emplace(next.call.owner_scope, next.call.publication.run_record.run_id()).second) break;
+                    bytes += next.bytes;
+#if defined(NEOGRAPH_PROGRAM_TESTING)
+                    call_queue_hook_that_must_not_throw(drain_hooks_.taken, next.call);
+#endif
+                    batch.push_back(std::move(queue_.front()));
+                    queue_.pop_front();
+                }
+#if defined(NEOGRAPH_PROGRAM_TESTING)
+                // A batch holds 1 to the member cap publications: its count was allocated with the queue.
+                ++batch_size_counts_[batch.size() - 1];
+#endif
+            }
+            run_batch(batch);
+#if defined(NEOGRAPH_PROGRAM_TESTING)
+            // The members' answers are set: a hook here cannot change one.
+            call_queue_hook_that_must_not_throw(drain_hooks_.after_batch, batch.size());
+#endif
+            // An answered entry leaves the batch at once (the answer takes it), so a throw below answers each once.
+            for (auto& entry : batch) answer(std::move(entry), drain_hooks_);
+            batch.clear();
+        }
+    } catch (...) {
+        drain_error = std::current_exception();
+    }
+    if (drain_error) {
+        // A throw of the drain itself (not of a batch call, which answers its own errors): every publication it holds
+        // or that is queued gets the error, and "in flight" is released so that the next publication starts it again.
+        // Answered once the drain dropped its own reference to the error, so that the error is released on a caller's
+        // side too.
+        std::deque<std::shared_ptr<Entry>> queued;
+        {
+            std::lock_guard lock(mutex_);
+            queued.swap(queue_);
+            in_flight_ = false;
+#if defined(NEOGRAPH_PROGRAM_TESTING)
+            idle = hooks_.idle;
+#endif
+        }
+        for (auto& entry : batch) {
+            if (entry) entry->outcome->error = drain_error;
+        }
+        for (auto& entry : queued) entry->outcome->error = drain_error;
+        drain_error = nullptr;
+        for (auto& entry : batch) {
+            if (entry) answer(std::move(entry), drain_hooks_);
+        }
+        for (auto& entry : queued) answer(std::move(entry), drain_hooks_);
+    }
+#if defined(NEOGRAPH_PROGRAM_TESTING)
+    call_queue_hook_that_must_not_throw(idle);
+#endif
+}
+
+void PublicationQueue::run_batch(std::vector<std::shared_ptr<Entry>>& batch) {
+    // The batch call takes its members by value: it gets copies, so that what the callers' calls hold is released on
+    // their side. Its results take their errors to the entries, and the drain keeps no reference to any of them.
+    std::vector<PreparedPublicationCall> calls;
+    calls.reserve(batch.size());
+    for (const auto& entry : batch) calls.push_back(PreparedPublicationCall{entry->call, entry->vouched, nullptr});
+    std::vector<ProgramPublicationMemberResult> results;
+    try {
+        results = batch_(*store_, std::move(calls));
+        // One result per member, in member order. A call that answered another number broke that: every member gets
+        // the one typed error, and none is answered from a result that may be another member's.
+        if (results.size() != batch.size()) throw PublicationBatchAnswerCountMismatch();
+    } catch (...) {
+        // The call itself refused (it answers no member): every member gets its error.
+        const auto error = std::current_exception();
+        for (auto& entry : batch) entry->outcome->error = error;
+        return;
+    }
+    for (std::size_t i = 0; i < batch.size(); ++i) {
+        batch[i]->outcome->result = results[i].result;
+        batch[i]->outcome->error  = std::move(results[i].error);
+    }
+}
+
+void PublicationQueue::answer(std::shared_ptr<Entry> entry, [[maybe_unused]] const Seams& seams) noexcept {
+    // The answer is taken out first. Then, under the entry's lock, the entry is marked answered, and the queue learns
+    // whether the caller's frame ended before: then it no longer holds the entry, and the entry, with what it carries,
+    // is kept for a caller's thread or close() to release. A frame that ends after the mark takes what the entry
+    // carries out of it on its own thread (FrameEnd in publish()), so that this reference, when it is dropped last (a
+    // HostLoop destroyed the frame right after the mark), releases an entry that holds none of it.
+    auto handoff  = std::move(entry->handoff);
+    auto executor = std::move(entry->executor);
+    auto resume   = std::move(entry->resume);
+    bool frame_gone = false;
+    {
+        const std::lock_guard lock(entry->release_lock);
+        entry->answered = true;
+        frame_gone      = entry->frame_gone;
+    }
+#if defined(NEOGRAPH_PROGRAM_TESTING)
+    call_queue_hook_that_must_not_throw(seams.answer_marked);
+#endif
+    if (frame_gone) keep_orphan(std::move(entry));
+    entry.reset();
+#if defined(NEOGRAPH_PROGRAM_TESTING)
+    answered_.fetch_add(1, std::memory_order_acq_rel);
+#endif
+    if (handoff) {
+        handoff->finish();
+        handoff.reset();
+        return;
+    }
+    try {
+#if defined(NEOGRAPH_PROGRAM_TESTING)
+        if (seams.post) seams.post();
+#endif
+        post_queued_publication_answer(executor, std::move(resume));
+    } catch (...) {
+        // The answer cannot be posted (only an allocation fails there): the caller is not resumed. Dropping its
+        // continuation unwinds its coroutine through the caller's own executor (asio posts that unwinding), so a frame
+        // holding the last reference to the store never ends on the drain's thread.
+        executor = {};
+        resume.reset();
+    }
+}
+
+void PublicationQueue::close() noexcept {
+    if (opened_.inherited()) return;
+#if defined(NEOGRAPH_PROGRAM_TESTING)
+    std::function<void()> closing;
+#endif
+    std::thread drain;
+    {
+        std::lock_guard lock(mutex_);
+        closing_ = true;
+#if defined(NEOGRAPH_PROGRAM_TESTING)
+        closing = hooks_.closing;
+#endif
+        drain = std::move(drain_);
+    }
+#if defined(NEOGRAPH_PROGRAM_TESTING)
+    if (closing) closing();
+#endif
+    wake_.notify_all();
+    if (drain.joinable()) drain.join();
+    release_orphans(take_orphans());
+}
+
+void PublicationQueue::keep_orphan(std::shared_ptr<Entry> entry) noexcept {
+    const std::lock_guard lock(orphans_mutex_);
+    entry->next_orphan = std::move(orphans_);
+    orphans_           = std::move(entry);
+}
+
+std::shared_ptr<PublicationQueue::Entry> PublicationQueue::take_orphans() noexcept {
+    const std::lock_guard lock(orphans_mutex_);
+    return std::move(orphans_);
+}
+
+void PublicationQueue::release_orphans(std::shared_ptr<Entry> orphans) noexcept {
+    // One at a time, so that a long list is not released by recursion.
+    while (orphans) {
+        auto next = std::move(orphans->next_orphan);
+        orphans   = std::move(next);
+    }
+}
+
+#if defined(NEOGRAPH_PROGRAM_TESTING)
+void PublicationQueue::set_hooks(const PublicationQueueTestHooks& hooks) {
+    std::lock_guard lock(mutex_);
+    hooks_ = hooks;
+}
+
+std::map<std::size_t, std::uint64_t> PublicationQueue::batch_sizes() const {
+    std::lock_guard                      lock(mutex_);
+    std::map<std::size_t, std::uint64_t> sizes;
+    for (std::size_t i = 0; i < batch_size_counts_.size(); ++i) {
+        if (batch_size_counts_[i] != 0) sizes.emplace(i + 1, batch_size_counts_[i]);
+    }
+    return sizes;
+}
+
+std::size_t PublicationQueue::batch_size_record_bytes() const {
+    std::lock_guard lock(mutex_);
+    return batch_size_counts_.capacity() * sizeof(std::uint64_t);
+}
+
+std::uint64_t PublicationQueue::answered() const noexcept { return answered_.load(std::memory_order_acquire); }
+
+std::uint64_t PublicationQueue::preparations() const noexcept {
+    return preparations_.load(std::memory_order_relaxed);
+}
+
+bool PublicationQueue::drain_started() const {
+    std::lock_guard lock(mutex_);
+    return drain_.joinable();
+}
+
+std::unique_lock<std::mutex> PublicationQueue::hold_lock() { return std::unique_lock<std::mutex>(mutex_); }
+
+bool PublicationQueue::lock_is_free() {
+    const std::unique_lock<std::mutex> lock(mutex_, std::try_to_lock);
+    return lock.owns_lock();
+}
+#endif
+
+// ── Runtime publication coalescing ──────────────────────────────────────────────────────────────────────────────
+
+namespace {
+
+std::atomic<RuntimeBatchEligibilityFn>       g_sqlite_runtime_batch_check{nullptr};
+std::atomic<RuntimeBatchEligibilityFn>       g_postgres_runtime_batch_check{nullptr};
+std::atomic<PostgresBatchDispatchFn>          g_postgres_batch_dispatch{nullptr};
+std::atomic<PostgresPreparedBatchDispatchFn>  g_postgres_prepared_batch_dispatch{nullptr};
+std::atomic<PostgresPreparedSingleDispatchFn> g_postgres_prepared_single_dispatch{nullptr};
+
+constexpr std::size_t kRuntimeMaxBatchMembers = 32;
+constexpr std::size_t kRuntimeMaxBatchBytes   = 4 * 1024 * 1024;
+
+std::size_t estimate_publication_bytes(const ProgramPublicationCall& call) noexcept {
+    const auto& p = call.publication;
+    std::size_t bytes = 512 + call.owner_scope.size() + call.expected_journal_head.size() +
+                        p.run_record.run_id().size() + p.journal_record.id.size();
+    bytes += p.events.size() * 256U;
+    bytes += p.effects.size() * 256U;
+    bytes += p.commands.size() * 256U;
+    bytes += p.hook_outbox_entries.size() * 256U;
+    bytes += p.child_synthesis_records.size() * 256U;
+    if (p.migration_plan) bytes += 512U;
+    if (p.context_publication) bytes += 512U;
+    if (p.child_relations) bytes += 512U;
+    return bytes;
+}
+
+}  // namespace
+
+void register_sqlite_runtime_batch_check(RuntimeBatchEligibilityFn fn) noexcept {
+    g_sqlite_runtime_batch_check.store(fn, std::memory_order_release);
+}
+
+void register_postgres_runtime_batch_check(RuntimeBatchEligibilityFn fn) noexcept {
+    g_postgres_runtime_batch_check.store(fn, std::memory_order_release);
+}
+
+void register_postgres_batch_dispatch(PostgresBatchDispatchFn fn) noexcept {
+    g_postgres_batch_dispatch.store(fn, std::memory_order_release);
+}
+
+void register_postgres_prepared_batch_dispatch(PostgresPreparedBatchDispatchFn fn) noexcept {
+    g_postgres_prepared_batch_dispatch.store(fn, std::memory_order_release);
+}
+
+void register_postgres_prepared_single_dispatch(PostgresPreparedSingleDispatchFn fn) noexcept {
+    g_postgres_prepared_single_dispatch.store(fn, std::memory_order_release);
+}
+
+std::optional<std::vector<ProgramPublicationMemberResult>> try_dispatch_postgres_batch(
+    SyncProgramTransitionStore& store, std::vector<ProgramPublicationCall>& calls) {
+    if (auto* fn = g_postgres_batch_dispatch.load(std::memory_order_acquire)) {
+        return fn(store, calls);
+    }
+    return std::nullopt;
+}
+
+std::optional<std::vector<ProgramPublicationMemberResult>> try_dispatch_postgres_prepared_batch(
+    SyncProgramTransitionStore& store, std::vector<PreparedPublicationCall>& calls) {
+    if (auto* fn = g_postgres_prepared_batch_dispatch.load(std::memory_order_acquire)) {
+        return fn(store, calls);
+    }
+    return std::nullopt;
+}
+
+std::optional<ProgramPublicationMemberResult> try_dispatch_postgres_prepared_single(
+    SyncProgramTransitionStore& store, PreparedPublicationCall& call) {
+    if (auto* fn = g_postgres_prepared_single_dispatch.load(std::memory_order_acquire)) {
+        return fn(store, call);
+    }
+    return std::nullopt;
+}
+
+class RuntimePublicationCoalescer : public std::enable_shared_from_this<RuntimePublicationCoalescer> {
+public:
+    RuntimePublicationCoalescer(SyncProgramTransitionStore& store, bool is_postgres)
+        : store_(&store),
+          is_postgres_(is_postgres),
+          closed_(std::make_exception_ptr(ProgramTransitionStoreClosed())) {}
+
+    ~RuntimePublicationCoalescer() { close(); }
+    RuntimePublicationCoalescer(const RuntimePublicationCoalescer&)            = delete;
+    RuntimePublicationCoalescer& operator=(const RuntimePublicationCoalescer&) = delete;
+
+    void add_active_writer() noexcept {
+        std::lock_guard lock(mutex_);
+        runtime_tracked_ = true;
+        ++active_writers_;
+        runtime_tracked_hint_.store(true, std::memory_order_relaxed);
+        active_writers_hint_.store(active_writers_, std::memory_order_relaxed);
+    }
+
+    void remove_active_writer() noexcept {
+        {
+            std::lock_guard lock(mutex_);
+            if (active_writers_ > 0) --active_writers_;
+            active_writers_hint_.store(active_writers_, std::memory_order_relaxed);
+        }
+        wake_.notify_one();
+    }
+
+    bool pause_active_writer() noexcept {
+        bool paused = false;
+        {
+            std::lock_guard lock(mutex_);
+            if (active_writers_ > 0) {
+                --active_writers_;
+                active_writers_hint_.store(active_writers_, std::memory_order_relaxed);
+                paused = true;
+            }
+        }
+        if (paused) wake_.notify_one();
+        return paused;
+    }
+
+    void close() noexcept {
+        if (opened_.inherited()) return;
+        std::thread drain;
+        {
+            std::lock_guard lock(mutex_);
+            closing_ = true;
+            drain    = std::move(drain_);
+        }
+        wake_.notify_all();
+        if (drain.joinable()) drain.join();
+        release_orphans(take_orphans());
+    }
+
+    asio::awaitable<ProgramTransitionPublishResult> publish(std::shared_ptr<ProgramTransitionStore> store,
+                                                            ProgramPublicationCall                  call) {
+        opened_.check("ProgramTransitionStore");
+        std::optional<record_v3::VouchedText> prepped_vouched;
+        std::exception_ptr                    prepped_error;
+        bool                                  prepped_done = false;
+        const bool                            should_preprepare =
+            is_postgres_ && (!runtime_tracked_hint_.load(std::memory_order_relaxed) ||
+                             active_writers_hint_.load(std::memory_order_relaxed) > 1);
+        if (should_preprepare) {
+            try {
+                prepped_vouched = detail::transition::prepare_vouched_transition(
+                    call.owner_scope, call.expected_journal_head, call.expected_fence, call.publication, nullptr,
+                    nullptr, call.expected_lease ? &*call.expected_lease : nullptr,
+                    call.next_lease ? &*call.next_lease : nullptr);
+                if (prepped_vouched && preparsed_in_flight_) {
+                    std::size_t cur      = preparsed_in_flight_->load(std::memory_order_relaxed);
+                    bool        reserved = false;
+                    while (cur < kMaxPreparsedInFlight) {
+                        if (preparsed_in_flight_->compare_exchange_weak(
+                                cur, cur + 1, std::memory_order_acq_rel, std::memory_order_relaxed)) {
+                            reserved = true;
+                            break;
+                        }
+                    }
+                    if (reserved) {
+                        prepped_vouched->preparse_best_effort(preparsed_in_flight_);
+                    }
+                }
+            } catch (...) {
+                prepped_error = std::current_exception();
+            }
+            prepped_done = true;
+        }
+        const std::size_t bytes =
+            prepped_vouched ? prepped_vouched->text().size() : estimate_publication_bytes(call);
+        auto entry        = std::make_shared<Entry>(std::move(store), std::move(call), bytes);
+        entry->vouched    = std::move(prepped_vouched);
+        entry->prep_error = std::move(prepped_error);
+        entry->prep_done  = prepped_done;
+        struct FrameEnd {
+            explicit FrameEnd(Entry& entry_of_frame) noexcept : ended(entry_of_frame) {}
+            Entry& ended;
+            ~FrameEnd() {
+                std::shared_ptr<ProgramTransitionStore> carried_store;
+                std::optional<ProgramPublicationCall>   carried_call;
+                std::optional<record_v3::VouchedText>   carried_vouched;
+                std::exception_ptr                      carried_prep_error;
+                std::shared_ptr<Entry::Outcome>         carried_outcome;
+                const std::lock_guard                   lock(ended.release_lock);
+                if (!ended.answered) {
+                    ended.frame_gone = true;
+                    return;
+                }
+                carried_store = std::move(ended.store);
+                carried_call.emplace(std::move(ended.call));
+                carried_vouched    = std::move(ended.vouched);
+                carried_prep_error = std::move(ended.prep_error);
+                carried_outcome    = std::move(ended.outcome);
+            }
+            FrameEnd(const FrameEnd&)            = delete;
+            FrameEnd& operator=(const FrameEnd&) = delete;
+        };
+        const FrameEnd frame_end{*entry};
+        auto           outcome = std::make_shared<Entry::Outcome>();
+        entry->outcome         = outcome;
+        auto caller_executor   = co_await asio::this_coro::executor;
+        std::optional<asio::executor_work_guard<asio::any_io_executor>> caller_work;
+        if (!async::is_host_pumped(caller_executor)) caller_work.emplace(caller_executor);
+        auto completion_token = asio::bind_executor(caller_executor, asio::use_awaitable);
+        co_await asio::async_initiate<decltype(completion_token), void()>(
+            [this, self = shared_from_this(), entry, caller_executor](auto handler) mutable {
+                auto slot = asio::get_associated_cancellation_slot(handler);
+                if (async::is_host_pumped(caller_executor)) {
+                    entry->handoff =
+                        async::detail::LoopHandoff::open(caller_executor, async::detail::Resume(std::move(handler)));
+                } else {
+                    entry->executor = caller_executor;
+                    entry->resume   = std::make_shared<async::detail::Resume>(std::move(handler));
+                }
+                if (slot.is_connected()) {
+                    std::weak_ptr<RuntimePublicationCoalescer> weak_self  = self;
+                    std::weak_ptr<Entry>                       weak_entry = entry;
+                    slot.assign([weak_self, weak_entry](asio::cancellation_type type) {
+                        if (type == asio::cancellation_type::none) return;
+                        auto coalescer = weak_self.lock();
+                        auto target    = weak_entry.lock();
+                        if (!coalescer || !target) return;
+                        bool notify_empty = false;
+                        {
+                            std::lock_guard lock(coalescer->mutex_);
+                            if (target->queue_state != Entry::QueueState::Pending &&
+                                target->queue_state != Entry::QueueState::Queued) {
+                                return;
+                            }
+                            if (target->queue_state == Entry::QueueState::Queued) {
+                                auto it = std::find(coalescer->queue_.begin(), coalescer->queue_.end(), target);
+                                if (it != coalescer->queue_.end()) coalescer->queue_.erase(it);
+                                notify_empty = coalescer->queue_.empty();
+                            }
+                            target->queue_state = Entry::QueueState::Answered;
+                        }
+                        if (notify_empty) coalescer->wake_.notify_one();
+                        target->outcome->error =
+                            std::make_exception_ptr(asio::system_error(asio::error::operation_aborted));
+                        coalescer->answer(std::move(target));
+                    });
+                }
+                enqueue(entry);
+            },
+            completion_token);
+        if (outcome->error) std::rethrow_exception(outcome->error);
+        co_return outcome->result;
+    }
+
+private:
+    struct Entry {
+        enum class QueueState : std::uint8_t { Pending, Queued, Dispatched, Answered };
+
+        Entry(std::shared_ptr<ProgramTransitionStore> owning_store, ProgramPublicationCall queued, std::size_t sz)
+            : store(std::move(owning_store)), call(std::move(queued)), bytes(sz) {}
+
+        struct Outcome {
+            ProgramTransitionPublishResult result = ProgramTransitionPublishResult::Conflict;
+            std::exception_ptr             error;
+        };
+
+        std::shared_ptr<ProgramTransitionStore>     store;
+        ProgramPublicationCall                      call;
+        std::optional<record_v3::VouchedText>       vouched;
+        std::exception_ptr                          prep_error;
+        bool                                        prep_done   = false;
+        std::size_t                                 bytes       = 0;
+        QueueState                                  queue_state = QueueState::Pending;
+        std::shared_ptr<Outcome>                    outcome;
+        std::shared_ptr<async::detail::LoopHandoff> handoff;
+        asio::any_io_executor                       executor;
+        std::shared_ptr<async::detail::Resume>      resume;
+
+        std::mutex             release_lock;
+        bool                   answered   = false;
+        bool                   frame_gone = false;
+        std::shared_ptr<Entry> next_orphan;
+    };
+
+    void enqueue(std::shared_ptr<Entry> entry) {
+        std::optional<std::deque<std::shared_ptr<Entry>>> failed;
+        std::shared_ptr<Entry>                            closed_entry;
+        std::shared_ptr<Entry>                            orphans;
+        {
+            std::lock_guard lock(mutex_);
+            orphans = take_orphans();
+            if (entry->queue_state != Entry::QueueState::Answered) {
+                bool queued = false;
+                try {
+                    if (!closing_) {
+                        entry->queue_state = Entry::QueueState::Queued;
+                        queue_.push_back(entry);
+                        queued = true;
+                    }
+                } catch (...) {
+                    entry->queue_state    = Entry::QueueState::Answered;
+                    entry->outcome->error = std::current_exception();
+                    closed_entry          = std::move(entry);
+                }
+                if (!queued && !closed_entry) {
+                    entry->queue_state    = Entry::QueueState::Answered;
+                    entry->outcome->error = closed_;
+                    closed_entry          = std::move(entry);
+                } else if (queued && !in_flight_) {
+                    in_flight_ = true;
+                    try {
+                        if (!drain_.joinable()) drain_ = std::thread([this] { drain(); });
+                        wake_.notify_one();
+                    } catch (...) {
+                        const auto error = std::current_exception();
+                        failed.emplace();
+                        failed->swap(queue_);
+                        in_flight_ = false;
+                        for (auto& unstarted : *failed) {
+                            unstarted->queue_state    = Entry::QueueState::Answered;
+                            unstarted->outcome->error = error;
+                        }
+                    }
+                } else if (queued) {
+                    wake_.notify_one();
+                }
+            }
+        }
+        release_orphans(std::move(orphans));
+        if (closed_entry) answer(std::move(closed_entry));
+        if (failed) {
+            for (auto& unstarted : *failed) answer(std::move(unstarted));
+        }
+    }
+
+    void drain() noexcept {
+        std::deque<std::shared_ptr<Entry>> unstarted;
+        std::unique_lock                   lock(mutex_);
+        for (;;) {
+            wake_.wait(lock, [&] { return in_flight_ || closing_; });
+            if (closing_) break;
+            lock.unlock();
+            drain_batches();
+            lock.lock();
+        }
+        unstarted.swap(queue_);
+        for (auto& queued : unstarted) {
+            queued->queue_state    = Entry::QueueState::Answered;
+            queued->outcome->error = closed_;
+        }
+        in_flight_ = false;
+        lock.unlock();
+        for (auto& queued : unstarted) answer(std::move(queued));
+    }
+
+    void drain_batches() noexcept {
+        std::vector<std::shared_ptr<Entry>> batch;
+        std::exception_ptr                  drain_error;
+        try {
+            for (;;) {
+                {
+                    std::unique_lock<std::mutex> lock(mutex_);
+                    const auto current_target = [&]() noexcept -> std::size_t {
+                        if (!runtime_tracked_) return kRuntimeMaxBatchMembers;
+                        if (active_writers_ <= 1) return 1;
+                        return std::min<std::size_t>(kRuntimeMaxBatchMembers, active_writers_);
+                    };
+                    const auto step_us = (!runtime_tracked_ || !is_postgres_)
+                                             ? std::chrono::microseconds(150)
+                                             : std::chrono::microseconds(1200);
+                    const auto cap_us  = (!runtime_tracked_ || !is_postgres_)
+                                             ? std::chrono::microseconds(1000)
+                                             : std::chrono::microseconds(5000);
+                    if (!closing_ && !queue_.empty() && queue_.size() < current_target()) {
+                        const auto deadline = std::chrono::steady_clock::now() + cap_us;
+                        while (!closing_ && !queue_.empty() && queue_.size() < current_target()) {
+                            const std::size_t prev_size = queue_.size();
+                            const auto        now       = std::chrono::steady_clock::now();
+                            if (now >= deadline) break;
+                            const auto step_deadline = std::min(deadline, now + step_us);
+                            wake_.wait_until(lock, step_deadline, [&] {
+                                return closing_ || queue_.size() != prev_size ||
+                                       queue_.size() >= current_target();
+                            });
+                            if (closing_ || queue_.size() >= current_target() || queue_.size() == prev_size) break;
+                        }
+                    }
+                    if (queue_.empty() || closing_) {
+                        in_flight_ = false;
+                        break;
+                    }
+                    std::string                                   batch_owner;
+                    std::size_t                                   bytes = 0;
+                    std::set<std::pair<std::string, std::string>> runs;
+                    while (!queue_.empty() && batch.size() < kRuntimeMaxBatchMembers) {
+                        const auto& next = *queue_.front();
+                        if (!batch.empty()) {
+                            if (next.call.owner_scope != batch_owner) break;
+                            if (bytes > kRuntimeMaxBatchBytes || next.bytes > kRuntimeMaxBatchBytes - bytes) break;
+                        } else {
+                            batch_owner = next.call.owner_scope;
+                        }
+                        if (!runs.emplace(next.call.owner_scope, next.call.publication.run_record.run_id()).second) {
+                            break;
+                        }
+                        bytes += next.bytes;
+                        queue_.front()->queue_state = Entry::QueueState::Dispatched;
+                        batch.push_back(std::move(queue_.front()));
+                        queue_.pop_front();
+                    }
+                }
+                run_batch(batch);
+                for (auto& entry : batch) answer(std::move(entry));
+                batch.clear();
+            }
+        } catch (...) {
+            drain_error = std::current_exception();
+        }
+        if (drain_error) {
+            std::deque<std::shared_ptr<Entry>> queued;
+            {
+                std::lock_guard lock(mutex_);
+                queued.swap(queue_);
+                for (auto& entry : queued) entry->queue_state = Entry::QueueState::Answered;
+                in_flight_ = false;
+            }
+            for (auto& entry : batch) {
+                if (entry) entry->outcome->error = drain_error;
+            }
+            for (auto& entry : queued) entry->outcome->error = drain_error;
+            drain_error = nullptr;
+            for (auto& entry : batch) {
+                if (entry) answer(std::move(entry));
+            }
+            for (auto& entry : queued) answer(std::move(entry));
+        }
+    }
+
+    void run_batch(std::vector<std::shared_ptr<Entry>>& batch) {
+        if (batch.size() == 1) {
+            auto& entry = batch[0];
+            try {
+                if (is_postgres_ && entry->prep_done) {
+                    PreparedPublicationCall prepared{std::move(entry->call), std::move(entry->vouched),
+                                                     std::move(entry->prep_error)};
+                    if (auto pg_result = try_dispatch_postgres_prepared_single(*store_, prepared)) {
+                        entry->outcome->result = pg_result->result;
+                        entry->outcome->error  = std::move(pg_result->error);
+                        return;
+                    }
+                    entry->call = std::move(prepared.call);
+                }
+                auto& call = entry->call;
+                if (call.expected_lease || call.next_lease) {
+                    entry->outcome->result = store_->compare_publish_execution_sync(
+                        call.owner_scope, call.expected_journal_head, call.expected_fence,
+                        std::move(call.publication), std::move(call.expected_lease), std::move(call.next_lease));
+                } else {
+                    entry->outcome->result = store_->compare_publish_sync(
+                        call.owner_scope, call.expected_journal_head, call.expected_fence,
+                        std::move(call.publication));
+                }
+            } catch (...) {
+                entry->outcome->error = std::current_exception();
+            }
+            return;
+        }
+        const bool all_prepped = is_postgres_ && std::all_of(batch.begin(), batch.end(), [](const auto& e) {
+                                     return e->prep_done;
+                                 });
+        std::vector<ProgramPublicationMemberResult> results;
+        try {
+            if (all_prepped) {
+                std::vector<PreparedPublicationCall> prepared;
+                prepared.reserve(batch.size());
+                for (auto& entry : batch) {
+                    prepared.push_back(PreparedPublicationCall{std::move(entry->call), std::move(entry->vouched),
+                                                               std::move(entry->prep_error)});
+                }
+                if (auto pg_results = try_dispatch_postgres_prepared_batch(*store_, prepared)) {
+                    detail::note_store_method(detail::StoreMethod::ComparePublishBatch);
+                    results = std::move(*pg_results);
+                } else {
+                    std::vector<ProgramPublicationCall> calls;
+                    calls.reserve(prepared.size());
+                    for (auto& item : prepared) calls.push_back(std::move(item.call));
+                    results = store_->compare_publish_batch_sync(std::move(calls));
+                }
+            } else {
+                std::vector<ProgramPublicationCall> calls;
+                calls.reserve(batch.size());
+                for (auto& entry : batch) {
+                    entry->vouched.reset();
+                    calls.push_back(std::move(entry->call));
+                }
+                results = store_->compare_publish_batch_sync(std::move(calls));
+            }
+            if (results.size() != batch.size()) throw PublicationBatchAnswerCountMismatch();
+        } catch (...) {
+            const auto error = std::current_exception();
+            for (auto& entry : batch) entry->outcome->error = error;
+            return;
+        }
+        for (std::size_t i = 0; i < batch.size(); ++i) {
+            batch[i]->outcome->result = results[i].result;
+            batch[i]->outcome->error  = std::move(results[i].error);
+        }
+    }
+
+    void answer(std::shared_ptr<Entry> entry) noexcept {
+        auto handoff    = std::move(entry->handoff);
+        auto executor   = std::move(entry->executor);
+        auto resume     = std::move(entry->resume);
+        bool frame_gone = false;
+        {
+            const std::lock_guard lock(entry->release_lock);
+            entry->answered = true;
+            frame_gone      = entry->frame_gone;
+        }
+        if (frame_gone) keep_orphan(std::move(entry));
+        entry.reset();
+        if (handoff) {
+            handoff->finish();
+            handoff.reset();
+            return;
+        }
+        try {
+            post_queued_publication_answer(executor, std::move(resume));
+        } catch (...) {
+            executor = {};
+            resume.reset();
+        }
+    }
+
+    void keep_orphan(std::shared_ptr<Entry> entry) noexcept {
+        const std::lock_guard lock(orphans_mutex_);
+        entry->next_orphan = std::move(orphans_);
+        orphans_           = std::move(entry);
+    }
+
+    std::shared_ptr<Entry> take_orphans() noexcept {
+        const std::lock_guard lock(orphans_mutex_);
+        return std::move(orphans_);
+    }
+
+    static void release_orphans(std::shared_ptr<Entry> orphans) noexcept {
+        while (orphans) {
+            auto next = std::move(orphans->next_orphan);
+            orphans   = std::move(next);
+        }
+    }
+
+    neograph::detail::OpenedInProcess   opened_;
+    SyncProgramTransitionStore*         store_;
+    bool                                is_postgres_     = false;
+    mutable std::mutex                  mutex_;
+    std::condition_variable             wake_;
+    std::deque<std::shared_ptr<Entry>>  queue_;
+    bool                                in_flight_       = false;
+    bool                                closing_         = false;
+    bool                                runtime_tracked_ = false;
+    std::size_t                         active_writers_  = 0;
+    static constexpr std::size_t              kMaxPreparsedInFlight = 16;
+    std::atomic<bool>                         runtime_tracked_hint_{false};
+    std::atomic<std::size_t>                  active_writers_hint_{0};
+    std::shared_ptr<std::atomic<std::size_t>> preparsed_in_flight_ = std::make_shared<std::atomic<std::size_t>>(0);
+    std::exception_ptr                  closed_;
+    std::thread                         drain_;
+    std::mutex                          orphans_mutex_;
+    std::shared_ptr<Entry>              orphans_;
+};
+
+std::shared_ptr<RuntimePublicationCoalescer> make_runtime_publication_coalescer(
+    const std::shared_ptr<ProgramTransitionStore>& store) {
+#if !NEOGRAPH_BUILD_THREADS
+    (void)store;
+    return nullptr;
+#else
+    if (!store) return nullptr;
+    auto* sync = dynamic_cast<SyncProgramTransitionStore*>(store.get());
+    if (!sync) return nullptr;
+    const auto sqlite_check = g_sqlite_runtime_batch_check.load(std::memory_order_acquire);
+    const auto pg_check     = g_postgres_runtime_batch_check.load(std::memory_order_acquire);
+    const bool is_sqlite    = sqlite_check && sqlite_check(*store);
+    const bool is_pg        = pg_check && pg_check(*store);
+    if (!is_sqlite && !is_pg) return nullptr;
+    return std::make_shared<RuntimePublicationCoalescer>(*sync, is_pg);
+#endif
+}
+
+void coalescer_add_active_writer(const std::shared_ptr<RuntimePublicationCoalescer>& coalescer) noexcept {
+    if (coalescer) coalescer->add_active_writer();
+}
+
+void coalescer_remove_active_writer(const std::shared_ptr<RuntimePublicationCoalescer>& coalescer) noexcept {
+    if (coalescer) coalescer->remove_active_writer();
+}
+
+bool coalescer_pause_active_writer(const std::shared_ptr<RuntimePublicationCoalescer>& coalescer) noexcept {
+    return coalescer ? coalescer->pause_active_writer() : false;
+}
+
+asio::awaitable<ProgramTransitionPublishResult> coalesced_compare_publish(
+    const std::shared_ptr<RuntimePublicationCoalescer>& coalescer,
+    std::shared_ptr<ProgramTransitionStore>            store,
+    ProgramPublicationCall                             call) {
+    const std::shared_ptr<RuntimePublicationCoalescer> keep_coalescer = coalescer;
+    if (!keep_coalescer) {
+        if (call.expected_lease || call.next_lease) {
+            co_return co_await store->compare_publish_execution(
+                call.owner_scope, call.expected_journal_head, call.expected_fence,
+                std::move(call.publication), std::move(call.expected_lease), std::move(call.next_lease));
+        }
+        co_return co_await store->compare_publish(
+            call.owner_scope, call.expected_journal_head, call.expected_fence, std::move(call.publication));
+    }
+    co_return co_await keep_coalescer->publish(std::move(store), std::move(call));
+}
+
+}  // namespace detail
 
 }  // namespace neograph::program

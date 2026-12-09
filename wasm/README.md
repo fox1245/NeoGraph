@@ -22,14 +22,16 @@ The plan is in [#535](https://github.com/fox1245/NeoGraph/issues/535), and this 
 | Build modes | Single-thread (the default on WebAssembly) and pthread, both built and run in CI. The JavaScript module is single-thread. |
 | Runtime | Node.js 22 and 24, in CI. The Workers example runs in Node, called with a `Request`; it has not run on workerd. The graph smoke also runs in Chromium through `smoke.html` and `serve_smoke.py` (below); the JavaScript module in a browser, Deno and WASI are not verified. |
 | SDK | SchemaProvider 0.4.7, interface revision 7, at the commit that `cmake/NeoGraphSchemaProvider.cmake` pins. It builds without libcurl and without threads, and its JavaScript host (`sp_js_host`) is the executor and the `fetch` transport of the module. |
-| Components | Core, LLM (model calls through the host), and Program (the runtime on the host's loop; the stores are in memory or the host's own). |
+| Components | Core, LLM (model calls through the host), and Program (the runtime on the host's loop; the stores are in memory, on SQLite, on PGlite, or the host's own). |
 
 ## Build
 
 The build needs Emscripten 6.0.13 (C++20 coroutines, `<stop_token>` and `std::bit_cast` are in its libc++), CMake 3.20
-or newer and Ninja. ASYNC, MCP client, A2A, gRPC and the SQLite and PostgreSQL stores need sockets, TLS or system
-libraries that a WebAssembly host does not provide, so CMake refuses them there and they are switched off below. LLM is
-built for the host (below).
+or newer and Ninja. ASYNC, MCP client, A2A, gRPC and the PostgreSQL store need sockets, TLS or system
+libraries that a WebAssembly host does not provide, so CMake refuses them there and they are switched off below.
+SQLite (`NEOGRAPH_BUILD_SQLITE=ON`, the default) compiles from the amalgamation pinned in
+`cmake/sqlite-amalgamation.json` and links Emscripten's filesystem (`-sFILESYSTEM=1 -lnodefs.js`); pass
+`-DNEOGRAPH_BUILD_SQLITE=OFF` for a slim build without SQLite, `-lnodefs.js`, or `FS`/`NODEFS` runtime exports. LLM is built for the host (below).
 
 Single-thread, the default on WebAssembly:
 
@@ -43,7 +45,7 @@ emcmake cmake -S . -B build-wasm -G Ninja \
   -DNEOGRAPH_BUILD_ASYNC=OFF -DNEOGRAPH_BUILD_LLM=ON -DNEOGRAPH_BUILD_MCP=OFF \
   -DNEOGRAPH_BUILD_MCP_CLIENT=OFF -DNEOGRAPH_BUILD_MCP_SERVER=OFF -DNEOGRAPH_BUILD_MCP_HTTP_SERVER=OFF \
   -DNEOGRAPH_BUILD_A2A=OFF -DNEOGRAPH_BUILD_ACP=OFF -DNEOGRAPH_BUILD_GRPC=OFF \
-  -DNEOGRAPH_BUILD_POSTGRES=OFF -DNEOGRAPH_BUILD_SQLITE=OFF -DNEOGRAPH_BUILD_UTIL=OFF \
+  -DNEOGRAPH_BUILD_POSTGRES=OFF -DNEOGRAPH_BUILD_SQLITE=ON -DNEOGRAPH_BUILD_UTIL=OFF \
   -DNEOGRAPH_BUILD_EXAMPLES=OFF -DNEOGRAPH_BUILD_TESTS=OFF -DNEOGRAPH_BUILD_BENCHMARKS=OFF \
   -DNEOGRAPH_USE_LIBCURL=OFF
 cmake --build build-wasm --target neograph_wasm_smoke neograph_wasm_checks neograph_js
@@ -52,9 +54,10 @@ node build-wasm/wasm/checks.js
 node wasm/test/llm_host_test.mjs build-wasm/wasm
 node wasm/test/workers_test.mjs build-wasm/wasm
 node wasm/test/program_test.mjs build-wasm/wasm
+node wasm/test/sqlite_stores_test.mjs build-wasm/wasm
 ```
 
-To also build the Program store tests (the conformance suites against the JavaScript stores and the store checks, see
+To also build the Program store tests (the conformance suites against the JavaScript and SQLite stores and the store checks, see
 *Program stores in JavaScript* and *Tests*), add `-DNEOGRAPH_BUILD_WASM_STORE_TESTS=ON` to the configure line; it fetches
 googletest. Then:
 
@@ -66,10 +69,14 @@ node wasm/test/js_stores_test.mjs build-wasm/wasm
 
 `NEOGRAPH_BUILD_WASM_JS=ON` builds the JavaScript module into `build-wasm/wasm/`: `neograph_module.wasm`,
 `neograph_module.mjs` (the Emscripten loader), `neograph.mjs` (the API, copied from this directory), `stores.mjs` (the
-bridge to the host's stores, which `neograph.mjs` imports) and `neograph.d.ts` (its types). Copy the first four into a
-project to use it. With `NEOGRAPH_BUILD_PROGRAM=ON` the module has the Program
+bridge to the host's stores, which `neograph.mjs` imports), `pglite_stores.mjs` (the PGlite 6-store adapter, which
+`neograph.mjs` also imports), and `neograph.d.ts` (its types). Copy the first five into a project to use it. With
+`NEOGRAPH_BUILD_PROGRAM=ON` the module has the Program
 API ([below](#programs-in-the-module)); `NEOGRAPH_BUILD_QUICKJS_CONTROL=ON` adds the QuickJS control runtime that a
 Program written in JavaScript needs, and without it only a Program given as a document is accepted.
+`NEOGRAPH_BUILD_SQLITE=OFF` builds a slim module without SQLite, `-lnodefs.js`, or `FS`/`NODEFS` runtime exports (while
+still supporting `neograph.pgliteStores(db)` with a caller-supplied `@electric-sql/pglite` instance),
+`NEOGRAPH_BUILD_ZSTD=ON` (the default when `NEOGRAPH_BUILD_PROGRAM=ON`) builds Zstd into the Program module for Format v3 streamed compression/decompression (`-DNEOGRAPH_BUILD_ZSTD=OFF` disables Zstd so Zstd-encoded records fail closed with `CodecUnavailable`), and
 `NEOGRAPH_WASM_JS_PROGRAMS=OFF` builds a module that runs graphs only, which is about half the size (see
 [Measured sizes](#measured-sizes)). Pthread: add `-DNEOGRAPH_THREADS=ON` to the configure line, leave
 `NEOGRAPH_BUILD_WASM_JS` and `NEOGRAPH_BUILD_LLM` off, and use another build directory.
@@ -376,8 +383,9 @@ the shapes of recursion that were tried, but a trap in WebAssembly cannot be rec
 host's stack overflows, the call never settles, the instance is left unusable, and in Node the uncaught `RangeError` ends
 the process unless the host handles it. Run in the module only control sources that the host trusts or has vetted.
 
-The checkpoints of a paused graph are kept in the module's memory, so a run can be resumed or forked only while the
-`Programs` object that started it is alive.
+The checkpoints of a paused graph are kept in the module's memory unless SQLite stores (`neograph.sqliteStores(...)`,
+below) or PGlite stores (`neograph.pgliteStores(...)`, below) are passed, so with in-memory stores a run can be resumed or
+forked only while the `Programs` object that started it is alive.
 
 ## How it works
 
@@ -534,9 +542,9 @@ releaseStores(module, handle);
 `wasm/js_stores.h` declares `adapt_js_stores(handle, lease)`, which returns a `JsStoreSet` of five `shared_ptr`s (a member is null
 when the object has no store of that kind). Each call makes new adapters over the same object, so two sets are two writers
 on the same data. `lease`, when given, is held by every adapter and released with the last of them; the Programs object of the
-module ends the registration from its deleter. `stores.mjs` is the JavaScript half and is copied next to `neograph.mjs`. A
+module ends the registration from its deleter. `stores.mjs` and `pglite_stores.mjs` form the JavaScript side and are copied next to `neograph.mjs`. A
 module that links `neograph_wasm_js_stores` exports the functions the bridge calls (`ng_store_resolve`, `ng_store_reject`,
-`ng_store_alloc`, `ng_store_free`) and the ones of the reference store (`ng_memory_*`).
+`ng_store_alloc`, `ng_store_free`), the stateless store planner helpers (`ng_store_plan_call`, `ng_store_plan_reply`), and the ones of the reference store (`ng_memory_*`).
 
 **Calls.** A store member is an object whose methods are named after the C++ operations, in camelCase, and take the
 arguments of the C++ operation in its order. A method returns its value or a Promise of it.
@@ -569,7 +577,7 @@ never returns a default value for a failed call.
 | `bool` | boolean |
 | `std::optional<T>` | the value of `T`, or `null` (`undefined` reads as `null`) |
 | `std::vector<T>` | array |
-| `ProgramTransitionPublishResult` | `"published"`, `"already_present"`, `"conflict"` |
+| `ProgramTransitionPublishResult` | `"published"`, `"already_present"`, `"conflict"`, `"stale"`, `"unknown"`, `"collected"`, `"retryable_conflict"` |
 | `ProgramActivationResult` | `"activated"`, `"already_present"`, `"conflict"` |
 | `ProgramCoreToolGrantAdmission` | `"admitted"`, `"already_present"`, `"conflict"` |
 | `TaskGraphPublishResult` | `"published"`, `"already_present"`, `"conflict"`, `"missing"` |
@@ -667,6 +675,12 @@ adapter as the same C++ exception class, through `kind`. The grant store has no 
 reference keeps a small one with the decisions of the SQLite grant store. `stores.release()` drops the set; do that when
 the runs on it have ended (their `result` has settled), because a call on a dropped set fails.
 
+**Binary transition stores.** Pass `{ contractVersion: 3, stores }` to `neograph.programs(...)` (with
+`neograph.binaryMemoryStores(options)` as the binary reference store) to route transition reads and writes through the
+binary `NGV3` bridge (`readHeaderAndProfiles`, `fetchLayout`, `fetchSegments`, `commitBatch`, and optional
+`loadDictionary`) instead of per-call legacy JSON methods, with `hasLegacyData` negotiation for lazy per-stream seeding from
+legacy stores and numeric `BigInt` 64-bit fence checks.
+
 A host that wants a durable store wraps the reference store instead of writing the rules again. Every method delegates to
 it; the arguments of the calls that change something are written to the host's own storage; and on start the wrapper
 replays them in order into a fresh reference store. The reference store decides each call from its arguments and the state
@@ -697,6 +711,79 @@ function durable(reference, log) {                          // log.append(entry)
 }
 // On start: for (const { member, method, args } of log.entries()) fresh[member][method](...args);
 ```
+
+**SQLite stores (`neograph.sqliteStores`).** When built with `NEOGRAPH_BUILD_SQLITE=ON` (the default),
+`neograph.sqliteStores(options)` (`sqliteStores(module, options)` in `stores.mjs`) opens the C++ SQLite stores for
+durable `ProgramRuntime` runs (`wasm/sqlite_stores.cpp`): `SqliteCheckpointStore` (Core checkpoints and pending writes),
+`SQLiteProgramTransitionStore` (`transitions`), `SQLiteProgramStore` (`programs`), and `SQLiteProgramCoreToolGrantStore`
+(`grants`), paired with `InMemoryTaskGraphFragmentStore` (`fragments`) and `InMemoryModuleStore` (`modules`). Passing
+the returned set as `stores` to `neograph.programs({ provider, stores })` connects those C++ stores directly into
+`ProgramRuntime` (with `portable_provider_history_without_archive = true`, see below), and its
+`{ transitions, programs, grants, fragments, modules }` members also implement the JavaScript store contract above.
+
+```js
+const neograph = await load();
+const stores = neograph.sqliteStores({ directory: '/abs/path/to/state' }); // or { memory: true }
+const programs = neograph.programs({ provider, stores });
+// ... admit, start, pause and resume across module instances ...
+programs.release();
+stores.release();
+```
+
+- **Node directory (`NODEFS`) and memory mode.** Pass `{ directory, filename?, journalMode? }` with an absolute host
+  directory path on Node.js: the module mounts `directory` with Emscripten `NODEFS` under the mount root configured in
+  `wasm/sqlite_config.json` and opens `filename` (default `neograph.sqlite`) inside it so all four SQLite stores share
+  one database file on the host filesystem. Pass `{ memory: true, journalMode? }` to open `:memory:` databases per store
+  without mounting the filesystem. Relative directory paths, path-traversal segments in `filename`, and calls outside
+  Node.js (such as browsers without `NODEFS`) fail closed with `NeoGraphError` rather than falling back to `MEMFS`.
+- **Journal mode.** `journalMode` is `'rollback'` (the WebAssembly default, `PRAGMA journal_mode = DELETE`) or `'wal'`.
+  Single-thread Emscripten builds have no shared memory (`mmap`/`shm`) for the WAL index and the four SQLite stores open
+  separate connections to one file, so WebAssembly defaults to the rollback journal under normal locking mode (never
+  `locking_mode = EXCLUSIVE`), while native builds keep `WAL` by default.
+- **One process and one open store set per database file on Node.** Because Emscripten's `NODEFS` does not hold OS file
+  locks across processes, two Node processes must not open the same SQLite database file concurrently. Within a single
+  module instance, opening a second `sqliteStores` set against an already-open path refuses with `NeoGraphError` until
+  `stores.release()` (or `programs.release()` when `programs({ stores })` opened the SQLite stores directly from options)
+  closes the first set and any in-flight runs using it have drained (`await stores.whenClosed()`).
+- **Portable provider history without `NativeArchive`.** WebAssembly has no `NativeArchive` custody backend
+  (`sp::NativeArchive::provision` returns `Unsupported`). Instead of persisting unauthenticated wire seals, `wasm/programs.cpp`
+  enables `portable_provider_history_without_archive = true` with `native_history_archive = nullptr`: before durable
+  checkpoint/write serialization, strictly portable `sp::Message` entries (plain `Text`, `Refusal`, `Media`, unsigned
+  `Thinking`, client-executed `ToolCall`/`InvalidToolCall` with no wire metadata, and `ToolResult` without `Opaque` parts,
+  with no `wire_output`) have `message.native` stripped and record `provider_history_native_retained: false`. Non-portable
+  native shapes (signed `Thinking`, `RedactedThinking`, `Reasoning`, `Opaque`, `ServerToolResult`, `Thought`, non-client tool
+  calls, `wire_output`, or `ToolResult` with `Opaque` parts) and standalone managed budgets (`model_token_budget > 0` without
+  a host `NativeArchive`) continue to fail closed.
+
+**PGlite stores (`neograph.pgliteStores`).** `await neograph.pgliteStores(db, options)` (`pgliteStores(module, db, options)` in
+`pglite_stores.mjs`) backs all six stores (`checkpoints`, `transitions`, `programs`, `grants`, `fragments`, `modules`) with a
+caller-supplied `@electric-sql/pglite` `PGlite` instance (`db`) and the stateless C++ planner helpers in `wasm/pglite_planner.cpp`
+(`ng_store_plan_call` / `ng_store_plan_reply`), in both the default build and the slim build (`NEOGRAPH_BUILD_SQLITE=OFF`).
+NeoGraph bundles neither `@electric-sql/pglite` nor `node_modules`; the host installs, opens, and owns the `PGlite` database.
+
+```js
+import { PGlite } from '@electric-sql/pglite';
+
+const db = new PGlite('/abs/path/to/pgdata'); // or new PGlite(), or new PGlite('idb://neograph')
+const neograph = await load();
+const stores = await neograph.pgliteStores(db);
+const programs = neograph.programs({ provider, stores });
+// ... admit, start, pause, fork, replace and resume across instances ...
+programs.release();
+await stores.release();
+await db.close();
+```
+
+- **Host-owned `PGlite` backends.** Construct `new PGlite()` for in-memory execution, `new PGlite('/abs/path/to/pgdata')`
+  on Node for host filesystem persistence without `NODEFS`, or `new PGlite('idb://...')` in browsers/Workers. `db` must expose
+  PostgreSQL `query()` and `exec()` methods (and any optional `waitReady` Promise is awaited); `stores.close()` and `stores.release()` drain in-flight store calls
+  (`await stores.whenClosed()`) and reject further operations without closing the caller's `db`. Passing an un-awaited
+  `pgliteStores` Promise directly to `neograph.programs({ stores })` is rejected.
+- **64-bit fences, serialization, and portable history.** Schema initialization creates the store tables if absent and stores
+  monotonic fences as `NUMERIC(20,0)` across the JavaScript `BigInt` boundary (`continuation.fence ?? 1` takeover),
+  serializes concurrent calls onto the single `PGlite` connection so interleaved runs finish without transaction races,
+  persists checkpoints (`handoff`, `replace`, `synthesizeChild`), and applies the same `portable_provider_history_without_archive = true`
+  rules as `sqliteStores`.
 
 ## Examples
 
@@ -736,7 +823,7 @@ CI builds the module and runs, under Node 22 and 24, with no network and no key:
   object without a required method is refused; a wrapper that writes what changes to a log lets a second object, over a
   store replayed from the log, read back a finished run, see that a paused one is still paused and start the first object's
   Program; a fork cancelled while the stores are still answering ends cancelled, and forks made together take their shares in turn; a misspelt member and a missing lineage
-  reader are refused; releasing an object cancels a run that is executing and leaves one that waits as it is.
+  reader are refused; releasing an object cancels a run that is executing and leaves one that waits as it is; and `contractVersion: 3` serves the full sync/async lifecycle and cross-instance readback over `neograph.binaryMemoryStores`.
 - `test/program_replacement_test.mjs`: checkpoint handoff (`handoff`, `releaseHandoff`), `replace` of a run held at a
   checkpoint with an admitted second version (remaining budget carried over, children kept), the five replacement refusals
   (`P_REPLACEMENT_AUTHORITY`, `P_REPLACEMENT_BUDGET`, `P_REPLACEMENT_TARGET`, `P_REPLACEMENT_INPUT`, `P_REPLACEMENT_HANDOFF`)
@@ -768,42 +855,71 @@ CI builds the module and runs, under Node 22 and 24, with no network and no key:
 - `tests/test_host_loop.cpp` runs the loop and the host-seam provider natively against a manual executor, so a native
   build covers the same paths.
 - `test/store_conformance_test.mjs` runs the store conformance suites of `tests/` (`ProgramTransitionStoreConformance`,
-  `ProgramStoreConformance` and the graph migration capsule row) against the JavaScript stores, under Node. The module is
+  `ProgramStoreConformance` and the graph migration capsule row) against the JavaScript and SQLite stores, under Node. The module is
   built with `-DNEOGRAPH_BUILD_WASM_STORE_TESTS=ON` (it fetches googletest) from the target
-  `neograph_wasm_store_conformance`: the suites with a JavaScript backend that hands every case stores through the adapters
-  over the reference store, in both forms (`JavaScript` calls the operations that a synchronous caller uses, `JavaScriptAwaited`
-  the awaitable ones). A case that races two writers on threads makes them take turns on the one thread. The script prints
+  `neograph_wasm_store_conformance`: the suites run the JavaScript backends (`JavaScript`, `JavaScriptAwaited`, `JavaScriptV3`, and `JavaScriptV3Awaited` over the
+  reference store) and, when `NEOGRAPH_BUILD_SQLITE=ON`, the SQLite backends (`SQLite`, `SQLiteAwaited`, `SQLiteV3`,
+  `SQLiteV3Awaited`). A case that races two writers on threads makes them take turns on the one thread. The script prints
   the counts per backend and the reason for every skipped case, and exits non-zero on a failure.
 - `test/js_stores_test.mjs` drives the target `neograph_wasm_store_checks` with stores whose methods return Promises that
   settle in later tasks: a Promise resumes the awaiting coroutine in a turn of the loop and nothing waits while it is
   pending; a value that is not a Promise costs no turn; a rejection, a throw and a value that does not parse become C++
   exceptions that name the method; an object that mixes the two works; an outcome that arrives after the coroutine was
-  destroyed or cancelled is dropped; a missing required method fails `adapt_js_stores`; a whole Program runs over Promise
-  stores, and fails closed over stores that reject.
+  destroyed or cancelled is dropped; a missing required method fails `adapt_js_stores`; awaiting a synchronous tool fails
+  with `SynchronousToolUnavailable`; a whole Program runs over Promise stores and `sqliteStores` and fails closed over
+  stores that reject; and binary bridge scenarios (`12–25`) verify pure binary parity, mixed legacy-to-binary lazy per-stream seeding, batched `commitBatch` coalescing, cancellation, and error rollback atomicity, mid-loop profile refresh across writes, streamed Zstd `K=4` continuation with warm `ContextCache` reuse, fault non-promotion, dictionary manifest verification, and `ZSTD=OFF` `CodecUnavailable` fail-closed handling.
+- `test/sqlite_stores_test.mjs` tests `neograph.sqliteStores` under Node: it writes Program runs through a `NODEFS`-mounted
+  host directory in one module instance, closes the instance, checks with `node:fs` that the database file exists on the
+  host filesystem, reopens the directory in a new module instance to read back completed and interrupted runs and run
+  admitted versions without re-admitting; verifies two concurrent interleaved runs sharing one SQLite database file finish
+  on the host loop without busy errors; checks `{ memory: true }` pause/fork/resume; verifies refusals for non-Node
+  hosts, relative paths, and duplicate open paths (including symlink aliases) within one module instance; and exercises
+  close/release ordering (`stores.close()` before `programs.release()`, auto-owned options, and closing during in-flight
+  runs via `whenClosed()`).
+- `test/pglite_stores_test.mjs` tests `neograph.pgliteStores` over a caller-supplied `@electric-sql/pglite` instance
+  (`NEOGRAPH_PGLITE_PATH`) on both the default (`build-wasm/wasm`) and slim (`build-wasm-slim/wasm`) modules: it reopens a
+  persistent `dataDir` across two WASM and `PGlite` instances (checking `PG_VERSION` and SQL rows), exercises in-memory
+  `PGlite()` pause/fork/resume, runs concurrent interleaved multi-turn runs (SSE and buffered JSON), persists checkpoint
+  `handoff`/`replace`/`synthesizeChild` state, verifies the 6-store contracts (`NUMERIC(20,0)` `BigInt` fences,
+  `continuation.fence ?? 1` takeover, post-close rejection, and the un-awaited Promise guard), and executes async
+  `store_checks.mjs` Scenario 8.
+- `test/slim_module_test.mjs` (plus `llm_host_test.mjs`, `workers_test.mjs`, `program_test.mjs`, and `pglite_stores_test.mjs`
+  against `build-wasm-slim/wasm` in CI) verifies that the slim build (`NEOGRAPH_BUILD_SQLITE=OFF`) omits `FS` and `NODEFS`
+  runtime exports and refuses `sqliteStores` calls with `NeoGraphError` while still supporting `pgliteStores`.
 
 ## Measured sizes
 
-Release, `-O3 -flto`, Emscripten 6.0.13. The graph smoke contains the Core engine and the SDK runtime; the graphs-only
-module adds the LLM component, the SDK's JavaScript host and the C API. The Program component is most of the rest: the
-module with Programs is twice the size of the graphs-only one, and QuickJS is about 1 MB of that.
+Release (`-O3 -flto` historical baselines, vs current non-LTO Release builds), Emscripten 6.0.13. The graph smoke contains
+the Core engine and the SDK runtime; the graphs-only module adds the LLM component, the SDK's JavaScript host and the C API.
+The Program component is most of the rest: the module with Programs is twice the size of the graphs-only one, and QuickJS is
+about 1 MB of that.
 
 | Build | `.wasm` | `.wasm` gzip -9 | `.js` |
 |---|---:|---:|---:|
-| Graph smoke, single-thread | 5,615,386 B (5.4 MiB) | 1,642,238 B (1.6 MiB) | 83,223 B |
-| Graph smoke, pthread | 5,448,684 B (5.2 MiB) | 1,660,246 B (1.6 MiB) | 103,691 B |
-| Checks with Program, LLM and QuickJS, single-thread | 12,495,665 B (11.9 MiB) | 3,741,204 B (3.6 MiB) | 91,040 B |
-| JavaScript module, graphs only (`NEOGRAPH_WASM_JS_PROGRAMS=OFF`), single-thread | 6,466,458 B (6.2 MiB) | 1,893,168 B (1.8 MiB) | 87,762 B |
-| JavaScript module with Programs, without QuickJS, single-thread | 12,148,715 B (11.6 MiB) | 3,551,238 B (3.4 MiB) | 95,154 B |
-| JavaScript module with Programs and QuickJS, single-thread | 13,209,571 B (12.6 MiB) | 3,931,479 B (3.7 MiB) | 96,889 B |
+| Graph smoke, single-thread (`-flto`, `NEOGRAPH_BUILD_SQLITE=OFF`) | 5,615,386 B (5.4 MiB) | 1,642,238 B (1.6 MiB) | 83,223 B |
+| Graph smoke, pthread (`-flto`, `NEOGRAPH_BUILD_SQLITE=OFF`) | 5,448,684 B (5.2 MiB) | 1,660,246 B (1.6 MiB) | 103,691 B |
+| Checks with Program, LLM and QuickJS, single-thread (`-flto`, `NEOGRAPH_BUILD_SQLITE=OFF`) | 12,495,665 B (11.9 MiB) | 3,741,204 B (3.6 MiB) | 91,040 B |
+| JavaScript module, graphs only (`NEOGRAPH_WASM_JS_PROGRAMS=OFF`, `-flto`, `NEOGRAPH_BUILD_SQLITE=OFF`), single-thread | 6,466,458 B (6.2 MiB) | 1,893,168 B (1.8 MiB) | 87,762 B |
+| JavaScript module with Programs, without QuickJS (`-flto`, `NEOGRAPH_BUILD_SQLITE=OFF`), single-thread | 12,148,715 B (11.6 MiB) | 3,551,238 B (3.4 MiB) | 95,154 B |
+| Slim JavaScript module with Programs and QuickJS (`-flto`, `NEOGRAPH_BUILD_SQLITE=OFF`), single-thread | 13,209,571 B (12.6 MiB) | 3,931,479 B (3.7 MiB) | 96,889 B |
 
-The module with Programs and QuickJS built with `-DCMAKE_CXX_FLAGS_RELEASE="-Oz -DNDEBUG"` (and the same for C) is
-10,378,540 B and 3,122,630 B gzipped; its speed was not measured.
+The slim module with Programs and QuickJS built with `-DCMAKE_CXX_FLAGS_RELEASE="-Oz -DNDEBUG"` (and the same for C) was
+10,378,540 B and 3,122,630 B gzipped (`-flto`, `NEOGRAPH_BUILD_SQLITE=OFF`); its speed was not measured.
 
-CI fails the single-thread smoke above 6,000,000 bytes of `.wasm` or 1,750,000 bytes gzipped (the measured size plus
-about 9%), and the module, which it builds with Programs and QuickJS, above 14,400,000 bytes of `.wasm` or 4,300,000 bytes
-gzipped, and reports the sizes in the job summary. A Worker's script has a size
-limit that depends on its plan; compare the module's compressed size with the limit of yours. The 712 KB figure in
-earlier versions of this page was measured before the typed SDK and no longer applies.
+The `-flto` rows above are historical measurements. No NeoGraph library or program is compiled for link-time optimisation
+now (one setting for all of them, so that no object refers to a bitcode function with another signature). With the same
+toolchain without `-flto`, the single-thread smoke is 5,757,741 B (1,765,603 B gzipped), the slim module with Programs,
+QuickJS, and Zstd (`NEOGRAPH_BUILD_SQLITE=OFF`, `NEOGRAPH_BUILD_ZSTD=ON`) is 17,892,501 B (5,231,193 B gzipped), and the
+default SQLite- and Zstd-backed module (`NEOGRAPH_BUILD_SQLITE=ON`, `NEOGRAPH_BUILD_ZSTD=ON`) is 20,314,402 B
+(6,020,780 B gzipped); relative to `NEOGRAPH_BUILD_ZSTD=OFF`, Zstd adds ~334 KiB (~100 KiB gzipped) to the default
+module, ~617 KiB (~115 KiB gzipped) to the slim module, and 0 B to smoke; the speed of those builds was not measured.
+
+CI size budgets live in `wasm/size_budgets.json` (read by `wasm/size_gate.py` and `.github/workflows/wasm.yml`), following
+the measured-size-plus-about-9% rule across `smoke`, `module` (`NEOGRAPH_BUILD_SQLITE=ON`), and `module_slim`
+(`NEOGRAPH_BUILD_SQLITE=OFF`). CI builds and size-gates both the default module (`SQLite ON`) and the slim
+module (`SQLite OFF`), reporting sizes in the job summary. A Worker's script has a size limit that depends on its plan; compare
+the module's compressed size with the limit of yours. The 712 KB figure in earlier versions of this page was measured before
+the typed SDK and no longer applies.
 
 ## What is unavailable on these hosts
 
@@ -813,21 +929,35 @@ Calls into these fail with a typed error where NeoGraph owns the call, and are n
   the host's `fetch` with the module above; a build for another WebAssembly host supplies its own executor and
   transport to `SchemaProvider`.
 - **Blocking entry points on a host-pumped provider.** `run()`, `Provider::dispatch` and the like refuse (above).
-- **Program stores on a host database.** The store interfaces are awaitable. The SQLite and PostgreSQL stores need system
-  libraries, so a host database needs a store of its own. A store whose operations complete at once (a host's synchronous
-  storage) and a store that completes only through the host's event loop both serve the runtime on the host loop, through
-  the `_async` forms ([#557](https://github.com/fox1245/NeoGraph/issues/557)). The synchronous Program calls refuse on a
-  host loop; use the `_async` forms. The JavaScript module takes such stores as JavaScript objects (`stores`, above).
+- **Native `libpq` PostgreSQL and browser SQLite file stores.** The store interfaces are awaitable. The native PostgreSQL store
+  (`NEOGRAPH_BUILD_POSTGRES`) needs `libpq` and sockets and is not built on WebAssembly, while `neograph.pgliteStores(...)`
+  (above) backs all six stores with PostgreSQL in Node (`dataDir` or memory) and browser/Worker hosts (`idb://` or memory)
+  when the host passes an external `@electric-sql/pglite` instance. The SQLite stores (`NEOGRAPH_BUILD_SQLITE=ON`) compile from the
+  pinned amalgamation and are exposed on Node (`NODEFS`) and in memory via `neograph.sqliteStores(...)` (above); opening a
+  file-backed SQLite store from a browser or Worker without `NODEFS` is refused. A store whose operations complete at once
+  (a host's synchronous storage) and a store that completes only through the host's event loop both serve the runtime on
+  the host loop, through the `_async` forms ([#557](https://github.com/fox1245/NeoGraph/issues/557)). The synchronous Program
+  calls refuse on a host loop; use the `_async` forms. The JavaScript module takes such stores as JavaScript objects
+  (`stores`, above).
 - **Native Program controls.** The C v1 plugin ABI is a 64-bit layout, so `NativeControlBinding::create` refuses on
   wasm32 with `NativeControlUnavailable`.
-- **Synchronous checkpoint stores.** A store that is not asynchronous runs each operation on a pool of worker threads.
-  A single-thread build has none, so the operation is refused with `SynchronousCheckpointStoreUnavailable` instead of
-  waiting for a thread; implement `AsyncCheckpointStore`. The built-in in-memory store runs its operations, managed
-  budgets included, on the calling thread, so a run with `model_token_budget` works on it.
+- **Custom synchronous checkpoint stores.** A `CheckpointStore` that does not override `*_async` runs each operation on a
+  pool of worker threads. A single-thread build has none, so the default `*_async` methods refuse with
+  `SynchronousCheckpointStoreUnavailable` instead of waiting for a thread; implement `AsyncCheckpointStore`. Both
+  `InMemoryCheckpointStore` and unsubclassed `SqliteCheckpointStore` (as well as the Program SQLite stores) execute inline
+  on the calling coroutine in single-thread WebAssembly builds; standalone managed budgets (`model_token_budget`) run on
+  `InMemoryCheckpointStore`, while durable standalone managed budgets on `SqliteCheckpointStore` still require a `NativeArchive`.
+- **Synchronous tools.** A `Tool` that implements only `execute` runs it on a pool of worker threads, through the
+  default `Tool::execute_async` or the `BlockingThread` execution policy. A single-thread build has none, so the call
+  is refused with `SynchronousToolUnavailable` before the tool runs; the tool call's result is `failed`, and its
+  effect is not uncertain. Override `execute_async`, or derive from `AsyncTool`.
 - **A managed budget with a deadline.** The deadline is bound to a clock origin that a restart can recover, and a
   WebAssembly host has none. The run is refused with `ManagedBudgetDeadlineClockUnavailable`, before the store is
   asked.
-- **The native archive.** There is no file custody backend; the SDK refuses with an `Unsupported` error.
+- **The native archive and standalone managed-budget custody.** There is no file custody backend; `sp::NativeArchive::provision`
+  refuses with `Unsupported`. `wasm/programs.cpp` opts in to `portable_provider_history_without_archive` so strictly portable
+  provider messages strip `message.native` cleanly while non-portable native messages and unarchived standalone managed
+  budgets refuse.
 - **Subprocess delegation** (Harness CLIs, stdio MCP servers), **listening sockets**, **gRPC**, **file-path
   uploads** and **Python**.
 

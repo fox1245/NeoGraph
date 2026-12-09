@@ -16,6 +16,12 @@
 
 namespace neograph {
 
+namespace detail {
+class ContextArtifactAccess;
+class ContextEpochAccess;
+class ContextAssemblyReceiptAccess;
+}  // namespace detail
+
 enum class RuntimeTrustClass : std::uint8_t {
     UntrustedInput,
     ModelOutput,
@@ -307,6 +313,8 @@ public:
 private:
     struct Impl;
     explicit ContextArtifact(std::shared_ptr<const Impl> impl);
+    static ContextArtifact parse_json(const json& value);
+    friend class detail::ContextArtifactAccess;
     std::shared_ptr<const Impl> impl_;
 };
 
@@ -373,6 +381,8 @@ public:
 private:
     struct Impl;
     explicit ContextEpoch(std::shared_ptr<const Impl> impl);
+    static ContextEpoch parse_json(const json& value);
+    friend class detail::ContextEpochAccess;
     std::shared_ptr<const Impl> impl_;
 };
 
@@ -486,6 +496,10 @@ private:
     struct Impl;
     explicit ContextAssemblyReceipt(std::shared_ptr<const Impl> impl);
     static ContextAssemblyReceipt create_structural(ContextAssemblyReceiptData data);
+    static ContextAssemblyReceipt parse_json(const json& value,
+                                             const ContextEpoch& epoch,
+                                             const std::vector<ContextArtifact>& artifacts);
+    friend class detail::ContextAssemblyReceiptAccess;
     std::shared_ptr<const Impl> impl_;
 };
 

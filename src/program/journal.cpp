@@ -1,8 +1,9 @@
 #include <neograph/program/journal.h>
 
+#include "canonical_emit.h"
 #include "canonical_json.h"
-#include "../core/json_builder.h"
 #include "node_retry_budget.h"
+#include "record_v3_typed.h"
 
 #include <limits>
 #include <mutex>
@@ -71,24 +72,6 @@ void require_sha256(std::string_view value, std::string_view field) {
     if (!detail::is_sha256_identity(value)) {
         throw std::invalid_argument(std::string(field) + " must be a sha256 identity");
     }
-}
-
-// Journal record bodies are built in one document (#478). Each make() takes the
-// argument the json assignment took, so the members keep their types.
-using Builder = ::neograph::detail::JsonBuilder;
-using BV      = Builder::Value;
-BV encode_budget(Builder& j, const RunBudget& budget) {
-    auto* encoded = j.object({{"wall_time_ms", j.make(budget.wall_time_ms)},
-                              {"model_tokens", j.make(budget.model_tokens)},
-                              {"monetary_microunits", j.make(budget.monetary_microunits)},
-                              {"max_concurrency", j.make(budget.max_concurrency)},
-                              {"max_program_operations", j.make(budget.max_program_operations)},
-                              {"max_core_steps", j.make(budget.max_core_steps)},
-                              {"max_dynamic_compiles", j.make(budget.max_dynamic_compiles)},
-                              {"max_child_depth", j.make(budget.max_child_depth)},
-                              {"max_total_children", j.make(budget.max_total_children)}});
-    detail::encode_node_retries(j, encoded, budget);
-    return encoded;
 }
 
 RunBudget parse_budget(const json& value, std::string_view name) {
@@ -179,21 +162,36 @@ bool checked_total(Integer available, Integer reserved, Integer& total) noexcept
     return true;
 }
 
+template <typename Integer>
+bool settle_reserved_field(Integer  available,
+                           Integer  reserved,
+                           Integer  used,
+                           Integer& settled) noexcept {
+    Integer whole = 0;
+    if (!checked_total(available, reserved, whole)) return false;
+    const auto refund = reserved > used ? static_cast<Integer>(reserved - used) : Integer{0};
+    settled           = static_cast<Integer>(available + refund);
+    return true;
+}
+
 bool settled_reservation_budget(const ProgramJournalRecord& previous,
                                 const ProgramUsage&         usage,
                                 RunBudget&                  settled) noexcept {
-    if (!checked_total(previous.remaining_budget.wall_time_ms,
-                       previous.inflight_reservation.wall_time_ms, settled.wall_time_ms) ||
-        !checked_total(previous.remaining_budget.model_tokens,
-                       previous.inflight_reservation.model_tokens, settled.model_tokens) ||
-        !checked_total(previous.remaining_budget.monetary_microunits,
-                       previous.inflight_reservation.monetary_microunits,
-                       settled.monetary_microunits) ||
-        !checked_total(previous.remaining_budget.max_program_operations,
-                       previous.inflight_reservation.max_program_operations,
-                       settled.max_program_operations) ||
-        !checked_total(previous.remaining_budget.max_core_steps,
-                       previous.inflight_reservation.max_core_steps, settled.max_core_steps) ||
+    if (!settle_reserved_field(previous.remaining_budget.wall_time_ms,
+                               previous.inflight_reservation.wall_time_ms, usage.wall_time_ms,
+                               settled.wall_time_ms) ||
+        !settle_reserved_field(previous.remaining_budget.model_tokens,
+                               previous.inflight_reservation.model_tokens, usage.model_tokens,
+                               settled.model_tokens) ||
+        !settle_reserved_field(previous.remaining_budget.monetary_microunits,
+                               previous.inflight_reservation.monetary_microunits,
+                               usage.monetary_microunits, settled.monetary_microunits) ||
+        !settle_reserved_field(previous.remaining_budget.max_program_operations,
+                               previous.inflight_reservation.max_program_operations,
+                               usage.program_operations, settled.max_program_operations) ||
+        !settle_reserved_field(previous.remaining_budget.max_core_steps,
+                               previous.inflight_reservation.max_core_steps, usage.core_steps,
+                               settled.max_core_steps) ||
         !checked_total(previous.remaining_budget.max_concurrency,
                        previous.inflight_reservation.max_concurrency, settled.max_concurrency) ||
         !checked_total(previous.remaining_budget.max_dynamic_compiles,
@@ -206,28 +204,9 @@ bool settled_reservation_budget(const ProgramJournalRecord& previous,
                        settled.max_total_children)) {
         return false;
     }
-    if (usage.wall_time_ms > settled.wall_time_ms || usage.model_tokens > settled.model_tokens ||
-        usage.monetary_microunits > settled.monetary_microunits ||
-        usage.program_operations > settled.max_program_operations ||
-        usage.core_steps > settled.max_core_steps) {
-        return false;
-    }
-    settled.wall_time_ms -= usage.wall_time_ms;
-    settled.model_tokens -= usage.model_tokens;
-    settled.monetary_microunits -= usage.monetary_microunits;
-    settled.max_program_operations -= usage.program_operations;
-    settled.max_core_steps -= usage.core_steps;
     // The retry ceiling is not part of a reservation; it carries over.
     settled.max_node_retries = previous.remaining_budget.max_node_retries;
     return true;
-}
-
-BV encode_checkpoint(Builder& j, const CoreCheckpointIdentity& checkpoint) {
-    return j.object({{"core_name", j.make(checkpoint.core_name)},
-                     {"core_generation_id", j.make(checkpoint.core_generation_id)},
-                     {"core_thread_id", j.make(checkpoint.core_thread_id)},
-                     {"checkpoint_id", j.make(checkpoint.checkpoint_id)},
-                     {"checkpoint_schema_version", j.make(checkpoint.checkpoint_schema_version)}});
 }
 
 CoreCheckpointIdentity parse_checkpoint(const json& value) {
@@ -269,26 +248,15 @@ bool same_core(const CoreCheckpointIdentity& lhs, const CoreCheckpointIdentity& 
 // that carries the field is written only for a record whose fence is not 1 (a run that was taken over), so every
 // other record keeps its schema and its id.
 std::uint32_t journal_schema_version(const ProgramContinuation& continuation) noexcept {
-    return continuation.fence == 1 ? 1U : ProgramJournalRecord::STORAGE_SCHEMA_VERSION;
-}
-
-BV encode_continuation(Builder& j, const ProgramContinuation& continuation) {
-    if (journal_schema_version(continuation) == 1) {
-        return j.object({{"operation_id", j.make(continuation.operation_id)},
-                         {"state", j.make(std::string(to_string(continuation.state)))},
-                         {"attempt", j.make(continuation.attempt)}});
-    }
-    return j.object({{"operation_id", j.make(continuation.operation_id)},
-                     {"state", j.make(std::string(to_string(continuation.state)))},
-                     {"attempt", j.make(continuation.attempt)},
-                     {"fence", j.make(continuation.fence)}});
+    return continuation.fence == 1 ? ProgramJournalRecord::MIN_STORAGE_SCHEMA_VERSION
+                                   : ProgramJournalRecord::STORAGE_SCHEMA_VERSION;
 }
 
 ProgramContinuation parse_continuation(const json& value, std::uint32_t schema_version) {
     if (!value.is_object()) {
         throw std::invalid_argument("Program journal continuation must be an object");
     }
-    if (schema_version == 1) {
+    if (schema_version == ProgramJournalRecord::MIN_STORAGE_SCHEMA_VERSION) {
         detail::reject_unknown_fields(value, "Program journal continuation",
                                       {"operation_id", "state", "attempt"});
         return ProgramContinuation{require_string(value, "operation_id"),
@@ -381,28 +349,56 @@ void validate_record_body(const ProgramJournalRecord& record) {
     }
 }
 
-json record_body(const ProgramJournalRecord& record) {
-    Builder j;
-    auto*   value = j.object(
-        {{"format", j.make(std::string(JOURNAL_FORMAT))},
-         {"storage_schema_version", j.make(journal_schema_version(record.continuation))},
-         {"previous_id", j.make(record.previous_id)},
-         {"run_id", j.make(record.run_id)},
-         {"program_version_id", j.make(record.program_version_id)},
-         {"bundle_id", j.make(record.bundle_id)},
-         {"sequence", j.make(record.sequence)},
-         {"continuation", encode_continuation(j, record.continuation)},
-         {"remaining_budget", encode_budget(j, record.remaining_budget)},
-         {"inflight_reservation", encode_budget(j, record.inflight_reservation)},
-         {"core_checkpoint",
-          record.core_checkpoint ? encode_checkpoint(j, *record.core_checkpoint) : j.null()},
-         {"timestamp_ms", j.make(record.timestamp_ms)}});
-    return std::move(j).finish(value);
+std::string build_journal_body_canonical(const ProgramJournalRecord& record,
+                                         std::size_t*                id_insert_pos = nullptr,
+                                         std::size_t                 reserve_hint  = 576) {
+    detail::note_v3_canonicalisation_for_testing();
+    detail::CanonicalJsonWriter w(reserve_hint);
+    w.raw_lit("{\"bundle_id\":");
+    w.ascii_quoted(record.bundle_id);
+    w.raw_lit(",\"continuation\":{\"attempt\":");
+    w.u64(record.continuation.attempt);
+    const std::uint32_t schema_version = journal_schema_version(record.continuation);
+    if (schema_version >= 2) {
+        w.raw_lit(",\"fence\":");
+        w.u64(record.continuation.fence);
+    }
+    w.raw_lit(",\"operation_id\":");
+    w.str(record.continuation.operation_id);
+    w.raw_lit(",\"state\":");
+    w.ascii_quoted(to_string(record.continuation.state));
+    w.raw_lit("},\"core_checkpoint\":");
+    if (record.core_checkpoint) {
+        detail::append_canonical_checkpoint(w, *record.core_checkpoint);
+    } else {
+        w.raw_lit("null");
+    }
+    w.raw_lit(",\"format\":");
+    w.ascii_quoted(JOURNAL_FORMAT);
+    if (id_insert_pos != nullptr) *id_insert_pos = w.out.size();
+    w.raw_lit(",\"inflight_reservation\":");
+    detail::append_canonical_budget(w, record.inflight_reservation);
+    w.raw_lit(",\"previous_id\":");
+    w.ascii_quoted(record.previous_id);
+    w.raw_lit(",\"program_version_id\":");
+    w.ascii_quoted(record.program_version_id);
+    w.raw_lit(",\"remaining_budget\":");
+    detail::append_canonical_budget(w, record.remaining_budget);
+    w.raw_lit(",\"run_id\":");
+    w.str(record.run_id);
+    w.raw_lit(",\"sequence\":");
+    w.u64(record.sequence);
+    w.raw_lit(",\"storage_schema_version\":");
+    w.u64(schema_version);
+    w.raw_lit(",\"timestamp_ms\":");
+    w.i64(record.timestamp_ms);
+    w.raw_lit("}");
+    return std::move(w.out);
 }
 
 std::string computed_record_id(const ProgramJournalRecord& record) {
     return detail::sha256_identity("program-journal-record/v1",
-                                   detail::canonical_json_bytes(record_body(record)));
+                                   build_journal_body_canonical(record));
 }
 
 void validate_sealed_record(const ProgramJournalRecord& record) {
@@ -613,6 +609,26 @@ ProgramJournalRecord ProgramJournalRecord::create(ProgramJournalRecordData data)
     return record;
 }
 
+ProgramJournalRecord ProgramJournalRecord::seal_parsed(
+    std::uint32_t                   storage_schema_version,
+    ProgramJournalRecord            record,
+    std::optional<std::string_view> stored_id) {
+    validate_record_body(record);
+    // One record has one encoding: the schema with the fence field belongs to a fence other than 1 only.
+    if (storage_schema_version != journal_schema_version(record.continuation)) {
+        throw std::invalid_argument(
+            "Stored ProgramJournalRecord schema version does not match its fence");
+    }
+    record.id = computed_record_id(record);
+    if (!stored_id.has_value()) {
+        throw std::invalid_argument("Program journal field 'id' must be a string");
+    }
+    if (std::string_view(record.id) != *stored_id) {
+        throw std::invalid_argument("Stored ProgramJournalRecord id does not match its body");
+    }
+    return record;
+}
+
 ProgramJournalRecord ProgramJournalRecord::parse(std::string_view stored_bytes) {
     json value;
     try {
@@ -630,7 +646,7 @@ ProgramJournalRecord ProgramJournalRecord::parse(std::string_view stored_bytes) 
          "bundle_id", "sequence", "continuation", "remaining_budget", "inflight_reservation",
          "core_checkpoint", "timestamp_ms"});
     const auto schema_version = require_uint32(value, "storage_schema_version");
-    if (schema_version != 1 && schema_version != STORAGE_SCHEMA_VERSION) {
+    if (schema_version < MIN_STORAGE_SCHEMA_VERSION || schema_version > STORAGE_SCHEMA_VERSION) {
         throw std::invalid_argument("Stored ProgramJournalRecord schema version is unsupported");
     }
 
@@ -651,29 +667,29 @@ ProgramJournalRecord ProgramJournalRecord::parse(std::string_view stored_bytes) 
                                                "Program journal inflight_reservation");
     record.core_checkpoint      = std::move(parsed_checkpoint);
     record.timestamp_ms         = require_int64(value, "timestamp_ms");
-    validate_record_body(record);
-    // One record has one encoding: the schema with the fence field belongs to a fence other than 1 only.
-    if (schema_version != journal_schema_version(record.continuation)) {
-        throw std::invalid_argument(
-            "Stored ProgramJournalRecord schema version does not match its fence");
+    std::optional<std::string_view> stored_id;
+    if (value.contains("id") && value["id"].is_string()) {
+        stored_id = value["id"].get<std::string_view>();
     }
-    record.id = computed_record_id(record);
-    if (record.id != require_string(value, "id")) {
-        throw std::invalid_argument("Stored ProgramJournalRecord id does not match its body");
-    }
-    return record;
+    return seal_parsed(schema_version, std::move(record), stored_id);
+}
+
+ProgramJournalRecord detail::ProgramJournalRecordAccess::seal_parsed(
+    std::uint32_t                   storage_schema_version,
+    ProgramJournalRecord            record,
+    std::optional<std::string_view> stored_id) {
+    return ProgramJournalRecord::seal_parsed(storage_schema_version, std::move(record),
+                                             stored_id);
 }
 
 std::string ProgramJournalRecord::serialize_canonical() const {
     validate_record_body(*this);
     require_sha256(id, "Program journal id");
-    auto bytes = detail::canonical_json_bytes(record_body(*this));
+    std::size_t id_insert_pos = 0;
+    auto        bytes         = build_journal_body_canonical(*this, &id_insert_pos, 640);
     if (id != detail::sha256_identity("program-journal-record/v1", bytes))
         throw std::invalid_argument("Program journal id does not match its canonical body");
-    const auto position = bytes.find(",\"inflight_reservation\":");
-    if (position == std::string::npos)
-        throw std::invalid_argument("Program journal canonical body is malformed");
-    bytes.insert(position, ",\"id\":\"" + id + "\"");
+    detail::insert_canonical_id_member(bytes, id_insert_pos, id);
     return bytes;
 }
 

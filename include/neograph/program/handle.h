@@ -63,10 +63,10 @@ struct ProgramNotice {
  */
 class NEOGRAPH_PROGRAM_API ProgramHandle {
 public:
-    ProgramHandle(const ProgramHandle&) noexcept            = default;
-    ProgramHandle& operator=(const ProgramHandle&) noexcept = default;
-    ProgramHandle(ProgramHandle&&) noexcept                 = default;
-    ProgramHandle& operator=(ProgramHandle&&) noexcept      = default;
+    ProgramHandle(const ProgramHandle&) noexcept;
+    ProgramHandle& operator=(const ProgramHandle&) noexcept;
+    ProgramHandle(ProgramHandle&&) noexcept;
+    ProgramHandle& operator=(ProgramHandle&&) noexcept;
     ~ProgramHandle();
 
     const std::string& run_id() const noexcept;

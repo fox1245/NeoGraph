@@ -1,6 +1,7 @@
 #include <neograph/program/sqlite_core_tool_grant_store.h>
 
 #include "../core/process_generation.h"
+#include "sqlite_v3_source.h"
 
 #include <sqlite3.h>
 
@@ -105,7 +106,7 @@ void validate(const ProgramCoreToolGrantRecord& record) {
 }  // namespace
 
 struct SQLiteProgramCoreToolGrantStore::Impl {
-    explicit Impl(const std::string& path) {
+    Impl(const std::string& path, Options options) {
         if (path.empty()) throw std::invalid_argument("Core Tool grant database path is empty");
         if (sqlite3_open_v2(path.c_str(), &db,
                             SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX,
@@ -117,6 +118,11 @@ struct SQLiteProgramCoreToolGrantStore::Impl {
         }
         try {
             sqlite3_busy_timeout(db, 5000);
+            detail::sqlite_v3::apply_and_verify_sqlite_foreign_keys(db);
+            execute(db, options.journal_mode == JournalMode::Wal
+                            ? "PRAGMA journal_mode = WAL"
+                            : "PRAGMA journal_mode = DELETE");
+            execute(db, "PRAGMA synchronous = FULL");
             execute(db, "CREATE TABLE IF NOT EXISTS program_core_tool_grants ("
                         "owner_scope TEXT NOT NULL, program_version_id TEXT NOT NULL, "
                         "run_id TEXT NOT NULL, operation_id TEXT NOT NULL, "
@@ -147,7 +153,10 @@ struct SQLiteProgramCoreToolGrantStore::Impl {
 };
 
 SQLiteProgramCoreToolGrantStore::SQLiteProgramCoreToolGrantStore(std::string database_path)
-    : impl_(std::make_unique<Impl>(database_path)) {}
+    : SQLiteProgramCoreToolGrantStore(std::move(database_path), Options{}) {}
+
+SQLiteProgramCoreToolGrantStore::SQLiteProgramCoreToolGrantStore(std::string database_path, Options options)
+    : impl_(std::make_unique<Impl>(database_path, options)) {}
 SQLiteProgramCoreToolGrantStore::~SQLiteProgramCoreToolGrantStore() {
     neograph::detail::release_if_inherited(impl_);
 }

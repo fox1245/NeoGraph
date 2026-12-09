@@ -230,10 +230,9 @@ json canon_backoff(const json& v) {
     return json(static_cast<float>(v.get<double>()));
 }
 
-// neograph::json is yyjson-backed: objects preserve insertion order and
-// operator== compares serializations, so canonical forms must rebuild
-// every object with sorted keys (recursively) or two semantically equal
-// documents would compare unequal.
+// neograph::json objects preserve insertion order and operator== compares
+// serializations, so canonical forms must rebuild every object with sorted
+// keys (recursively) or two semantically equal documents would compare unequal.
 json sort_keys(const json& v, std::size_t depth = 0) {
     if (v.is_object()) {
         check_walk_depth(depth, "graph canonicalization");

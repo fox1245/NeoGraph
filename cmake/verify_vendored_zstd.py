@@ -35,7 +35,7 @@ import tarfile
 import tempfile
 import zlib
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple, Union
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_VENDOR_DIR = ROOT / "deps" / "zstd"
@@ -413,6 +413,44 @@ def _make_gpg_homedir() -> str:
     return gpg_home
 
 
+def _resolve_gpgconf_bin(gpg_bin: Optional[str] = None) -> Optional[str]:
+    if gpg_bin:
+        parent = Path(gpg_bin).resolve().parent
+        for candidate_name in ("gpgconf.exe", "gpgconf"):
+            candidate = parent / candidate_name
+            if candidate.is_file():
+                return str(candidate)
+    return shutil.which("gpgconf")
+
+
+def _format_gpg_path(gpg_bin: Optional[str], path: Union[str, Path]) -> str:
+    raw = str(path)
+    if os.name != "nt" or not gpg_bin:
+        return raw
+    cygpath = Path(gpg_bin).resolve().parent / "cygpath.exe"
+    if not cygpath.is_file():
+        return raw
+    try:
+        conv = subprocess.run(
+            [str(cygpath), "-u", raw],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+        )
+        converted = conv.stdout.strip()
+        if conv.returncode == 0 and converted:
+            return converted
+    except OSError:
+        pass
+    normalized = raw.replace("\\", "/")
+    if len(normalized) >= 2 and normalized[1] == ":" and normalized[0].isalpha():
+        return f"/{normalized[0].lower()}{normalized[2:]}"
+    return raw
+
+
 def _parse_gpg_status_lines(output: str) -> List[Tuple[str, List[str]]]:
     parsed: List[Tuple[str, List[str]]] = []
     for line in output.splitlines():
@@ -467,13 +505,14 @@ def _verify_gpg_signature(
     signature_path: Path,
 ) -> List[str]:
     findings: List[str] = []
-    gpgconf_bin = shutil.which("gpgconf")
-    resolved_key = str(key_path.resolve())
-    resolved_sig = str(signature_path.resolve())
+    gpgconf_bin = _resolve_gpgconf_bin(gpg_bin)
+    resolved_key = _format_gpg_path(gpg_bin, key_path.resolve())
+    resolved_sig = _format_gpg_path(gpg_bin, signature_path.resolve())
 
     gpg_home = _make_gpg_homedir()
+    gpg_home_arg = _format_gpg_path(gpg_bin, gpg_home)
     env = dict(os.environ)
-    env["GNUPGHOME"] = gpg_home
+    env["GNUPGHOME"] = gpg_home_arg
     env["LC_ALL"] = "C"
     try:
         try:
@@ -481,7 +520,7 @@ def _verify_gpg_signature(
                 [
                     gpg_bin,
                     "--homedir",
-                    gpg_home,
+                    gpg_home_arg,
                     "--batch",
                     "--no-tty",
                     "--status-fd",
@@ -535,7 +574,7 @@ def _verify_gpg_signature(
                 [
                     gpg_bin,
                     "--homedir",
-                    gpg_home,
+                    gpg_home_arg,
                     "--batch",
                     "--no-tty",
                     "--status-fd",
@@ -564,12 +603,16 @@ def _verify_gpg_signature(
         )
     finally:
         if gpgconf_bin is not None:
+            gpgconf_home = _format_gpg_path(gpgconf_bin, gpg_home)
+            gpgconf_env = dict(os.environ)
+            gpgconf_env["GNUPGHOME"] = gpgconf_home
+            gpgconf_env["LC_ALL"] = "C"
             try:
                 subprocess.run(
-                    [gpgconf_bin, "--homedir", gpg_home, "--kill", "all"],
+                    [gpgconf_bin, "--homedir", gpgconf_home, "--kill", "all"],
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
-                    env=env,
+                    env=gpgconf_env,
                     check=False,
                 )
             except OSError:

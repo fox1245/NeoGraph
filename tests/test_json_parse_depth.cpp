@@ -2,6 +2,8 @@
 // json::max_parse_depth. Copying and comparing a value recurse once per level,
 // so a value parsed from a few hundred KiB of text could otherwise exhaust
 // the stack.
+#include "../src/core/canonical_json.h"
+
 #include <gtest/gtest.h>
 #include <neograph/json.h>
 
@@ -107,6 +109,22 @@ TEST(JsonParseDepth, ValuesAtTheLimitFitASmallThreadStack) {
         });
         EXPECT_TRUE(same);
     }
+    // Constructed BorrowedImm chains at kMax (255 enclosing containers + scalar = depth 256)
+    // also canonicalize and copy within a 512 KiB stack.
+    json constructed = 1;
+    for (std::size_t depth = 2; depth < kMax; ++depth) {
+        constructed = json{{"k", std::move(constructed)}};
+    }
+    const std::string inner_canon    = neograph::detail::canonical_json_bytes(constructed);
+    const std::string expected_wrap  = R"({"n":1,"wrap":)" + inner_canon + "}";
+    bool              constructed_ok = false;
+    run_on_stack(512 * 1024, [&] {
+        const json        wrapped_input = json{{"wrap", constructed}, {"n", 1}};
+        const json        copied        = neograph::detail::owned_json_copy(wrapped_input);
+        constructed_ok = neograph::detail::canonical_json_bytes(wrapped_input) == expected_wrap &&
+                         neograph::detail::canonical_json_bytes(copied) == expected_wrap;
+    });
+    EXPECT_TRUE(constructed_ok);
 }
 
 TEST(JsonParseDepth, TakesALimitFromTheCaller) {
@@ -150,4 +168,63 @@ TEST(JsonParseDepth, CountsOnlyTheEnclosingContainers) {
     EXPECT_THROW(json::parse("[" + arrays(10) + "," + arrays(kMax) + "]"), json::parse_error);
     // A scalar document has no containers at all.
     EXPECT_EQ(json::parse("7").get<int>(), 7);
+}
+
+TEST(JsonParseDepth, BuilderObjectMemberOrderShallowAndDeep) {
+    // Sorted, prefix-ordered, and unsorted JsonBuilder-backed objects at shallow depth
+    // and nested beyond depth >= 32 (iterative strict-unique validation threshold).
+    const json sorted_two = json{{"a", 1}, {"b", 2}};
+    const json sorted_three = json{{"a", 1}, {"b", 2}, {"c", 3}};
+    const json prefix_ordered = json{{"a", 1}, {"ab", 2}, {"abc", 3}};
+    const json unsorted_two = json{{"z", 1}, {"a", 2}};
+
+    EXPECT_EQ(neograph::detail::canonical_json_bytes(sorted_two), R"({"a":1,"b":2})");
+    EXPECT_EQ(neograph::detail::canonical_json_bytes(neograph::detail::owned_json_copy(sorted_two)),
+              R"({"a":1,"b":2})");
+
+    EXPECT_EQ(neograph::detail::canonical_json_bytes(sorted_three), R"({"a":1,"b":2,"c":3})");
+    EXPECT_EQ(
+        neograph::detail::canonical_json_bytes(neograph::detail::owned_json_copy(sorted_three)),
+        R"({"a":1,"b":2,"c":3})");
+
+    EXPECT_EQ(neograph::detail::canonical_json_bytes(prefix_ordered),
+              R"({"a":1,"ab":2,"abc":3})");
+    EXPECT_EQ(
+        neograph::detail::canonical_json_bytes(neograph::detail::owned_json_copy(prefix_ordered)),
+        R"({"a":1,"ab":2,"abc":3})");
+
+    EXPECT_EQ(neograph::detail::canonical_json_bytes(unsorted_two), R"({"a":2,"z":1})");
+    EXPECT_EQ(
+        neograph::detail::canonical_json_bytes(neograph::detail::owned_json_copy(unsorted_two)),
+        R"({"a":2,"z":1})");
+
+    json deep_leaf = json{{"a", 1}, {"ab", 2}, {"b", 3}};
+    for (int level = 0; level < 40; ++level) {
+        deep_leaf = json{{"wrap", std::move(deep_leaf)}};
+    }
+    const std::string expected_leaf_bytes = [] {
+        std::string s;
+        for (int level = 0; level < 40; ++level) s += R"({"wrap":)";
+        s += R"({"a":1,"ab":2,"b":3})";
+        s += std::string(40, '}');
+        return s;
+    }();
+    const json copied_deep_leaf = neograph::detail::owned_json_copy(deep_leaf);
+    EXPECT_EQ(neograph::detail::canonical_json_bytes(deep_leaf), expected_leaf_bytes);
+    EXPECT_EQ(neograph::detail::canonical_json_bytes(copied_deep_leaf), expected_leaf_bytes);
+
+    json deep_multi = json{{"a", 1}, {"b", 2}};
+    for (int level = 0; level < 40; ++level) {
+        deep_multi = json{{"a", 1}, {"b", std::move(deep_multi)}};
+    }
+    const std::string expected_multi_bytes = [] {
+        std::string s;
+        for (int level = 0; level < 40; ++level) s += R"({"a":1,"b":)";
+        s += R"({"a":1,"b":2})";
+        s += std::string(40, '}');
+        return s;
+    }();
+    const json copied_deep_multi = neograph::detail::owned_json_copy(deep_multi);
+    EXPECT_EQ(neograph::detail::canonical_json_bytes(deep_multi), expected_multi_bytes);
+    EXPECT_EQ(neograph::detail::canonical_json_bytes(copied_deep_multi), expected_multi_bytes);
 }

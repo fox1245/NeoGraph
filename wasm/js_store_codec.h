@@ -68,6 +68,10 @@ struct EnumNames<program::ProgramTransitionPublishResult> {
         {program::ProgramTransitionPublishResult::Published, "published"},
         {program::ProgramTransitionPublishResult::AlreadyPresent, "already_present"},
         {program::ProgramTransitionPublishResult::Conflict, "conflict"},
+        {program::ProgramTransitionPublishResult::Stale, "stale"},
+        {program::ProgramTransitionPublishResult::Unknown, "unknown"},
+        {program::ProgramTransitionPublishResult::Collected, "collected"},
+        {program::ProgramTransitionPublishResult::RetryableConflict, "retryable_conflict"},
     };
 };
 template <>
@@ -694,7 +698,7 @@ std::tuple<typename Codec<A>::Owned...> decode_arguments(const json& array) {
 // What is not in a table is not supported: compare_publish_graph_safe_point carries evidence that is never
 // serialized, so a JavaScript store answers Conflict for it, as the base class does.
 
-#define NEOGRAPH_JS_TRANSITION_OPS(X)                                                                                  \
+#define NEOGRAPH_JS_TRANSITION_READ_OPS(X)                                                                             \
     X(load, load, "load", true, std::optional<program::ProgramRunRecord>, std::string_view, std::string_view)          \
     X(latest, latest, "latest", true, std::optional<program::ProgramJournalRecord>, std::string_view, std::string_view) \
     X(load_run_publication_head, load_run_publication_head, "loadRunPublicationHead", false,                          \
@@ -736,7 +740,9 @@ std::tuple<typename Codec<A>::Owned...> decode_arguments(const json& array) {
     X(load_child_relation, load_child_relation, "loadChildRelation", true,                                            \
       std::optional<program::ProgramChildRelation>, std::string_view, std::string_view, std::string_view)             \
     X(load_child_relations, load_child_relations, "loadChildRelations", true,                                         \
-      std::vector<program::ProgramChildRelation>, std::string_view, std::string_view, bool)                           \
+      std::vector<program::ProgramChildRelation>, std::string_view, std::string_view, bool)
+
+#define NEOGRAPH_JS_TRANSITION_WRITE_OPS(X)                                                                            \
     X(insert_child_relation, insert_child_relation, "insertChildRelation", true,                                      \
       program::ProgramChildRelationOutcome, std::string_view, std::string_view, std::uint64_t,                         \
       program::ProgramChildRecord)                                                                                     \
@@ -754,6 +760,19 @@ std::tuple<typename Codec<A>::Owned...> decode_arguments(const json& array) {
     X(compare_publish_takeover_execution, compare_publish_takeover_execution, "comparePublishTakeoverExecution",      \
       false, program::ProgramTransitionPublishResult, std::string_view, std::string_view, std::string_view,           \
       std::uint64_t, program::ProgramExecutionLease)
+
+#define NEOGRAPH_JS_TRANSITION_OPS(X) NEOGRAPH_JS_TRANSITION_READ_OPS(X) NEOGRAPH_JS_TRANSITION_WRITE_OPS(X)
+
+#define NEOGRAPH_JS_V3_READ_OPS(X)                                                                                     \
+    X(v3_read_header_and_profiles, v3_read_header_and_profiles, "readHeaderAndProfiles", true, void, void*)          \
+    X(v3_fetch_layout, v3_fetch_layout, "fetchLayout", true, void, void*)                                            \
+    X(v3_fetch_segments, v3_fetch_segments, "fetchSegments", true, void, void*)
+
+#define NEOGRAPH_JS_V3_WRITE_OPS(X)                                                                                    \
+    X(v3_commit_batch, v3_commit_batch, "commitBatch", false, void, void*)                                           \
+    X(v3_load_dictionary, v3_load_dictionary, "loadDictionary", false, void, void*)
+
+#define NEOGRAPH_JS_V3_OPS(X) NEOGRAPH_JS_V3_READ_OPS(X) NEOGRAPH_JS_V3_WRITE_OPS(X)
 
 #define NEOGRAPH_JS_PROGRAM_OPS(X)                                                                                     \
     X(publish_admitted, publish_admitted, "publishAdmitted", true, void, program::ProgramBundle,                      \
@@ -842,7 +861,11 @@ struct OpInfo {
 namespace transition_ops {
 NEOGRAPH_JS_TRANSITION_OPS(NEOGRAPH_JS_OP_CONSTANT)
 inline constexpr OpInfo all[] = {NEOGRAPH_JS_TRANSITION_OPS(NEOGRAPH_JS_OP_INFO)};
+inline constexpr OpInfo read_all[] = {NEOGRAPH_JS_TRANSITION_READ_OPS(NEOGRAPH_JS_OP_INFO)};
 }  // namespace transition_ops
+namespace transition_v3_ops {
+inline constexpr OpInfo all[] = {NEOGRAPH_JS_V3_OPS(NEOGRAPH_JS_OP_INFO)};
+}  // namespace transition_v3_ops
 namespace program_ops {
 NEOGRAPH_JS_PROGRAM_OPS(NEOGRAPH_JS_OP_CONSTANT)
 inline constexpr OpInfo all[] = {NEOGRAPH_JS_PROGRAM_OPS(NEOGRAPH_JS_OP_INFO)};

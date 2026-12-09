@@ -26,6 +26,11 @@
 #include <future>
 #include <stdexcept>
 #include "fixtures/store_handle.h"
+#include "../src/program/run_control.h"
+
+#include <condition_variable>
+#include <mutex>
+#include <optional>
 
 using neograph::program::test_support::ProgramStoreHandle;
 using neograph::program::test_support::TransitionStoreHandle;
@@ -60,6 +65,7 @@ class Transport final : public neograph::test::LocalProvider {
     struct State {
         std::atomic<int> calls{0};
         bool fail_after_send = false;
+        bool fail_with_null_outcome_error = false;
         std::vector<sp::Part> parts;
         sp::AttemptEvidence attempt;
         std::vector<sp::RawWire> raw_events;
@@ -71,6 +77,10 @@ public:
               ++state->calls;
               if (state->fail_after_send)
                   throw std::runtime_error("transport disconnected after send");
+              if (state->fail_with_null_outcome_error) {
+                  throw ProviderOutcomeError("observer lost outcome", sp::runtime::Result{},
+                                             std::make_exception_ptr(std::runtime_error("lost")));
+              }
               auto message = neograph::test::message("response");
               message.parts.emplace_back(sp::Thinking{"thought"});
               message.parts.insert(message.parts.end(), state->parts.begin(), state->parts.end());
@@ -85,10 +95,13 @@ public:
               completion.raw_events = state->raw_events;
               co_return std::make_shared<const sp::Outcome>(std::move(completion));
           }, "transport"), calls(state->calls),
-          fail_after_send(state->fail_after_send), parts(state->parts),
+          fail_after_send(state->fail_after_send),
+          fail_with_null_outcome_error(state->fail_with_null_outcome_error),
+          parts(state->parts),
           attempt(state->attempt), raw_events(state->raw_events) {}
     std::atomic<int>& calls;
     bool& fail_after_send;
+    bool& fail_with_null_outcome_error;
     std::vector<sp::Part>& parts;
     sp::AttemptEvidence& attempt;
     std::vector<sp::RawWire>& raw_events;
@@ -279,6 +292,21 @@ TEST(ProgramProviderJournal, AFailureAfterDispatchIsTypedUncertainAndNeverRedisp
     EXPECT_EQ(transport->calls, 1);
     ASSERT_TRUE(journal.inspect(call.owner, call.id()));
     EXPECT_EQ(journal.inspect(call.owner, call.id())->state, Journal::State::ReconciliationRequired);
+}
+
+TEST(ProgramProviderJournal, NullOutcomeProviderOutcomeErrorMarksReconciliationRequired) {
+    Database db("null-outcome-error");
+    auto transport = std::make_shared<Transport>();
+    transport->fail_with_null_outcome_error = true;
+    Call call;
+    Journal journal(db.path);
+    EXPECT_THROW((void)invoke(journal, call, transport), ProviderOutcomeError);
+    EXPECT_EQ(transport->calls, 1);
+    ASSERT_TRUE(journal.inspect(call.owner, call.id()));
+    EXPECT_EQ(journal.inspect(call.owner, call.id())->state, Journal::State::ReconciliationRequired);
+    transport->fail_with_null_outcome_error = false;
+    EXPECT_THROW((void)invoke(journal, call, transport), ProgramProviderDispatchUncertainError);
+    EXPECT_EQ(transport->calls, 1);
 }
 
 TEST(ProgramProviderJournal, ANodeRetryNeverRedispatchesAnUncertainProviderCall) {
@@ -839,7 +867,110 @@ TEST(ProgramProviderJournal, TrustedArchiveRestoresSealedNativeToolHistoryAndRej
     EXPECT_EQ(calls->load(), 1);
 }
 
-void prove_native_program_failure_custody(bool ordinary_failure) {
+// Holds the thread that finished an attempt inside the attempt's completion handler, which still owns the run's
+// control, until release(): the window a slower runner leaves open after run() has returned the result. The hook is
+// called once per attempt, after the attempt published its result (spawn_run_attempt).
+struct FinishedAttemptHold {
+    static std::mutex& mutex() { static std::mutex value; return value; }
+    static std::condition_variable& changed() { static std::condition_variable value; return value; }
+    static std::string& watched_run_id() { static std::string value; return value; }
+    static bool& armed() { static bool value = false; return value; }
+    static bool& released() { static bool value = false; return value; }
+    static void observe(std::string_view run_id, std::uint64_t) {
+        std::unique_lock lock(mutex());
+        if (!armed() || run_id != watched_run_id()) return;
+        armed() = false;
+        changed().wait(lock, [] { return released(); });
+    }
+    static void arm(std::string_view run_id) {
+        {
+            std::lock_guard lock(mutex());
+            watched_run_id() = std::string(run_id);
+            armed()          = true;
+            released()       = false;
+        }
+        neograph::program::detail::set_attempt_finished_observer_for_testing(&FinishedAttemptHold::observe);
+    }
+    static void release() {
+        {
+            std::lock_guard lock(mutex());
+            watched_run_id().clear();
+            armed()    = false;
+            released() = true;
+        }
+        changed().notify_all();
+    }
+    struct Guard {
+        ~Guard() {
+            release();
+            neograph::program::detail::set_attempt_finished_observer_for_testing(nullptr);
+        }
+    };
+};
+
+// Holds the attempt inside the delivery of its Terminal event: the terminal record is already published, and the
+// control has no result yet (complete_async sets it after the delivery). A reconnect that parks on that control releases
+// the hold from the control-wait observer; a reconnect that does not park returns, and the test releases it then. No
+// timeout either way.
+struct TerminalWindowHold final : ProgramEventSink {
+    static std::mutex& mutex() { static std::mutex value; return value; }
+    static std::condition_variable& changed() { static std::condition_variable value; return value; }
+    static bool& entered() { static bool value = false; return value; }
+    static bool& released() { static bool value = false; return value; }
+    static bool& parked() { static bool value = false; return value; }
+    static std::string& watched() { static std::string value; return value; }
+    void on_event(const ProgramEvent& event) override {
+        if (event.kind != ProgramEventKind::Terminal) return;
+        std::unique_lock lock(mutex());
+        entered() = true;
+        changed().notify_all();
+        changed().wait(lock, [] { return released(); });
+    }
+    static void observe_parked(std::string_view run_id, std::uint64_t, bool) {
+        {
+            std::lock_guard lock(mutex());
+            if (run_id != watched()) return;
+            parked() = true;
+        }
+        release();
+    }
+    static void reset() {
+        std::lock_guard lock(mutex());
+        entered() = released() = parked() = false;
+        watched().clear();
+    }
+    static void watch(std::string run_id) {
+        {
+            std::lock_guard lock(mutex());
+            watched() = std::move(run_id);
+        }
+        neograph::program::detail::set_control_wait_parked_observer_for_testing(&TerminalWindowHold::observe_parked);
+    }
+    static void wait_entered() {
+        std::unique_lock lock(mutex());
+        changed().wait(lock, [] { return entered(); });
+    }
+    static bool was_parked() {
+        std::lock_guard lock(mutex());
+        return parked();
+    }
+    static void release() {
+        {
+            std::lock_guard lock(mutex());
+            released() = true;
+        }
+        changed().notify_all();
+    }
+    struct Guard {
+        ~Guard() {
+            release();
+            neograph::program::detail::set_control_wait_parked_observer_for_testing(nullptr);
+        }
+    };
+};
+
+void prove_native_program_failure_custody(bool ordinary_failure, bool hold_finished_attempt = false,
+                                          bool reconnect_in_terminal_window = false) {
     Database provider_db("program-native-fault");
     Database program_db("program-native-result");
     const std::string owner = "tenant:native-program-failure";
@@ -1037,6 +1168,8 @@ void prove_native_program_failure_custody(bool ordinary_failure) {
         config.checkpoints = std::make_shared<graph::InMemoryCheckpointStore>();
         config.transitions = transitions;
         config.native_history_archive = std::move(custody_archive);
+        // The held attempt keeps one thread: the reconnect must not need it.
+        if (hold_finished_attempt || reconnect_in_terminal_window) config.scheduler_threads = 2;
         config.require_core_provider_call_broker = true;
         config.core_provider_call_resolver = [provider_journal](const auto& context) {
             return provider_journal->bind(context, digest('a'));
@@ -1137,9 +1270,35 @@ void prove_native_program_failure_custody(bool ordinary_failure) {
     // publishes the failure, with the portable part of the evidence and a
     // witness that the native part was not kept; the native state is never
     // written without custody, and it stays on the failure's cause.
-    const auto portable = runtime->run(owner, version,
-        ProgramInvocation{json::object(), RunBudget{10000, *claim + 64, 0, 1, 4, 20, 0, 0, 0},
-                          "native-program-without-result-custody", {}});
+    std::optional<FinishedAttemptHold::Guard> hold;
+    if (hold_finished_attempt) {
+        hold.emplace();
+        FinishedAttemptHold::arm("native-program-without-result-custody");
+    }
+    std::optional<ProgramResult> window_reconnected;
+    bool                         window_parked = false;
+    std::optional<TerminalWindowHold::Guard> window_hold;
+    const auto portable = [&]() -> ProgramResult {
+        if (!reconnect_in_terminal_window)
+            return runtime->run(owner, version,
+                ProgramInvocation{json::object(), RunBudget{10000, *claim + 64, 0, 1, 4, 20, 0, 0, 0},
+                                  "native-program-without-result-custody", {},
+                                  "native-program-without-result-custody"});
+        TerminalWindowHold::reset();
+        window_hold.emplace();
+        auto handle = runtime->start(owner, version,
+            ProgramInvocation{json::object(), RunBudget{10000, *claim + 64, 0, 1, 4, 20, 0, 0, 0},
+                              "native-program-without-result-custody", std::make_shared<TerminalWindowHold>()});
+        TerminalWindowHold::wait_entered();
+        TerminalWindowHold::watch(handle.run_id());
+        auto reconnecting = std::async(std::launch::async,
+                                       [&] { return runtime->reconnect(owner, handle.run_id()); });
+        auto reconnected_handle = reconnecting.get();
+        window_parked = TerminalWindowHold::was_parked();
+        TerminalWindowHold::release();
+        window_reconnected = reconnected_handle.wait();
+        return handle.wait();
+    }();
     ASSERT_EQ(portable.status(), ProgramTerminalStatus::Failed);
     ASSERT_TRUE(portable.failure() && portable.failure()->provider_outcome &&
                 portable.failure()->provider_cause);
@@ -1168,7 +1327,10 @@ void prove_native_program_failure_custody(bool ordinary_failure) {
     ASSERT_TRUE(published);
     ASSERT_TRUE(published->terminal_result());
     EXPECT_EQ(published->terminal_result()->id(), portable.id());
-    const auto reconnected = runtime->reconnect(owner, portable.run_id()).wait();
+    const auto reconnected =
+        window_reconnected ? *window_reconnected : runtime->reconnect(owner, portable.run_id()).wait();
+    hold.reset();
+    EXPECT_FALSE(window_parked) << "reconnect waited on the live control of the finishing attempt";
     EXPECT_EQ(reconnected.id(), portable.id());
     ASSERT_TRUE(reconnected.failure() && reconnected.failure()->provider_outcome);
     EXPECT_EQ(provider_codec::observe_outcome(*reconnected.failure()->provider_outcome),
@@ -1188,6 +1350,20 @@ TEST(ProgramProviderJournal, NativeProgramSettlementFailureRetainsRealOutcomeAnd
 
 TEST(ProgramProviderJournal, NativeProgramOrdinaryFailureStopsOuterRetriesAndReopensPartialEvidence) {
     prove_native_program_failure_custody(true);
+}
+
+// The reconnect of the failed run comes while the attempt that published the failure still holds the run's
+// control (run() has returned and dropped its handle). It returns the stored record, which keeps no live provider
+// cause, as it does once the control is gone.
+TEST(ProgramProviderJournal, NativeProgramFailureReconnectWhileTheFinishedAttemptHoldsItsControl) {
+    prove_native_program_failure_custody(true, true);
+}
+
+// Verifier: the reconnect comes after the failure is published and before the attempt has set the control's result
+// (the attempt is held in the delivery of its Terminal event). The record is terminal; the reconnect returns the
+// stored record, as it does once the control has its result.
+TEST(ProgramProviderJournal, NativeProgramFailureReconnectBetweenTerminalPublicationAndTheControlResult) {
+    prove_native_program_failure_custody(true, false, true);
 }
 #endif
 

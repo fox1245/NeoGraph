@@ -127,6 +127,9 @@ endif()
 # the transport: a program that links neograph::core alone does not load libcurl.
 option(NEOGRAPH_BUILD_ASYNC    "Build neograph::async (asio::ssl HTTP/HTTPS/WS client)" ON)
 option(NEOGRAPH_BUILD_PROGRAM  "Build optional neograph::program component" OFF)
+option(NEOGRAPH_BUILD_ZSTD
+       "Build the private vendored Zstandard library targets"
+       ${NEOGRAPH_BUILD_PROGRAM})
 option(NEOGRAPH_BUILD_WASM
        "Build the Emscripten WASM smoke and check executables (Emscripten only)"
        OFF)
@@ -183,7 +186,7 @@ endif()
 
 # All TUs that might end up linked into a shared library need PIC. Setting
 # this globally is harmless on static builds and saves per-target -fPIC
-# annotations on the static deps that get absorbed (yyjson, etc.).
+# annotations on the static deps that get absorbed (neojson, etc.).
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 
 # When the engine is built as shared libs, executables that link them
@@ -236,7 +239,7 @@ endif()
 set(_neograph_unavailable_components "")
 if(NEOGRAPH_WASM_HOST)
     set(_neograph_unavailable_components
-        ASYNC MCP_CLIENT MCP_HTTP_SERVER ACP_HTTP_SERVER A2A GRPC POSTGRES SQLITE PYBIND)
+        ASYNC MCP_CLIENT MCP_HTTP_SERVER ACP_HTTP_SERVER A2A GRPC POSTGRES PYBIND)
 elseif(NOT NEOGRAPH_THREADS)
     set(_neograph_unavailable_components
         ASYNC MCP_CLIENT MCP_HTTP_SERVER ACP_HTTP_SERVER A2A GRPC PYBIND)
@@ -318,6 +321,7 @@ endif()
 
 set(DEPS_DIR ${PROJECT_SOURCE_DIR}/deps)
 include(cmake/NeoGraphSchemaProvider.cmake)
+include(cmake/NeoGraphNeojson.cmake)
 
 # The record of the thread setting, reached by every public header through neograph/api.h. It is installed with
 # the headers and found through the asio target, which every library that includes the public headers links.
@@ -325,14 +329,16 @@ set(NEOGRAPH_GENERATED_INCLUDE_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated")
 configure_file("${PROJECT_SOURCE_DIR}/cmake/build_config.h.in"
                "${NEOGRAPH_GENERATED_INCLUDE_DIR}/neograph/build_config.h" @ONLY)
 
-# yyjson (C, compiled) — used by all modules for JSON parse/write
+# neograph::json is backed by neojson (cmake/NeoGraphNeojson.cmake). Vendored
+# deps/yyjson remains for SchemaProvider (YYJSON_ROOT) and the test canonical-JSON
+# differential oracle (`NEOGRAPH_BUILD_TESTS`).
 # GNUInstallDirs early: the vendored targets below need CMAKE_INSTALL_INCLUDEDIR
 # for their INSTALL_INTERFACE include paths. Including it twice is harmless.
 include(GNUInstallDirs)
 
 # Vendored deps that leak through NeoGraph's PUBLIC headers must be consumable
 # from an install tree, not just from the build tree (issue #92). asio appears in
-# 18 public headers (provider.h returns asio::awaitable), yyjson in json.h, and
+# 18 public headers (provider.h returns asio::awaitable) and
 # concurrentqueue in util/request_queue.h — so a downstream project cannot even
 # *compile* against an installed NeoGraph unless these ship with it and the
 # exported targets point at the installed copies.
@@ -341,17 +347,18 @@ include(GNUInstallDirs)
 # consumer's own asio or httplib is not shadowed by ours.
 set(NEOGRAPH_VENDOR_INSTALL_INCLUDEDIR ${CMAKE_INSTALL_INCLUDEDIR}/neograph/vendor)
 
-add_library(yyjson STATIC ${DEPS_DIR}/yyjson/yyjson.c)
-target_include_directories(yyjson PUBLIC
-    $<BUILD_INTERFACE:${DEPS_DIR}/yyjson>
-    $<INSTALL_INTERFACE:${NEOGRAPH_VENDOR_INSTALL_INCLUDEDIR}>)
-set_target_properties(yyjson PROPERTIES POSITION_INDEPENDENT_CODE ON)
-if(NOT MSVC)
-    target_compile_options(yyjson PRIVATE -O2)
-    if(EMSCRIPTEN)
-        # Emscripten 3.1.x does not provide __stack_chk_guard for vendored C
-        # objects; keep the WASM link portable without changing native hardening.
-        target_compile_options(yyjson PRIVATE -fno-stack-protector)
+if(NEOGRAPH_BUILD_TESTS)
+    add_library(yyjson STATIC ${DEPS_DIR}/yyjson/yyjson.c)
+    target_include_directories(yyjson PUBLIC
+        $<BUILD_INTERFACE:${DEPS_DIR}/yyjson>)
+    set_target_properties(yyjson PROPERTIES POSITION_INDEPENDENT_CODE ON)
+    if(NOT MSVC)
+        target_compile_options(yyjson PRIVATE -O2)
+        if(EMSCRIPTEN)
+            # Emscripten 3.1.x does not provide __stack_chk_guard for vendored C
+            # objects; keep the WASM link portable without changing native hardening.
+            target_compile_options(yyjson PRIVATE -fno-stack-protector)
+        endif()
     endif()
 endif()
 
@@ -530,6 +537,90 @@ if(NEOGRAPH_BUILD_QUICKJS_CONTROL)
     endif()
 endif()
 
+# Zstandard (deps/zstd/pin.json) — private targets for segment compression and
+# dictionary training. The compression objects are compiled into the library
+# that uses them; the dictionary builder stays a separate static target. Neither
+# target is exported, installed, or exposed in any public header; the assembly
+# decoder, legacy format decoders, and multithreading remain disabled.
+if(NEOGRAPH_BUILD_ZSTD)
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${DEPS_DIR}/zstd/pin.json")
+    file(READ "${DEPS_DIR}/zstd/pin.json" _neograph_zstd_pin_json)
+    string(JSON NEOGRAPH_ZSTD_PINNED_VERSION GET "${_neograph_zstd_pin_json}" version)
+    unset(_neograph_zstd_pin_json)
+
+    add_library(neograph_zstd OBJECT
+        ${DEPS_DIR}/zstd/lib/common/debug.c
+        ${DEPS_DIR}/zstd/lib/common/entropy_common.c
+        ${DEPS_DIR}/zstd/lib/common/error_private.c
+        ${DEPS_DIR}/zstd/lib/common/fse_decompress.c
+        ${DEPS_DIR}/zstd/lib/common/pool.c
+        ${DEPS_DIR}/zstd/lib/common/threading.c
+        ${DEPS_DIR}/zstd/lib/common/xxhash.c
+        ${DEPS_DIR}/zstd/lib/common/zstd_common.c
+        ${DEPS_DIR}/zstd/lib/compress/fse_compress.c
+        ${DEPS_DIR}/zstd/lib/compress/hist.c
+        ${DEPS_DIR}/zstd/lib/compress/huf_compress.c
+        ${DEPS_DIR}/zstd/lib/compress/zstd_compress.c
+        ${DEPS_DIR}/zstd/lib/compress/zstd_compress_literals.c
+        ${DEPS_DIR}/zstd/lib/compress/zstd_compress_sequences.c
+        ${DEPS_DIR}/zstd/lib/compress/zstd_compress_superblock.c
+        ${DEPS_DIR}/zstd/lib/compress/zstd_double_fast.c
+        ${DEPS_DIR}/zstd/lib/compress/zstd_fast.c
+        ${DEPS_DIR}/zstd/lib/compress/zstd_lazy.c
+        ${DEPS_DIR}/zstd/lib/compress/zstd_ldm.c
+        ${DEPS_DIR}/zstd/lib/compress/zstd_opt.c
+        ${DEPS_DIR}/zstd/lib/compress/zstd_preSplit.c
+        ${DEPS_DIR}/zstd/lib/compress/zstdmt_compress.c
+        ${DEPS_DIR}/zstd/lib/decompress/huf_decompress.c
+        ${DEPS_DIR}/zstd/lib/decompress/zstd_ddict.c
+        ${DEPS_DIR}/zstd/lib/decompress/zstd_decompress.c
+        ${DEPS_DIR}/zstd/lib/decompress/zstd_decompress_block.c)
+    target_include_directories(neograph_zstd PUBLIC
+        "${DEPS_DIR}/zstd/lib")
+    target_compile_definitions(neograph_zstd
+        PRIVATE
+            ZSTD_DISABLE_ASM
+            ZSTD_LEGACY_SUPPORT=0
+            XXH_NAMESPACE=ZSTD_
+        PUBLIC
+            ZSTDLIB_VISIBLE=
+            ZSTDERRORLIB_VISIBLE=)
+
+    add_library(neograph_zstd_dictbuilder STATIC
+        ${DEPS_DIR}/zstd/lib/dictBuilder/cover.c
+        ${DEPS_DIR}/zstd/lib/dictBuilder/divsufsort.c
+        ${DEPS_DIR}/zstd/lib/dictBuilder/fastcover.c
+        ${DEPS_DIR}/zstd/lib/dictBuilder/zdict.c)
+    target_link_libraries(neograph_zstd_dictbuilder PUBLIC neograph_zstd)
+    target_compile_definitions(neograph_zstd_dictbuilder
+        PRIVATE
+            ZSTD_DISABLE_ASM
+            ZSTD_LEGACY_SUPPORT=0
+            XXH_NAMESPACE=ZSTD_
+        PUBLIC
+            ZDICTLIB_VISIBLE=)
+
+    foreach(_zstd_target neograph_zstd neograph_zstd_dictbuilder)
+        set_target_properties(${_zstd_target} PROPERTIES
+            C_STANDARD 11
+            C_STANDARD_REQUIRED ON
+            C_EXTENSIONS ON
+            POSITION_INDEPENDENT_CODE ON
+            C_VISIBILITY_PRESET hidden
+            VISIBILITY_INLINES_HIDDEN ON
+            COMPILE_WARNING_AS_ERROR OFF)
+        if(MSVC)
+            target_compile_definitions(${_zstd_target} PRIVATE _CRT_SECURE_NO_WARNINGS)
+            target_compile_options(${_zstd_target} PRIVATE /WX-)
+        elseif(EMSCRIPTEN)
+            target_compile_options(${_zstd_target} PRIVATE -Oz -fno-stack-protector -Wno-error)
+        else()
+            target_compile_options(${_zstd_target} PRIVATE -Wno-error)
+        endif()
+    endforeach()
+    unset(_zstd_target)
+endif()
+
 # NeoGraph's HTTPS clients link OpenSSL::SSL and OpenSSL::Crypto themselves; the SDK
 # has no OpenSSL dependency. Reject incompatible component selections before linking.
 # A host-only neograph::llm (WebAssembly, single-thread) links neither.
@@ -538,15 +629,15 @@ if(NEOGRAPH_BUILD_LLM AND NOT NEOGRAPH_LLM_HOST_ONLY)
 else()
     set(_neograph_llm_needs_async OFF)
 endif()
-if(NOT NEOGRAPH_BUILD_ASYNC AND (_neograph_llm_needs_async OR NEOGRAPH_BUILD_MCP_CLIENT OR NEOGRAPH_BUILD_A2A OR NEOGRAPH_BUILD_PYBIND))
+if(NOT NEOGRAPH_BUILD_ASYNC AND (_neograph_llm_needs_async OR NEOGRAPH_BUILD_A2A OR NEOGRAPH_BUILD_PYBIND))
     message(FATAL_ERROR
         "NEOGRAPH_BUILD_ASYNC=OFF is incompatible with "
-        "NEOGRAPH_BUILD_LLM/MCP/A2A/PYBIND=ON — those targets link "
+        "NEOGRAPH_BUILD_LLM/A2A/PYBIND=ON — those targets link "
         "against neograph_async. Either flip ASYNC back ON, or turn "
         "the dependent components OFF in the same configure call.")
 endif()
-if(NEOGRAPH_BUILD_ASYNC OR _neograph_llm_needs_async OR NEOGRAPH_BUILD_MCP_CLIENT OR
-   NEOGRAPH_BUILD_MCP_HTTP_SERVER OR NEOGRAPH_BUILD_ACP_HTTP_SERVER OR NEOGRAPH_BUILD_A2A)
+if(NEOGRAPH_BUILD_ASYNC OR _neograph_llm_needs_async OR
+   NEOGRAPH_BUILD_ACP_HTTP_SERVER OR NEOGRAPH_BUILD_A2A)
     find_package(OpenSSL REQUIRED)
 endif()
 
@@ -667,6 +758,8 @@ set(NEOGRAPH_CORE_SOURCES
     src/observability/openinference.cpp
 )
 add_library(neograph_core ${NEOGRAPH_CORE_SOURCES})
+set_source_files_properties(src/core/json.cpp PROPERTIES
+    COMPILE_OPTIONS "$<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-fvisibility=hidden;-fvisibility-inlines-hidden>")
 # postgres_checkpoint.cpp is built into a separate target below
 # (neograph_postgres) so projects without libpq can still link
 # neograph::core.
@@ -699,7 +792,8 @@ target_compile_definitions(neograph_core PRIVATE
     NEOGRAPH_VERSION_STR="${NEOGRAPH_VERSION}")
 
 target_link_libraries(neograph_core
-    PUBLIC yyjson asio SchemaProvider::runtime
+    PUBLIC asio SchemaProvider::runtime
+    PRIVATE neojson::neojson
 )
 if(NEOGRAPH_THREADS)
     target_link_libraries(neograph_core PUBLIC Threads::Threads)
@@ -722,8 +816,13 @@ if(NEOGRAPH_BUILD_WASM OR NEOGRAPH_BUILD_WASM_JS)
         ASIO_HAS_CO_AWAIT=1)
     # -fexceptions and, for the pthread build (NEOGRAPH_THREADS=ON), -pthread are set for every target (build modes
     # above). The pthread smoke programs add a pool of four workers; the single-thread build has no -pthread at all.
-    set(_neograph_wasm_codegen -O3 -flto -fno-stack-protector)
-    set(_neograph_wasm_link -O3 -flto -sALLOW_MEMORY_GROWTH=1 -sEXIT_RUNTIME=1)
+    # No NeoGraph library or program of this build is compiled for link-time optimisation: one setting for all of
+    # them. An object compiled without it that refers to a function of a bitcode object only through a virtual table
+    # (a Tool that does not override execute_async) links with a function signature mismatch, and a call through the
+    # table fails at run time. Every warning of wasm-ld fails these links, so the next mismatch fails the build.
+    set(_neograph_wasm_codegen -O3 -fno-stack-protector)
+    set(_neograph_wasm_link_checks -Wl,--fatal-warnings)
+    set(_neograph_wasm_link -O3 ${_neograph_wasm_link_checks} -sALLOW_MEMORY_GROWTH=1 -sEXIT_RUNTIME=1)
     if(NEOGRAPH_THREADS)
         list(APPEND _neograph_wasm_link -sPTHREAD_POOL_SIZE=4)
     endif()
@@ -747,6 +846,12 @@ add_library(neograph::core ALIAS neograph_core)
 # ===========================================================================
 # neograph::program — optional Program durable values
 # ===========================================================================
+# A switch over an enumeration that has no default arm must name every value: the Program libraries compile with
+# this error, and the NegativeCompile tests use the same options to check that it rejects a switch that misses one.
+set(NEOGRAPH_ENUM_SWITCH_ERROR_OPTIONS
+    $<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-Werror=switch>
+    $<$<CXX_COMPILER_ID:MSVC>:/we4062>)
+
 if(NEOGRAPH_BUILD_PROGRAM)
     add_library(neograph_program
         src/program/authoring.cpp
@@ -788,16 +893,28 @@ if(NEOGRAPH_BUILD_PROGRAM)
         src/program/run_record.cpp
         src/program/core_tool_grant_store.cpp
         src/program/transition_store.cpp
+        src/program/memory_transition_store.cpp
         src/program/catalog.cpp
     src/program/runtime.cpp
     src/program/runtime_instruction.cpp
         src/program/core_progress.cpp
         src/program/lock_audit.cpp
         src/program/store_call.cpp
+        src/program/store_method_counters.cpp
         src/program/run_attempt.cpp
         src/program/invocation.cpp
         src/program/monetary.cpp
         src/program/provider_binding.cpp
+        src/program/memory_v3_layout.cpp
+        src/program/memory_v3_codec.cpp
+        src/program/memory_v3_reads.cpp
+        src/program/v3_v2_reencode_planner.cpp
+        src/program/record_v3_cbor.cpp
+        src/program/record_v3_peers.cpp
+        src/program/record_v3_segment.cpp
+        src/program/record_v3_stream.cpp
+        src/program/record_v3_tuple.cpp
+        src/program/record_v3_typed.cpp
     )
     target_include_directories(neograph_program
         PUBLIC
@@ -805,6 +922,7 @@ if(NEOGRAPH_BUILD_PROGRAM)
             $<INSTALL_INTERFACE:include>
     )
     target_compile_features(neograph_program PUBLIC cxx_std_20)
+    target_compile_options(neograph_program PRIVATE ${NEOGRAPH_ENUM_SWITCH_ERROR_OPTIONS})
     target_compile_definitions(neograph_program PRIVATE NEOGRAPH_BUILDING_PROGRAM)
     # The lock audit (src/program/lock_audit.h) changes the layout of the runtime's internal types, so a consumer that
     # includes them (the tests) must agree: the definition is public.
@@ -817,60 +935,193 @@ if(NEOGRAPH_BUILD_PROGRAM)
         target_compile_definitions(neograph_program INTERFACE NEOGRAPH_STATIC_BUILD)
     endif()
     target_link_libraries(neograph_program PUBLIC neograph_core)
+    if(TARGET neograph_zstd)
+        target_sources(neograph_program PRIVATE
+            src/program/record_v3_codec.cpp
+            src/program/record_v3_dictionary.cpp
+            $<TARGET_OBJECTS:neograph_zstd>)
+        target_include_directories(neograph_program PRIVATE
+            $<TARGET_PROPERTY:neograph_zstd,INTERFACE_INCLUDE_DIRECTORIES>)
+        target_compile_definitions(neograph_program PRIVATE
+            $<TARGET_PROPERTY:neograph_zstd,INTERFACE_COMPILE_DEFINITIONS>
+            NEOGRAPH_PROGRAM_HAS_ZSTD=1)
+    endif()
     if(NEOGRAPH_BUILD_QUICKJS_CONTROL)
         target_compile_definitions(neograph_program PRIVATE NEOGRAPH_PROGRAM_HAS_QUICKJS=1)
         _neograph_attach_quickjs_runtime(neograph_program)
     endif()
     add_library(neograph::program ALIAS neograph_program)
 
+    # Format v3 record schema data: checked against its freeze and its JSON Schemas, then turned into C++ tables.
+    set(_ng_record_schema_dir "${PROJECT_SOURCE_DIR}/src/program/record_schema")
+    file(GLOB_RECURSE _ng_record_schema_inputs CONFIGURE_DEPENDS "${_ng_record_schema_dir}/*.json")
+    file(GLOB _ng_record_json_schemas CONFIGURE_DEPENDS "${PROJECT_SOURCE_DIR}/schemas/*.json")
+    set(_ng_record_schema_cpp "${CMAKE_CURRENT_BINARY_DIR}/generated/record_v3_schema_data.cpp")
+    add_custom_command(
+        OUTPUT "${_ng_record_schema_cpp}"
+        COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/cmake/record_schema.py" generate
+            --schema-dir "${_ng_record_schema_dir}"
+            --json-schema-dir "${PROJECT_SOURCE_DIR}/schemas"
+            --output "${_ng_record_schema_cpp}"
+        DEPENDS "${PROJECT_SOURCE_DIR}/cmake/record_schema.py" ${_ng_record_schema_inputs} ${_ng_record_json_schemas}
+        COMMENT "Checking the record schema data and generating its tables"
+        VERBATIM)
+    set_source_files_properties("${_ng_record_schema_cpp}" PROPERTIES
+        GENERATED TRUE
+        INCLUDE_DIRECTORIES "${PROJECT_SOURCE_DIR}/src/program")
+    target_sources(neograph_program PRIVATE src/program/record_v3_schema.cpp "${_ng_record_schema_cpp}")
+
     # The Program stores of a JavaScript host: the adapters from a JavaScript object to the five store interfaces
     # (wasm/js_stores.*) and the in-memory stores as the reference JavaScript store (wasm/memory_stores.*), with their
     # JavaScript half, wasm/stores.mjs. An object library, so that the functions that only JavaScript calls are kept
     # in whatever links it.
     if(EMSCRIPTEN AND (NEOGRAPH_BUILD_WASM OR NEOGRAPH_BUILD_WASM_JS))
-        add_library(neograph_wasm_js_stores OBJECT wasm/js_stores.cpp wasm/memory_stores.cpp)
+        add_library(neograph_wasm_js_stores OBJECT wasm/js_stores.cpp wasm/js_v3_reads.cpp wasm/js_v3_writes.cpp wasm/memory_stores.cpp wasm/pglite_planner.cpp)
         target_link_libraries(neograph_wasm_js_stores PUBLIC neograph_program)
         # The adapters begin a publication with the first step of the transition state machine, a header of src/program.
         target_include_directories(neograph_wasm_js_stores PRIVATE ${PROJECT_SOURCE_DIR}/src/program)
         target_compile_options(neograph_wasm_js_stores PRIVATE ${_neograph_wasm_codegen})
+        if(TARGET neograph_zstd)
+            target_include_directories(neograph_wasm_js_stores PRIVATE
+                $<TARGET_PROPERTY:neograph_zstd,INTERFACE_INCLUDE_DIRECTORIES>)
+            target_compile_definitions(neograph_wasm_js_stores PRIVATE
+                $<TARGET_PROPERTY:neograph_zstd,INTERFACE_COMPILE_DEFINITIONS>
+                NEOGRAPH_PROGRAM_HAS_ZSTD=1)
+        endif()
+        if(NEOGRAPH_BUILD_SQLITE)
+            file(READ "${PROJECT_SOURCE_DIR}/wasm/sqlite_config.json" _neograph_wasm_sqlite_cfg_json)
+            string(JSON _neograph_wasm_sqlite_mount_root GET "${_neograph_wasm_sqlite_cfg_json}" "mount_root")
+            string(JSON _neograph_wasm_sqlite_db_filename GET "${_neograph_wasm_sqlite_cfg_json}" "database_filename")
+            string(JSON _neograph_wasm_sqlite_memory_path GET "${_neograph_wasm_sqlite_cfg_json}" "memory_path")
+            string(JSON _neograph_wasm_sqlite_default_journal GET "${_neograph_wasm_sqlite_cfg_json}" "default_journal_mode")
+            target_sources(neograph_wasm_js_stores PRIVATE wasm/sqlite_stores.cpp)
+            target_compile_definitions(neograph_wasm_js_stores PUBLIC
+                NEOGRAPH_BUILD_SQLITE=1
+                NEOGRAPH_WASM_SQLITE_MOUNT_ROOT="${_neograph_wasm_sqlite_mount_root}"
+                NEOGRAPH_WASM_SQLITE_DB_FILENAME="${_neograph_wasm_sqlite_db_filename}"
+                NEOGRAPH_WASM_SQLITE_MEMORY_PATH="${_neograph_wasm_sqlite_memory_path}"
+                NEOGRAPH_WASM_SQLITE_DEFAULT_JOURNAL_MODE="${_neograph_wasm_sqlite_default_journal}")
+        endif()
         configure_file("${PROJECT_SOURCE_DIR}/wasm/stores.mjs" "${CMAKE_BINARY_DIR}/wasm/stores.mjs" COPYONLY)
+        configure_file("${PROJECT_SOURCE_DIR}/wasm/pglite_stores.mjs" "${CMAKE_BINARY_DIR}/wasm/pglite_stores.mjs" COPYONLY)
     endif()
 
     # Persistent Program lifecycle adapter. Kept separate from the core
     # SQLite checkpoint target so consumers can opt into the dependency.
     if(NEOGRAPH_BUILD_SQLITE)
+        set(_ng_sqlite_v3_schema_json "${PROJECT_SOURCE_DIR}/src/program/sqlite_v3_schema/sqlite_v3_schema.json")
+        set(_ng_record_configuration_json "${PROJECT_SOURCE_DIR}/src/program/record_schema/configuration.json")
+        set(_ng_sqlite_v3_schema_h "${CMAKE_CURRENT_BINARY_DIR}/generated/sqlite_v3_schema_generated.h")
+        add_custom_command(
+            OUTPUT "${_ng_sqlite_v3_schema_h}"
+            COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/cmake/sqlite_v3_schema.py" generate
+                --schema "${_ng_sqlite_v3_schema_json}"
+                --record-configuration "${_ng_record_configuration_json}"
+                --output "${_ng_sqlite_v3_schema_h}"
+            DEPENDS "${PROJECT_SOURCE_DIR}/cmake/sqlite_v3_schema.py" "${_ng_sqlite_v3_schema_json}" "${_ng_record_configuration_json}"
+            COMMENT "Generating SQLite v3 schema header"
+            VERBATIM)
+        add_custom_target(neograph_sqlite_v3_schema_codegen
+            DEPENDS "${_ng_sqlite_v3_schema_h}")
+        add_library(neograph_sqlite_v3
+            src/program/sqlite_statement_cache.cpp
+            src/program/sqlite_v3_gc.cpp
+            src/program/sqlite_v3_reencode.cpp
+            src/program/sqlite_v3_sql.cpp
+            src/program/sqlite_v3_mixed_reads.cpp
+            src/program/sqlite_v3_seeded_source.cpp
+            src/program/sqlite_v3_source.cpp
+            src/program/sqlite_v3_writer.cpp
+            "${_ng_sqlite_v3_schema_h}"
+        )
+        add_dependencies(neograph_sqlite_v3 neograph_sqlite_v3_schema_codegen)
+        target_include_directories(neograph_sqlite_v3
+            PUBLIC
+                $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include>
+                $<INSTALL_INTERFACE:include>
+            PRIVATE
+                ${CMAKE_CURRENT_BINARY_DIR}/generated
+        )
+        target_compile_features(neograph_sqlite_v3 PUBLIC cxx_std_20)
+        target_compile_definitions(neograph_sqlite_v3 PRIVATE NEOGRAPH_BUILDING_SQLITE_V3)
+        if(NEOGRAPH_BUILD_WASM OR NEOGRAPH_BUILD_WASM_JS)
+            target_compile_options(neograph_sqlite_v3 PRIVATE ${_neograph_wasm_codegen})
+        endif()
+        target_link_libraries(neograph_sqlite_v3
+            PUBLIC neograph_program
+            PRIVATE SQLite::SQLite3
+        )
+        add_library(neograph::sqlite_v3 ALIAS neograph_sqlite_v3)
+
         add_library(neograph_program_sqlite
             src/program/sqlite_store.cpp
             src/program/sqlite_transition_store.cpp
             src/program/sqlite_core_tool_grant_store.cpp
             src/program/sqlite_provider_call_broker.cpp
         )
+        add_dependencies(neograph_program_sqlite neograph_sqlite_v3_schema_codegen)
         target_include_directories(neograph_program_sqlite
             PUBLIC
                 $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include>
                 $<INSTALL_INTERFACE:include>
+            PRIVATE
+                ${CMAKE_CURRENT_BINARY_DIR}/generated
         )
         target_compile_features(neograph_program_sqlite PUBLIC cxx_std_20)
         # The journal records which NeoGraph build encoded a call (#543).
         target_compile_definitions(neograph_program_sqlite PRIVATE NEOGRAPH_BUILDING_PROGRAM
             NEOGRAPH_VERSION_STR="${NEOGRAPH_VERSION}")
+        if(NEOGRAPH_BUILD_WASM OR NEOGRAPH_BUILD_WASM_JS)
+            target_compile_options(neograph_program_sqlite PRIVATE ${_neograph_wasm_codegen})
+        endif()
         target_link_libraries(neograph_program_sqlite
             PUBLIC neograph_program
-            PRIVATE SQLite::SQLite3
+            PRIVATE neograph_sqlite_v3 SQLite::SQLite3
         )
         add_library(neograph::program_sqlite ALIAS neograph_program_sqlite)
     endif()
     # PostgreSQL-backed Program lifecycle adapter. It shares libpq with the
     # checkpoint adapter but keeps Program persistence as a separate target.
     if(NEOGRAPH_BUILD_POSTGRES)
+        set(_ng_postgres_v3_schema_json "${PROJECT_SOURCE_DIR}/src/program/postgres_v3_schema/postgres_v3_schema.json")
+        set(_ng_postgres_record_configuration_json "${PROJECT_SOURCE_DIR}/src/program/record_schema/configuration.json")
+        set(_ng_postgres_v3_schema_h "${CMAKE_CURRENT_BINARY_DIR}/generated/postgres_v3_schema_generated.h")
+        # Statements only tests use live in their own header in their own folder; no product target has that folder.
+        set(_ng_postgres_v3_schema_test_h
+            "${CMAKE_CURRENT_BINARY_DIR}/generated_test/postgres_v3_schema_test_generated.h")
+        add_custom_command(
+            OUTPUT "${_ng_postgres_v3_schema_h}" "${_ng_postgres_v3_schema_test_h}"
+            COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/cmake/postgres_v3_schema.py" generate
+                --schema "${_ng_postgres_v3_schema_json}"
+                --record-configuration "${_ng_postgres_record_configuration_json}"
+                --output "${_ng_postgres_v3_schema_h}"
+                --test-output "${_ng_postgres_v3_schema_test_h}"
+            DEPENDS "${PROJECT_SOURCE_DIR}/cmake/postgres_v3_schema.py"
+                "${PROJECT_SOURCE_DIR}/src/program/postgres_v3_schema/postgres_reserved_words.json"
+                "${_ng_postgres_v3_schema_json}"
+                "${_ng_postgres_record_configuration_json}"
+            COMMENT "Generating PostgreSQL v3 schema header"
+            VERBATIM)
+        add_custom_target(neograph_postgres_v3_schema_codegen
+            DEPENDS "${_ng_postgres_v3_schema_h}" "${_ng_postgres_v3_schema_test_h}")
         add_library(neograph_program_postgres
             src/program/postgres_store.cpp
             src/program/postgres_transition_store.cpp
+            src/program/postgres_v3_gc.cpp
+            src/program/postgres_v3_reencode.cpp
+            src/program/postgres_v3_source.cpp
+            src/program/postgres_v3_writer.cpp
+            src/program/postgres_v3_mixed_reads.cpp
+            src/program/postgres_v3_seed.cpp
+            "${_ng_postgres_v3_schema_h}"
         )
+        add_dependencies(neograph_program_postgres neograph_postgres_v3_schema_codegen)
         target_include_directories(neograph_program_postgres
             PUBLIC
                 $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include>
                 $<INSTALL_INTERFACE:include>
+            PRIVATE
+                ${CMAKE_CURRENT_BINARY_DIR}/generated
         )
         target_compile_features(neograph_program_postgres PUBLIC cxx_std_20)
         target_compile_definitions(neograph_program_postgres PRIVATE NEOGRAPH_BUILDING_PROGRAM)
@@ -932,10 +1183,18 @@ if(NEOGRAPH_BUILD_WASM_STORE_TESTS)
     endif()
     # The suites are template-heavy and long: compile them for speed of the build, not of the run.
     target_compile_options(neograph_wasm_store_conformance PRIVATE -O1)
-    target_link_options(neograph_wasm_store_conformance PRIVATE -O1 -sALLOW_MEMORY_GROWTH=1 -sSTACK_SIZE=5242880
+    set(_neograph_conformance_runtime_methods "callMain,UTF8ToString,stringToUTF8,lengthBytesUTF8,HEAPU8")
+    set(_neograph_conformance_fs_flags "")
+    if(NEOGRAPH_BUILD_SQLITE)
+        set(_neograph_conformance_runtime_methods "callMain,UTF8ToString,stringToUTF8,lengthBytesUTF8,HEAPU8,FS,NODEFS")
+        set(_neograph_conformance_fs_flags -sFILESYSTEM=1 -lnodefs.js)
+    endif()
+    target_link_options(neograph_wasm_store_conformance PRIVATE -O1 ${_neograph_wasm_link_checks}
+                        -sALLOW_MEMORY_GROWTH=1 -sSTACK_SIZE=5242880
                         -sMODULARIZE=1 -sEXPORT_ES6=1 -sEXPORT_NAME=createStoreConformanceModule -sENVIRONMENT=node
                         -sINVOKE_RUN=0 -sEXIT_RUNTIME=1
-                        -sEXPORTED_RUNTIME_METHODS=callMain,UTF8ToString,stringToUTF8,lengthBytesUTF8)
+                        -sEXPORTED_RUNTIME_METHODS=${_neograph_conformance_runtime_methods}
+                        ${_neograph_conformance_fs_flags})
     set_target_properties(neograph_wasm_store_conformance PROPERTIES
         OUTPUT_NAME store_conformance
         SUFFIX ".mjs"
@@ -944,11 +1203,29 @@ if(NEOGRAPH_BUILD_WASM_STORE_TESTS)
     # The adapters against a JavaScript store whose methods settle Promises in later tasks of the event loop
     # (wasm/test/js_stores_test.mjs drives it): a module with no main, whose host loop JavaScript pumps.
     add_executable(neograph_wasm_store_checks EXCLUDE_FROM_ALL wasm/store_checks.cpp)
+    target_include_directories(neograph_wasm_store_checks PRIVATE ${PROJECT_SOURCE_DIR}/src/program)
     target_link_libraries(neograph_wasm_store_checks PRIVATE neograph_wasm_js_stores neograph_program)
+    if(TARGET neograph_zstd AND TARGET neograph_zstd_dictbuilder)
+        target_link_libraries(neograph_wasm_store_checks PRIVATE neograph_zstd_dictbuilder)
+        target_include_directories(neograph_wasm_store_checks PRIVATE
+            $<TARGET_PROPERTY:neograph_zstd,INTERFACE_INCLUDE_DIRECTORIES>
+            ${PROJECT_SOURCE_DIR}/src/core)
+        target_compile_definitions(neograph_wasm_store_checks PRIVATE
+            $<TARGET_PROPERTY:neograph_zstd,INTERFACE_COMPILE_DEFINITIONS>
+            NEOGRAPH_PROGRAM_HAS_ZSTD=1)
+    endif()
     target_compile_options(neograph_wasm_store_checks PRIVATE -O1)
-    target_link_options(neograph_wasm_store_checks PRIVATE -O1 -sALLOW_MEMORY_GROWTH=1 -sSTACK_SIZE=1048576
+    set(_neograph_checks_runtime_methods "UTF8ToString,stringToUTF8,lengthBytesUTF8,HEAPU8")
+    set(_neograph_checks_fs_flags "")
+    if(NEOGRAPH_BUILD_SQLITE)
+        set(_neograph_checks_runtime_methods "UTF8ToString,stringToUTF8,lengthBytesUTF8,HEAPU8,FS,NODEFS")
+        set(_neograph_checks_fs_flags -sFILESYSTEM=1 -lnodefs.js)
+    endif()
+    target_link_options(neograph_wasm_store_checks PRIVATE -O1 ${_neograph_wasm_link_checks}
+                        -sALLOW_MEMORY_GROWTH=1 -sSTACK_SIZE=1048576
                         -sMODULARIZE=1 -sEXPORT_ES6=1 -sEXPORT_NAME=createStoreChecksModule -sENVIRONMENT=node
-                        -sEXPORTED_RUNTIME_METHODS=UTF8ToString,stringToUTF8,lengthBytesUTF8 --no-entry)
+                        -sEXPORTED_RUNTIME_METHODS=${_neograph_checks_runtime_methods}
+                        ${_neograph_checks_fs_flags} --no-entry)
     set_target_properties(neograph_wasm_store_checks PROPERTIES
         OUTPUT_NAME store_checks
         SUFFIX ".mjs"
@@ -1097,12 +1374,57 @@ if(NEOGRAPH_BUILD_SQLITE)
     unset(_neograph_sqlite_floor_minor)
     unset(_neograph_sqlite_floor_patch)
     unset(_neograph_sqlite_floor_number)
+    if(NEOGRAPH_BUILD_WASM OR NEOGRAPH_BUILD_WASM_JS)
+        target_compile_options(neograph_sqlite PRIVATE ${_neograph_wasm_codegen})
+    endif()
     target_link_libraries(neograph_sqlite
         PUBLIC  neograph_core
         PRIVATE SQLite::SQLite3
     )
 
     add_library(neograph::sqlite ALIAS neograph_sqlite)
+
+    if(TARGET neograph_wasm_js_stores)
+        target_link_libraries(neograph_wasm_js_stores PUBLIC neograph_sqlite)
+        if(TARGET neograph_program_sqlite)
+            target_link_libraries(neograph_wasm_js_stores PUBLIC neograph_program_sqlite)
+        endif()
+    endif()
+    if(TARGET neograph_wasm_checks)
+        target_link_libraries(neograph_wasm_checks PRIVATE neograph_sqlite)
+        target_compile_definitions(neograph_wasm_checks PRIVATE
+            NEOGRAPH_BUILD_SQLITE=1
+            NEOGRAPH_WASM_CHECKS_SQLITE)
+        target_link_options(neograph_wasm_checks PRIVATE -sFILESYSTEM=1)
+        if(TARGET neograph_program_sqlite)
+            target_link_libraries(neograph_wasm_checks PRIVATE neograph_program_sqlite)
+        endif()
+    endif()
+    if(TARGET neograph_wasm_store_conformance)
+        target_compile_definitions(neograph_wasm_store_conformance PRIVATE
+            NEOGRAPH_PROGRAM_TESTS_HAVE_SQLITE
+            NEOGRAPH_PROGRAM_TESTS_HAVE_SQLITE_CHECKPOINT)
+        target_link_libraries(neograph_wasm_store_conformance PRIVATE SQLite::SQLite3)
+    endif()
+
+    # A build without threads cannot build the tests, which need OS threads: what the store does there (no commit
+    # queue; its asynchronous writes refuse) is checked by a program of its own, `ctest -R
+    # SqliteCheckpointStoreWithoutThreads` in such a build.
+    option(NEOGRAPH_BUILD_SINGLE_THREAD_CHECKS
+           "Build the checks of a build without threads (needs NEOGRAPH_THREADS=OFF)" OFF)
+    if(NEOGRAPH_BUILD_SINGLE_THREAD_CHECKS)
+        if(NEOGRAPH_THREADS)
+            message(FATAL_ERROR "NEOGRAPH_BUILD_SINGLE_THREAD_CHECKS=ON is for a build without threads: NEOGRAPH_THREADS=OFF")
+        endif()
+        add_executable(neograph_sqlite_without_threads_check tests/sqlite_checkpoint_without_threads.cpp)
+        target_link_libraries(neograph_sqlite_without_threads_check PRIVATE neograph::sqlite)
+        enable_testing()
+        add_test(NAME SqliteCheckpointStoreWithoutThreads
+                 COMMAND neograph_sqlite_without_threads_check ${CMAKE_CURRENT_BINARY_DIR}/sqlite_without_threads_check)
+        # A store that queued its write here would wait for an answer that this build cannot deliver: the bound ends
+        # such a run as a failure.
+        set_tests_properties(SqliteCheckpointStoreWithoutThreads PROPERTIES TIMEOUT 120)
+    endif()
 endif()
 
 # ===========================================================================
@@ -1153,6 +1475,7 @@ if(NEOGRAPH_BUILD_LLM)
     if(NEOGRAPH_BUILD_WASM_JS)
         add_executable(neograph_js wasm/module.cpp)
         target_link_libraries(neograph_js PRIVATE neograph_llm neograph_core SchemaProvider::js_host)
+        set(_neograph_js_with_sqlite OFF)
         # The Program API of the module (wasm/programs.cpp): compile and admit a Program from its source, start a run,
         # observe its events, resume, fork, cancel. It needs the Program component; a JavaScript source needs the
         # QuickJS control runtime as well, and without it only a document source is accepted. A module without it
@@ -1166,12 +1489,29 @@ if(NEOGRAPH_BUILD_LLM)
                 target_link_libraries(neograph_js PRIVATE neograph_wasm_js_stores)
                 target_compile_definitions(neograph_js PRIVATE NEOGRAPH_JS_STORES)
             endif()
+            if(NEOGRAPH_BUILD_SQLITE)
+                set(_neograph_js_with_sqlite ON)
+                target_link_libraries(neograph_js PRIVATE neograph_sqlite)
+                target_compile_definitions(neograph_js PRIVATE NEOGRAPH_BUILD_SQLITE=1)
+                if(TARGET neograph_program_sqlite)
+                    target_link_libraries(neograph_js PRIVATE neograph_program_sqlite)
+                endif()
+            endif()
         endif()
         target_compile_options(neograph_js PRIVATE ${_neograph_wasm_codegen})
-        target_link_options(neograph_js PRIVATE -O3 -flto -sALLOW_MEMORY_GROWTH=1 -sSTACK_SIZE=1048576
+        if(_neograph_js_with_sqlite)
+            set(_neograph_js_runtime_methods "UTF8ToString,stringToUTF8,lengthBytesUTF8,HEAPU8,FS,NODEFS")
+            set(_neograph_js_fs_flags -sFILESYSTEM=1 -lnodefs.js)
+        else()
+            set(_neograph_js_runtime_methods "UTF8ToString,stringToUTF8,lengthBytesUTF8,HEAPU8")
+            set(_neograph_js_fs_flags)
+        endif()
+        target_link_options(neograph_js PRIVATE -O3 ${_neograph_wasm_link_checks}
+                            -sALLOW_MEMORY_GROWTH=1 -sSTACK_SIZE=1048576
                             -sMODULARIZE=1 -sEXPORT_ES6=1 -sEXPORT_NAME=createNeoGraphModule
                             -sENVIRONMENT=web,worker,node
-                            -sEXPORTED_RUNTIME_METHODS=UTF8ToString,stringToUTF8,lengthBytesUTF8 --no-entry)
+                            -sEXPORTED_RUNTIME_METHODS=${_neograph_js_runtime_methods}
+                            ${_neograph_js_fs_flags} --no-entry)
         set_target_properties(neograph_js PROPERTIES
             OUTPUT_NAME neograph_module
             SUFFIX ".mjs"
@@ -1182,18 +1522,30 @@ if(NEOGRAPH_BUILD_LLM)
         # neograph.mjs imports the bridge to the host's stores, a module of its own that a module without Program support
         # does not use.
         configure_file("${PROJECT_SOURCE_DIR}/wasm/stores.mjs" "${CMAKE_BINARY_DIR}/wasm/stores.mjs" COPYONLY)
+        configure_file("${PROJECT_SOURCE_DIR}/wasm/pglite_stores.mjs" "${CMAKE_BINARY_DIR}/wasm/pglite_stores.mjs" COPYONLY)
     endif()
 endif()
 
 # ===========================================================================
-# MCP shared values, client, and server. The server target deliberately does
-# not link neograph::async or OpenSSL, so server-only builds stay lightweight.
+# MCP shared values, client, stdio server, and Streamable HTTP server (none link neograph::async or OpenSSL).
 # ===========================================================================
+if((NEOGRAPH_BUILD_MCP_CLIENT OR NEOGRAPH_BUILD_MCP_SERVER OR NEOGRAPH_BUILD_MCP_HTTP_SERVER)
+   AND NOT NEOGRAPH_WASM_HOST AND NEOGRAPH_THREADS)
+    include(cmake/NeoGraphNeomcp.cmake)
+elseif(NEOGRAPH_BUILD_MCP_CLIENT OR NEOGRAPH_BUILD_MCP_SERVER OR NEOGRAPH_BUILD_MCP_HTTP_SERVER)
+    message(FATAL_ERROR
+        "MCP components require neomcp (OS threads, non-WASM host); pass -DNEOGRAPH_BUILD_MCP=OFF -DNEOGRAPH_BUILD_MCP_CLIENT=OFF -DNEOGRAPH_BUILD_MCP_SERVER=OFF -DNEOGRAPH_BUILD_MCP_HTTP_SERVER=OFF.")
+else()
+    set(NEOGRAPH_HAS_NEOMCP OFF)
+endif()
+
 if(NEOGRAPH_BUILD_MCP_CLIENT OR NEOGRAPH_BUILD_MCP_SERVER)
     add_library(neograph_mcp_types
         src/mcp/types.cpp
         src/mcp/json_schema.cpp
     )
+    set_source_files_properties(src/mcp/json_schema.cpp PROPERTIES
+        COMPILE_OPTIONS "$<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-fvisibility=hidden;-fvisibility-inlines-hidden>")
     target_include_directories(neograph_mcp_types
         PUBLIC
             $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include>
@@ -1201,6 +1553,12 @@ if(NEOGRAPH_BUILD_MCP_CLIENT OR NEOGRAPH_BUILD_MCP_SERVER)
     )
     target_compile_definitions(neograph_mcp_types PRIVATE NEOGRAPH_BUILDING_LIBRARY)
     target_link_libraries(neograph_mcp_types PUBLIC neograph_core)
+    if(NEOGRAPH_HAS_NEOMCP)
+        target_link_libraries(neograph_mcp_types PRIVATE neomcp::schema)
+        if(NEOGRAPH_NEOMCP_SHARED_LINK_OPTIONS AND BUILD_SHARED_LIBS)
+            target_link_options(neograph_mcp_types PRIVATE ${NEOGRAPH_NEOMCP_SHARED_LINK_OPTIONS})
+        endif()
+    endif()
     add_library(neograph::mcp_types ALIAS neograph_mcp_types)
 endif()
 
@@ -1209,6 +1567,8 @@ if(NEOGRAPH_BUILD_MCP_CLIENT)
         src/mcp/client.cpp
         src/mcp/hook_rpc.cpp
     )
+    set_source_files_properties(src/mcp/client.cpp PROPERTIES
+        COMPILE_OPTIONS "$<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-fvisibility=hidden;-fvisibility-inlines-hidden>")
 
     target_include_directories(neograph_mcp
         PUBLIC
@@ -1221,8 +1581,17 @@ if(NEOGRAPH_BUILD_MCP_CLIENT)
         NEOGRAPH_VERSION_STR="${NEOGRAPH_VERSION}")
     target_link_libraries(neograph_mcp
         PUBLIC  neograph_core neograph_mcp_types
-        PRIVATE neograph_async OpenSSL::SSL OpenSSL::Crypto
     )
+    if(NEOGRAPH_HAS_NEOMCP)
+        target_link_libraries(neograph_mcp
+            PRIVATE neomcp::client neomcp::client_http)
+        if(TARGET neomcp::client_stdio)
+            target_link_libraries(neograph_mcp PRIVATE neomcp::client_stdio)
+        endif()
+        if(NEOGRAPH_NEOMCP_SHARED_LINK_OPTIONS AND BUILD_SHARED_LIBS)
+            target_link_options(neograph_mcp PRIVATE ${NEOGRAPH_NEOMCP_SHARED_LINK_OPTIONS})
+        endif()
+    endif()
 
     add_library(neograph::mcp ALIAS neograph_mcp)
 endif()
@@ -1231,6 +1600,8 @@ if(NEOGRAPH_BUILD_MCP_SERVER)
     add_library(neograph_mcp_server
         src/mcp/server.cpp
     )
+    set_source_files_properties(src/mcp/server.cpp PROPERTIES
+        COMPILE_OPTIONS "$<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-fvisibility=hidden;-fvisibility-inlines-hidden>")
     target_include_directories(neograph_mcp_server
         PUBLIC
             $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include>
@@ -1241,6 +1612,13 @@ if(NEOGRAPH_BUILD_MCP_SERVER)
     target_link_libraries(neograph_mcp_server
         PUBLIC neograph_core neograph_mcp_types
     )
+    if(NEOGRAPH_HAS_NEOMCP)
+        target_link_libraries(neograph_mcp_server
+            PRIVATE neomcp::server neomcp::stdio)
+        if(NEOGRAPH_NEOMCP_SHARED_LINK_OPTIONS AND BUILD_SHARED_LIBS)
+            target_link_options(neograph_mcp_server PRIVATE ${NEOGRAPH_NEOMCP_SHARED_LINK_OPTIONS})
+        endif()
+    endif()
     add_library(neograph::mcp_server ALIAS neograph_mcp_server)
 endif()
 if(NEOGRAPH_BUILD_MCP_SERVER AND NEOGRAPH_BUILD_PROGRAM)
@@ -1272,6 +1650,7 @@ if(NEOGRAPH_BUILD_MCP_SERVER AND NEOGRAPH_BUILD_PROGRAM)
         PRIVATE
             ${PROJECT_SOURCE_DIR}/src/core
     )
+    target_compile_options(neograph_harness PRIVATE ${NEOGRAPH_ENUM_SWITCH_ERROR_OPTIONS})
     target_compile_definitions(neograph_harness PRIVATE
         NEOGRAPH_BUILDING_LIBRARY NEOGRAPH_BUILDING_HARNESS)
     target_link_libraries(neograph_harness
@@ -1291,18 +1670,23 @@ if(TARGET neograph_harness AND NEOGRAPH_BUILD_SQLITE)
     add_library(neograph_mcp_sqlite
         src/mcp/sqlite_harness_store.cpp
     )
+    add_dependencies(neograph_mcp_sqlite neograph_sqlite_v3_schema_codegen)
     target_include_directories(neograph_mcp_sqlite
         PUBLIC
             $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include>
             $<INSTALL_INTERFACE:include>
+        PRIVATE
+            ${PROJECT_SOURCE_DIR}/src/program
+            ${CMAKE_CURRENT_BINARY_DIR}/generated
     )
+    target_compile_features(neograph_mcp_sqlite PUBLIC cxx_std_20)
     target_compile_definitions(neograph_mcp_sqlite PRIVATE NEOGRAPH_BUILDING_LIBRARY)
     if(NEOGRAPH_BUILD_TESTS)
         target_compile_definitions(neograph_mcp_sqlite PRIVATE NEOGRAPH_TESTING)
     endif()
     target_link_libraries(neograph_mcp_sqlite
         PUBLIC neograph_harness
-        PRIVATE SQLite::SQLite3
+        PRIVATE neograph_sqlite_v3 SQLite::SQLite3
     )
     add_library(neograph::mcp_sqlite ALIAS neograph_mcp_sqlite)
 endif()
@@ -1316,17 +1700,23 @@ if(NEOGRAPH_BUILD_MCP_HTTP_SERVER)
     add_library(neograph_mcp_http_server
         src/mcp/http_server.cpp
     )
+    set_source_files_properties(src/mcp/http_server.cpp PROPERTIES
+        COMPILE_OPTIONS "$<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-fvisibility=hidden;-fvisibility-inlines-hidden>")
     target_include_directories(neograph_mcp_http_server
         PUBLIC
             $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include>
             $<INSTALL_INTERFACE:include>
     )
     target_compile_definitions(neograph_mcp_http_server PRIVATE
-        NEOGRAPH_BUILDING_LIBRARY
-        CPPHTTPLIB_OPENSSL_SUPPORT)
+        NEOGRAPH_BUILDING_LIBRARY)
     target_link_libraries(neograph_mcp_http_server
-        PUBLIC neograph_mcp_server
-        PRIVATE httplib OpenSSL::SSL OpenSSL::Crypto)
+        PUBLIC neograph_mcp_server)
+    if(NEOGRAPH_HAS_NEOMCP)
+        target_link_libraries(neograph_mcp_http_server PRIVATE neomcp::http)
+        if(NEOGRAPH_NEOMCP_SHARED_LINK_OPTIONS AND BUILD_SHARED_LIBS)
+            target_link_options(neograph_mcp_http_server PRIVATE ${NEOGRAPH_NEOMCP_SHARED_LINK_OPTIONS})
+        endif()
+    endif()
     add_library(neograph::mcp_http_server ALIAS neograph_mcp_http_server)
 endif()
 
@@ -1524,6 +1914,7 @@ endif()
 set(_NEOGRAPH_VERSIONED_LIBRARY_TARGETS
     neograph_core
     neograph_program
+    neograph_sqlite_v3
     neograph_program_postgres
     neograph_program_sqlite
     neograph_async
@@ -2270,6 +2661,59 @@ if(NEOGRAPH_BUILD_BENCHMARKS)
                 target_compile_definitions(bench_program_cost PRIVATE NEOGRAPH_COST_POSTGRES=1)
                 target_link_libraries(bench_program_cost PRIVATE neograph::program_postgres neograph::postgres)
             endif()
+            # Durable fan-out of F children on a fresh store (full: F child runs; matched: Core Send in one run).
+            add_executable(bench_program_fanout benchmarks/bench_program_fanout.cpp)
+            target_include_directories(bench_program_fanout PRIVATE
+                ${PROJECT_SOURCE_DIR}/src/program
+                ${PROJECT_SOURCE_DIR}/src/core
+                ${CMAKE_BINARY_DIR}/generated)
+            target_link_libraries(bench_program_fanout PRIVATE neograph::program)
+            if(NEOGRAPH_BUILD_SQLITE)
+                target_compile_definitions(bench_program_fanout PRIVATE NEOGRAPH_FANOUT_SQLITE=1)
+                target_link_libraries(bench_program_fanout PRIVATE
+                    neograph::program_sqlite neograph::sqlite SQLite::SQLite3)
+            endif()
+            if(NEOGRAPH_BUILD_POSTGRES)
+                target_compile_definitions(bench_program_fanout PRIVATE NEOGRAPH_FANOUT_POSTGRES=1)
+                # PostgreSQL::PostgreSQL: the store's counters are read through its internal header (libpq types).
+                target_link_libraries(bench_program_fanout PRIVATE neograph::program_postgres neograph::postgres
+                    PostgreSQL::PostgreSQL)
+            endif()
+            # Long-run scaling benchmark across steps (100, 1000, 10000) for commands/context/hooks/catalog/attempts.
+            add_executable(bench_program_long_run benchmarks/bench_program_long_run.cpp)
+            target_include_directories(bench_program_long_run PRIVATE
+                ${PROJECT_SOURCE_DIR}/src/program
+                ${PROJECT_SOURCE_DIR}/src/core
+                ${CMAKE_BINARY_DIR}/generated)
+            target_link_libraries(bench_program_long_run PRIVATE neograph::program)
+            if(NEOGRAPH_BUILD_SQLITE)
+                target_compile_definitions(bench_program_long_run PRIVATE NEOGRAPH_LONGRUN_SQLITE=1)
+                target_link_libraries(bench_program_long_run PRIVATE
+                    neograph::program_sqlite neograph::sqlite SQLite::SQLite3)
+            endif()
+            # Track 7 [7.O-R6] 10,000+ heterogeneous subagent scaling, dynamic replace, parked wake & low-RAM probe.
+            add_executable(bench_refcas_r6_scale benchmarks/bench_refcas_r6_scale.cpp)
+            target_link_libraries(bench_refcas_r6_scale PRIVATE neograph::program)
+            if(NEOGRAPH_BUILD_SQLITE)
+                target_compile_definitions(bench_refcas_r6_scale PRIVATE NEOGRAPH_R6_SQLITE=1)
+                target_link_libraries(bench_refcas_r6_scale PRIVATE
+                    neograph::program_sqlite neograph::sqlite SQLite::SQLite3)
+            endif()
+            if(NEOGRAPH_BUILD_POSTGRES)
+                target_compile_definitions(bench_refcas_r6_scale PRIVATE NEOGRAPH_R6_POSTGRES=1)
+                target_link_libraries(bench_refcas_r6_scale PRIVATE neograph::program_postgres neograph::postgres
+                    PostgreSQL::PostgreSQL)
+            endif()
+            # Live E2E 10,000-agent Gemini benchmark through ProgramRuntime + SchemaProvider (not registered in CTest).
+            if(TARGET neograph_llm AND NOT NEOGRAPH_LLM_HOST_ONLY)
+                add_executable(bench_live_gemini_10k benchmarks/bench_live_gemini_10k.cpp)
+                target_link_libraries(bench_live_gemini_10k PRIVATE neograph::program neograph::llm)
+                if(NEOGRAPH_BUILD_SQLITE)
+                    target_compile_definitions(bench_live_gemini_10k PRIVATE NEOGRAPH_LIVE_SQLITE=1)
+                    target_link_libraries(bench_live_gemini_10k PRIVATE
+                        neograph::program_sqlite neograph::sqlite SQLite::SQLite3)
+                endif()
+            endif()
         endif()
         add_executable(bench_program_serialization_poc
             benchmarks/bench_program_serialization_poc.cpp)
@@ -2435,7 +2879,8 @@ if(NEOGRAPH_BUILD_BENCHMARKS)
             bench_program bench_program_dispatch
             bench_program_serialization_poc bench_program_binary_poc)
         if(NEOGRAPH_BUILD_QUICKJS_CONTROL)
-            list(APPEND _neograph_benchmark_targets bench_quickjs_control bench_program_cost)
+            list(APPEND _neograph_benchmark_targets bench_quickjs_control bench_program_cost bench_program_fanout
+                bench_program_long_run bench_refcas_r6_scale)
         endif()
         if(NEOGRAPH_BUILD_PROGRAM_CODEC_POC)
             list(APPEND _neograph_benchmark_targets bench_program_codec_poc)
@@ -2537,6 +2982,9 @@ endif()
 # Tests (Google Test)
 # ===========================================================================
 option(NEOGRAPH_BUILD_TESTS "Build unit tests" OFF)
+option(NEOGRAPH_BUILD_UTF8_ENUMERATION_TESTS
+       "Build the test that compares canonical JSON writing and strict parsing with their earlier code on every byte sequence of one to three bytes (1024 tests, several CPU hours; needs NEOGRAPH_BUILD_TESTS)"
+       OFF)
 if(NEOGRAPH_BUILD_TESTS AND NOT NEOGRAPH_THREADS)
     message(FATAL_ERROR "NEOGRAPH_BUILD_TESTS=ON needs OS threads (NEOGRAPH_THREADS=ON)")
 endif()
@@ -2551,7 +2999,7 @@ if(NEOGRAPH_BUILD_TESTS)
     set(INSTALL_GTEST OFF CACHE BOOL "" FORCE)
     FetchContent_MakeAvailable(googletest)
 
-    if(TARGET neograph_program)
+    if(NEOGRAPH_BUILD_PROGRAM)
         target_compile_definitions(neograph_program PUBLIC NEOGRAPH_PROGRAM_TESTING)
     endif()
 
@@ -2570,6 +3018,25 @@ if(NEOGRAPH_BUILD_TESTS)
 
     enable_testing()
     add_subdirectory(tests)
+
+    if(TARGET bench_program_fanout)
+        add_test(NAME FanOutBenchSmoke
+            COMMAND Python3::Interpreter -I ${CMAKE_CURRENT_SOURCE_DIR}/benchmarks/fanout_bench_smoke.py
+                $<TARGET_FILE:bench_program_fanout> ${CMAKE_CURRENT_BINARY_DIR}/fanout_bench_smoke)
+        set_tests_properties(FanOutBenchSmoke PROPERTIES LABELS "program;benchmark-smoke" TIMEOUT 300)
+    endif()
+    if(TARGET bench_program_long_run)
+        add_test(NAME LongRunBenchSmoke
+            COMMAND Python3::Interpreter -I ${CMAKE_CURRENT_SOURCE_DIR}/benchmarks/long_run_bench_smoke.py
+                $<TARGET_FILE:bench_program_long_run> ${CMAKE_CURRENT_BINARY_DIR}/long_run_bench_smoke)
+        set_tests_properties(LongRunBenchSmoke PROPERTIES LABELS "program;benchmark-smoke" TIMEOUT 300)
+    endif()
+    if(TARGET bench_refcas_r6_scale AND NEOGRAPH_BUILD_SQLITE)
+        add_test(NAME RefcasR6BenchSmoke
+            COMMAND Python3::Interpreter -I ${CMAKE_CURRENT_SOURCE_DIR}/benchmarks/refcas_r6_smoke.py
+                $<TARGET_FILE:bench_refcas_r6_scale> ${CMAKE_CURRENT_BINARY_DIR}/refcas_r6_smoke)
+        set_tests_properties(RefcasR6BenchSmoke PROPERTIES LABELS "program;benchmark-smoke" TIMEOUT 300)
+    endif()
 
 endif()
 
@@ -2626,15 +3093,13 @@ if(NEOGRAPH_INSTALL_HEADERS)
     # ── Vendored headers that leak through the public API (issue #92) ──
     #
     # Without these an installed NeoGraph does not compile downstream: 18 public
-    # headers include <asio/...>, json.h includes <yyjson.h>, and
-    # util/request_queue.h includes <concurrentqueue.h>. httplib and cppdotenv
-    # ship too — they appear in PRIVATE link interfaces, which still surface as
-    # $<LINK_ONLY:...> entries in the export set, so the export would be
-    # rejected without them.
+    # headers include <asio/...>, and util/request_queue.h includes
+    # <concurrentqueue.h>. httplib and cppdotenv ship too — they appear in
+    # PRIVATE link interfaces, which still surface as $<LINK_ONLY:...> entries
+    # in the export set, so the export would be rejected without them.
     install(DIRECTORY ${DEPS_DIR}/asio/include/asio
         DESTINATION ${NEOGRAPH_VENDOR_INSTALL_INCLUDEDIR})
     install(FILES
-            ${DEPS_DIR}/yyjson/yyjson.h
             ${DEPS_DIR}/httplib.h
             ${DEPS_DIR}/concurrentqueue.h
         DESTINATION ${NEOGRAPH_VENDOR_INSTALL_INCLUDEDIR})
@@ -2671,17 +3136,25 @@ option(NEOGRAPH_INSTALL_EXPORT
     ${_neograph_install_export_default})
 
 if(NEOGRAPH_INSTALL_EXPORT)
-    set(NEOGRAPH_EXPORT_TARGETS neograph_core yyjson asio)
+    set(NEOGRAPH_EXPORT_TARGETS neograph_core asio)
+    # Static archives reference neograph::core's PRIVATE neojson dependency via $<LINK_ONLY:neograph::neojson>.
+    if(NOT BUILD_SHARED_LIBS AND TARGET neojson)
+        get_target_property(_neograph_neojson_imported neojson IMPORTED)
+        if(NOT _neograph_neojson_imported)
+            list(APPEND NEOGRAPH_EXPORT_TARGETS neojson)
+        endif()
+        unset(_neograph_neojson_imported)
+    endif()
     set(NEOGRAPH_COMPONENTS_BUILT core)
 
-    # Vendored INTERFACE targets referenced by any exported link interface must
+    # Vendored targets referenced by any exported link interface must
     # be in the export set, PRIVATE ones included.
     foreach(_vendor httplib concurrentqueue cppdotenv)
         if(TARGET ${_vendor})
             list(APPEND NEOGRAPH_EXPORT_TARGETS ${_vendor})
         endif()
     endforeach()
-    if(TARGET neograph_sqlite3)
+    if(NOT BUILD_SHARED_LIBS AND TARGET neograph_sqlite3)
         list(APPEND NEOGRAPH_EXPORT_TARGETS neograph_sqlite3)
     endif()
 
@@ -2691,6 +3164,9 @@ if(NEOGRAPH_INSTALL_EXPORT)
             list(APPEND NEOGRAPH_COMPONENTS_BUILT ${_comp})
         endif()
     endforeach()
+    if(TARGET neograph_sqlite_v3)
+        list(APPEND NEOGRAPH_EXPORT_TARGETS neograph_sqlite_v3)
+    endif()
 
     # neograph_core -> neograph::core, asio -> neograph::asio, and so on.
     foreach(_t ${NEOGRAPH_EXPORT_TARGETS})
@@ -2698,12 +3174,32 @@ if(NEOGRAPH_INSTALL_EXPORT)
         set_target_properties(${_t} PROPERTIES EXPORT_NAME ${_export_name})
     endforeach()
 
+    # Static archives of MCP targets privately link neomcp, RE2 and Abseil,
+    # which surface in $<LINK_ONLY:...>. Export them with their own target names
+    # under lib/neograph/deps without installing third-party headers.
+    set(_neograph_neomcp_export_deps "")
+    if(NOT BUILD_SHARED_LIBS AND NEOGRAPH_HAS_NEOMCP AND NEOGRAPH_NEOMCP_INTERNAL_TARGETS)
+        foreach(_dep IN LISTS NEOGRAPH_NEOMCP_INTERNAL_TARGETS)
+            if(TARGET ${_dep} AND NOT ${_dep} IN_LIST NEOGRAPH_EXPORT_TARGETS)
+                set_property(TARGET ${_dep} PROPERTY PUBLIC_HEADER "")
+                set_target_properties(${_dep} PROPERTIES EXPORT_NAME ${_dep})
+                list(APPEND _neograph_neomcp_export_deps ${_dep})
+            endif()
+        endforeach()
+    endif()
+
     install(TARGETS ${NEOGRAPH_EXPORT_TARGETS}
         EXPORT  NeoGraphTargets
         RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
         LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
         ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
         INCLUDES DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
+    if(_neograph_neomcp_export_deps)
+        install(TARGETS ${_neograph_neomcp_export_deps}
+            EXPORT  NeoGraphTargets
+            ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}/neograph/deps)
+    endif()
+    unset(_neograph_neomcp_export_deps)
 
     install(EXPORT NeoGraphTargets
         FILE        NeoGraphTargets.cmake
@@ -2727,17 +3223,21 @@ if(NEOGRAPH_INSTALL_EXPORT)
     endif()
     string(APPEND NEOGRAPH_CONFIG_DEPENDENCIES
         "find_dependency(SchemaProvider 0.4.7 EXACT CONFIG REQUIRED COMPONENTS ${NEOGRAPH_SCHEMAPROVIDER_COMPONENTS})")
-    if(TARGET neograph_async OR (TARGET neograph_llm AND NOT NEOGRAPH_LLM_HOST_ONLY) OR TARGET neograph_mcp_http_server OR TARGET neograph_acp_http_server)
+    if(TARGET neograph_async OR (TARGET neograph_llm AND NOT NEOGRAPH_LLM_HOST_ONLY) OR TARGET neograph_acp_http_server)
         string(APPEND NEOGRAPH_CONFIG_DEPENDENCIES "\nfind_dependency(OpenSSL)")
     endif()
     if(TARGET neograph_postgres OR TARGET neograph_program_postgres)
         string(APPEND NEOGRAPH_CONFIG_DEPENDENCIES "\nfind_dependency(PostgreSQL)")
     endif()
-    if((TARGET neograph_sqlite OR TARGET neograph_program_sqlite OR TARGET neograph_mcp_sqlite) AND NOT TARGET neograph_sqlite3)
+    if((TARGET neograph_sqlite OR TARGET neograph_program_sqlite OR TARGET neograph_sqlite_v3) AND NOT TARGET neograph_sqlite3)
         string(APPEND NEOGRAPH_CONFIG_DEPENDENCIES "\nfind_dependency(SQLite3 ${NEOGRAPH_SQLITE_MIN_VERSION})")
     endif()
-    if(NEOGRAPH_USE_LIBCURL AND CURL_FOUND)
-        string(APPEND NEOGRAPH_CONFIG_DEPENDENCIES "\nfind_dependency(CURL)")
+    if((NEOGRAPH_USE_LIBCURL AND CURL_FOUND) OR (NOT BUILD_SHARED_LIBS AND TARGET neomcp_client_http))
+        if(NOT BUILD_SHARED_LIBS AND TARGET neomcp_client_http)
+            string(APPEND NEOGRAPH_CONFIG_DEPENDENCIES "\nfind_dependency(CURL 8.5.0)")
+        else()
+            string(APPEND NEOGRAPH_CONFIG_DEPENDENCIES "\nfind_dependency(CURL)")
+        endif()
     endif()
     if(TARGET neograph_grpc)
         string(APPEND NEOGRAPH_CONFIG_DEPENDENCIES
@@ -2774,6 +3274,9 @@ if(NEOGRAPH_BUILD_PYBIND)
     endif()
     # Durable LocalProgramHost stores and the provider-call journal.
     if(TARGET neograph_program_sqlite AND TARGET neograph_sqlite)
+        if(TARGET neograph_sqlite_v3)
+            list(APPEND NEOGRAPH_PYBIND_LIBS neograph_sqlite_v3)
+        endif()
         list(APPEND NEOGRAPH_PYBIND_LIBS neograph_program_sqlite)
     endif()
     if(TARGET neograph_llm)

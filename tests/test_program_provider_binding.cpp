@@ -24,6 +24,7 @@
 #include "fixtures/typed_wire_peer.h"
 #include "monetary.h"
 #include "provider_binding.h"
+#include "run_control.h"
 
 #include "../src/core/runtime_clock.h"
 #include <gtest/gtest.h>
@@ -32,13 +33,16 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <filesystem>
 #include <fstream>
+#include <iostream>
 #include <iterator>
 #include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <random>
 #include <set>
 #include <string>
 #include <thread>
@@ -50,6 +54,8 @@ using neograph::program::test_support::ProgramStoreHandle;
 using neograph::program::test_support::TransitionStoreHandle;
 
 namespace {
+// Upper limit for waits on events; it is reached only when something hangs.
+constexpr std::chrono::seconds kEventBound{600};
 using namespace neograph;
 using namespace neograph::program;
 
@@ -544,6 +550,8 @@ enum class Shape {
     AfterOnly,
     Llm,
     LlmThenAfter,
+    // The model, the host node, then the model again.
+    LlmAfterLlm,
     TwoLlms,
     Brokered,
     BrokeredThenAfter,
@@ -779,6 +787,12 @@ public:
                 definition["nodes"] = {{"llm", {{"type", "llm_call"}}}, {"after", {{"type", "after"}}}};
                 definition["edges"] = json::array(
                     {edge("__start__", "llm"), edge("llm", "after"), edge("after", "__end__")});
+                break;
+            case Shape::LlmAfterLlm:
+                definition["nodes"] = {{"llm", {{"type", "llm_call"}}}, {"after", {{"type", "after"}}},
+                                       {"again", {{"type", "llm_call"}}}};
+                definition["edges"] = json::array({edge("__start__", "llm"), edge("llm", "after"),
+                                                   edge("after", "again"), edge("again", "__end__")});
                 break;
             case Shape::TwoLlms:
                 definition["nodes"] = {{"left", {{"type", "llm_call"}}}, {"right", {{"type", "llm_call"}}}};
@@ -1214,6 +1228,167 @@ TEST_P(Priced, AnOrdinaryCallAtAModelWithFastRowsIsSettledAtTheStandardRows) {
         << "a record at the standard rates keeps the bytes it had";
 }
 
+// A priced call takes the room of its record beside the run's barest end before it is sent. With exactly that room the
+// call is admitted; when it settles, the room its record did not take comes back, so the run's room holds what its
+// barest end with the call's record weighs. With one byte less the call is refused before it is sent with the
+// transition limit code: nothing is charged or recorded, and the run's stored end holds the same records.
+TEST_P(Priced, ACallIsAdmittedOnlyWithRoomForItsRecordAndGivesBackWhatTheRecordDidNotTake) {
+    namespace room = neograph::program::detail;
+    struct Remembered {
+        Remembered() { room::set_end_room_registry_for_testing(true); }
+        ~Remembered() {
+            room::set_end_room_spare_for_testing(std::nullopt);
+            room::set_end_room_registry_for_testing(false);
+        }
+    } remembered;
+    std::optional<std::size_t> debit;
+    {
+        auto       peer   = std::make_shared<Peer>();
+        auto       h      = host(peer);
+        const auto result = h->run(Shape::Llm, "room-run-1");
+        ASSERT_EQ(result.status(), ProgramTerminalStatus::Completed) << failure_text(result);
+        ASSERT_EQ(result.monetary_records().size(), 1U);
+        debit = room::end_room_largest_debit_for_testing("room-run-1");
+        ASSERT_TRUE(debit.has_value() && *debit > 0) << "the call took no room";
+        const auto used      = room::end_room_used_for_testing("room-run-1");
+        const auto reference = room::barest_end_with_settled_parts_for_testing("room-run-1", result.monetary_records(),
+                                                                               UsageAccumulator::AuthoritySnapshot{});
+        ASSERT_TRUE(used.has_value() && reference.has_value());
+        EXPECT_EQ(*used, *reference) << "the room does not hold what the barest end with the call's record weighs";
+        // The provider effects and the usage reports the call left in the run's authority are not counted: the room is
+        // what the barest end weighs without them, and the run was admitted and ended as before the room was kept.
+        ASSERT_TRUE(result.provider_budget_authority().has_value());
+        const auto with_authority = room::barest_end_with_settled_parts_for_testing(
+            "room-run-1", result.monetary_records(), *result.provider_budget_authority());
+        ASSERT_TRUE(with_authority.has_value());
+        EXPECT_GT(*with_authority, *used) << "the call left nothing in the run's authority that the room leaves out";
+        if (durable()) EXPECT_FALSE(result.provider_budget_authority()->provider_effects.empty());
+    }
+    room::set_end_room_spare_for_testing(*debit);
+    {
+        auto peer = std::make_shared<Peer>();
+        auto h    = host(peer);
+        // The first start of this host's materialization of the version measures the model its later starts use.
+        const auto first = h->run(Shape::Llm, "room-run-0");
+        EXPECT_EQ(first.status(), ProgramTerminalStatus::Completed) << failure_text(first);
+        const auto built  = room::barest_ends_built_for_testing();
+        const auto result = h->run(Shape::Llm, "room-run-2");
+        EXPECT_EQ(result.status(), ProgramTerminalStatus::Completed) << failure_text(result);
+        EXPECT_EQ(result.monetary_records().size(), 1U);
+        EXPECT_EQ(peer->transport.load(), 2);
+        // Neither the start of a version that started before nor its priced call builds a barest end.
+        EXPECT_EQ(room::barest_ends_built_for_testing(), built);
+    }
+    room::set_end_room_spare_for_testing(*debit - 1);
+    {
+        auto       peer   = std::make_shared<Peer>();
+        auto       h      = host(peer);
+        const auto result = h->run(Shape::Llm, "room-run-3");
+        EXPECT_EQ(result.status(), ProgramTerminalStatus::Failed);
+        ASSERT_TRUE(result.failure().has_value());
+        EXPECT_EQ(result.failure()->code, std::string(TRANSITION_TOO_LARGE_CODE)) << failure_text(result);
+        EXPECT_TRUE(result.monetary_records().empty());
+        EXPECT_EQ(result.usage().monetary_microunits, 0U);
+        EXPECT_EQ(peer->transport.load(), 0) << "the refused call was sent";
+        const auto stored = h->runtime().reconnect(kOwner, "room-run-3").wait();
+        EXPECT_EQ(stored.status(), result.status());
+        EXPECT_EQ(stored.monetary_records(), result.monetary_records());
+    }
+}
+
+// Two priced calls of one run, each of which fits the room of the run's barest end alone and which do not fit together,
+// admitted from two threads: one is admitted and the other refused before it is sent, with the transition limit code
+// and a failure that names the room the run had, the room the call asked for and the room the call in flight held.
+// While the admitted call is in flight, the room holds what the run held before plus that one call's debit.
+TEST_P(Priced, OfTwoCallsThatFitTheRoomOnlyAloneOneIsAdmittedAndTheOtherRefused) {
+    namespace room = neograph::program::detail;
+    struct Remembered {
+        Remembered() { room::set_end_room_registry_for_testing(true); }
+        ~Remembered() {
+            room::set_end_room_debit_observer_for_testing({});
+            room::set_end_room_spare_for_testing(std::nullopt);
+            room::set_end_room_registry_for_testing(false);
+        }
+    } remembered;
+    HostOptions options;
+    options.workers  = 2;
+    options.monetary = 4 * expected_hold();  // both money holds fit: a refusal is the room's
+    std::optional<std::size_t> largest;
+    {
+        TempDir    files("room-two-calibrate");
+        Host       h(std::make_shared<Peer>(), options, durable() ? &files : nullptr);
+        const auto result = h.run(Shape::TwoLlms, "room-two-1");
+        ASSERT_EQ(result.status(), ProgramTerminalStatus::Completed) << failure_text(result);
+        largest = room::end_room_largest_debit_for_testing("room-two-1");
+        ASSERT_TRUE(largest.has_value() && *largest > 0) << "the calls took no room";
+    }
+    // Room for the larger of the two calls: each fits alone, both do not.
+    room::set_end_room_spare_for_testing(*largest);
+    std::mutex                       mutex;
+    std::condition_variable          decided;
+    std::vector<room::EndRoomDebit>  debits;
+    // The journaling broker decides under its journal's lock, which the other call needs: there each decision is only
+    // told. In process, each decision waits until both are told, so that both are taken before either call goes on.
+    const bool wait_in_decision = !durable();
+    room::set_end_room_debit_observer_for_testing([&](const room::EndRoomDebit& debit) {
+        std::unique_lock lock(mutex);
+        debits.push_back(debit);
+        decided.notify_all();
+        if (wait_in_decision) decided.wait_for(lock, kEventBound, [&] { return debits.size() >= 2; });
+    });
+    auto                       peer = std::make_shared<Peer>();
+    std::optional<std::size_t> used_in_flight;
+    peer->on_transport = [&](int, const ProviderRequest&) {
+        std::unique_lock lock(mutex);
+        decided.wait_for(lock, kEventBound, [&] { return debits.size() >= 2; });
+        used_in_flight = room::end_room_used_for_testing("room-two-2");
+    };
+    TempDir    files("room-two");
+    Host       h(peer, options, durable() ? &files : nullptr);
+    const auto result = h.run(Shape::TwoLlms, "room-two-2");
+    room::set_end_room_debit_observer_for_testing({});
+    std::vector<room::EndRoomDebit> told;
+    {
+        std::lock_guard lock(mutex);
+        told = debits;
+    }
+    ASSERT_EQ(told.size(), 2U);
+    ASSERT_EQ(std::count_if(told.begin(), told.end(), [](const auto& debit) { return debit.admitted; }), 1)
+        << "exactly one of the two calls is admitted";
+    const auto& admitted = told[0].admitted ? told[0] : told[1];
+    const auto& refused  = told[0].admitted ? told[1] : told[0];
+    EXPECT_LE(refused.asked, *largest) << "the refused call fits alone";
+    EXPECT_GT(admitted.asked + refused.asked, *largest) << "the two calls do not fit together";
+    EXPECT_EQ(refused.used, admitted.used + admitted.asked) << "the refused call saw the admitted call's debit";
+    EXPECT_EQ(peer->transport.load(), 1) << "the refused call was sent";
+    ASSERT_TRUE(used_in_flight.has_value());
+    EXPECT_EQ(*used_in_flight, admitted.used + admitted.asked) << "the room holds more than the one call's debit";
+    EXPECT_EQ(result.status(), ProgramTerminalStatus::Failed);
+    ASSERT_TRUE(result.failure().has_value());
+    EXPECT_EQ(result.failure()->code, std::string(TRANSITION_TOO_LARGE_CODE)) << failure_text(result);
+    EXPECT_LE(result.usage().monetary_microunits, options.monetary);
+    // The step waits for every branch before the refusal fails the run: the call in flight beside the refused one ends
+    // with its own outcome and its hold with its record; the refused call held nothing and leaves no record.
+    ASSERT_EQ(result.monetary_records().size(), 1U) << "the call in flight left no record, or the refused one left one";
+    EXPECT_EQ(result.monetary_records().front().evidence, ProgramMonetaryEvidence::Reported);
+    EXPECT_EQ(result.usage().monetary_microunits, result.monetary_records().front().microunits)
+        << "a hold of the run did not end with its record";
+    const auto stored = h.runtime().reconnect(kOwner, "room-two-2").wait();
+    EXPECT_EQ(stored.monetary_records(), result.monetary_records());
+    ASSERT_TRUE(stored.failure().has_value());
+    EXPECT_EQ(stored.failure()->code, std::string(TRANSITION_TOO_LARGE_CODE));
+    ASSERT_TRUE(stored.failure()->witness.contains("monetary")) << stored.failure()->witness.dump();
+    const auto witness = stored.failure()->witness.at("monetary");
+    // The room the run had when the call was refused, the room it asked for and the room the call in flight held.
+    ASSERT_TRUE(witness.contains("room_left") && witness.contains("room_asked") && witness.contains("room_in_flight"))
+        << witness.dump();
+    EXPECT_EQ(witness.at("room_left").get<std::size_t>(), *largest - admitted.asked);
+    EXPECT_EQ(witness.at("room_asked").get<std::size_t>(), refused.asked);
+    EXPECT_EQ(witness.at("room_in_flight").get<std::size_t>(), admitted.asked);
+    std::cout << "ROOM-CALLS: per call in flight " << *largest << " end of the empty record " << admitted.used
+              << " calls in flight beside it " << (neograph::detail::MAX_JSON_BYTES - admitted.used) / *largest << "\n";
+}
+
 TEST_P(Priced, PartialUsageKeepsTheHold) {
     auto peer   = std::make_shared<Peer>();
     peer->reply = [](int, const ProviderRequest&) {
@@ -1567,6 +1742,220 @@ TEST_P(Priced, ARunWithACeilingRefusesWhatItCannotBound) {
         EXPECT_EQ(result.usage().monetary_microunits, 0U);
         if (durable()) EXPECT_TRUE(journal_states(files.provider_db()).empty()) << "no marker";
     }
+}
+
+// A generated value: strings of quotes, backslashes, control characters, letters and two-byte characters; numbers;
+// literals; arrays and objects. `strings_only` leaves out numbers, literals and control characters.
+static json generated_value(std::mt19937& random, int depth, bool strings_only) {
+    static const std::vector<std::string> pieces{"a", "\"", "\\", "\xc3\xa9", "z", "\n", "\t", "\x01", "\x1f"};
+    const auto piece_count = strings_only ? pieces.size() - 4 : pieces.size();
+    const auto string_of   = [&] {
+        std::string text;
+        for (auto length = random() % 12; length > 0; --length) text += pieces[random() % piece_count];
+        return text;
+    };
+    const auto kinds = strings_only ? 3U : 6U;
+    switch (depth == 0 ? 0U : random() % kinds) {
+        case 0: return json(string_of());
+        case 1: {
+            auto array = json::array();
+            for (auto count = random() % 6; count > 0; --count) array.push_back(generated_value(random, depth - 1, strings_only));
+            return array;
+        }
+        case 2: {
+            auto object = json::object();
+            for (auto count = random() % 6; count > 0; --count)
+                object[string_of()] = generated_value(random, depth - 1, strings_only);
+            return object;
+        }
+        case 3: return json(static_cast<std::int64_t>(random() % 2 ? random() % 10 : random()) - 5);
+        case 4: return json(random() % 2 == 0);
+        default: return json();
+    }
+}
+
+// What the limits charge a canonical text is never more than the bound of its length: every two bytes at most a
+// number's charge and a separator's. A text of strings, arrays and objects without a control character is charged its
+// length. Checked over generated texts, and at the texts that reach the bounds: a list of one-digit numbers, a list of
+// control characters, and a string of quotes.
+TEST(CanonicalJsonCharge, AGeneratedTextIsChargedNoMoreThanTheBoundOfItsLength) {
+    std::mt19937 random(20261119);
+    std::size_t  checked = 0;
+    for (int round = 0; round < 4000; ++round) {
+        for (const bool strings_only : {false, true}) {
+            const auto text   = neograph::detail::canonical_json_bytes(generated_value(random, 4, strings_only));
+            const auto charge = neograph::detail::canonical_json_text_charge(text);
+            EXPECT_LE(charge, neograph::detail::canonical_json_text_charge_bound(text.size())) << text;
+            if (strings_only)
+                EXPECT_LE(charge, neograph::detail::canonical_json_string_text_charge_bound(text.size())) << text;
+            ++checked;
+        }
+    }
+    for (std::size_t count = 1; count <= 64; ++count) {
+        auto numbers = json::array();
+        auto controls = json::array();
+        for (std::size_t index = 0; index < count; ++index) {
+            numbers.push_back(json(static_cast<std::int64_t>(7)));
+            controls.push_back(json(std::string("\n")));
+        }
+        for (const auto& value : {numbers, controls, json(std::string(count, '"'))}) {
+            const auto text = neograph::detail::canonical_json_bytes(value);
+            EXPECT_LE(neograph::detail::canonical_json_text_charge(text),
+                      neograph::detail::canonical_json_text_charge_bound(text.size()))
+                << text;
+        }
+        const auto quotes = neograph::detail::canonical_json_bytes(json(std::string(count, '"')));
+        EXPECT_EQ(neograph::detail::canonical_json_text_charge(quotes),
+                  neograph::detail::canonical_json_string_text_charge_bound(quotes.size()));
+    }
+    EXPECT_EQ(checked, 8000U);
+}
+
+// The room a priced call takes for its record is the record's bound. The entry and the rows a settle writes come from
+// the catalogue the hold was priced with, so their bound is the largest an entry of that catalogue gives, computed once
+// for the catalogue and not per call. Whichever entry of the catalogue serves the call, estimated or held, with the
+// longest upstream name a response can give, the record the settle writes is charged no more than the call took.
+// Held against every entry of the fixture catalogue.
+TEST(ProgramProviderBinding, ARecordSettledFromAnyEntryOfItsCatalogueIsChargedNoMoreThanItsCallTook) {
+    namespace money = program::detail;
+    // The fixture catalogue, and that catalogue with another model of the same family and origins whose entry lists more
+    // price rows than the admitted model's, which a response may name as the model that served the call.
+    auto wide    = priced_model("openai.chat", "vendor/wide-rows", kInputLimit);
+    wide.pricing = prices_of(std::string(kModel));
+    for (const auto* unit : {"cache_write", "reasoning", "input_audio", "output_audio", "output_image"})
+        wide.pricing[unit] = "0.000001";
+    const auto widened = std::make_shared<sp::runtime::Client>(neograph::test::descriptor(
+        "openai.chat", std::string(kOpenRouter),
+        neograph::test::policy_with_models(json::parse(sp::config_defaults::descriptor_policy_json),
+                                           {priced_model("openai.chat", std::string(kModel), kInputLimit), wide})));
+    for (const auto& client : {client_for(std::string(kOpenRouter), std::string(kModel), kInputLimit), widened}) {
+        SCOPED_TRACE(client == widened ? "the widened catalogue" : "the fixture catalogue");
+        auto peer     = std::make_shared<Peer>();
+        auto provider = make_provider(peer, client);
+        auto request  = make_provider_request(*provider, std::string(kModel), {neograph::test::message("q", sp::Role::User)});
+        std::get<sp::chat::Request>(request.payload).max_output_tokens = kOutputCap;
+        const auto prepared = provider->prepare(std::move(request));
+        ASSERT_TRUE(prepared.valid());
+        const auto quote = money::assess_monetary_call({}, prepared);
+        ASSERT_TRUE(quote.blocker.empty()) << quote.blocker;
+        ASSERT_TRUE(quote.catalogue);
+        const money::MonetaryCallSite site{"call-1", "operation-1", "llm"};
+        const auto charge_of = [](const ProgramMonetaryRecord& record) {
+            return neograph::detail::canonical_json_value_charge(money::encode_monetary_record(record));
+        };
+        const auto rows_of = [](const sp::descriptor::CatalogueEntry& entry) {
+            json rows = json::object();
+            for (const auto& [unit, text] : entry.pricing) rows[unit] = text;
+            return rows;
+        };
+        // Computed once for the catalogue: a second bound of the same snapshot computes nothing.
+        const auto rows_bound = money::catalogue_pricing_charge_bound(quote.catalogue);
+        const auto computed   = money::catalogue_pricing_bounds_computed_for_testing();
+        const auto bound      = money::record_room_bound(quote, site);
+        EXPECT_EQ(money::record_room_bound(quote, site), bound);
+        EXPECT_EQ(money::catalogue_pricing_bounds_computed_for_testing(), computed)
+            << "a call computed the catalogue's bound again";
+        // The longest upstream name a response can give, every byte escaped.
+        const std::string upstream(256, '"');
+        std::size_t       entries = 0, estimated = 0, served_by_entry = 0;
+        std::size_t       largest_entry = 0, largest_served = 0;
+        const auto        own_entry = neograph::detail::canonical_json_value_charge(quote.pricing.at("entry")) +
+                               neograph::detail::canonical_json_value_charge(quote.pricing.at("units"));
+        // What a record is charged with the parts its validation bounds left empty, as the bound's `fixed` part counts it.
+        const auto without_validation_parts = [&](ProgramMonetaryRecord record) {
+            record.reason.clear();
+            record.served_by              = std::string();
+            record.pricing["assumptions"] = std::string();
+            if (!record.pricing.contains("entry")) record.pricing["entry"] = std::string();
+            if (!record.pricing.contains("units")) record.pricing["units"] = json::object();
+            return charge_of(record) - 3 * neograph::detail::canonical_json_string_charge(std::string_view());
+        };
+        for (const auto& entry : quote.catalogue->entries()) {
+            ++entries;
+            const auto entry_charge =
+                neograph::detail::canonical_json_string_charge(entry.id) + neograph::detail::canonical_json_value_charge(rows_of(entry));
+            largest_entry = std::max(largest_entry, entry_charge);
+            EXPECT_LE(entry_charge, rows_bound) << entry.id;
+            // The call as the entry's own origin and family would quote it, served by the entry.
+            auto own_quote          = quote;
+            own_quote.origin        = entry.origins.empty() ? quote.origin : entry.origins.front();
+            own_quote.family        = entry.families.empty() ? quote.family : entry.families.front();
+            own_quote.route_ceiling = false;
+            const auto parts        = money::record_room_bound_parts(own_quote, site);
+            const auto taken        = parts.total();
+            EXPECT_EQ(taken, money::record_room_bound(own_quote, site));
+            auto       answered     = std::get<sp::Completion>(*neograph::test::success("answer", final_usage(21, 3)));
+            answered.model.requested = std::string(kModel);
+            answered.model.served    = entry.id;
+            answered.model.relation  = sp::ServedRelation::Listed;
+            answered.model.served_by = upstream;
+            auto unfinished          = answered;
+            unfinished.usage.output_total.reset();
+            for (const auto& outcome : {std::make_shared<const sp::Outcome>(answered),
+                                        std::make_shared<const sp::Outcome>(unfinished)}) {
+                const auto record = money::settle_monetary_call(own_quote, site, outcome);
+                ASSERT_TRUE(record.has_value()) << entry.id;
+                if (record->evidence == ProgramMonetaryEvidence::Estimated) ++estimated;
+                if (record->pricing.value("entry", std::string()) == entry.id && entry.id != std::string(kModel)) {
+                    ++served_by_entry;
+                    largest_served = std::max(largest_served, entry_charge);
+                }
+                EXPECT_LE(charge_of(*record), taken) << entry.id << " " << money::encode_monetary_record(*record).dump();
+                EXPECT_LE(without_validation_parts(*record), parts.fixed + parts.entry_and_rows)
+                    << entry.id << " " << money::encode_monetary_record(*record).dump();
+            }
+        }
+        EXPECT_EQ(rows_bound, largest_entry) << "the bound of the entry and rows is not the catalogue's largest";
+        EXPECT_GT(entries, 1U);
+        EXPECT_GT(estimated, 0U);
+        if (client == widened) EXPECT_GT(largest_served, own_entry) << "no record was written from an entry larger than the quote's own";
+        std::cout << "ROOM-BOUND: entries " << entries << " estimated " << estimated << " served_by_other_entry "
+                  << served_by_entry << " own_entry_and_rows " << own_entry << " largest_served " << largest_served
+                  << " entry_and_rows_bound " << rows_bound << " record_bound " << bound << "\n";
+    }
+}
+
+// The bound of the entries and rows of a catalogue is computed once per catalogue snapshot: two priced sources with
+// catalogues of their own, used in turn on one thread, compute each catalogue's bound at most once, not once per call.
+TEST(ProgramProviderBinding, TwoCataloguesUsedInTurnOnOneThreadAreEachBoundedAtMostOnce) {
+    namespace money = program::detail;
+    auto wide    = priced_model("openai.chat", "vendor/wide-rows", kInputLimit);
+    wide.pricing = prices_of(std::string(kModel));
+    for (const auto* unit : {"cache_write", "reasoning", "input_audio"}) wide.pricing[unit] = "0.000001";
+    const auto widened = std::make_shared<sp::runtime::Client>(neograph::test::descriptor(
+        "openai.chat", std::string(kOpenRouter),
+        neograph::test::policy_with_models(json::parse(sp::config_defaults::descriptor_policy_json),
+                                           {priced_model("openai.chat", std::string(kModel), kInputLimit), wide})));
+    std::vector<money::MonetaryQuote> quotes;
+    for (const auto& client : {client_for(std::string(kOpenRouter), std::string(kModel), kInputLimit), widened}) {
+        auto peer     = std::make_shared<Peer>();
+        auto provider = make_provider(peer, client);
+        auto request  = make_provider_request(*provider, std::string(kModel), {neograph::test::message("q", sp::Role::User)});
+        std::get<sp::chat::Request>(request.payload).max_output_tokens = kOutputCap;
+        const auto prepared = provider->prepare(std::move(request));
+        ASSERT_TRUE(prepared.valid());
+        quotes.push_back(money::assess_monetary_call({}, prepared));
+        ASSERT_TRUE(quotes.back().blocker.empty()) << quotes.back().blocker;
+        ASSERT_TRUE(quotes.back().catalogue);
+    }
+    ASSERT_NE(quotes[0].catalogue, quotes[1].catalogue) << "the two sources share a catalogue";
+    const money::MonetaryCallSite site{"call-1", "operation-1", "llm"};
+    const auto                    computed = money::catalogue_pricing_bounds_computed_for_testing();
+    std::vector<std::size_t>      bounds(quotes.size());
+    std::size_t                   calls = 0;
+    for (int round = 0; round < 8; ++round) {
+        for (std::size_t index = 0; index < quotes.size(); ++index) {
+            const auto bound = money::record_room_bound(quotes[index], site);
+            if (round == 0)
+                bounds[index] = bound;
+            else
+                EXPECT_EQ(bound, bounds[index]);
+            ++calls;
+        }
+    }
+    EXPECT_NE(bounds[0], bounds[1]) << "the two catalogues give the same bound";
+    EXPECT_LE(money::catalogue_pricing_bounds_computed_for_testing() - computed, quotes.size())
+        << "a catalogue's bound was computed again in " << calls << " calls";
 }
 
 TEST(ProgramProviderBinding, AModelWithoutAKnownInputLimitCannotBeBounded) {
@@ -2199,6 +2588,108 @@ TEST_P(Priced, ConcurrentCallsReserveAgainstOneBudget) {
     }
 }
 
+// A priced call that needs exactly the room the settle of the call before it gave back is admitted. Three calls in a
+// row, with room for the first record once settled and the second call at its bound: the second call is admitted with
+// nothing to spare, the third is refused for size before it is sent.
+TEST_P(Priced, ACallThatNeedsExactlyTheRoomASettleGaveBackIsAdmitted) {
+    namespace room = neograph::program::detail;
+    std::mutex                      mutex;
+    std::vector<room::EndRoomDebit> debits;
+    struct Observed {
+        explicit Observed(room::EndRoomDebitObserver observer) {
+            room::set_end_room_debit_observer_for_testing(std::move(observer));
+        }
+        ~Observed() {
+            room::set_end_room_debit_observer_for_testing({});
+            room::set_end_room_spare_for_testing(std::nullopt);
+        }
+    } observed([&](const room::EndRoomDebit& debit) {
+        std::lock_guard lock(mutex);
+        debits.push_back(debit);
+    });
+    const auto told = [&] {
+        std::lock_guard lock(mutex);
+        return debits;
+    };
+    {
+        const auto result = host(std::make_shared<Peer>())->run(Shape::ThreeLlmsInARow, "room-row-1");
+        ASSERT_EQ(result.status(), ProgramTerminalStatus::Completed) << failure_text(result);
+    }
+    const auto calibrated = told();
+    ASSERT_EQ(calibrated.size(), 3U);
+    const auto& first  = calibrated[0];
+    const auto& second = calibrated[1];
+    ASSERT_TRUE(first.admitted && second.admitted);
+    ASSERT_LT(second.used - first.used, first.asked) << "the first call's settle gave nothing back";
+    {
+        std::lock_guard lock(mutex);
+        debits.clear();
+    }
+    room::set_end_room_spare_for_testing((second.used - first.used) + second.asked);
+    auto       peer   = std::make_shared<Peer>();
+    const auto result = host(peer)->run(Shape::ThreeLlmsInARow, "room-row-2");
+    const auto row    = told();
+    ASSERT_EQ(row.size(), 3U);
+    EXPECT_TRUE(row[0].admitted);
+    EXPECT_TRUE(row[1].admitted) << "the call that needs the room the settle gave back was refused";
+    EXPECT_EQ(row[1].left, row[1].asked) << "the second call did not find exactly its room";
+    EXPECT_EQ(row[1].in_flight, 0U);
+    EXPECT_FALSE(row[2].admitted);
+    EXPECT_EQ(peer->transport.load(), 2);
+    EXPECT_EQ(result.status(), ProgramTerminalStatus::Failed);
+    ASSERT_TRUE(result.failure().has_value());
+    EXPECT_EQ(result.failure()->code, std::string(TRANSITION_TOO_LARGE_CODE)) << failure_text(result);
+    EXPECT_EQ(result.monetary_records().size(), 2U);
+}
+
+// An attempt that takes a stored record over keeps no room for the run's barest end: it behaves as a run admitted
+// before the room was kept, and its priced call is not refused for size. With room for no record, a run that calls at
+// once is refused for size; a run that pauses before its call and is resumed sends and settles it.
+TEST_P(Priced, AResumedAttemptKeepsNoRoomAndItsCallIsNotRefusedForSize) {
+    namespace room = neograph::program::detail;
+    struct Spare {
+        Spare() { room::set_end_room_spare_for_testing(0); }
+        ~Spare() { room::set_end_room_spare_for_testing(std::nullopt); }
+    } spare;
+    {
+        auto       peer    = std::make_shared<Peer>();
+        const auto refused = host(peer)->run(Shape::Brokered, "room-at-once");
+        ASSERT_TRUE(refused.failure().has_value());
+        EXPECT_EQ(refused.failure()->code, std::string(TRANSITION_TOO_LARGE_CODE)) << failure_text(refused);
+        EXPECT_EQ(peer->transport.load(), 0);
+    }
+    auto peer = std::make_shared<Peer>();
+    auto h    = host(peer);
+    h->script().interrupt_before_call = true;
+    const auto first = h->run(Shape::Brokered, "room-resume");
+    ASSERT_EQ(first.status(), ProgramTerminalStatus::Interrupted) << failure_text(first);
+    EXPECT_EQ(peer->transport.load(), 0);
+    const auto second = h->runtime().resume(kOwner, "room-resume", resume_after(first, "trace-room-resume")).wait();
+    ASSERT_EQ(second.status(), ProgramTerminalStatus::Completed) << failure_text(second);
+    EXPECT_EQ(peer->transport.load(), 1);
+    EXPECT_EQ(second.monetary_records().size(), 1U);
+}
+
+// The room a priced call's record takes is computed before any money is held for the call: when that computation
+// fails, the call holds no money, is not sent and leaves no record, and the run reports no monetary usage.
+TEST_P(Priced, ACallWhoseRecordRoomCannotBeComputedHoldsNoMoney) {
+    namespace money = program::detail;
+    struct Seam {
+        Seam() {
+            money::set_record_room_bound_seam_for_testing(
+                [] { throw std::runtime_error("the room of the call's record could not be computed"); });
+        }
+        ~Seam() { money::set_record_room_bound_seam_for_testing({}); }
+    } seam;
+    auto       peer   = std::make_shared<Peer>();
+    auto       h      = host(peer);
+    const auto result = h->run(Shape::Llm, "room-bound-unknown");
+    EXPECT_NE(result.status(), ProgramTerminalStatus::Completed);
+    EXPECT_EQ(peer->transport.load(), 0) << "the call was sent";
+    EXPECT_TRUE(result.monetary_records().empty());
+    EXPECT_EQ(result.usage().monetary_microunits, 0U) << "money stayed held for a call that was never sent";
+}
+
 TEST_P(Priced, ANodeRetryIsANewCallAndIsChargedAgain) {
     auto        peer = std::make_shared<Peer>();
     HostOptions options;
@@ -2235,10 +2726,10 @@ TEST_P(Priced, ACancelledCallKeepsItsHold) {
     auto       h       = host(peer);
     const auto version = h->admit(Shape::Llm);
     auto       handle  = h->runtime().start(kOwner, version, h->invocation("cancelled-run"));
-    const auto until   = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    const auto until   = std::chrono::steady_clock::now() + kEventBound;
     while (!in_flight && std::chrono::steady_clock::now() < until)
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
-    ASSERT_TRUE(in_flight);
+    ASSERT_TRUE(in_flight) << "waited for the provider call to be in flight before kEventBound";
     handle.cancel();
     const auto result = handle.wait();
     EXPECT_EQ(result.status(), ProgramTerminalStatus::Cancelled) << failure_text(result);
@@ -2909,6 +3400,73 @@ void crash_after_the_journaled_call(const TempDir& files, const TempDir& image, 
     const auto done = h.run(Shape::LlmThenAfter, "lease-run");
     ASSERT_EQ(done.status(), ProgramTerminalStatus::Completed) << failure_text(done);
     ASSERT_TRUE(taken);
+}
+
+// An attempt that takes a run over by its lease keeps no room for the run's barest end: it behaves as a run admitted
+// before that room was kept, and its priced call is not refused for size. With room for one call, a run's first call is
+// admitted and its second refused for size; the same run, taken over by another process after its first call, sends
+// the second call and settles it.
+TEST(ProgramProviderBindingJournal, AnAttemptThatTakesARunOverByItsLeaseKeepsNoRoomAndItsCallIsNotRefusedForSize) {
+    namespace room = neograph::program::detail;
+    struct Remembered {
+        Remembered() { room::set_end_room_registry_for_testing(true); }
+        ~Remembered() {
+            room::set_end_room_spare_for_testing(std::nullopt);
+            room::set_end_room_registry_for_testing(false);
+        }
+    } remembered;
+    ScopedSimulatedClock clock;
+    HostOptions          options;
+    options.wall_time_ms = 60'000;
+    std::optional<std::size_t> largest;
+    {
+        TempDir    files("lease-room-calibrate");
+        Host       h(std::make_shared<Peer>(), options, &files);
+        const auto result = h.run(Shape::LlmAfterLlm, "lease-room-calibrate");
+        ASSERT_EQ(result.status(), ProgramTerminalStatus::Completed) << failure_text(result);
+        largest = room::end_room_largest_debit_for_testing("lease-room-calibrate");
+        ASSERT_TRUE(largest.has_value() && *largest > 0) << "the calls took no room";
+    }
+    // Room for the larger call alone: the first call is admitted, and the second does not fit beside its record.
+    room::set_end_room_spare_for_testing(*largest);
+    {
+        TempDir    files("lease-room-refused");
+        auto       peer = std::make_shared<Peer>();
+        Host       h(peer, options, &files);
+        const auto refused = h.run(Shape::LlmAfterLlm, "lease-room-refused");
+        ASSERT_TRUE(refused.failure().has_value()) << "the second call fitted beside the first one's record";
+        EXPECT_EQ(refused.failure()->code, std::string(TRANSITION_TOO_LARGE_CODE)) << failure_text(refused);
+        EXPECT_EQ(peer->transport.load(), 1);
+    }
+    TempDir files("lease-room");
+    TempDir image("lease-room-image");
+    {
+        auto peer = std::make_shared<Peer>();
+        Host h(peer, options, &files);
+        bool taken = false;
+        // The process "dies" in the host node, after the first call is journaled and before the second.
+        h.script().after = [&](const std::string&) {
+            if (taken) return;
+            taken = true;
+            crash_image(files.path, image.path);
+        };
+        (void)h.run(Shape::LlmAfterLlm, "lease-room-run");
+        ASSERT_TRUE(taken);
+    }
+    clock.clock.advance(std::chrono::milliseconds(1'000));
+    auto       recovery = std::make_shared<Peer>();
+    Host       restarted(recovery, options, &image);
+    const auto result = restarted.runtime().reconnect(kOwner, "lease-room-run").wait();
+    ASSERT_EQ(result.status(), ProgramTerminalStatus::Completed) << failure_text(result);
+    EXPECT_EQ(recovery->transport.load(), 1) << "the second call, which the attempt that took the run over makes, was not sent";
+    ASSERT_EQ(result.monetary_records().size(), 2U);
+    EXPECT_EQ(std::count_if(result.monetary_records().begin(), result.monetary_records().end(),
+                            [](const ProgramMonetaryRecord& record) { return record.replayed; }),
+              1)
+        << "the journaled first call is not the one replayed";
+    std::uint64_t charged = 0;
+    for (const auto& record : result.monetary_records()) charged += record.microunits;
+    EXPECT_EQ(result.usage().monetary_microunits, charged);
 }
 
 TEST(ProgramProviderBindingJournal, AnExpiredLeaseStillChargesTheJournaledCall) {

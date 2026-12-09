@@ -5,6 +5,7 @@
 #pragma once
 
 #include <neograph/api.h>
+#include <neograph/json.h>
 #include <neograph/program/store_call.h>
 #include <neograph/hook_outbox.h>
 #include <neograph/program/child_relation.h>
@@ -18,14 +19,23 @@
 
 #include <asio/awaitable.hpp>
 
+#include <cstddef>
 #include <cstdint>
+#include <exception>
 #include <memory>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <vector>
 
 namespace neograph::program {
+
+namespace detail {
+class ProgramEffectOutboxEntryAccess;
+class PublicationQueue;
+class TransitionPublicationAccess;
+}  // namespace detail
 
 /** Bind a child result from an admitted replacement generation to its stable relation. */
 NEOGRAPH_PROGRAM_API bool does_program_child_generation_result_bind(
@@ -96,7 +106,8 @@ NEOGRAPH_PROGRAM_API bool is_valid_program_runtime_context_clone(
 
 class NEOGRAPH_PROGRAM_API ProgramEffectOutboxEntry {
 public:
-    static constexpr std::uint32_t STORAGE_SCHEMA_VERSION = 1;
+    static constexpr std::uint32_t MIN_STORAGE_SCHEMA_VERSION = 1;
+    static constexpr std::uint32_t STORAGE_SCHEMA_VERSION     = 1;
 
     ProgramEffectOutboxEntry(std::uint64_t sequence, ProgramPendingEffect effect);
     static ProgramEffectOutboxEntry parse(std::string_view stored_bytes);
@@ -109,6 +120,8 @@ public:
 private:
     struct Impl;
     explicit ProgramEffectOutboxEntry(std::shared_ptr<const Impl> impl);
+    static ProgramEffectOutboxEntry parse_json(const json& value);
+    friend class detail::ProgramEffectOutboxEntryAccess;
     std::shared_ptr<const Impl> impl_;
 };
 
@@ -155,6 +168,9 @@ struct ProgramChildRelationPart {
 };
 
 struct NEOGRAPH_PROGRAM_API ProgramTransitionPublication {
+    static constexpr std::uint32_t MIN_STORAGE_SCHEMA_VERSION = 1;
+    static constexpr std::uint32_t STORAGE_SCHEMA_VERSION     = 8;
+
     ProgramRunRecord                      run_record;
     ProgramJournalRecord                  journal_record;
     std::vector<ProgramEvent>              events;
@@ -182,6 +198,12 @@ struct NEOGRAPH_PROGRAM_API ProgramTransitionPublication {
     std::optional<ProgramChildRelationPart> child_relations;
     static ProgramTransitionPublication parse(std::string_view stored_bytes);
     std::string serialize_canonical() const;
+private:
+    friend class detail::TransitionPublicationAccess;
+    /// Reads the stored publication body of @p value.
+    static ProgramTransitionPublication parse_json(const json& value);
+    /// Checks @p publication against its run record and returns it.
+    static ProgramTransitionPublication seal_parsed(ProgramTransitionPublication publication);
 };
 
 NEOGRAPH_PROGRAM_API bool is_valid_program_recorded_replay_allocation(
@@ -189,14 +211,117 @@ NEOGRAPH_PROGRAM_API bool is_valid_program_recorded_replay_allocation(
     const ProgramRunLineage& previous_source_lineage,
     const ProgramRunRecord& source_run);
 
+/**
+ * The answer to a publication or a takeover.
+ *
+ * Published: the call committed. AlreadyPresent: the same bytes are stored. Conflict: the call is refused, nothing was
+ * written, and a reload may succeed.
+ *
+ * Stale: the writer's fence is lower than the fence stored for the run, so another attempt took the run over. The
+ * fence is compared before the stored bytes, so an exact retry of a publication made before the takeover is Stale, not
+ * AlreadyPresent. A fence equal to the stored one with a moved head, and a fence above it, are Conflicts. A Stale
+ * answer writes nothing. The in-memory store and the JavaScript-hosted store that runs it answer Stale; the SQLite and
+ * PostgreSQL stores still answer Conflict for a lower fence.
+ *
+ * Unknown: the commit outcome is not known. No store returns it today; a caller treats a returned Unknown as a thrown
+ * ProgramTransitionOutcomeUnknown.
+ *
+ * Collected: a storage object or segment referenced by the request was already garbage-collected. Nothing was written,
+ * and callers fail closed without retrying or marking a takeover.
+ *
+ * RetryableConflict: a transient storage or garbage-collection conflict aborted the transaction without committing.
+ * Nothing was written, and a caller may retry from a fresh read.
+ */
 enum class ProgramTransitionPublishResult : std::uint8_t {
     Published,
     AlreadyPresent,
     Conflict,
+    /// The writer's fence is lower than the stored fence: another attempt took the run over.
+    Stale,
+    /// The commit outcome is not known.
+    Unknown,
+    /// A storage object or segment referenced by the request was already garbage-collected.
+    Collected,
+    /// A transient storage or garbage-collection conflict aborted the transaction without committing.
+    RetryableConflict,
 };
 
-/// One-shot in-memory publication faults used to exercise the strong
-/// exception guarantee at each staged publication boundary.
+enum class ProgramTransitionGcStatus : std::uint8_t {
+    Collected,
+    NothingToCollect,
+    RetryableConflict,
+    BlockedByLegacyWriter,
+    BlockedByUncheckedEdges,
+};
+
+struct ProgramTransitionGcOptions {
+    std::vector<std::string> retire_run_ids;
+    std::vector<std::string> retire_lineage_ids;
+    std::vector<std::string> retire_relation_parent_run_ids;
+    bool                     backfill_missing_edges = false;
+};
+
+struct ProgramTransitionGcResult {
+    ProgramTransitionGcStatus status                    = ProgramTransitionGcStatus::NothingToCollect;
+    std::uint64_t             gc_epoch                  = 0;
+    std::uint64_t             deleted_run_segments      = 0;
+    std::uint64_t             deleted_lineage_segments  = 0;
+    std::uint64_t             deleted_relation_segments = 0;
+    std::uint64_t             deleted_edges             = 0;
+    std::uint64_t             backfilled_edges          = 0;
+    std::uint64_t             mark_to_sweep_conflicts   = 0;
+    std::string               detail;
+};
+
+enum class ProgramTransitionLegacyReencodeStatus : std::uint8_t {
+    Completed,
+    NothingToReencode,
+    PartialProgress,
+    RequiresCurrentWriteFormat,
+};
+
+struct ProgramTransitionLegacyReencodeOptions {
+    std::string   migration_name = "v2-to-v3-finished-runs-v1";
+    std::uint64_t max_units      = 0;  // 0 = unlimited; >0 processes at most max_units eligible units per call
+};
+
+struct ProgramTransitionLegacyReencodeResult {
+    ProgramTransitionLegacyReencodeStatus status                 = ProgramTransitionLegacyReencodeStatus::NothingToReencode;
+    std::uint64_t                     reencoded_runs         = 0;
+    std::uint64_t                     reencoded_lineages     = 0;
+    std::uint64_t                     reencoded_relations    = 0;
+    std::uint64_t                     skipped_live_runs      = 0;
+    std::uint64_t                     skipped_live_lineages  = 0;
+    std::uint64_t                     skipped_open_relations = 0;
+    std::uint64_t                     skipped_seeded_streams = 0;
+    std::uint64_t                     remaining_units        = 0;
+    std::uint64_t                     pass_count             = 0;
+    std::string                       detail;
+};
+
+/**
+ * A publication that began sending its COMMIT lost its connection, or failed while sending or flushing without a
+ * server statement error, before the answer was read, and the single outcome check on a new session could not decide
+ * whether the server committed the publication.
+ */
+class NEOGRAPH_PROGRAM_API ProgramTransitionOutcomeUnknown : public std::runtime_error {
+public:
+    using std::runtime_error::runtime_error;
+};
+
+/// One-shot in-memory write faults used to exercise the strong exception guarantee at each staged boundary of a
+/// publication, a takeover and a standalone relation write. The values up to BeforeCommit name the boundaries of the
+/// typed layout and keep their numbers. The values after it name the steps of the v3 layout that the store stages beside
+/// the typed one:
+///   AfterValidate        the write passed validation and the v3 stage is about to be planned;
+///   AfterEncode          the v3 transaction is encoded into segments, index rows and ref moves;
+///   AfterRunSegment, AfterLineageSegment, AfterRelationSegment
+///                        the segments of that stream kind are staged (reached only by a write that appends one);
+///   AfterIndexRows       the index rows are staged (reached by every write, with or without rows);
+///   AfterRunRefMove, AfterLineageRefMove, AfterRelationRefMove
+///                        the ref moves of that stream kind are staged (reached only by a write that moves one).
+/// BeforeCommit is reached after both layouts are staged and checked, immediately before they are committed together.
+/// An armed point that a write does not reach stays armed.
 enum class ProgramTransitionFaultPoint : std::uint8_t {
     AfterRunSnapshot,
     AfterJournalSnapshot,
@@ -207,6 +332,54 @@ enum class ProgramTransitionFaultPoint : std::uint8_t {
     AfterLineageSnapshot,
     AfterRelationSnapshot,
     BeforeCommit,
+    AfterValidate,
+    AfterEncode,
+    AfterRunSegment,
+    AfterLineageSegment,
+    AfterRelationSegment,
+    AfterIndexRows,
+    AfterRunRefMove,
+    AfterLineageRefMove,
+    AfterRelationRefMove,
+};
+
+/// The failure an armed fault point throws. It is a std::runtime_error, as the fault always was, and names the point.
+class NEOGRAPH_PROGRAM_API ProgramTransitionInjectedFault : public std::runtime_error {
+public:
+    explicit ProgramTransitionInjectedFault(ProgramTransitionFaultPoint point)
+        : std::runtime_error("injected in-memory Program transition failure"), point_(point) {}
+    [[nodiscard]] ProgramTransitionFaultPoint point() const noexcept { return point_; }
+
+private:
+    ProgramTransitionFaultPoint point_;
+};
+
+/// The answer of a publication that a store's commit queue still holds when the store is destroyed, or that reaches the
+/// queue while the destructor waits for it: the publication was not written. (A store outlives every call made on it,
+/// with or without a queue.)
+class NEOGRAPH_PROGRAM_API ProgramTransitionStoreClosed : public std::runtime_error {
+public:
+    ProgramTransitionStoreClosed()
+        : std::runtime_error("the Program transition store was closed before the publication was written") {}
+};
+
+/**
+ * One member of SyncProgramTransitionStore::compare_publish_batch_sync: the arguments of compare_publish, or of
+ * compare_publish_execution when it names a lease. The call owns them.
+ */
+struct ProgramPublicationCall {
+    std::string                          owner_scope;
+    std::string                          expected_journal_head;
+    std::uint64_t                        expected_fence = 0;
+    ProgramTransitionPublication         publication;
+    std::optional<ProgramExecutionLease> expected_lease;
+    std::optional<ProgramExecutionLease> next_lease;
+};
+
+/** The answer of one member of a batch: its verdict, or the error it raised (then `result` means nothing). */
+struct ProgramPublicationMemberResult {
+    ProgramTransitionPublishResult result = ProgramTransitionPublishResult::Conflict;
+    std::exception_ptr             error;
 };
 
 /** A run record and journal from one committed publication, without optional command history. */
@@ -637,6 +810,16 @@ public:
         ProgramExecutionLease expected_lease) {
         return ProgramTransitionPublishResult::Conflict;
     }
+    /**
+     * Publishes the members of `calls` in order and answers them in input order, each with the verdict its own
+     * compare_publish (compare_publish_execution when it names a lease) would get in that order, or with the error
+     * it raised. This default makes one call per member. A store may instead commit the members together: then no
+     * member is answered before that shared commit returned, and a failed commit answers every member with its
+     * error (whether the commit reached the log is then unknown, as for a single publication).
+     * @throws std::invalid_argument when `calls` is empty or two members publish the same run.
+     */
+    virtual std::vector<ProgramPublicationMemberResult> compare_publish_batch_sync(
+        std::vector<ProgramPublicationCall> calls);
 
     // The awaitable interface, completed by the operations above: at once on the calling thread,
     // or on a thread of a bounded pool when offloads() is true.
@@ -768,6 +951,15 @@ public:
 protected:
     /** True for a backend that blocks for long: each operation then runs on a pool thread. */
     virtual bool offloads() const noexcept { return false; }
+
+    /**
+     * The commit queue of a store that shares one transaction among the publications its callers make concurrently, or
+     * null (the default; only the SQLite store sets it, when its option is given). When it is not null,
+     * compare_publish and compare_publish_execution queue the publication and suspend the caller until the queue's
+     * batch that holds it committed (or failed), except while detail::InlineStoreCalls is active on the calling thread:
+     * then the publication is made at once, as without a queue. Null: both calls are exactly as without this member.
+     */
+    detail::PublicationQueue* publication_queue_ = nullptr;
 };
 
 /**
@@ -910,10 +1102,33 @@ private:
     BlockingStorePolicy policy_;
 };
 
+namespace detail {
+struct InMemoryStoreShadowAccess;
+}  // namespace detail
+
 class NEOGRAPH_PROGRAM_API InMemoryProgramTransitionStore final
     : public SyncProgramTransitionStore {
 public:
+    struct Options {
+        /**
+         * Maximum number of live non-terminal run heads kept in memory to validate
+         * `ProgramTransitionStore::own_head_hint`; 0 disables the hint. Least-recently-used entries are
+         * evicted when the capacity is full.
+         */
+        std::size_t own_head_hint_capacity = 1024;
+
+        /**
+         * Optional byte budget for format-3 kept active stream scopes and bounded decode memoization. Absent:
+         * uses the declared record_schema configuration setting (`kept_scopes_budget_bytes`). 0 disables kept
+         * scope caching (every format-3 read walks from stored segments).
+         */
+        std::optional<std::size_t> kept_scopes_budget_bytes;
+    };
+
+    static std::int64_t default_write_format() noexcept;
+
     InMemoryProgramTransitionStore();
+    explicit InMemoryProgramTransitionStore(Options options);
     ~InMemoryProgramTransitionStore() override;
     InMemoryProgramTransitionStore(InMemoryProgramTransitionStore&&) noexcept;
     InMemoryProgramTransitionStore& operator=(InMemoryProgramTransitionStore&&) noexcept;
@@ -945,8 +1160,14 @@ public:
         std::string_view owner_scope,
         std::string_view run_id,
                                std::uint64_t    after_sequence = 0) const override;
+    std::optional<ProgramOwnHeadHint> own_head_hint(std::string_view owner_scope,
+                                                    std::string_view run_id) const override;
+    void forget_own_head(std::string_view owner_scope, std::string_view run_id) const noexcept override;
+
     std::vector<HookOutboxEntry> load_hook_outbox_entries_sync(
         std::string_view owner_scope, std::string_view run_id) const override;
+    void verify_stored_history_sync(std::string_view owner_scope,
+                                    std::string_view run_id) const override;
     std::vector<ProgramChildSynthesisRecord> load_child_syntheses_sync(
         std::string_view owner_scope, std::string_view run_id) const override;
     std::optional<MigrationPlan> load_migration_plan_sync(std::string_view owner_scope,
@@ -1018,10 +1239,18 @@ public:
         std::uint64_t expected_fence,
         ProgramExecutionLease expected_lease) override;
 
-    /// Fail the next publication at a staged boundary; test-only hook.
+    /// Collect retired generation history for `owner_scope`.
+    [[nodiscard]] ProgramTransitionGcResult collect_garbage_sync(
+        std::string_view owner_scope, const ProgramTransitionGcOptions& options = {});
+
+    /// Fail the next write (a publication, a takeover or a standalone relation write) at a staged boundary; test-only
+    /// hook. The fault is consumed by the first write that reaches `point`.
     void fail_next_publication_for_testing(ProgramTransitionFaultPoint point);
 
 private:
+    friend struct detail::InMemoryStoreShadowAccess;
+    struct Impl;
+    explicit InMemoryProgramTransitionStore(std::unique_ptr<Impl> impl) noexcept;
     ProgramTransitionPublishResult compare_publish_takeover_impl(
         std::string_view owner_scope,
         std::string_view run_id,
@@ -1037,7 +1266,6 @@ private:
         const GraphMigrationCapsule* capsule,
         const ProgramExecutionLease* expected_lease,
         const ProgramExecutionLease* next_lease);
-    struct Impl;
     std::unique_ptr<Impl> impl_;
 };
 

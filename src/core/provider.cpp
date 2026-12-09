@@ -354,6 +354,7 @@ asio::awaitable<sp::runtime::Result> invoke_authorized_broker_coro(
                 ? policy.requirement
                 : detail::ProviderMediationRequirement::BrokerRequired);
     }
+    co_await detail::ensure_effect_durability_barrier_async(nullptr);
     const auto executor = co_await asio::this_coro::executor;
     auto       op       = asio::co_spawn(
         detail::cleared_provider_mediation(executor),
@@ -432,6 +433,7 @@ asio::awaitable<sp::runtime::Result> dispatch_budgeted_coro(
             !claim.request_matches || !claim.matches(policy)) {
             co_return detail::provider_mediation_refusal(policy.requirement);
         }
+        co_await detail::ensure_effect_durability_barrier_async(nullptr);
         const auto executor = co_await asio::this_coro::executor;
         auto       op       = asio::co_spawn(
             detail::cleared_provider_mediation(executor),
@@ -439,6 +441,7 @@ asio::awaitable<sp::runtime::Result> dispatch_budgeted_coro(
             asio::use_awaitable);
         co_return co_await std::move(op);
     }
+    co_await detail::ensure_effect_durability_barrier_async(nullptr);
     auto op = authorized(std::move(request));
     co_return co_await std::move(op);
 }
@@ -735,6 +738,7 @@ sp::runtime::Result Provider::dispatch(PreparedProviderRequest request) {
         mediation != detail::ProviderMediationRequirement::None) {
         return detail::provider_mediation_refusal(mediation);
     }
+    detail::ensure_effect_durability_barrier_sync(nullptr);
     return async::run_sync(dispatch_async(std::move(request)));
 }
 sp::runtime::Result Provider::invoke(ProviderRequest request) {
@@ -749,10 +753,12 @@ asio::awaitable<sp::runtime::Result> Provider::dispatch_mediated_check(PreparedP
         mediation != detail::ProviderMediationRequirement::None) {
         co_return detail::provider_mediation_refusal(mediation);
     }
+    co_await detail::ensure_effect_durability_barrier_async(nullptr);
     auto op = dispatch_impl(std::move(request));
     co_return co_await std::move(op);
 }
 asio::awaitable<sp::runtime::Result> Provider::dispatch_authorized(PreparedProviderRequest request) {
+    co_await detail::ensure_effect_durability_barrier_async(nullptr);
     auto op = dispatch_impl(std::move(request));
     co_return co_await std::move(op);
 }
@@ -1702,13 +1708,16 @@ asio::awaitable<sp::runtime::Result> provider_mediation_refusal_async(
 }
 
 bool requires_provider_mediation(const graph::RunContext& ctx) {
+    const auto runtime = graph::detail::runtime_for(ctx);
     return graph::provider_call_broker(ctx) != nullptr || ctx.model_tokens_enforced() ||
-           ctx.managed_budget_lease != nullptr;
+           ctx.managed_budget_lease != nullptr ||
+           (runtime && runtime->step_durability_barrier != nullptr);
 }
 
 ProviderMediationPolicy provider_mediation_policy(const graph::RunContext& ctx) {
     ProviderMediationPolicy policy;
     const auto runtime = graph::detail::runtime_for(ctx);
+    policy.durability_barrier = runtime ? runtime->step_durability_barrier : nullptr;
     const bool recorded_replay = runtime && runtime->recorded_replay_observation_only;
     const auto active_broker = graph::provider_call_broker(ctx);
     if (active_broker != nullptr) {
@@ -1851,10 +1860,52 @@ sp::runtime::Result dispatch_pre_reserved_budget_sync(
             policy.recorded_replay) {
             return provider_mediation_refusal(policy.requirement);
         }
+        ensure_effect_durability_barrier_sync(nullptr);
         ScopedProviderMediation cleared(ProviderMediationPolicy{});
         return provider.dispatch(std::move(request));
     }
+    ensure_effect_durability_barrier_sync(nullptr);
     return provider.dispatch(std::move(request));
+}
+
+bool has_active_effect_durability_barrier() noexcept {
+    return tls_provider_mediation.durability_barrier != nullptr;
+}
+
+namespace {
+std::vector<std::shared_ptr<graph::CheckpointStore>> collect_effect_barrier_stores(
+    const std::shared_ptr<graph::detail::StepDurabilityBarrier>& barrier,
+    const graph::CheckpointStore* synced_effect_store) {
+    std::vector<std::shared_ptr<graph::CheckpointStore>> stores;
+    for (auto cur = barrier; cur != nullptr; cur = cur->parent) {
+        if (!cur->store || cur->store.get() == synced_effect_store) continue;
+        const auto* raw = cur->store.get();
+        const bool seen = std::any_of(stores.begin(), stores.end(),
+            [raw](const auto& existing) { return existing.get() == raw; });
+        if (!seen) stores.push_back(cur->store);
+    }
+    return stores;
+}
+}  // namespace
+
+void ensure_effect_durability_barrier_sync(const graph::CheckpointStore* synced_effect_store) {
+    const auto barrier = tls_provider_mediation.durability_barrier;
+    if (!barrier) return;
+    barrier->mark_effect();
+    for (const auto& store : collect_effect_barrier_stores(barrier, synced_effect_store)) {
+        store->sync_barrier();
+    }
+}
+
+asio::awaitable<void> ensure_effect_durability_barrier_async(
+    const graph::CheckpointStore* synced_effect_store) {
+    const auto barrier = tls_provider_mediation.durability_barrier;
+    if (!barrier) co_return;
+    barrier->mark_effect();
+    auto stores = collect_effect_barrier_stores(barrier, synced_effect_store);
+    for (auto& store : stores) {
+        co_await store->sync_barrier_async();
+    }
 }
 
 } // namespace detail

@@ -12,8 +12,13 @@
 #include <asio/this_coro.hpp>
 #include <asio/use_awaitable.hpp>
 
+#include "../src/core/hook_outbox_json_access.h"
+
 #include <atomic>
+#include <stdexcept>
 #include <thread>
+#include <typeinfo>
+#include <utility>
 
 using namespace neograph;
 
@@ -786,4 +791,87 @@ TEST(HookExecutionStates, AnElapsedDeadlineBlocksOnlyWhenAHookIsDue) {
         EXPECT_EQ(blocked.state(), HookExecutionState::TimedOut);
     }
     EXPECT_EQ(tool.calls, 0u);
+}
+
+namespace {
+
+template <typename Fn>
+std::pair<std::string, std::string> outcome_of(Fn&& fn) {
+    try {
+        fn();
+    } catch (const std::exception& err) {
+        return {typeid(err).name(), err.what()};
+    }
+    return {"returned", "returned"};
+}
+
+std::string invocation_identity(char digit) {
+    return "sha256:" + std::string(64, digit);
+}
+
+HookOutboxEntry triggered_outbox_entry() {
+    auto invocation = HookInvocation::create({{}, invocation_identity('1'),
+        invocation_identity('2'), "audit", HookPhase::BeforeToolExecution,
+        HookDelivery::BlockingMandatory, HookFailureMode::FailClosed,
+        HookIdempotency::Idempotent, ToolEffectClass::ReadOnly, {}, {}, json::object()});
+    const auto runtime_event = event();
+    auto data = invocation.data();
+    data.invocation_id.clear();
+    data.event_id = runtime_event.id();
+    invocation = HookInvocation::create(std::move(data));
+    InMemoryHookJournal journal;
+    return journal.enqueue(invocation, runtime_event, 1,
+                           std::chrono::system_clock::now() + std::chrono::minutes(1));
+}
+
+}  // namespace
+
+TEST(HookExecutionReceipt, JsonEntryPointMatchesStoredTextParser) {
+    const auto invocation_id = HookInvocation::create({{}, invocation_identity('1'),
+        invocation_identity('2'), "audit", HookPhase::BeforeToolExecution,
+        HookDelivery::BlockingMandatory, HookFailureMode::FailClosed,
+        HookIdempotency::Idempotent, ToolEffectClass::ReadOnly, {}, {}, json::object()}).id();
+    const auto receipt = HookExecutionReceipt::create({invocation_id, 1,
+        HookExecutionState::Succeeded, {"effect", true, true, {}}, {}});
+    const std::string stored = receipt.serialize_canonical();
+    const auto from_json = detail::HookExecutionReceiptAccess::parse_json(json::parse(stored));
+    const auto from_text = HookExecutionReceipt::parse(stored);
+    EXPECT_EQ(from_json.id(), from_text.id());
+    EXPECT_EQ(from_json.serialize_canonical(), from_text.serialize_canonical());
+}
+
+TEST(HookExecutionReceipt, JsonEntryPointRefusesLikeStoredTextParser) {
+    const auto json_outcome = outcome_of(
+        [] { (void)detail::HookExecutionReceiptAccess::parse_json(json::parse("{}")); });
+    const auto text_outcome = outcome_of([] { (void)HookExecutionReceipt::parse("{}"); });
+    EXPECT_EQ(json_outcome.first, text_outcome.first);
+    EXPECT_EQ(json_outcome.second, text_outcome.second);
+}
+
+TEST(HookOutboxEntry, JsonEntryPointMatchesStoredTextParser) {
+    const auto entry = triggered_outbox_entry();
+    const std::string stored = entry.serialize_canonical();
+    const auto from_json = detail::HookOutboxEntryAccess::parse_json(json::parse(stored));
+    const auto from_text = HookOutboxEntry::parse(stored);
+    EXPECT_EQ(from_json.id(), from_text.id());
+    EXPECT_EQ(from_json.serialize_canonical(), from_text.serialize_canonical());
+}
+
+TEST(HookOutboxEntry, JsonEntryPointRefusesLikeStoredTextParser) {
+    const auto json_outcome =
+        outcome_of([] { (void)detail::HookOutboxEntryAccess::parse_json(json::parse("{}")); });
+    const auto text_outcome = outcome_of([] { (void)HookOutboxEntry::parse("{}"); });
+    EXPECT_EQ(json_outcome.first, text_outcome.first);
+    EXPECT_EQ(json_outcome.second, text_outcome.second);
+}
+
+TEST(HookOutboxEntry, ParseRefusesStoredIdMismatch) {
+    json tampered = json::parse(triggered_outbox_entry().serialize_canonical());
+    tampered["id"] = invocation_identity('0');
+    try {
+        (void)HookOutboxEntry::parse(tampered.dump());
+        FAIL() << "a stored hook outbox entry whose id differs from its content must be refused";
+    } catch (const std::invalid_argument& err) {
+        EXPECT_EQ(std::string(err.what()), "hook outbox entry id mismatch");
+    }
 }

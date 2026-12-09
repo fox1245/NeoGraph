@@ -19,6 +19,9 @@
 #include <vector>
 
 namespace neograph::program {
+namespace detail {
+class JavaScriptCommandAccess;
+}  // namespace detail
 
 enum class JavaScriptCommandKind : std::uint8_t {
     CallCore,
@@ -116,6 +119,8 @@ public:
     bool operator!=(const JavaScriptCommand& other) const { return !(*this == other); }
 
 private:
+    friend class detail::JavaScriptCommandAccess;
+
     struct Impl;
     explicit JavaScriptCommand(std::shared_ptr<const Impl> impl);
     std::shared_ptr<const Impl> impl_;

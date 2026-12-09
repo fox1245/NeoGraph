@@ -2,13 +2,17 @@
 
 #include <neograph/graph/types.h>
 #include <neograph/provider_outcome_codec.h>
+#include "portable_provider_history.h"
 
 namespace neograph::graph::detail {
 
-inline json serialize_channel_writes(const std::vector<ChannelWrite>& writes,
-    const std::shared_ptr<sp::NativeArchive>& archive = {}, bool native_custody = false) {
+inline json serialize_channel_writes_slice(const std::vector<ChannelWrite>& writes,
+    std::size_t begin_index,
+    const std::shared_ptr<sp::NativeArchive>& archive = {}, bool native_custody = false,
+    bool portable_without_archive = false) {
     json result = json::array();
-    for (const auto& write : writes) {
+    for (std::size_t i = std::min(begin_index, writes.size()); i < writes.size(); ++i) {
+        const auto& write = writes[i];
         json item{{"channel", write.channel}, {"value", write.value}};
         if (write.mode == ChannelWrite::Mode::Overwrite) {
             item["mode"] = "overwrite";
@@ -16,14 +20,28 @@ inline json serialize_channel_writes(const std::vector<ChannelWrite>& writes,
         if (write.native_messages) {
             sp::Completion completion;
             completion.messages = *write.native_messages;
-            const sp::Outcome outcome(std::move(completion));
+            sp::Outcome outcome(std::move(completion));
+            bool stripped_portable_native = false;
+            if (!native_custody && !archive && portable_without_archive) {
+                outcome = strip_portable_native_state(std::move(outcome), stripped_portable_native);
+            }
             if (native_custody) item["provider_messages_projection"] = provider_codec::observe_outcome(outcome);
-            else item["provider_messages"] = provider_codec::encode_outcome(
-                outcome, archive, "channel-write:" + write.channel + write.value.dump());
+            else {
+                item["provider_messages"] = provider_codec::encode_outcome(
+                    outcome, archive, "channel-write:" + write.channel + write.value.dump());
+                if (stripped_portable_native) item["provider_messages_native_retained"] = false;
+            }
         }
         result.push_back(std::move(item));
     }
     return result;
+}
+
+inline json serialize_channel_writes(const std::vector<ChannelWrite>& writes,
+    const std::shared_ptr<sp::NativeArchive>& archive = {}, bool native_custody = false,
+    bool portable_without_archive = false) {
+    return serialize_channel_writes_slice(
+        writes, 0, archive, native_custody, portable_without_archive);
 }
 
 inline std::vector<ChannelWrite> deserialize_channel_writes(const json& value,

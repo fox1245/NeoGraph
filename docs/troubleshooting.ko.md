@@ -1,4 +1,4 @@
-<!-- neograph-i18n: source=docs/troubleshooting.md locale=ko source_sha256=63e74ee549ceb47f55f1a9ecea44535099dda4d3968034ba2ddb836445e410c2 -->
+<!-- neograph-i18n: source=docs/troubleshooting.md locale=ko source_sha256=e29e21c545a3bf220804746412eb2c2c578a1aff2eaa7128b928af66b38ba78f -->
 # 문제 해결
 
 **Languages:** [English](troubleshooting.md) | [한국어](troubleshooting.ko.md) | [日本語](troubleshooting.ja.md) | [简体中文](troubleshooting.zh-CN.md)
@@ -15,7 +15,7 @@ GLIBC 심볼이 없다는 오류가 나면 wheel의 manylinux 태그와 호스�
 
 `NEOGRAPH_BUILD_LLM=OFF`로 설정해도 Core에는 `SchemaProvider::runtime`이 필요합니다. NeoGraph를 구성하려면 CMake 3.20 이상이 필요합니다. SchemaProvider는 명시적으로 지정한 `NEOGRAPH_SCHEMAPROVIDER_SOURCE_DIR`을 먼저 쓰고, 없으면 설치된 패키지를, 그것도 없으면 리비전이 고정된 공개 archive를 기본 대체 경로로 받아 옵니다. 오프라인에서 구성하려면 맞는 SDK를 설치하고 그 prefix를 `CMAKE_PREFIX_PATH`로 지정한 다음 `NEOGRAPH_FETCH_SCHEMAPROVIDER=OFF`로 설정합니다. SDK를 소스에서 빌드하려면 C++20, Python, 독립형 Asio, yyjson, libcurl 7.88 이상, OpenSSL Crypto가 필요합니다. 내려받거나 소스로 통합하는 경우에는 NeoGraph가 저장소에 포함된 Asio/yyjson을 제공합니다.
 
-SDK 자체는 OpenSSL Crypto의 최소 버전을 선언하지 않습니다. NeoGraph의 전체 HTTPS 구성과 wheel/sdist 경로는 비동기/MCP HTTP 의존성 때문에 OpenSSL 3이 필요합니다. Crypto 헤더만 설치해서는 이 빌드들에 충분하지 않습니다.
+SDK 자체는 OpenSSL Crypto의 최소 버전을 선언하지 않습니다. NeoGraph의 전체 HTTPS 구성과 wheel/sdist 경로는 비동기/A2A/ACP HTTPS 의존성 때문에 OpenSSL 3이 필요합니다(MCP 타깃은 OpenSSL과 `NEOGRAPH_BUILD_ASYNC`를 요구하지 않습니다). Crypto 헤더만 설치해서는 이 빌드들에 충분하지 않습니다. `NEOGRAPH_BUILD_MCP_CLIENT`를 켜려면 libcurl 8.5.0 이상과 고정된 `neomcp`가 필요합니다(오프라인에서는 `NEOGRAPH_NEOMCP_SOURCE_DIR`과 `NEOGRAPH_FETCH_NEOMCP=OFF`를 지정하거나 MCP를 끄세요).
 
 ```bash
 cmake -S . -B build -DCMAKE_PREFIX_PATH="$SDK_PREFIX" \
@@ -113,7 +113,7 @@ worker_count의 기본값은 `1`이므로 엔진이 소유하는 풀이 만들�
 | `P_START_BUDGET`: `Program invocation budget <field>=<n> is outside its admitted bounds` | 실행 예산이 `compile_admit`에 넘긴 예산과 다르다 | 같은 예산을 넘기거나, 다시 컴파일하고 승인(admission)한다 |
 | `ng.spawn`에서 발생하는 `P_CHILD_BINDING` | `LocalProgramHost`에 자식 바인딩 resolver가 없다 | 자식 Program은 C++ 호스트에서 실행한다 |
 | `resume()`에서 발생하는 `P_RUN_NOT_FOUND`: `run '<id>' was not found in this LocalProgramHost` | 그 실행이 다른 `LocalProgramHost`나 이미 소멸한 호스트의 것이다 | 그 실행을 시작한 호스트로 재개한다 |
-| `reconnect()`에서 발생하는 `P_RUN_LEASE_EXPIRED` | 자식 예산 없이 시작한 `define()`만 있는 Program은 시작할 때 정해진 절대 벽시계 시간 데드라인을 유지하는데, 그 데드라인이 지난 뒤에 재연결되어 다시 실행되지 않고 `TimedOut`으로 끝났다 | 실행에 더 큰 `wall_time_ms`를 주거나, 데드라인 전에 재연결한다. 데드라인 전에 재연결하면 `reconnect`가 실행을 인계해 마지막 체크포인트에서 이어 간다 |
+| `reconnect()`에서 발생하는 `P_RUN_LEASE_EXPIRED` | 자식 예산 없이 시작한 `define()`만 있는 Program은 시작할 때 정해진 절대 벽시계 시간 데드라인을 유지하는데, 그 데드라인이 지난 뒤에 재연결되어 다시 실행되지 않고 `TimedOut`으로 끝났다; 다만 그 종료가 저장소의 전환 크기 한도보다 커서 저장소가 거부하면(실행을 시작할 때 종료를 위한 공간을 확보해 두지 않은 실행, 즉 그 확보가 도입되기 전에 시작한 실행에서만 일어날 수 있습니다) `reconnect`는 대신 `P_RUN_LEASE_EXPIRED`를 가진 `Failed` 결과를 돌려줍니다. 저장소의 크기 거부(`P_TRANSITION_TOO_LARGE`)는 결과의 실패 세부 정보에 나타나고, 저장된 실행은 펜스와 리스를 그대로 가진 채 `Running` 상태로 남습니다. 다른 소유자에게 펜스를 실제로 빼앗긴 경우에는 여전히 `P_RUN_RECOVERY_CONFLICT`를 보고합니다 | 실행에 더 큰 `wall_time_ms`를 주거나, 데드라인 전에 재연결한다. 데드라인 전에 재연결하면 `reconnect`가 실행을 인계해 마지막 체크포인트에서 이어 간다. 위의 거부가 원인이면 저장소의 전환 크기 한도를 올리거나 실행의 종료가 담는 내용을 줄입니다 |
 | 실행 핸들의 `P_RUN_TAKEN_OVER` | 이 프로세스가 아직 실행을 수행하는 동안 다른 프로세스가 실행을 재연결해 인계했다. 이 프로세스는 더 이상 아무것도 발행하지 않고, 진행 중이던 슈퍼스텝까지만 실행한 뒤 다음 Core 체크포인트 저장에서 멈춘다 | 실행을 재연결한 프로세스를 통해 실행을 따라간다 |
 | `fork()`에서 발생하는 `P_FORK_SOURCE_BUDGET` | 포크의 예산이 일시 정지한 실행에 남은 `wall_time_ms`나 `max_core_steps`를 전부 가져가서, 그 실행이 재개할 수 없게 된다 | 포크에는 `paused.remaining_budget`의 일부(예: 절반)를 준다. `max_concurrency`는 그대로 줘도 된다 |
 | `P_CORE_BARRIER_STALLED` | barrier 멤버가 join으로 이어지지 않는 경로를 택해서 join이 더는 발동할 수 없다 | 모든 멤버를 join이나 `__end__`로 라우팅한다. `P_CORE_E15`가 컴파일 시점에 이런 경로를 경고한다 |

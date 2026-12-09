@@ -2,6 +2,7 @@
 #include <neograph/program/transition_store.h>
 
 #include "canonical_json.h"
+#include "record_v3_typed.h"
 
 #include <algorithm>
 #include <array>
@@ -25,7 +26,7 @@ json body(const ProgramChildSynthesisRecordData& d) {
     const auto index = static_cast<std::size_t>(d.state);
     require(index < names.size());
     return {{"format", "neograph-program-child-synthesis-record"},
-            {"storage_schema_version", 1},
+            {"storage_schema_version", ProgramChildSynthesisRecord::STORAGE_SCHEMA_VERSION},
             {"proposal", nested(d.proposal.serialize_canonical())},
             {"grant", nested(d.grant.serialize_canonical())},
             {"parent_version", nested(d.parent.version.serialize_canonical())},
@@ -190,7 +191,7 @@ ProgramChildSynthesisRecord::ProgramChildSynthesisRecord(std::shared_ptr<const I
     : impl_(std::move(impl)) {}
 ProgramChildSynthesisRecord ProgramChildSynthesisRecord::create(
     ProgramChildSynthesisRecordData data) {
-    data.artifacts = nested(encoded(data.artifacts));
+    data.artifacts = detail::owned_json_copy(data.artifacts);
     validate(data);
     auto value  = body(data);
     auto id     = detail::sha256_identity("program-child-synthesis-record/v1", encoded(value));
@@ -200,23 +201,29 @@ ProgramChildSynthesisRecord ProgramChildSynthesisRecord::create(
     return ProgramChildSynthesisRecord(
         std::make_shared<const Impl>(Impl{std::move(data), std::move(id), std::move(bytes)}));
 }
-ProgramChildSynthesisRecord ProgramChildSynthesisRecord::parse(std::string_view bytes) {
-    require(bytes.size() <= MAX_RECORD_BYTES);
-    auto       v          = nested(bytes);
+ProgramChildSynthesisRecord ProgramChildSynthesisRecord::parse_json(const json& v) {
+    require(v.is_object() && v.contains("storage_schema_version") &&
+            v.at("storage_schema_version").is_number_unsigned());
+    const auto storage_schema_version =
+        v.at("storage_schema_version").get<std::uint64_t>();
+    require(storage_schema_version >=
+                ProgramChildSynthesisRecord::MIN_STORAGE_SCHEMA_VERSION &&
+            storage_schema_version <=
+                ProgramChildSynthesisRecord::STORAGE_SCHEMA_VERSION);
     const auto state_name = v.at("state").get<std::string>();
     const auto state      = std::find(names.begin(), names.end(), state_name);
     require(state != names.end());
     require(v.at("revision").is_number_unsigned() ||
             (v.at("revision").is_number_integer() && v.at("revision").get<std::int64_t>() > 0));
     // Each part is built on its own, in member order, before the record data is made from them.
-    auto proposal = ProgramSynthesisProposal::parse(encoded(v.at("proposal")));
-    auto grant    = ProgramChildSynthesisGrant::parse(encoded(v.at("grant")));
+    auto proposal = detail::SynthesisAccess::parse_proposal_json(v.at("proposal"));
+    auto grant    = detail::SynthesisAccess::parse_grant_json(v.at("grant"));
     ProgramChildSynthesisParent parent{
-        ProgramVersion::parse(encoded(v.at("parent_version"))),
-        ProgramRunRecord::parse(encoded(v.at("parent_run"))),
-        ProgramRunLineage::parse(encoded(v.at("parent_lineage"))),
-        ProgramRunGeneration::parse(encoded(v.at("parent_generation")))};
-    auto       reservation  = ProgramSynthesisReservation::parse(encoded(v.at("reservation")));
+        detail::ProgramVersionAccess::parse_json(v.at("parent_version")),
+        detail::RunRecordAccess::parse_json(v.at("parent_run")),
+        detail::RunLineageAccess::parse_json(v.at("parent_lineage")),
+        detail::RunGenerationAccess::parse_json(v.at("parent_generation"))};
+    auto       reservation  = detail::SynthesisAccess::parse_reservation_json(v.at("reservation"));
     auto       binding_name = v.at("binding_name").get<std::string>();
     const auto revision     = v.at("revision").get<std::uint64_t>();
     auto       previous_id  = v.at("previous_id").get<std::string>();
@@ -229,6 +236,18 @@ ProgramChildSynthesisRecord ProgramChildSynthesisRecord::parse(std::string_view 
     // Exact canonical comparison also rejects unknown fields and numeric normalization.
     require(result.serialize_canonical() == encoded(v));
     return result;
+}
+ProgramChildSynthesisRecord ProgramChildSynthesisRecord::parse(std::string_view bytes) {
+    require(bytes.size() <= MAX_RECORD_BYTES);
+    return parse_json(nested(bytes));
+}
+ProgramChildSynthesisRecord detail::ProgramChildSynthesisRecordAccess::parse_json(
+    const json& value) {
+    return ProgramChildSynthesisRecord::parse_json(value);
+}
+std::string_view detail::ProgramChildSynthesisRecordAccess::canonical_bytes(
+    const ProgramChildSynthesisRecord& value) noexcept {
+    return value.impl_->canonical;
 }
 const ProgramChildSynthesisRecordData& ProgramChildSynthesisRecord::data() const noexcept {
     return impl_->data;

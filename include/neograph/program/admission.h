@@ -17,6 +17,10 @@
 
 namespace neograph::program {
 
+namespace detail {
+class AdmissionAccess;
+}
+
 inline constexpr std::string_view TRUSTED_NATIVE_CAPABILITY = "neograph.native.trusted";
 /// Default grant for a caller that explicitly opts into bounded child execution.
 inline constexpr std::uint32_t DEFAULT_MAX_CHILD_DEPTH = 1;
@@ -81,6 +85,7 @@ private:
     std::shared_ptr<const Impl> impl_;
 
     explicit AdmissionProfile(std::shared_ptr<const Impl> impl);
+    friend class detail::AdmissionAccess;
     friend class AdmissionProfileBuilder;
     friend class PolicySnapshotBuilder;
 };
@@ -110,6 +115,7 @@ public:
 
 private:
     struct Impl;
+    friend class detail::AdmissionAccess;
     friend class AdmissionProfile;
     std::unique_ptr<Impl> impl_;
 };
@@ -145,6 +151,7 @@ private:
     std::shared_ptr<const Impl> impl_;
 
     explicit PolicySnapshot(std::shared_ptr<const Impl> impl);
+    friend class detail::AdmissionAccess;
     friend class PolicySnapshotBuilder;
 };
 

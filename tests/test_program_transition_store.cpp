@@ -2,13 +2,20 @@
 #include <neograph/program/replay.h>
 
 #include "canonical_json.h"
+#include "child_pause.h"
 #include "own_head_hints.h"
 #include "publication_plan.h"
+#include "record_v3_error.h"
 #include "run_record_cache.h"
 #include "synthesis_heads_cache.h"
+#include "store_method_counters.h"
+#include "transition_history_fold.h"
 #include "transition_validator.h"
 #ifdef NEOGRAPH_PROGRAM_TESTS_HAVE_SQLITE
 #include <neograph/program/sqlite_transition_store.h>
+
+#include "fixtures/unique_temp_dir.h"
+#include "sqlite_v3_store_shadow.h"
 
 #include <sqlite3.h>
 #endif
@@ -22,7 +29,11 @@
 
 #include "postgres_pipeline.h"
 #endif
+#if defined(NEOGRAPH_PROGRAM_TESTING)
+#include "fixtures/memory_store_shadow.h"
+#endif
 #include "fixtures/program_store_backends.h"
+#include "../wasm/js_store_codec.h"
 #include <gtest/gtest.h>
 #include <tuple>
 
@@ -43,12 +54,16 @@
 #include <future>
 #endif
 #include <functional>
+#include <limits>
 #include <map>
 #include <memory>
 #include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#if NEOGRAPH_BUILD_THREADS
+#include <thread>
+#endif
 #include <utility>
 #include "fixtures/store_handle.h"
 #include "fixtures/relation_forwarding.h"
@@ -57,6 +72,20 @@
 using neograph::program::test_support::OwnedTransitionStore;
 namespace {
 using namespace neograph::program;
+#ifdef NEOGRAPH_PROGRAM_TESTS_HAVE_SQLITE
+SQLiteProgramTransitionStore::Options sqlite_v2_options() {
+    SQLiteProgramTransitionStore::Options options;
+    options.write_format = 2;
+    return options;
+}
+#endif
+#ifdef NEOGRAPH_PROGRAM_TESTS_HAVE_POSTGRES
+PostgreSQLProgramTransitionStore::Options postgres_v2_options() {
+    PostgreSQLProgramTransitionStore::Options options;
+    options.write_format = 2;
+    return options;
+}
+#endif
 using neograph::program::test::children_of;
 using neograph::ContextArtifact;
 using neograph::ContextArtifactData;
@@ -288,12 +317,13 @@ ProgramContextPublication transferred_context_publication(
     return {std::move(epoch), std::move(artifacts), std::move(receipt)};
 }
 
-neograph::HookOutboxEntry pending_hook_outbox_entry() {
+// A pending hook head of run-1. Heads made with different `definition` digits are different invocations of one event.
+neograph::HookOutboxEntry pending_hook_outbox_entry(char definition = 'f') {
     const auto runtime = neograph::RuntimeEvent::create(
         {{}, 1, neograph::HookPhase::BeforeTerminalPublication, "program_terminal",
          "owner-a", "run-1", json::object()});
     const auto invocation = neograph::HookInvocation::create(
-        {{}, digest('f'), runtime.id(), "audit",
+        {{}, digest(definition), runtime.id(), "audit",
          neograph::HookPhase::BeforeTerminalPublication,
          neograph::HookDelivery::BlockingMandatory, neograph::HookFailureMode::FailClosed,
          neograph::HookIdempotency::NonIdempotent, neograph::ToolEffectClass::ExternalWrite,
@@ -921,7 +951,8 @@ ProgramTransitionPublication terminal_publication(const ProgramTransitionPublica
                                                   ProgramTerminalStatus               status,
                                                   ContinuationState                   state,
                                                   std::int64_t                        time = 20,
-                                                  bool provider_custody = false) {
+                                                  bool provider_custody = false,
+                                                  json output = json{{"ok", true}}) {
     const auto        cp             = checkpoint();
     const auto        event_sequence = start.run_record.event_sequence() + 1;
     auto              journal        = ProgramJournalRecord::create({start.journal_record.id,
@@ -940,7 +971,7 @@ ProgramTransitionPublication terminal_publication(const ProgramTransitionPublica
     outcome.program_version_id = digest('1');
     outcome.bundle_id          = digest('2');
     outcome.attempt            = 1;
-    outcome.output             = {{"ok", true}};
+    outcome.output             = std::move(output);
     outcome.remaining_budget   = budget();
     outcome.checkpoint         = cp;
     if (provider_custody)
@@ -1259,6 +1290,7 @@ public:
             db_ = nullptr;
             throw std::runtime_error("test SQLite open: " + error);
         }
+        detail::SqliteStoreShadowAccess::register_writer_generation(db_);
     }
 
     TestSqliteDatabase(const TestSqliteDatabase&)            = delete;
@@ -1480,6 +1512,306 @@ void exercise_cross_thread_call_core_settlement(BlockingProgramTransitionStore& 
                                        : ProgramTransitionPublishResult::Conflict);
 }
 
+void exercise_interrupted_call_core_release_after_earlier_command(
+    BlockingProgramTransitionStore& store) {
+    const auto              granted            = budget();
+    constexpr std::uint64_t reservation_wall   = 200;
+    constexpr std::uint64_t c1_usage_wall      = 150U;
+    constexpr std::uint64_t c2_usage_wall      = 50U;
+    const std::uint64_t     whole_wall         = granted.wall_time_ms - c1_usage_wall;
+    const std::uint64_t     attempt_usage_wall = c1_usage_wall + c2_usage_wall;
+    const auto              make_event         = [](const std::string&  run_id,
+                                                    std::uint64_t       sequence,
+                                                    ProgramEventKind    kind,
+                                                    ProgramEventPayload payload,
+                                                    std::int64_t        time) {
+        ProgramEvent value;
+        value.sequence           = sequence;
+        value.timestamp_ms       = time;
+        value.run_id             = run_id;
+        value.program_version_id = digest('1');
+        value.bundle_id          = digest('2');
+        value.operation_id       = "root";
+        value.core_generation_id = digest('4');
+        value.core_run_id        = program_root_core_thread_id(value.run_id, digest('4'));
+        value.trace_id           = "trace-" + value.run_id;
+        value.kind               = kind;
+        value.payload            = std::move(payload);
+        value.attempt            = 1;
+        return ProgramEvent::create(std::move(value));
+    };
+    const auto run_case = [&](std::string run_id, std::uint64_t released_wall) {
+        SCOPED_TRACE(run_id);
+        const auto start =
+            start_publication_for(run_id, digest('1'), digest('2'), granted, 10);
+        ASSERT_EQ(store.compare_publish("owner-a", {}, 1, start),
+                  ProgramTransitionPublishResult::Published);
+
+        auto c1_available                   = granted;
+        c1_available.wall_time_ms           = granted.wall_time_ms - reservation_wall;
+        c1_available.max_program_operations = granted.max_program_operations - 1;
+        RunBudget reservation;
+        reservation.wall_time_ms = reservation_wall;
+        const auto c1_pending    = javascript_command_publication(
+            start, javascript_command_entry(1, false, 1), 20, c1_available, reservation);
+        ASSERT_EQ(store.compare_publish("owner-a", start.journal_record.id, 1, c1_pending),
+                  ProgramTransitionPublishResult::Published);
+
+        const auto terminal = json{{"status", "completed"},
+                                   {"usage", json{{"wall_time_ms", c1_usage_wall},
+                                                  {"model_tokens", 0U},
+                                                  {"monetary_microunits", 0U},
+                                                  {"program_operations", 1U},
+                                                  {"core_steps", 0U},
+                                                  {"peak_concurrency", 0U}}}};
+        const auto completed_entry =
+            ProgramJavaScriptCommandJournalEntry(ProgramJavaScriptCommandJournalEntryData{
+                2, digest('2'), 1,
+                JavaScriptCommand::call_core("journal:store", "main", json{{"input", 1}}),
+                digest('8'), terminal});
+        auto c1_settled                   = granted;
+        c1_settled.wall_time_ms           = whole_wall;
+        c1_settled.max_program_operations = c1_available.max_program_operations;
+        const auto c1_completed           = javascript_command_publication(
+            c1_pending, completed_entry, 24, c1_settled, RunBudget{});
+        ASSERT_EQ(store.compare_publish("owner-a", c1_pending.journal_record.id, 1, c1_completed),
+                  ProgramTransitionPublishResult::Published);
+
+        auto c2_available                   = granted;
+        c2_available.wall_time_ms           = whole_wall - reservation_wall;
+        c2_available.max_program_operations = c1_settled.max_program_operations;
+        const auto c2_pending               = javascript_command_publication(
+            c1_completed, javascript_command_entry(3, false, 2), 26, c2_available, reservation);
+        ASSERT_EQ(
+            store.compare_publish("owner-a", c1_completed.journal_record.id, 1, c2_pending),
+            ProgramTransitionPublishResult::Published);
+
+        auto        release_checkpoint = checkpoint();
+        std::string identity           = run_id;
+        identity.push_back('\0');
+        identity.append("root.javascript.2");
+        identity.push_back('\0');
+        identity.append(digest('4'));
+        release_checkpoint.core_thread_id =
+            detail::sha256_identity("program-core-thread/v1", identity);
+        release_checkpoint.checkpoint_id = "checkpoint-2";
+
+        auto released                   = granted;
+        released.wall_time_ms           = released_wall;
+        released.max_program_operations = c2_available.max_program_operations;
+        const ProgramUsage usage{attempt_usage_wall, 0, 0, 0, 0, 0};
+        auto               journal = ProgramJournalRecord::create(
+            {c2_pending.journal_record.id,
+             run_id,
+             digest('1'),
+             digest('2'),
+             c2_pending.journal_record.sequence + 1,
+             {"root", ContinuationState::Interrupted, 1},
+             released,
+             {},
+             release_checkpoint,
+             30});
+
+        ProgramPendingInputData pending_data;
+        pending_data.operation_id         = "root.javascript.2";
+        pending_data.call_id              = "call-1";
+        pending_data.kind                 = ProgramPendingInputKind::Input;
+        pending_data.result_schema        = json::object();
+        pending_data.payload              = json::object();
+        pending_data.core_node            = "main";
+        pending_data.core_interrupt_value = json::object();
+        auto pending_input                = ProgramPendingInput(std::move(pending_data));
+
+        ProgramResultData result_data;
+        result_data.status             = ProgramTerminalStatus::Interrupted;
+        result_data.run_id             = run_id;
+        result_data.program_version_id = digest('1');
+        result_data.bundle_id          = digest('2');
+        result_data.attempt            = 1;
+        result_data.usage              = usage;
+        result_data.remaining_budget   = released;
+        result_data.checkpoint         = release_checkpoint;
+        result_data.interrupt =
+            ProgramInterrupt{"main", json::object(), pending_input, std::nullopt};
+        auto result = ProgramResult::create(std::move(result_data));
+
+        const auto           old_run = c2_pending.run_record;
+        ProgramRunRecordData data;
+        data.owner_scope         = old_run.owner_scope();
+        data.run_id              = old_run.run_id();
+        data.program_version_id  = old_run.program_version_id();
+        data.bundle_id           = old_run.bundle_id();
+        data.binding_fingerprint = old_run.binding_fingerprint();
+        data.invocation          = old_run.invocation();
+        data.child_depth         = old_run.child_depth();
+        data.continuation        = journal.continuation;
+        data.remaining_budget    = released;
+        data.exact_checkpoint    = release_checkpoint;
+        data.pending_input       = pending_input;
+        data.terminal_result     = result;
+        data.journal_head        = journal.id;
+        data.event_sequence      = old_run.event_sequence() + 2;
+        data.effect_sequence     = old_run.effect_sequence();
+        data.created_at_ms       = old_run.created_at_ms();
+        data.updated_at_ms       = 30;
+        ProgramTransitionPublication release{
+            ProgramRunRecord::create(std::move(data)),
+            std::move(journal),
+            {make_event(run_id, 2, ProgramEventKind::CheckpointPublished,
+                        ProgramCheckpointEvent{release_checkpoint}, 30),
+             make_event(run_id, 3, ProgramEventKind::Terminal,
+                        ProgramTerminalEvent{ProgramTerminalStatus::Interrupted}, 30)},
+            {}};
+        EXPECT_EQ(
+            store.compare_publish("owner-a", c2_pending.journal_record.id, 1, std::move(release)),
+            ProgramTransitionPublishResult::Published);
+        const auto latest = store.latest("owner-a", run_id);
+        ASSERT_TRUE(latest.has_value());
+        EXPECT_EQ(latest->remaining_budget, released);
+        EXPECT_EQ(latest->inflight_reservation, RunBudget{});
+    };
+
+    run_case("run-1", whole_wall - c2_usage_wall);
+    run_case("run-2", (whole_wall - attempt_usage_wall) + c2_usage_wall);
+}
+
+void exercise_interrupted_call_core_release_with_retry_ceiling(
+    BlockingProgramTransitionStore& store) {
+    constexpr std::uint64_t granted_ceiling  = 5;
+    constexpr std::uint64_t retries_used     = 2;
+    constexpr std::uint64_t reservation_wall = 200;
+    constexpr std::uint64_t call_usage_wall  = 50;
+    const std::uint64_t     lowered_ceiling  = granted_ceiling - retries_used;
+    const auto              make_event       = [](const std::string&  run_id,
+                                                  std::uint64_t       sequence,
+                                                  ProgramEventKind    kind,
+                                                  ProgramEventPayload payload,
+                                                  std::int64_t        time) {
+        ProgramEvent value;
+        value.sequence           = sequence;
+        value.timestamp_ms       = time;
+        value.run_id             = run_id;
+        value.program_version_id = digest('1');
+        value.bundle_id          = digest('2');
+        value.operation_id       = "root";
+        value.core_generation_id = digest('4');
+        value.core_run_id        = program_root_core_thread_id(value.run_id, digest('4'));
+        value.trace_id           = "trace-" + value.run_id;
+        value.kind               = kind;
+        value.payload            = std::move(payload);
+        value.attempt            = 1;
+        return ProgramEvent::create(std::move(value));
+    };
+    const auto run_case = [&](std::string run_id, std::uint64_t released_ceiling) {
+        SCOPED_TRACE(run_id);
+        auto granted             = budget();
+        granted.max_node_retries = granted_ceiling;
+        const auto start =
+            start_publication_for(run_id, digest('1'), digest('2'), granted, 10);
+        ASSERT_EQ(store.compare_publish("owner-a", {}, 1, start),
+                  ProgramTransitionPublishResult::Published);
+
+        auto available                   = granted;
+        available.wall_time_ms           = granted.wall_time_ms - reservation_wall;
+        available.max_program_operations = granted.max_program_operations - 1;
+        RunBudget reservation;
+        reservation.wall_time_ms = reservation_wall;
+        const auto pending       = javascript_command_publication(
+            start, javascript_command_entry(1, false, 1), 20, available, reservation);
+        ASSERT_EQ(store.compare_publish("owner-a", start.journal_record.id, 1, pending),
+                  ProgramTransitionPublishResult::Published);
+
+        auto        release_checkpoint = checkpoint();
+        std::string identity           = run_id;
+        identity.push_back('\0');
+        identity.append("root.javascript.1");
+        identity.push_back('\0');
+        identity.append(digest('4'));
+        release_checkpoint.core_thread_id =
+            detail::sha256_identity("program-core-thread/v1", identity);
+        release_checkpoint.checkpoint_id = "checkpoint-2";
+
+        auto released                   = budget();
+        released.wall_time_ms           = granted.wall_time_ms - call_usage_wall;
+        released.max_program_operations = available.max_program_operations;
+        released.max_node_retries       = released_ceiling;
+        ProgramUsage usage{call_usage_wall, 0, 0, 0, 0, 0};
+        usage.node_retries = retries_used;
+        auto journal       = ProgramJournalRecord::create(
+            {pending.journal_record.id,
+             run_id,
+             digest('1'),
+             digest('2'),
+             pending.journal_record.sequence + 1,
+             {"root", ContinuationState::Interrupted, 1},
+             released,
+             {},
+             release_checkpoint,
+             30});
+
+        ProgramPendingInputData pending_data;
+        pending_data.operation_id         = "root.javascript.1";
+        pending_data.call_id              = "call-1";
+        pending_data.kind                 = ProgramPendingInputKind::Input;
+        pending_data.result_schema        = json::object();
+        pending_data.payload              = json::object();
+        pending_data.core_node            = "main";
+        pending_data.core_interrupt_value = json::object();
+        auto pending_input                = ProgramPendingInput(std::move(pending_data));
+
+        ProgramResultData result_data;
+        result_data.status             = ProgramTerminalStatus::Interrupted;
+        result_data.run_id             = run_id;
+        result_data.program_version_id = digest('1');
+        result_data.bundle_id          = digest('2');
+        result_data.attempt            = 1;
+        result_data.usage              = usage;
+        result_data.remaining_budget   = released;
+        result_data.checkpoint         = release_checkpoint;
+        result_data.interrupt =
+            ProgramInterrupt{"main", json::object(), pending_input, std::nullopt};
+        auto result = ProgramResult::create(std::move(result_data));
+
+        const auto           old_run = pending.run_record;
+        ProgramRunRecordData data;
+        data.owner_scope         = old_run.owner_scope();
+        data.run_id              = old_run.run_id();
+        data.program_version_id  = old_run.program_version_id();
+        data.bundle_id           = old_run.bundle_id();
+        data.binding_fingerprint = old_run.binding_fingerprint();
+        data.invocation          = old_run.invocation();
+        data.child_depth         = old_run.child_depth();
+        data.continuation        = journal.continuation;
+        data.remaining_budget    = released;
+        data.exact_checkpoint    = release_checkpoint;
+        data.pending_input       = pending_input;
+        data.terminal_result     = result;
+        data.journal_head        = journal.id;
+        data.event_sequence      = old_run.event_sequence() + 2;
+        data.effect_sequence     = old_run.effect_sequence();
+        data.created_at_ms       = old_run.created_at_ms();
+        data.updated_at_ms       = 30;
+        ProgramTransitionPublication release{
+            ProgramRunRecord::create(std::move(data)),
+            std::move(journal),
+            {make_event(run_id, 2, ProgramEventKind::CheckpointPublished,
+                        ProgramCheckpointEvent{release_checkpoint}, 30),
+             make_event(run_id, 3, ProgramEventKind::Terminal,
+                        ProgramTerminalEvent{ProgramTerminalStatus::Interrupted}, 30)},
+            {}};
+        EXPECT_EQ(
+            store.compare_publish("owner-a", pending.journal_record.id, 1, std::move(release)),
+            ProgramTransitionPublishResult::Published);
+        const auto latest = store.latest("owner-a", run_id);
+        ASSERT_TRUE(latest.has_value());
+        EXPECT_EQ(latest->remaining_budget, released);
+        EXPECT_EQ(latest->inflight_reservation, RunBudget{});
+    };
+
+    run_case("run-1", lowered_ceiling);
+    run_case("run-2", (lowered_ceiling + granted_ceiling) / 2);
+}
+
 void exercise_execution_lease_fences_ordinary_publication(
     BlockingProgramTransitionStore& store) {
     auto start = start_publication();
@@ -1511,6 +1843,18 @@ void exercise_execution_lease_fences_ordinary_publication(
     EXPECT_FALSE(store.load_execution_lease("owner-a", "run-1"));
 }
 #ifdef NEOGRAPH_PROGRAM_TESTS_HAVE_POSTGRES
+void set_pg_test_writer_generation(PGconn* connection) {
+    auto* result = PQexec(connection, "SELECT pg_catalog.set_config('neograph.writer_generation', '1', false)");
+    const auto status = result ? PQresultStatus(result) : PGRES_FATAL_ERROR;
+    if (status != PGRES_TUPLES_OK && status != PGRES_COMMAND_OK) {
+        const auto message =
+            result ? std::string(PQresultErrorMessage(result)) : std::string(PQerrorMessage(connection));
+        if (result) PQclear(result);
+        throw std::runtime_error("PostgreSQL transition test writer_generation setup failed: " + message);
+    }
+    PQclear(result);
+}
+
 void reset_postgres_transition_schema(const char* url) {
     auto* connection = PQconnectdb(url);
     if (!connection || PQstatus(connection) != CONNECTION_OK) {
@@ -1535,6 +1879,7 @@ void reset_postgres_transition_schema(const char* url) {
             actual);
     }
     PQclear(database);
+    neograph::program::detail::postgres_v3::drop_v3_tables(connection);
     const char* sql    = R"SQL(
 DROP TABLE IF EXISTS neograph_program_child_relations_v1;
 DROP TABLE IF EXISTS neograph_program_child_relation_migration_v1;
@@ -1553,6 +1898,8 @@ DROP TABLE IF EXISTS neograph_program_transition_javascript_command_log_v2;
 DROP TABLE IF EXISTS neograph_program_transition_effect_log_v2;
 DROP TABLE IF EXISTS neograph_program_transition_event_log_v2;
 DROP TABLE IF EXISTS neograph_program_transition_run_heads_v2;
+DROP FUNCTION IF EXISTS neograph_program_v2_v3_stream_guard() CASCADE;
+DROP FUNCTION IF EXISTS neograph_program_v2_write_guard() CASCADE;
 )SQL";
     auto* result = PQexec(connection, sql);
     const auto status = result ? PQresultStatus(result) : PGRES_FATAL_ERROR;
@@ -1585,15 +1932,24 @@ protected:
         if (const auto reason =
                 neograph::program::test_support::backend_unavailable_reason(GetParam().backend))
             GTEST_SKIP() << *reason;
-        deployment_.emplace(GetParam().backend, GetParam().form, GetParam().path);
+        deployment_.emplace(GetParam().backend, GetParam().form, GetParam().path, GetParam().memory);
         store_ = deployment_->blocking_transition_store();
     }
     void TearDown() override {
+        // How many writes the two in-memory stores of a Differential case were compared on, every deployment of the
+        // test included.
+        if (GetParam().memory == neograph::program::test_support::MemoryStoreKind::Differential)
+            neograph::program::test_support::report_differential_writes_compared();
         store_.reset();
         deployment_.reset();
     }
 
     StoreDeployment& deployment() { return *deployment_; }
+    // Another deployment of the case's backend, form and in-memory store kind, on the default PostgreSQL path.
+    StoreDeployment fresh_deployment() const {
+        return StoreDeployment(GetParam().backend, GetParam().form, neograph::program::test_support::PostgresPath::Default,
+                               GetParam().memory);
+    }
     // The store the case writes through. A second `deployment().transition_store()` is a
     // second writer on a database backend, and the same store in memory.
     // Called in the form of the case: through a synchronous store's own operations, or through its awaitable ones.
@@ -1744,12 +2100,67 @@ TEST(ProgramTransitionStoreTest, SettledBranchesRoundTripAndLeaveOtherRecordIdsU
     EXPECT_THROW((void)ProgramRunRecord::create(no_checkpoint), std::invalid_argument);
 }
 
+TEST(ProgramTransitionStoreTest, ARunRecordOfVersionFiveOrSixWithoutItsMemberIsRefused) {
+    // A record of a version states the member that version exists for: the value of a resumed attempt in version 5,
+    // the settled branches in version 6.
+    const auto reseal = [](const std::string& bytes, std::string_view member) {
+        json body = json::object();
+        for (const auto& [key, value] : detail::parse_json_strict(bytes).items()) {
+            if (key != "id" && key != member) body[key] = value;
+        }
+        body["id"] = detail::sha256_identity("program-run-record/v1", detail::canonical_json_bytes(body));
+        return detail::canonical_json_bytes(body);
+    };
+    auto data             = copy_run_record_data(start_publication().run_record);
+    data.exact_checkpoint = checkpoint();
+    data.attempt_resume   = ProgramAttemptResume{checkpoint().checkpoint_id, json{{"ok", true}}};
+    const auto resumed    = ProgramRunRecord::create(data).serialize_canonical();
+    EXPECT_NO_THROW((void)ProgramRunRecord::parse(resumed));
+    EXPECT_THROW((void)ProgramRunRecord::parse(reseal(resumed, "attempt_resume")), std::invalid_argument);
+
+    data.settled_branches = json{{"root.0", json{{"kind", "settled"}}}};
+    const auto settled    = ProgramRunRecord::create(data).serialize_canonical();
+    EXPECT_NO_THROW((void)ProgramRunRecord::parse(settled));
+    EXPECT_THROW((void)ProgramRunRecord::parse(reseal(settled, "settled_branches")), std::invalid_argument);
+}
+
 TEST(ProgramTransitionStoreTest, PublicationCanonicalWireMatchesReferenceTree) {
     const auto start       = start_publication();
     const auto publication = interrupted_effect_publication(start);
 
     EXPECT_EQ(publication.serialize_canonical(),
               detail::canonical_json_bytes(publication_reference_body(publication)));
+}
+
+TEST(ProgramTransitionStoreTest, APublicationWithoutItsCommandJournalOrMigrationPlanMemberIsRefused) {
+    const auto body = publication_reference_body(interrupted_effect_publication(start_publication()));
+    EXPECT_NO_THROW((void)ProgramTransitionPublication::parse(detail::canonical_json_bytes(body)));
+    for (const std::string_view member : {"commands", "migration_plan"}) {
+        json without = json::object();
+        for (const auto& [key, value] : body.items()) {
+            if (key != member) without[key] = value;
+        }
+        EXPECT_THROW((void)ProgramTransitionPublication::parse(detail::canonical_json_bytes(without)),
+                     std::invalid_argument)
+            << member;
+    }
+}
+
+TEST(ProgramTransitionStoreTest, PublishResultWireNamesRoundTrip) {
+    const std::pair<ProgramTransitionPublishResult, const char*> rows[] = {
+        {ProgramTransitionPublishResult::Published, "published"},
+        {ProgramTransitionPublishResult::AlreadyPresent, "already_present"},
+        {ProgramTransitionPublishResult::Conflict, "conflict"},
+        {ProgramTransitionPublishResult::Stale, "stale"},
+        {ProgramTransitionPublishResult::Unknown, "unknown"},
+        {ProgramTransitionPublishResult::Collected, "collected"},
+        {ProgramTransitionPublishResult::RetryableConflict, "retryable_conflict"},
+    };
+    for (const auto& [value, name] : rows) {
+        const auto encoded = neograph::wasm::Codec<ProgramTransitionPublishResult>::encode(value);
+        ASSERT_EQ(encoded, json(name)) << name;
+        EXPECT_EQ(neograph::wasm::Codec<ProgramTransitionPublishResult>::decode(encoded), value);
+    }
 }
 
 TEST(ProgramTransitionStoreTest, ContextPublicationV4RoundTripsAndReadsLegacyPublications) {
@@ -2063,6 +2474,118 @@ void exercise_await_start_history(BlockingProgramTransitionStore& store) {
     EXPECT_EQ(commands[0].coordinate_id(), commands[1].coordinate_id());
 }
 
+ProgramJavaScriptCommandJournalEntry settled_join_entry(std::uint64_t       sequence,
+                                                        std::uint64_t       ordinal,
+                                                        std::optional<json> terminal,
+                                                        std::optional<json> settled_members,
+                                                        std::optional<json> starts) {
+    return ProgramJavaScriptCommandJournalEntry(ProgramJavaScriptCommandJournalEntryData{
+        sequence,
+        digest('2'),
+        ordinal,
+        JavaScriptCommand::join(
+            "journal:store", "all",
+            {JavaScriptCommand::call_core("journal:store:0", "main", json{{"branch", 0}}),
+             JavaScriptCommand::await(
+                 "journal:store:1",
+                 JavaScriptCommand::spawn("journal:store:spawn:1", "child-1", json{{"branch", 1}}),
+                 100)}),
+        digest('8'),
+        std::move(terminal),
+        std::move(settled_members),
+        std::move(starts)});
+}
+
+void exercise_settled_join_members_history(BlockingProgramTransitionStore& store) {
+    const auto start = start_publication();
+    ASSERT_EQ(store.compare_publish("owner-a", {}, 1, start),
+              ProgramTransitionPublishResult::Published);
+
+    auto available                   = budget();
+    available.wall_time_ms           = 800;
+    available.max_program_operations = 0;
+    RunBudget reservation;
+    reservation.wall_time_ms = 200;
+
+    const json settled_zero = {{"0", {{"kind", "settled"}}}};
+    const auto head_with_settled =
+        javascript_command_publication(start,
+                                       settled_join_entry(1, 1, std::nullopt, settled_zero,
+                                                          std::nullopt),
+                                       20, available, reservation);
+    EXPECT_EQ(store.compare_publish("owner-a", start.journal_record.id, 1, head_with_settled),
+              ProgramTransitionPublishResult::Conflict);
+
+    const auto head = javascript_command_publication(
+        start, settled_join_entry(1, 1, std::nullopt, std::nullopt, std::nullopt), 20, available,
+        reservation);
+    ASSERT_EQ(store.compare_publish("owner-a", start.journal_record.id, 1, head),
+              ProgramTransitionPublishResult::Published);
+
+    const json settled_members = {
+        {"0",
+         {{"kind", "settled"},
+          {"returned", false},
+          {"result", {{"status", "completed"}, {"output", 7}}}}}};
+    const auto settled_update = javascript_command_publication(
+        head, settled_join_entry(2, 1, std::nullopt, settled_members, std::nullopt), 24, available,
+        reservation);
+    ASSERT_EQ(store.compare_publish("owner-a", head.journal_record.id, 1, settled_update),
+              ProgramTransitionPublishResult::Published);
+    EXPECT_EQ(store.compare_publish("owner-a", head.journal_record.id, 1, settled_update),
+              ProgramTransitionPublishResult::AlreadyPresent);
+
+    const json await_starts = {{"1", 35}};
+    const auto settled_and_started = javascript_command_publication(
+        settled_update, settled_join_entry(3, 1, std::nullopt, settled_members, await_starts), 28,
+        available, reservation);
+    ASSERT_EQ(store.compare_publish("owner-a", settled_update.journal_record.id, 1,
+                                    settled_and_started),
+              ProgramTransitionPublishResult::Published);
+
+    const json terminal = {{"status", "completed"},
+                           {"usage", json{{"wall_time_ms", 50U},
+                                          {"model_tokens", 0U},
+                                          {"monetary_microunits", 0U},
+                                          {"program_operations", 1U},
+                                          {"core_steps", 0U},
+                                          {"peak_concurrency", 0U}}}};
+    auto settled         = available;
+    settled.wall_time_ms = 950;
+    const auto completed = javascript_command_publication(
+        settled_and_started, settled_join_entry(4, 1, terminal, std::nullopt, std::nullopt), 32,
+        settled, RunBudget{});
+    ASSERT_EQ(store.compare_publish("owner-a", settled_and_started.journal_record.id, 1, completed),
+              ProgramTransitionPublishResult::Published);
+
+    const auto second_with_settled = javascript_command_publication(
+        completed, settled_join_entry(5, 2, std::nullopt, settled_zero, std::nullopt), 36, settled,
+        RunBudget{});
+    EXPECT_EQ(store.compare_publish("owner-a", completed.journal_record.id, 1, second_with_settled),
+              ProgramTransitionPublishResult::Conflict);
+
+    const auto commands = store.load_javascript_commands("owner-a", "run-1", 0);
+    ASSERT_EQ(commands.size(), 4U);
+    EXPECT_FALSE(commands[0].settled_members());
+    EXPECT_FALSE(commands[0].await_started_at());
+    EXPECT_TRUE(commands[0].pending());
+    ASSERT_TRUE(commands[1].settled_members());
+    EXPECT_EQ(*commands[1].settled_members(), settled_members);
+    EXPECT_FALSE(commands[1].await_started_at());
+    EXPECT_TRUE(commands[1].pending());
+    ASSERT_TRUE(commands[2].settled_members());
+    EXPECT_EQ(*commands[2].settled_members(), settled_members);
+    ASSERT_TRUE(commands[2].await_started_at());
+    EXPECT_EQ(*commands[2].await_started_at(), await_starts);
+    EXPECT_TRUE(commands[2].pending());
+    EXPECT_TRUE(commands[3].completed());
+    ASSERT_TRUE(commands[3].terminal_result());
+    EXPECT_EQ(*commands[3].terminal_result(), terminal);
+    EXPECT_EQ(commands[0].coordinate_id(), commands[1].coordinate_id());
+    EXPECT_EQ(commands[1].coordinate_id(), commands[2].coordinate_id());
+    EXPECT_EQ(commands[2].coordinate_id(), commands[3].coordinate_id());
+}
+
 TEST(ProgramTransitionStoreTest, CommandJournalAwaitStartsUseSchemaThreeAndRoundTrip) {
     const auto plain = javascript_command_entry(1, false);
     EXPECT_EQ(stored_schema(plain), 1U) << "an entry without await starts keeps its bytes and id";
@@ -2106,6 +2629,10 @@ TEST(ProgramTransitionStoreTest, CommandJournalAwaitStartsUseSchemaThreeAndRound
 
 TEST_P(ProgramTransitionStoreConformance, AcceptsAnAwaitStartBeforeTheCommandResult) {
     exercise_await_start_history(primary_store());
+}
+
+TEST_P(ProgramTransitionStoreConformance, AcceptsSettledJoinMembersBeforeTheCommandResult) {
+    exercise_settled_join_members_history(primary_store());
 }
 
 TEST_P(ProgramTransitionStoreConformance, JavaScriptCommandHistoryIsAppendOnly) {
@@ -2154,6 +2681,16 @@ TEST_P(ProgramTransitionStoreConformance, ReservationIsRefusedForASiblingCommand
 }
 TEST_P(ProgramTransitionStoreConformance, ReservationIsBoundToItsExactCommandCoordinate) {
     exercise_cross_thread_call_core_settlement(primary_store(), true);
+}
+
+TEST_P(ProgramTransitionStoreConformance,
+       InterruptedCallCoreReleaseCountsTheAttemptUsageOfAnEarlierCommand) {
+    exercise_interrupted_call_core_release_after_earlier_command(primary_store());
+}
+
+TEST_P(ProgramTransitionStoreConformance,
+       InterruptedCallCoreReleaseLowersTheRetryCeilingByTheRetriesUsed) {
+    exercise_interrupted_call_core_release_with_retry_ceiling(primary_store());
 }
 
 TEST_P(ProgramTransitionStoreConformance, FirstPublishRetryAndOwnerIsolation) {
@@ -3280,6 +3817,46 @@ TEST_P(ProgramTransitionStoreConformance, LegacyRunCanAdoptLineageWithoutRenewin
               ProgramTransitionPublishResult::Conflict);
 }
 
+TEST_P(ProgramTransitionStoreConformance, LegacyRunTakenOverBeforeAdoptingLineageVerifiesAndReadsHistory) {
+    auto& store = primary_store();
+    const auto legacy = start_publication();
+    ASSERT_EQ(store.compare_publish("owner-a", {}, 1, legacy),
+              ProgramTransitionPublishResult::Published);
+
+    ASSERT_EQ(store.compare_publish_takeover("owner-a", "run-1", legacy.journal_record.id, 1),
+              ProgramTransitionPublishResult::Published);
+    const auto taken_head = store.load_run_publication_head("owner-a", "run-1");
+    ASSERT_TRUE(taken_head.has_value());
+    EXPECT_EQ(taken_head->run_record.continuation().fence, 2U);
+
+    ProgramTransitionPublication taken_base{taken_head->run_record, taken_head->journal_record};
+    auto adopted = javascript_command_publication(taken_base, javascript_command_entry(1, false), 20);
+    attach_initial_lineage(adopted);
+    ASSERT_EQ(store.compare_publish("owner-a", taken_head->journal_record.id, 2, adopted),
+              ProgramTransitionPublishResult::Published);
+
+    EXPECT_NO_THROW(store.verify_stored_history("owner-a", "run-1"));
+    EXPECT_EQ(store.load_events("owner-a", "run-1", 0).size(), 1U);
+    EXPECT_EQ(store.load_javascript_commands("owner-a", "run-1", 0).size(), 1U);
+    EXPECT_TRUE(store.load_context_publications("owner-a", "run-1", 0).empty());
+    const auto lineage = store.load_lineage("owner-a", adopted.run_lineage->lineage_id());
+    ASSERT_TRUE(lineage.has_value());
+    EXPECT_EQ(lineage->id(), adopted.run_lineage->id());
+    const auto generation = store.load_generation("owner-a", lineage->lineage_id(), 1);
+    ASSERT_TRUE(generation.has_value());
+    EXPECT_EQ(generation->initial_run_record_id(), adopted.run_record.id());
+
+    ASSERT_EQ(store.compare_publish_takeover("owner-a", "run-1", adopted.journal_record.id, 2),
+              ProgramTransitionPublishResult::Published);
+    const auto second_head = store.latest("owner-a", "run-1");
+    ASSERT_TRUE(second_head.has_value());
+    EXPECT_NO_THROW(store.verify_stored_history("owner-a", "run-1"));
+    EXPECT_EQ(store.load_events("owner-a", "run-1", 0).size(), 1U);
+    const auto post_takeover_lineage = store.load_lineage("owner-a", lineage->lineage_id());
+    ASSERT_TRUE(post_takeover_lineage.has_value());
+    EXPECT_EQ(post_takeover_lineage->active_journal_head(), second_head->id);
+}
+
 TEST_P(ProgramTransitionStoreConformance, TerminalResultCannotPublishWithoutTerminalOutbox) {
     auto& store = primary_store();
     auto                           start = start_publication();
@@ -3675,6 +4252,50 @@ TEST_P(ProgramTransitionStoreConformance, ChildRelationSpendIsCheckedAgainstTheC
               ProgramTransitionPublishResult::Published);
 }
 
+TEST_P(ProgramTransitionStoreConformance, ChildRelationInsertDoesNotRestoreInflightProgramOperations) {
+    using neograph::program::detail::transition::child_relation_insert_admits;
+    const RunBudget zero_rem{0, 0, 0, 1, 0, 0, 0, 1, 1};
+    const RunBudget inflight_op{100, 10, 10, 0, 1, 5, 0, 0, 0};
+    EXPECT_FALSE(
+        child_relation_insert_admits(zero_rem, inflight_op, RunBudget{}, RunBudget{100, 10, 10, 1, 1, 5, 0, 0, 0})
+            .has_value());
+    EXPECT_TRUE(
+        child_relation_insert_admits(zero_rem, inflight_op, RunBudget{}, RunBudget{100, 10, 10, 1, 0, 5, 0, 0, 0})
+            .has_value());
+
+    auto&           store = primary_store();
+    const RunBudget parent_budget{1000, 100, 100, 2, 1, 20, 0, 2, 2};
+    const auto      start = start_publication_for("run-1", digest('1'), digest('2'), parent_budget, 10);
+    ASSERT_EQ(store.compare_publish("owner-a", {}, 1, start), ProgramTransitionPublishResult::Published);
+
+    const RunBudget avail_no_op{0, 0, 0, 2, 0, 0, 0, 2, 2};
+    const RunBudget inflight_with_op{1000, 100, 100, 0, 1, 20, 0, 0, 0};
+    const auto      pending = javascript_command_publication(
+        start, javascript_command_entry(1, false), 20, avail_no_op, inflight_with_op);
+    ASSERT_EQ(store.compare_publish("owner-a", start.journal_record.id, 1, pending),
+              ProgramTransitionPublishResult::Published);
+    expect_refused(store.insert_child_relation(
+                       "owner-a", "run-1", 1,
+                       relation_child("child-1", ProgramChildState::Publishing, RunBudget{100, 10, 10, 1, 1, 5, 0, 0, 0})),
+                   ProgramChildRelationRefusal::BudgetExceeded);
+    EXPECT_FALSE(store.load_child_relation_head("owner-a", "run-1").has_value());
+
+    // Non-operation in-flight capacity (clock, tokens, money, Core steps) remains restorable when an operation remains.
+    const auto start2 = start_publication_for("run-2", digest('1'), digest('2'), parent_budget, 10);
+    ASSERT_EQ(store.compare_publish("owner-a", {}, 1, start2), ProgramTransitionPublishResult::Published);
+    const RunBudget avail_with_op{0, 0, 0, 2, 1, 0, 0, 2, 2};
+    const RunBudget inflight_non_op{1000, 100, 100, 0, 0, 20, 0, 0, 0};
+    const auto      pending2 = javascript_command_publication(
+        start2, javascript_command_entry(1, false), 20, avail_with_op, inflight_non_op);
+    ASSERT_EQ(store.compare_publish("owner-a", start2.journal_record.id, 1, pending2),
+              ProgramTransitionPublishResult::Published);
+    auto child2                        = relation_child("child-2", ProgramChildState::Publishing,
+                                                      RunBudget{100, 10, 10, 1, 1, 5, 0, 0, 0});
+    child2.invocation.parent_run_id    = "run-2";
+    EXPECT_EQ(store.insert_child_relation("owner-a", "run-2", 1, std::move(child2)).status,
+              ProgramChildRelationStatus::Applied);
+}
+
 // The end of a child is the child's own write: it is checked against the child's fence and reads no parent head, so a
 // parent that was taken over, or never read again, changes nothing about it.
 TEST_P(ProgramTransitionStoreConformance, ChildRelationEndIsRecordedUnderTheChildsFenceWhateverTheParentDid) {
@@ -3915,7 +4536,7 @@ TEST_P(ProgramTransitionStoreConformance, ChildRelationFinalPublicationClosesThe
     EXPECT_EQ(settled->data().closed_by, terminal.journal_record.id);
 
     // A parent that never had a child writes no head, not even when it ends.
-    StoreDeployment dep(GetParam().backend, GetParam().form);
+    StoreDeployment dep = fresh_deployment();
     const auto      lone_store = dep.blocking_transition_store();
     const auto      lone = relation_parent_start();
     ASSERT_EQ(lone_store->compare_publish("owner-a", {}, 1, lone), ProgramTransitionPublishResult::Published);
@@ -4198,6 +4819,88 @@ TEST(ProgramTransitionStoreTest, ChildRelationPartRoundTripsAndOnlyThePublicatio
     EXPECT_THROW((void)nothing.serialize_canonical(), std::invalid_argument);
 }
 
+TEST(ProgramTransitionStoreTest, ChildRelationPartAndEffectOutboxPreserveCanonicalByteParity) {
+    const auto spawn       = relation_spawn_publication("child-1", 1);
+    const auto spawn_bytes = spawn.serialize_canonical();
+    EXPECT_EQ(spawn_bytes, detail::canonical_json_bytes(detail::parse_json_strict(spawn_bytes)));
+    EXPECT_EQ(ProgramTransitionPublication::parse(spawn_bytes).serialize_canonical(), spawn_bytes);
+
+    auto terminal        = relation_child_terminal(spawn, "child-1");
+    const auto completed = relation_child_after(relation_child("child-1"), ProgramChildState::Completed);
+    ProgramChildRelationPart completion_part;
+    completion_part.completion =
+        ProgramChildRelationCompletion{"run-1", 1, 7, completed};
+    terminal.child_relations   = std::move(completion_part);
+    const auto terminal_bytes  = terminal.serialize_canonical();
+    EXPECT_EQ(terminal_bytes,
+              detail::canonical_json_bytes(detail::parse_json_strict(terminal_bytes)));
+    EXPECT_EQ(ProgramTransitionPublication::parse(terminal_bytes).serialize_canonical(),
+              terminal_bytes);
+
+    auto guarded            = relation_running_publication(relation_parent_start(), 25);
+    guarded.child_relations = epoch_guard(7);
+    const auto guarded_bytes = guarded.serialize_canonical();
+    EXPECT_EQ(guarded_bytes, detail::canonical_json_bytes(detail::parse_json_strict(guarded_bytes)));
+
+    ProgramEffectOutboxEntry entry(4, pending_effect("effect-canonical"));
+    const std::string        entry_bytes = entry.serialize_canonical();
+    EXPECT_EQ(entry_bytes, detail::canonical_json_bytes(detail::parse_json_strict(entry_bytes)));
+    const auto parsed_entry = ProgramEffectOutboxEntry::parse(entry_bytes);
+    EXPECT_EQ(parsed_entry.id(), entry.id());
+    EXPECT_EQ(parsed_entry.serialize_canonical(), entry_bytes);
+}
+
+TEST(ProgramTransitionStoreTest, EffectOutboxRejectsOuterJsonDepthAndByteLimits) {
+    auto make_nested = [](std::size_t total_depth) {
+        json current = 1;
+        for (std::size_t depth = 1; depth < total_depth; ++depth) {
+            current = json{{"k", std::move(current)}};
+        }
+        return current;
+    };
+
+    auto make_effect_with_payload = [](json payload) {
+        ProgramPendingEffectData data;
+        data.operation_id         = "root";
+        data.call_id              = "effect-call";
+        data.effect_id            = "effect-limit";
+        data.result_schema        = {{"type", "object"}, {"additionalProperties", true}};
+        data.payload              = std::move(payload);
+        data.expires_at_unix_ms   = 5000;
+        data.effect_mode          = EffectMode::Brokered;
+        data.idempotency          = ProgramEffectIdempotency::NonIdempotent;
+        data.core_node            = "main";
+        data.core_interrupt_value = {{"value", "effect"}};
+        return ProgramPendingEffect(std::move(data));
+    };
+
+    // Depth 255 payload sits at depth 256 inside ProgramPendingEffect (valid),
+    // and reaches depth 257 > MAX_JSON_DEPTH inside ProgramEffectOutboxEntry.
+    const auto deep_254 = make_effect_with_payload(make_nested(254));
+    EXPECT_NO_THROW((void)ProgramEffectOutboxEntry(1, deep_254));
+
+    const auto deep_255 = make_effect_with_payload(make_nested(255));
+    try {
+        (void)ProgramEffectOutboxEntry(1, deep_255);
+        FAIL() << "expected JsonLimitExceeded(Depth) for depth-257 ProgramEffectOutboxEntry";
+    } catch (const neograph::detail::JsonLimitExceeded& error) {
+        EXPECT_EQ(error.limit(), neograph::detail::JsonLimit::Depth);
+    }
+
+    // Payload fitting right under MAX_JSON_BYTES inside ProgramPendingEffect
+    // exceeds MAX_JSON_BYTES once wrapped in ProgramEffectOutboxEntry.
+    const std::size_t base_bytes = make_effect_with_payload(json("")).serialize_canonical().size();
+    const std::size_t fill_len   = neograph::detail::MAX_JSON_BYTES - base_bytes - 80u;
+    const auto near_max_effect   = make_effect_with_payload(json(std::string(fill_len, 'p')));
+    ASSERT_LE(near_max_effect.serialize_canonical().size(), neograph::detail::MAX_JSON_BYTES);
+    try {
+        (void)ProgramEffectOutboxEntry(1, near_max_effect);
+        FAIL() << "expected JsonLimitExceeded(Bytes) for oversized ProgramEffectOutboxEntry";
+    } catch (const neograph::detail::JsonLimitExceeded& error) {
+        EXPECT_EQ(error.limit(), neograph::detail::JsonLimit::Bytes);
+    }
+}
+
 TEST(ProgramTransitionStoreTest, ChildRelationRowAndHeadRejectTamperAndInconsistentShapes) {
     const auto row = ProgramChildRelation::create({"owner-a", "run-1", 0, relation_child("child-1"), 1});
     auto row_bytes = row.serialize_canonical();
@@ -4242,6 +4945,240 @@ std::string legacy_run_record_bytes(const ProgramRunRecord& run, const std::vect
     for (const auto& child : children) legacy["children"].push_back(json::parse(serialize_program_child_record(child)));
     legacy["id"] = detail::sha256_identity("program-run-record/v1", detail::canonical_json_bytes(legacy));
     return detail::canonical_json_bytes(legacy);
+}
+
+TEST(ProgramTransitionStoreTest, OwnHeadHintsSecondaryLineageIndexSurvivesEvictionOverwriteAndCopy) {
+    const std::string owner = "owner-a";
+    auto make_hint = [&](const std::string& run_id, const std::optional<ProgramRunLineage>& shared) {
+        auto start = start_publication_for(run_id, digest('1'), digest('2'), budget(), 200);
+        attach_initial_lineage(start);
+        return ProgramOwnHeadHint{start.run_record, start.journal_record, std::nullopt, true,
+                                  shared ? shared : start.run_lineage};
+    };
+
+    detail::OwnHeadHints hints(32);
+    const auto           shared_root_a = make_hint("shared-root-a", std::nullopt);
+    const auto           shared_root_b = make_hint("shared-root-b", std::nullopt);
+
+    // Populate beyond capacity to trigger LRU evictions across unshared lineages.
+    for (int i = 0; i < 80; ++i) {
+        const auto run_id = "evict-run-" + std::to_string(i);
+        const auto& lineage_template = (i == 0) ? shared_root_a.lineage : std::optional<ProgramRunLineage>{};
+        hints.record(owner, run_id, make_hint(run_id, lineage_template));
+    }
+    EXPECT_FALSE(hints.get(owner, "evict-run-0").has_value()) << "old entry should be evicted";
+    EXPECT_TRUE(hints.get(owner, "evict-run-79").has_value());
+
+    // Recording another run of shared_root_b drops prior siblings of that lineage via secondary index.
+    hints.record(owner, "shared-b-1", shared_root_b);
+    EXPECT_TRUE(hints.get(owner, "shared-b-1").has_value());
+    hints.record(owner, "shared-b-2", make_hint("shared-b-2", shared_root_b.lineage));
+    EXPECT_FALSE(hints.get(owner, "shared-b-1").has_value());
+    EXPECT_TRUE(hints.get(owner, "shared-b-2").has_value());
+
+    // Overwrite an existing (owner, run_id) entry with a different lineage, then forget both lineages.
+    const auto l1 = make_hint("rebound-run", std::nullopt);
+    const auto l2 = make_hint("other-lineage-origin", std::nullopt);
+    const auto l2_rebound = make_hint("rebound-run", l2.lineage);
+    hints.record(owner, "rebound-run", l1);
+    hints.record(owner, "rebound-run", l2_rebound);
+    ASSERT_TRUE(hints.get(owner, "rebound-run").has_value());
+    hints.forget_lineage(owner, l1.lineage->lineage_id());
+    EXPECT_TRUE(hints.get(owner, "rebound-run").has_value())
+        << "forgetting old lineage after overwrite must not drop the rebound hint";
+    hints.forget_lineage(owner, l2.lineage->lineage_id(), "rebound-run");
+    EXPECT_TRUE(hints.get(owner, "rebound-run").has_value())
+        << "except_run_id must stay indexed under its lineage";
+
+    // CopyOf produces an independent index that keeps its own entries.
+    detail::OwnHeadHints copy(detail::OwnHeadHints::CopyOf{hints});
+    hints.forget_lineage(owner, l2.lineage->lineage_id());
+    EXPECT_FALSE(hints.get(owner, "rebound-run").has_value());
+    ASSERT_TRUE(copy.get(owner, "rebound-run").has_value());
+    copy.forget_lineage(owner, l2.lineage->lineage_id());
+    EXPECT_FALSE(copy.get(owner, "rebound-run").has_value());
+}
+
+TEST(ProgramTransitionStoreTest, ChildrenPausedOnMatchesJavaScriptAndTypedOrchestrationAtScale) {
+    constexpr std::size_t kFanOut = 256;
+    const std::string     owner   = "owner-a";
+    const std::string     parent_id = "parent-paused-run";
+    const std::string     corr      = "trace-parent-pause";
+
+    auto make_parent = [&](std::optional<json> settled_branches) {
+        ProgramPendingInputData pending_data;
+        pending_data.operation_id         = "root.javascript.1";
+        pending_data.call_id              = "call-1";
+        pending_data.kind                 = ProgramPendingInputKind::Input;
+        pending_data.result_schema        = json::object();
+        pending_data.payload              = json::object();
+        pending_data.core_node            = "main";
+        pending_data.core_interrupt_value = json::object();
+        auto pending_input                = ProgramPendingInput(std::move(pending_data));
+
+        auto cp = checkpoint();
+        cp.core_thread_id = "sibling-command-thread";
+
+        ProgramResultData result_data;
+        result_data.status             = ProgramTerminalStatus::Interrupted;
+        result_data.run_id             = parent_id;
+        result_data.program_version_id = digest('1');
+        result_data.bundle_id          = digest('2');
+        result_data.attempt            = 1;
+        result_data.output             = json::object();
+        result_data.remaining_budget   = budget();
+        result_data.checkpoint         = cp;
+        result_data.interrupt = ProgramInterrupt{"main", json::object(), pending_input, std::nullopt};
+        auto result           = ProgramResult::create(std::move(result_data));
+
+        ProgramRunRecordData data;
+        data.owner_scope         = owner;
+        data.run_id              = parent_id;
+        data.program_version_id  = digest('1');
+        data.bundle_id           = digest('2');
+        data.binding_fingerprint = digest('3');
+        RunInvocation invocation;
+        invocation.owner_scope        = owner;
+        invocation.agent_id           = "agent-a";
+        invocation.program_version_id = data.program_version_id;
+        invocation.run_id             = parent_id;
+        invocation.budget             = budget();
+        invocation.input              = json::object();
+        invocation.message_sequence   = 1;
+        invocation.idempotency_key    = "idem-p";
+        invocation.correlation_id     = corr;
+        data.invocation               = std::move(invocation);
+        data.continuation        = ProgramContinuation{"root", ContinuationState::Interrupted, 1};
+        data.remaining_budget    = budget();
+        data.exact_checkpoint    = cp;
+        data.pending_input       = std::move(pending_input);
+        data.terminal_result     = std::move(result);
+        data.settled_branches    = std::move(settled_branches);
+        data.journal_head        = digest('4');
+        data.event_sequence      = 1;
+        data.created_at_ms       = 10;
+        data.updated_at_ms       = 10;
+        return ProgramRunRecord::create(std::move(data));
+    };
+
+    const auto parent_js = make_parent(std::nullopt);
+    std::vector<JavaScriptCommand> members;
+    members.reserve(kFanOut);
+    for (std::size_t i = 0; i < kFanOut; ++i) {
+        members.push_back(JavaScriptCommand::await(
+            "await:" + std::to_string(i),
+            JavaScriptCommand::spawn("spawn:" + std::to_string(i),
+                                     "link-" + std::to_string(i % 4), json{{"idx", i}}),
+            0));
+    }
+    const auto join_cmd = JavaScriptCommand::join("join:all", "all", std::move(members), 0, kFanOut);
+    // Mark member 0 settled so it must NOT be treated as paused.
+    const json settled_members{{"root.javascript.1/member/0", json{{"ok", true}}}};
+    const std::vector<ProgramJavaScriptCommandJournalEntry> commands{
+        ProgramJavaScriptCommandJournalEntry(ProgramJavaScriptCommandJournalEntryData{
+            1, parent_js.bundle_id(), 1, join_cmd, std::nullopt, std::nullopt, settled_members})};
+
+    auto expected_id_for = [&](std::string_view link_id, std::string_view op_id) {
+        return neograph::program::detail::sha256_identity(
+            "program-dsl-child/v1",
+            neograph::program::detail::canonical_json_bytes(json{
+                {"owner_scope", owner},
+                {"parent_run_id", parent_id},
+                {"parent_program_version_id", parent_js.program_version_id()},
+                {"link_id", std::string(link_id)},
+                {"operation_id", std::string(op_id)},
+                {"execution_key", std::string(op_id)}}));
+    };
+
+    std::vector<ProgramChildRelation> rows;
+    std::vector<std::string>          expected_order;
+    std::uint64_t                     ordinal = 0;
+    auto push_row = [&](std::string child_id, std::string link_id, std::string trace_id, bool expect_match) {
+        ProgramChildRecord child{child_id, std::move(link_id), digest('7'),
+                                 ProgramPersistedInvocation{json::object(), relation_child_grant(),
+                                                            std::move(trace_id), parent_id, 1},
+                                 ProgramChildState::Dispatched};
+        rows.push_back(ProgramChildRelation::create(
+            ProgramChildRelationData{owner, parent_id, ordinal++, std::move(child), 1}));
+        if (expect_match) expected_order.push_back(child_id);
+    };
+
+    // Member 0 was settled -> must not match even if id/trace look right.
+    const std::string op0   = "root.javascript.1/member/0/await";
+    const std::string link0 = digest('a');
+    push_row(expected_id_for(link0, op0), link0, corr + ":" + op0 + ":" + op0, false);
+    // Unrelated row.
+    push_row("unrelated-child", link0, "unrelated-trace", false);
+
+    // Members 1..kFanOut-1 exercise all three match paths.
+    for (std::size_t i = 1; i < kFanOut; ++i) {
+        const std::string op   = "root.javascript.1/member/" + std::to_string(i) + "/await";
+        const std::string link = digest(static_cast<char>('a' + (i % 4)));
+        if (i % 4 == 0) {
+            // Mode 1: child_run_id digest match with non-matching trace.
+            push_row(expected_id_for(link, op), link, "custom-trace-" + std::to_string(i), true);
+        } else if (i % 4 == 1) {
+            // Mode 2: exact trace_id match (`corr:op:op`) with custom child_run_id.
+            push_row("trace-exact-" + std::to_string(i), link, corr + ":" + op + ":" + op, true);
+        } else if (i % 4 == 2) {
+            // Mode 3a: prefix + suffix match (`corr:op:mid:op:0`).
+            push_row("trace-wrap-" + std::to_string(i), link,
+                     corr + ":" + op + ":mid:" + op + ":0", true);
+        } else {
+            // Mode 3b: overlapping prefix + suffix match (`corr:op:0`).
+            push_row("trace-overlap-" + std::to_string(i), link, corr + ":" + op + ":0", true);
+        }
+    }
+
+    const auto paused_js = neograph::program::detail::children_paused_on(parent_js, rows);
+    EXPECT_TRUE(paused_js.empty()) << "empty commands and null settled_branches must return empty";
+
+    const auto matched_js = neograph::program::detail::children_paused_on(parent_js, rows, commands);
+    ASSERT_EQ(matched_js.size(), expected_order.size());
+    for (std::size_t i = 0; i < expected_order.size(); ++i) {
+        EXPECT_EQ(matched_js[i].child_run_id, expected_order[i]) << "at index " << i;
+    }
+
+    // Typed orchestration branch: settled_branches order, first matching duplicate row wins.
+    json settled = json::object();
+    std::vector<ProgramChildRelation> typed_rows;
+    for (std::size_t i = 0; i < kFanOut; ++i) {
+        const std::string cid = "typed-child-" + std::to_string(i);
+        settled["op-" + std::to_string(i)] = json{{"kind", "entered"}, {"child_run_id", cid}};
+        ProgramChildRecord first{cid, digest('7'), "link-typed",
+                                 ProgramPersistedInvocation{json::object(), relation_child_grant(),
+                                                            "first-" + std::to_string(i), parent_id, 1},
+                                 ProgramChildState::Dispatched};
+        typed_rows.push_back(ProgramChildRelation::create(
+            ProgramChildRelationData{owner, parent_id, static_cast<std::uint64_t>(i), first, 1}));
+        if (i == 7) {
+            ProgramChildRecord duplicate = first;
+            duplicate.invocation.trace_id = "duplicate-should-lose";
+            typed_rows.push_back(ProgramChildRelation::create(
+                ProgramChildRelationData{owner, parent_id, kFanOut + 99, duplicate, 1}));
+        }
+    }
+    settled["op-ignored"] = json{{"kind", "completed"}, {"child_run_id", "typed-child-0"}};
+    const auto parent_typed = make_parent(settled);
+    const auto matched_typed = neograph::program::detail::children_paused_on(parent_typed, typed_rows);
+    ASSERT_EQ(matched_typed.size(), kFanOut);
+    std::vector<std::string> actual_traces;
+    actual_traces.reserve(matched_typed.size());
+    for (const auto& rec : matched_typed) actual_traces.push_back(rec.invocation.trace_id);
+    std::vector<std::string> expected_from_items;
+    for (const auto& [op, entry] : parent_typed.settled_branches()->items()) {
+        (void)op;
+        if (entry.value("kind", std::string{}) == "entered") {
+            const auto& cid = entry.at("child_run_id").get<std::string>();
+            for (const auto& r : typed_rows) {
+                if (r.child_run_id() == cid) {
+                    expected_from_items.push_back(r.child().invocation.trace_id);
+                    break;
+                }
+            }
+        }
+    }
+    EXPECT_EQ(actual_traces, expected_from_items);
 }
 
 #ifdef NEOGRAPH_PROGRAM_TESTS_HAVE_SQLITE
@@ -4303,7 +5240,7 @@ TEST(ProgramTransitionStoreTest, SQLiteReplacementReceiptSurvivesReopen) {
     std::string receipt_id;
     RunBudget   successor_budget;
     {
-        OwnedTransitionStore<SQLiteProgramTransitionStore> store(path);
+        OwnedTransitionStore<SQLiteProgramTransitionStore> store(path, sqlite_v2_options());
         const auto boundary = publish_replacement_boundary(store);
         const auto lineage = store.load_run_lineage("owner-a", "run-1");
         ASSERT_TRUE(lineage);
@@ -4326,11 +5263,13 @@ TEST(ProgramTransitionStoreTest, SQLiteReplacementReceiptSurvivesReopen) {
     }
     {
         TestSqliteDatabase database(path);
+        EXPECT_EQ(database.scalar("SELECT COUNT(*) FROM program_run_generation_publications_v1 WHERE generation = 2"),
+                  1);
         database.execute(
             "DELETE FROM program_run_generation_publications_v1 WHERE generation = 2");
     }
     {
-        OwnedTransitionStore<SQLiteProgramTransitionStore> store(path);
+        OwnedTransitionStore<SQLiteProgramTransitionStore> store(path, sqlite_v2_options());
         const auto lineage = store.load_lineage("owner-a", lineage_id);
         ASSERT_TRUE(lineage);
         EXPECT_EQ(lineage->active_generation(), 2U);
@@ -4383,6 +5322,7 @@ TEST(ProgramTransitionStoreTest, SQLiteConnectionsPublishExactlyOneReplacementSu
                                      boundary.publication.run_record,
                                      boundary.completed_checkpoint);
 
+#if NEOGRAPH_BUILD_THREADS
         std::barrier ready(3);
         auto first_result = std::async(std::launch::async, [&] {
             ready.arrive_and_wait();
@@ -4395,6 +5335,10 @@ TEST(ProgramTransitionStoreTest, SQLiteConnectionsPublishExactlyOneReplacementSu
         ready.arrive_and_wait();
         const auto a = first_result.get();
         const auto b = second_result.get();
+#else
+        const auto a = first_store.compare_publish("owner-a", {}, 1, first);
+        const auto b = second_store.compare_publish("owner-a", {}, 1, second);
+#endif
         ASSERT_TRUE((a == ProgramTransitionPublishResult::Published &&
                      b == ProgramTransitionPublishResult::Conflict) ||
                     (b == ProgramTransitionPublishResult::Published &&
@@ -4512,7 +5456,7 @@ TEST(ProgramTransitionStoreTest, SQLiteCommandPublicationHeadReadsOnlyTailAndRej
     const auto path = (std::filesystem::temp_directory_path() / "neograph-command-head-corruption.db").string();
     std::filesystem::remove(path);
     {
-        OwnedTransitionStore<SQLiteProgramTransitionStore> store(path);
+        OwnedTransitionStore<SQLiteProgramTransitionStore> store(path, sqlite_v2_options());
         exercise_javascript_command_history(store);
         TestSqliteDatabase db(path);
         db.execute("UPDATE program_transition_javascript_command_log_v2 SET canonical_bytes = 'broken' WHERE sequence = 1");
@@ -4545,7 +5489,7 @@ TEST(ProgramTransitionStoreTest, SQLiteContextPublicationIsAtomicAcrossReopenAnd
     auto next = javascript_command_publication(initial, javascript_command_entry(1, false), 20);
     next.context_publication = context_publication(2, initial.context_publication->epoch.id());
     {
-        OwnedTransitionStore<SQLiteProgramTransitionStore> store(path);
+        OwnedTransitionStore<SQLiteProgramTransitionStore> store(path, sqlite_v2_options());
         ASSERT_EQ(store.compare_publish("owner-a", {}, 1, initial),
                   ProgramTransitionPublishResult::Published);
         EXPECT_EQ(store.compare_publish("owner-a", {}, 1, initial),
@@ -4570,7 +5514,7 @@ TEST(ProgramTransitionStoreTest, SQLiteContextPublicationIsAtomicAcrossReopenAnd
                          "WHERE owner_scope = 'owner-a' AND run_id = 'run-1' AND sequence = 2");
     }
     {
-        OwnedTransitionStore<SQLiteProgramTransitionStore> store(path);
+        OwnedTransitionStore<SQLiteProgramTransitionStore> store(path, sqlite_v2_options());
         EXPECT_THROW((void)store.load_context_publications("owner-a", "run-1"),
                      std::invalid_argument);
         auto retry = javascript_command_publication(next, javascript_command_entry(2, true), 30);
@@ -4729,7 +5673,7 @@ TEST(ProgramTransitionStoreTest, SQLiteOpenMaterializesTheChildrenOfAStoredRecor
 
     const auto start = relation_parent_start();
     {
-        OwnedTransitionStore<SQLiteProgramTransitionStore> store(path);
+        OwnedTransitionStore<SQLiteProgramTransitionStore> store(path, sqlite_v2_options());
         ASSERT_EQ(store.compare_publish("owner-a", {}, 1, start), ProgramTransitionPublishResult::Published);
     }
     const auto dispatched   = relation_child("child-a", ProgramChildState::Dispatched);
@@ -4749,7 +5693,7 @@ TEST(ProgramTransitionStoreTest, SQLiteOpenMaterializesTheChildrenOfAStoredRecor
         database.execute("DROP TABLE IF EXISTS program_child_relation_migration_v1");
     }
     for (int open = 0; open < 2; ++open) {  // the second open finds the marker and writes nothing
-        OwnedTransitionStore<SQLiteProgramTransitionStore> store(path);
+        OwnedTransitionStore<SQLiteProgramTransitionStore> store(path, sqlite_v2_options());
         const auto head = store.load_child_relation_head("owner-a", "run-1");
         ASSERT_TRUE(head.has_value());
         EXPECT_EQ(head->count(), 2U);
@@ -4787,7 +5731,7 @@ TEST(ProgramTransitionStoreTest, SQLiteStoresTransitionDeltasAndReopens) {
     const auto start = start_publication();
     const auto child = next_parent_publication(start);
     {
-        OwnedTransitionStore<SQLiteProgramTransitionStore> store(path);
+        OwnedTransitionStore<SQLiteProgramTransitionStore> store(path, sqlite_v2_options());
         ASSERT_EQ(store.compare_publish("owner-a", {}, 1, start),
                   ProgramTransitionPublishResult::Published);
         ASSERT_EQ(store.compare_publish("owner-a", start.journal_record.id, 1, child),
@@ -4803,7 +5747,7 @@ TEST(ProgramTransitionStoreTest, SQLiteStoresTransitionDeltasAndReopens) {
                   0);
     }
     {
-        OwnedTransitionStore<SQLiteProgramTransitionStore> store(path);
+        OwnedTransitionStore<SQLiteProgramTransitionStore> store(path, sqlite_v2_options());
         const auto                   run = store.load("owner-a", "run-1");
         ASSERT_TRUE(run.has_value());
         EXPECT_FALSE(run->terminal_result().has_value());
@@ -4848,7 +5792,7 @@ TEST(ProgramTransitionStoreTest, SQLiteMigratesLegacySnapshotToDeltaLog) {
                                legacy_retry_bytes);
     }
     {
-        OwnedTransitionStore<SQLiteProgramTransitionStore> store(path);
+        OwnedTransitionStore<SQLiteProgramTransitionStore> store(path, sqlite_v2_options());
         const auto                   run = store.load("owner-a", "run-1");
         ASSERT_TRUE(run.has_value());
         EXPECT_EQ(run->continuation().state, ContinuationState::Interrupted);
@@ -4867,7 +5811,7 @@ TEST(ProgramTransitionStoreTest, SQLiteMigratesLegacySnapshotToDeltaLog) {
         EXPECT_EQ(database.scalar("SELECT COUNT(*) FROM program_transition_effect_log_v2"), 1);
     }
     {
-        OwnedTransitionStore<SQLiteProgramTransitionStore> store(path);
+        OwnedTransitionStore<SQLiteProgramTransitionStore> store(path, sqlite_v2_options());
         const auto                   run = store.load("owner-a", "run-1");
         ASSERT_TRUE(run.has_value());
         EXPECT_EQ(run->continuation().state, ContinuationState::Running);
@@ -4893,6 +5837,52 @@ TEST(ProgramTransitionStoreTest, SQLiteMigratesLegacySnapshotToDeltaLog) {
     std::filesystem::remove(path);
 }
 
+TEST(ProgramTransitionStoreTest, SQLiteMigratesALegacyRowWhoseEnvelopesHaveNoCommandJournal) {
+    static std::atomic<unsigned> sequence{0};
+    const auto                   path =
+        (std::filesystem::temp_directory_path() /
+         ("neograph-program-transition-legacy-journal-" + std::to_string(sequence.fetch_add(1)) + ".db"))
+            .string();
+    std::filesystem::remove(path);
+
+    const auto start         = start_publication();
+    const auto interrupted   = interrupted_effect_publication(start);
+    auto       legacy_events = start.events;
+    legacy_events.insert(legacy_events.end(), interrupted.events.begin(), interrupted.events.end());
+    const ProgramTransitionPublication legacy{interrupted.run_record, interrupted.journal_record,
+                                              std::move(legacy_events), interrupted.effects,
+                                              std::nullopt};
+    // Both texts of the legacy row are stored the way that layout stored them: with no command journal member.
+    const auto without_commands = [](const std::string& bytes) {
+        json body = json::object();
+        for (const auto& [key, value] : detail::parse_json_strict(bytes).items()) {
+            if (key != "commands") body[key] = value;
+        }
+        return detail::canonical_json_bytes(body);
+    };
+    {
+        TestSqliteDatabase database(path);
+        database.execute(
+            "CREATE TABLE program_transition_runs ("
+            "owner_scope TEXT NOT NULL, run_id TEXT NOT NULL, "
+            "canonical_bytes BLOB NOT NULL, last_publication_bytes BLOB NOT NULL, "
+            "PRIMARY KEY(owner_scope, run_id))");
+        database.insert_legacy("owner-a", "run-1", without_commands(legacy.serialize_canonical()),
+                               without_commands(interrupted.serialize_canonical()));
+    }
+    {
+        OwnedTransitionStore<SQLiteProgramTransitionStore> store(path);
+        const auto                   run = store.load("owner-a", "run-1");
+        ASSERT_TRUE(run.has_value());
+        EXPECT_EQ(run->continuation().state, ContinuationState::Interrupted);
+        EXPECT_EQ(store.latest("owner-a", "run-1")->id, interrupted.journal_record.id);
+        EXPECT_EQ(store.load_events("owner-a", "run-1").size(), 2U);
+        EXPECT_EQ(store.compare_publish("owner-a", start.journal_record.id, 1, interrupted),
+                  ProgramTransitionPublishResult::AlreadyPresent);
+    }
+    std::filesystem::remove(path);
+}
+
 TEST(ProgramTransitionStoreTest, SQLiteConcurrentCasAcrossConnectionsHasOneWinner) {
     static std::atomic<unsigned> sequence{0};
     const auto                   path =
@@ -4910,6 +5900,7 @@ TEST(ProgramTransitionStoreTest, SQLiteConcurrentCasAcrossConnectionsHasOneWinne
                                                       ContinuationState::Completed, 20);
         const auto   failed    = terminal_publication(start, ProgramTerminalStatus::Failed,
                                                       ContinuationState::Failed, 21);
+#if NEOGRAPH_BUILD_THREADS
         std::barrier ready(3);
         auto         publish = [&](BlockingProgramTransitionStore& store,
                            ProgramTransitionPublication  publication) {
@@ -4922,6 +5913,10 @@ TEST(ProgramTransitionStoreTest, SQLiteConcurrentCasAcrossConnectionsHasOneWinne
         ready.arrive_and_wait();
         const auto a_result = a.get();
         const auto b_result = b.get();
+#else
+        const auto a_result = first.compare_publish("owner-a", start.journal_record.id, 1, completed);
+        const auto b_result = second.compare_publish("owner-a", start.journal_record.id, 1, failed);
+#endif
         EXPECT_TRUE((a_result == ProgramTransitionPublishResult::Published &&
                      b_result == ProgramTransitionPublishResult::Conflict) ||
                     (b_result == ProgramTransitionPublishResult::Published &&
@@ -5182,6 +6177,56 @@ void check_stored_history_checks_follow_appends_and_unvouched_heads(
         first, hook_taken_over->journal_record.id, 2, hook_after_takeover));
 }
 
+// A run whose stored context chain lost its first epoch: reading the stored history is refused, and a context
+// publication that would extend the chain is refused as a Conflict.
+template <class Store, class DeleteContextRow>
+void check_stored_context_chain_without_its_first_epoch(Store& store, DeleteContextRow&& delete_context_row,
+                                                        const std::string& run_id) {
+    const std::string owner = "owner-a";
+    auto start = start_publication_for(run_id, digest('1'), digest('2'), budget(), 500);
+    start.context_publication = context_publication(1, std::nullopt, {}, run_id);
+    attach_initial_lineage(start);
+    ASSERT_EQ(store.compare_publish(owner, {}, 1, start), ProgramTransitionPublishResult::Published);
+    auto second = javascript_command_publication(start, javascript_command_entry(1, false), 510);
+    second.context_publication = context_publication(2, start.context_publication->epoch.id(), {}, run_id);
+    attach_same_generation_lineage(second, *start.run_lineage);
+    ASSERT_EQ(store.compare_publish(owner, start.journal_record.id, 1, second),
+              ProgramTransitionPublishResult::Published);
+    EXPECT_NO_THROW(store.verify_stored_history(owner, run_id));
+    EXPECT_EQ(store.load_context_publications(owner, run_id).size(), 2U);
+
+    delete_context_row(run_id, 1);
+
+    EXPECT_THROW(store.verify_stored_history(owner, run_id), std::invalid_argument);
+    EXPECT_THROW((void)store.load_context_publications(owner, run_id), std::invalid_argument);
+    auto third = javascript_command_publication(second, javascript_command_entry(2, true), 520);
+    third.context_publication = context_publication(3, second.context_publication->epoch.id(), {}, run_id);
+    attach_same_generation_lineage(third, *second.run_lineage);
+    EXPECT_EQ(store.compare_publish(owner, second.journal_record.id, 1, third),
+              ProgramTransitionPublishResult::Conflict);
+}
+
+TEST(ProgramTransitionStoreTest, SQLiteStoredContextChainWithoutItsFirstEpochIsRefused) {
+    static std::atomic<unsigned> sequence{0};
+    const auto                   path =
+        (std::filesystem::temp_directory_path() /
+         ("neograph-program-transition-chain-" + std::to_string(sequence.fetch_add(1)) + ".db"))
+            .string();
+    std::filesystem::remove(path);
+    {
+        OwnedTransitionStore<SQLiteProgramTransitionStore> store(path, sqlite_v2_options());
+        check_stored_context_chain_without_its_first_epoch(
+            store,
+            [&](const std::string& run_id, std::uint64_t seq) {
+                TestSqliteDatabase db(path);
+                db.execute("DELETE FROM program_transition_context_log_v1 WHERE owner_scope = 'owner-a' "
+                           "AND run_id = '" + run_id + "' AND sequence = " + std::to_string(seq));
+            },
+            "sqlite-chain");
+    }
+    std::filesystem::remove(path);
+}
+
 TEST(ProgramTransitionStoreTest, SQLiteStoredHistoryChecksFollowAppendsAndUnvouchedHeads) {
     static std::atomic<unsigned> sequence{0};
     const auto                   path =
@@ -5190,8 +6235,8 @@ TEST(ProgramTransitionStoreTest, SQLiteStoredHistoryChecksFollowAppendsAndUnvouc
             .string();
     std::filesystem::remove(path);
     {
-        OwnedTransitionStore<SQLiteProgramTransitionStore> first(path);
-        OwnedTransitionStore<SQLiteProgramTransitionStore> second(path);
+        OwnedTransitionStore<SQLiteProgramTransitionStore> first(path, sqlite_v2_options());
+        OwnedTransitionStore<SQLiteProgramTransitionStore> second(path, sqlite_v2_options());
         const auto corrupt_context = [&](const std::string& run_id, std::uint64_t seq,
                                          const std::string& bytes) {
             TestSqliteDatabase db(path);
@@ -5251,6 +6296,145 @@ TEST(ProgramTransitionStoreTest, InMemoryMultiPublicationContextAppendChecksPred
               ProgramTransitionPublishResult::Published);
     EXPECT_NO_THROW(store.verify_stored_history(owner, run_id));
 }
+
+TEST(ProgramTransitionStoreTest, SQLiteV2RoundTripsExplicitShallowRunRecordsAndChildRelations) {
+    static std::atomic<unsigned> sequence{0};
+    const auto path =
+        (std::filesystem::temp_directory_path() /
+         ("neograph-program-shallow-sqlite-v2-" + std::to_string(sequence.fetch_add(1)) + ".db"))
+            .string();
+    std::filesystem::remove(path);
+
+    auto parent        = relation_parent_start();
+    parent.run_record  = ProgramRunRecord::create(
+        copy_run_record_data(parent.run_record), IdentityRule::Shallow);
+    attach_initial_lineage(parent);
+
+    auto spawn         = relation_spawn_publication("child-1", 1);
+    spawn.run_record   = ProgramRunRecord::create(
+        copy_run_record_data(spawn.run_record), IdentityRule::Shallow);
+    attach_child_lineage(spawn);
+
+    auto terminal       = relation_child_terminal(spawn, "child-1");
+    terminal.run_record = ProgramRunRecord::create(
+        copy_run_record_data(terminal.run_record), IdentityRule::Shallow);
+    attach_same_generation_lineage(terminal, *spawn.run_lineage);
+    ProgramChildRelationPart completion_part;
+    completion_part.completion = ProgramChildRelationCompletion{
+        "run-1", 1, 1, relation_child_after(relation_child("child-1"), ProgramChildState::Completed)};
+    terminal.child_relations = std::move(completion_part);
+
+    auto f2_start       = start_publication_for("run-f2", digest('1'), digest('2'), budget(), 10);
+    f2_start.run_record = ProgramRunRecord::create(
+        copy_run_record_data(f2_start.run_record), IdentityRule::Shallow);
+    std::optional<ProgramTransitionPublication> f2_taken;
+
+    std::vector<ProgramChildRelation> expected_v2_rows;
+    {
+        OwnedTransitionStore<SQLiteProgramTransitionStore> store(path, sqlite_v2_options());
+        ASSERT_EQ(store.compare_publish("owner-a", {}, 1, parent),
+                  ProgramTransitionPublishResult::Published);
+        ASSERT_EQ(store.compare_publish("owner-a", {}, 1, parent),
+                  ProgramTransitionPublishResult::AlreadyPresent);
+        ASSERT_EQ(store.compare_publish("owner-a", {}, 1, spawn),
+                  ProgramTransitionPublishResult::Published);
+        ASSERT_EQ(store.insert_child_relation(
+                           "owner-a", "run-1", 1,
+                           relation_child("child-2", ProgramChildState::Publishing))
+                      .status,
+                  ProgramChildRelationStatus::Applied);
+        ASSERT_EQ(store.compare_publish("owner-a", spawn.journal_record.id, 1, terminal),
+                  ProgramTransitionPublishResult::Published);
+
+        ASSERT_EQ(store.compare_publish("owner-a", {}, 1, f2_start),
+                  ProgramTransitionPublishResult::Published);
+        ASSERT_EQ(store.compare_publish_takeover("owner-a", "run-f2", f2_start.journal_record.id, 1),
+                  ProgramTransitionPublishResult::Published);
+        const auto taken_head = store.load_run_publication_head("owner-a", "run-f2");
+        ASSERT_TRUE(taken_head.has_value());
+        auto f2_j = ProgramJournalRecord::create(
+            {taken_head->journal_record.id, "run-f2", digest('1'), digest('2'),
+             taken_head->journal_record.sequence + 1, {"root", ContinuationState::Running, 1, 2},
+             budget(), {}, std::nullopt, 20});
+        auto f2_data         = copy_run_record_data(taken_head->run_record);
+        f2_data.continuation = f2_j.continuation;
+        f2_data.journal_head = f2_j.id;
+        f2_data.updated_at_ms = 20;
+        f2_taken              = ProgramTransitionPublication{
+            ProgramRunRecord::create(std::move(f2_data), IdentityRule::Shallow),
+            std::move(f2_j), {}, {}};
+        ASSERT_EQ(store.compare_publish("owner-a", taken_head->journal_record.id, 2, *f2_taken),
+                  ProgramTransitionPublishResult::Published);
+
+        const auto stored_rows = store.load_child_relations("owner-a", "run-1");
+        ASSERT_EQ(stored_rows.size(), 2U);
+        expected_v2_rows.push_back(
+            ProgramChildRelation::create(stored_rows[0].data(), IdentityRule::Shallow));
+        expected_v2_rows.push_back(
+            ProgramChildRelation::create(stored_rows[1].data(), IdentityRule::Shallow));
+    }
+
+    {
+        sqlite3* db = nullptr;
+        ASSERT_EQ(sqlite3_open(path.c_str(), &db), SQLITE_OK);
+        detail::SqliteStoreShadowAccess::register_writer_generation(db);
+        sqlite3_stmt* stmt = nullptr;
+        ASSERT_EQ(sqlite3_prepare_v2(
+                      db,
+                      "UPDATE program_child_relations_v1 SET row_bytes = ?1 "
+                      "WHERE owner_scope = 'owner-a' AND parent_run_id = 'run-1' AND child_run_id = ?2",
+                      -1, &stmt, nullptr),
+                  SQLITE_OK);
+        for (const auto& v2_row : expected_v2_rows) {
+            const auto bytes = v2_row.serialize_canonical();
+            ASSERT_EQ(sqlite3_reset(stmt), SQLITE_OK);
+            ASSERT_EQ(sqlite3_clear_bindings(stmt), SQLITE_OK);
+            ASSERT_EQ(sqlite3_bind_blob(stmt, 1, bytes.data(), static_cast<int>(bytes.size()),
+                                        SQLITE_TRANSIENT),
+                      SQLITE_OK);
+            ASSERT_EQ(sqlite3_bind_text(stmt, 2, v2_row.child_run_id().c_str(),
+                                        static_cast<int>(v2_row.child_run_id().size()),
+                                        SQLITE_TRANSIENT),
+                      SQLITE_OK);
+            ASSERT_EQ(sqlite3_step(stmt), SQLITE_DONE);
+            EXPECT_EQ(sqlite3_changes(db), 1);
+        }
+        sqlite3_finalize(stmt);
+        sqlite3_close(db);
+    }
+
+    {
+        OwnedTransitionStore<SQLiteProgramTransitionStore> reopened(path, sqlite_v2_options());
+        const auto loaded_parent = reopened.load("owner-a", "run-1");
+        ASSERT_TRUE(loaded_parent.has_value());
+        EXPECT_EQ(loaded_parent->id(), parent.run_record.id());
+        EXPECT_EQ(loaded_parent->serialize_canonical(), parent.run_record.serialize_canonical());
+
+        const auto loaded_child = reopened.load("owner-a", "child-1");
+        ASSERT_TRUE(loaded_child.has_value());
+        EXPECT_EQ(loaded_child->id(), terminal.run_record.id());
+        EXPECT_EQ(loaded_child->serialize_canonical(), terminal.run_record.serialize_canonical());
+
+        const auto loaded_f2 = reopened.load("owner-a", "run-f2");
+        ASSERT_TRUE(loaded_f2.has_value());
+        EXPECT_EQ(loaded_f2->id(), f2_taken->run_record.id());
+        EXPECT_EQ(loaded_f2->serialize_canonical(), f2_taken->run_record.serialize_canonical());
+
+        const auto rows = reopened.load_child_relations("owner-a", "run-1");
+        ASSERT_EQ(rows.size(), 2U);
+        for (std::size_t i = 0; i < 2U; ++i) {
+            EXPECT_EQ(rows[i].id(), expected_v2_rows[i].id());
+            EXPECT_EQ(rows[i].serialize_canonical(), expected_v2_rows[i].serialize_canonical());
+            EXPECT_EQ(json::parse(rows[i].serialize_canonical()).at("storage_schema_version").get<int>(),
+                      2);
+        }
+        const auto open_rows = reopened.load_child_relations("owner-a", "run-1", true);
+        ASSERT_EQ(open_rows.size(), 1U);
+        EXPECT_EQ(open_rows.front().id(), expected_v2_rows[1].id());
+    }
+
+    std::filesystem::remove(path);
+}
 #endif
 
 #ifdef NEOGRAPH_PROGRAM_TESTS_HAVE_POSTGRES
@@ -5302,10 +6486,11 @@ TEST(ProgramTransitionStoreTest, PostgreSQLCommandPublicationHeadReadsOnlyTailAn
     const auto* url = std::getenv("NEOGRAPH_TEST_POSTGRES_URL");
     if (!url || !*url) GTEST_SKIP() << "NEOGRAPH_TEST_POSTGRES_URL not set";
     reset_postgres_transition_schema(url);
-    OwnedTransitionStore<PostgreSQLProgramTransitionStore> store(url);
+    OwnedTransitionStore<PostgreSQLProgramTransitionStore> store(url, postgres_v2_options());
     exercise_javascript_command_history(store);
     std::unique_ptr<PGconn, decltype(&PQfinish)> connection(PQconnectdb(url), PQfinish);
     ASSERT_EQ(PQstatus(connection.get()), CONNECTION_OK);
+    set_pg_test_writer_generation(connection.get());
     const auto execute = [&](const char* sql) {
         std::unique_ptr<PGresult, decltype(&PQclear)> result(PQexec(connection.get(), sql), PQclear);
         ASSERT_EQ(PQresultStatus(result.get()), PGRES_COMMAND_OK);
@@ -5571,10 +6756,11 @@ TEST(ProgramTransitionStoreTest, PostgreSQLStoredHistoryChecksFollowAppendsAndUn
         GTEST_SKIP() << "NEOGRAPH_TEST_POSTGRES_URL not set; skipping PostgreSQL transition test.";
     }
     reset_postgres_transition_schema(url);
-    OwnedTransitionStore<PostgreSQLProgramTransitionStore> first(url);
-    OwnedTransitionStore<PostgreSQLProgramTransitionStore> second(url);
+    OwnedTransitionStore<PostgreSQLProgramTransitionStore> first(url, postgres_v2_options());
+    OwnedTransitionStore<PostgreSQLProgramTransitionStore> second(url, postgres_v2_options());
     std::unique_ptr<PGconn, decltype(&PQfinish)> connection(PQconnectdb(url), PQfinish);
     ASSERT_EQ(PQstatus(connection.get()), CONNECTION_OK);
+    set_pg_test_writer_generation(connection.get());
     const auto corrupt_context = [&](const std::string& run_id, std::uint64_t seq,
                                      const std::string& bytes) {
         const auto        seq_str   = std::to_string(seq);
@@ -5603,6 +6789,32 @@ TEST(ProgramTransitionStoreTest, PostgreSQLStoredHistoryChecksFollowAppendsAndUn
     };
     check_stored_history_checks_follow_appends_and_unvouched_heads(
         first, second, corrupt_context, corrupt_hook, "pg-vouch");
+}
+
+TEST(ProgramTransitionStoreTest, PostgreSQLStoredContextChainWithoutItsFirstEpochIsRefused) {
+    const auto* url = std::getenv("NEOGRAPH_TEST_POSTGRES_URL");
+    if (!url || !*url) {
+        GTEST_SKIP() << "NEOGRAPH_TEST_POSTGRES_URL not set; skipping PostgreSQL transition test.";
+    }
+    reset_postgres_transition_schema(url);
+    OwnedTransitionStore<PostgreSQLProgramTransitionStore> store(url, postgres_v2_options());
+    std::unique_ptr<PGconn, decltype(&PQfinish)> connection(PQconnectdb(url), PQfinish);
+    ASSERT_EQ(PQstatus(connection.get()), CONNECTION_OK);
+    set_pg_test_writer_generation(connection.get());
+    check_stored_context_chain_without_its_first_epoch(
+        store,
+        [&](const std::string& run_id, std::uint64_t seq) {
+            const auto        seq_str   = std::to_string(seq);
+            const char*       values[2] = {run_id.c_str(), seq_str.c_str()};
+            std::unique_ptr<PGresult, decltype(&PQclear)> res(
+                PQexecParams(connection.get(),
+                             "DELETE FROM neograph_program_transition_context_log_v1 "
+                             "WHERE owner_scope = 'owner-a' AND run_id = $1 AND sequence = $2::bigint",
+                             2, nullptr, values, nullptr, nullptr, 0),
+                PQclear);
+            ASSERT_EQ(PQresultStatus(res.get()), PGRES_COMMAND_OK);
+        },
+        "pg-chain");
 }
 
 TEST(ProgramTransitionStoreTest, PostgreSQLReplacementEffectsHooksAndChildrenSurviveReopen) {
@@ -5724,7 +6936,7 @@ TEST(ProgramTransitionStoreTest, PostgreSQLOpenMaterializesTheChildrenOfAStoredR
     reset_postgres_transition_schema(url);  // drops the relation tables and the migration marker with them
     const auto start = relation_parent_start();
     {
-        OwnedTransitionStore<PostgreSQLProgramTransitionStore> store(url);
+        OwnedTransitionStore<PostgreSQLProgramTransitionStore> store(url, postgres_v2_options());
         ASSERT_EQ(store.compare_publish("owner-a", {}, 1, start), ProgramTransitionPublishResult::Published);
     }
     const auto dispatched   = relation_child("child-a", ProgramChildState::Dispatched);
@@ -5734,6 +6946,7 @@ TEST(ProgramTransitionStoreTest, PostgreSQLOpenMaterializesTheChildrenOfAStoredR
     {
         std::unique_ptr<PGconn, decltype(&PQfinish)> connection(PQconnectdb(url), PQfinish);
         ASSERT_EQ(PQstatus(connection.get()), CONNECTION_OK);
+        set_pg_test_writer_generation(connection.get());
         const char* values[1] = {legacy_bytes.c_str()};
         std::unique_ptr<PGresult, decltype(&PQclear)> update(
             PQexecParams(connection.get(),
@@ -5746,7 +6959,7 @@ TEST(ProgramTransitionStoreTest, PostgreSQLOpenMaterializesTheChildrenOfAStoredR
         ASSERT_EQ(PQresultStatus(drop.get()), PGRES_COMMAND_OK);
     }
     for (int open = 0; open < 2; ++open) {  // the second open finds the marker and writes nothing
-        OwnedTransitionStore<PostgreSQLProgramTransitionStore> store(url);
+        OwnedTransitionStore<PostgreSQLProgramTransitionStore> store(url, postgres_v2_options());
         const auto head = store.load_child_relation_head("owner-a", "run-1");
         ASSERT_TRUE(head.has_value());
         EXPECT_EQ(head->count(), 2U);
@@ -5769,11 +6982,138 @@ TEST(ProgramTransitionStoreTest, PostgreSQLOpenMaterializesTheChildrenOfAStoredR
     }
 }
 
+TEST(ProgramTransitionStoreTest, PostgreSQLRoundTripsExplicitShallowRunRecordsAndChildRelations) {
+    const auto* url = std::getenv("NEOGRAPH_TEST_POSTGRES_URL");
+    if (!url || !*url) {
+        GTEST_SKIP() << "NEOGRAPH_TEST_POSTGRES_URL not set; skipping PostgreSQL transition test.";
+    }
+    reset_postgres_transition_schema(url);
+
+    auto parent       = relation_parent_start();
+    parent.run_record = ProgramRunRecord::create(
+        copy_run_record_data(parent.run_record), IdentityRule::Shallow);
+    attach_initial_lineage(parent);
+
+    auto spawn       = relation_spawn_publication("child-1", 1);
+    spawn.run_record = ProgramRunRecord::create(
+        copy_run_record_data(spawn.run_record), IdentityRule::Shallow);
+    attach_child_lineage(spawn);
+
+    auto terminal       = relation_child_terminal(spawn, "child-1");
+    terminal.run_record = ProgramRunRecord::create(
+        copy_run_record_data(terminal.run_record), IdentityRule::Shallow);
+    attach_same_generation_lineage(terminal, *spawn.run_lineage);
+    ProgramChildRelationPart completion_part;
+    completion_part.completion = ProgramChildRelationCompletion{
+        "run-1", 1, 1, relation_child_after(relation_child("child-1"), ProgramChildState::Completed)};
+    terminal.child_relations = std::move(completion_part);
+
+    auto f2_start       = start_publication_for("run-f2", digest('1'), digest('2'), budget(), 10);
+    f2_start.run_record = ProgramRunRecord::create(
+        copy_run_record_data(f2_start.run_record), IdentityRule::Shallow);
+    std::optional<ProgramTransitionPublication> f2_taken;
+
+    std::vector<ProgramChildRelation> expected_v2_rows;
+    {
+        OwnedTransitionStore<PostgreSQLProgramTransitionStore> store(url, postgres_v2_options());
+        ASSERT_EQ(store.compare_publish("owner-a", {}, 1, parent),
+                  ProgramTransitionPublishResult::Published);
+        ASSERT_EQ(store.compare_publish("owner-a", {}, 1, parent),
+                  ProgramTransitionPublishResult::AlreadyPresent);
+        ASSERT_EQ(store.compare_publish("owner-a", {}, 1, spawn),
+                  ProgramTransitionPublishResult::Published);
+        ASSERT_EQ(store.insert_child_relation(
+                           "owner-a", "run-1", 1,
+                           relation_child("child-2", ProgramChildState::Publishing))
+                      .status,
+                  ProgramChildRelationStatus::Applied);
+        ASSERT_EQ(store.compare_publish("owner-a", spawn.journal_record.id, 1, terminal),
+                  ProgramTransitionPublishResult::Published);
+
+        ASSERT_EQ(store.compare_publish("owner-a", {}, 1, f2_start),
+                  ProgramTransitionPublishResult::Published);
+        ASSERT_EQ(store.compare_publish_takeover("owner-a", "run-f2", f2_start.journal_record.id, 1),
+                  ProgramTransitionPublishResult::Published);
+        const auto taken_head = store.load_run_publication_head("owner-a", "run-f2");
+        ASSERT_TRUE(taken_head.has_value());
+        auto f2_j = ProgramJournalRecord::create(
+            {taken_head->journal_record.id, "run-f2", digest('1'), digest('2'),
+             taken_head->journal_record.sequence + 1, {"root", ContinuationState::Running, 1, 2},
+             budget(), {}, std::nullopt, 20});
+        auto f2_data          = copy_run_record_data(taken_head->run_record);
+        f2_data.continuation  = f2_j.continuation;
+        f2_data.journal_head  = f2_j.id;
+        f2_data.updated_at_ms = 20;
+        f2_taken              = ProgramTransitionPublication{
+            ProgramRunRecord::create(std::move(f2_data), IdentityRule::Shallow),
+            std::move(f2_j), {}, {}};
+        ASSERT_EQ(store.compare_publish("owner-a", taken_head->journal_record.id, 2, *f2_taken),
+                  ProgramTransitionPublishResult::Published);
+
+        const auto stored_rows = store.load_child_relations("owner-a", "run-1");
+        ASSERT_EQ(stored_rows.size(), 2U);
+        expected_v2_rows.push_back(
+            ProgramChildRelation::create(stored_rows[0].data(), IdentityRule::Shallow));
+        expected_v2_rows.push_back(
+            ProgramChildRelation::create(stored_rows[1].data(), IdentityRule::Shallow));
+    }
+
+    {
+        std::unique_ptr<PGconn, decltype(&PQfinish)> connection(PQconnectdb(url), PQfinish);
+        ASSERT_EQ(PQstatus(connection.get()), CONNECTION_OK);
+        set_pg_test_writer_generation(connection.get());
+        for (const auto& v2_row : expected_v2_rows) {
+            const auto  bytes     = v2_row.serialize_canonical();
+            const char* values[2] = {bytes.c_str(), v2_row.child_run_id().c_str()};
+            std::unique_ptr<PGresult, decltype(&PQclear)> update(
+                PQexecParams(
+                    connection.get(),
+                    "UPDATE neograph_program_child_relations_v1 SET row_bytes = $1 "
+                    "WHERE owner_scope = 'owner-a' AND parent_run_id = 'run-1' AND child_run_id = $2",
+                    2, nullptr, values, nullptr, nullptr, 0),
+                PQclear);
+            ASSERT_EQ(PQresultStatus(update.get()), PGRES_COMMAND_OK);
+            EXPECT_STREQ(PQcmdTuples(update.get()), "1");
+        }
+    }
+
+    {
+        OwnedTransitionStore<PostgreSQLProgramTransitionStore> reopened(url, postgres_v2_options());
+        const auto loaded_parent = reopened.load("owner-a", "run-1");
+        ASSERT_TRUE(loaded_parent.has_value());
+        EXPECT_EQ(loaded_parent->id(), parent.run_record.id());
+        EXPECT_EQ(loaded_parent->serialize_canonical(), parent.run_record.serialize_canonical());
+
+        const auto loaded_child = reopened.load("owner-a", "child-1");
+        ASSERT_TRUE(loaded_child.has_value());
+        EXPECT_EQ(loaded_child->id(), terminal.run_record.id());
+        EXPECT_EQ(loaded_child->serialize_canonical(), terminal.run_record.serialize_canonical());
+
+        const auto loaded_f2 = reopened.load("owner-a", "run-f2");
+        ASSERT_TRUE(loaded_f2.has_value());
+        EXPECT_EQ(loaded_f2->id(), f2_taken->run_record.id());
+        EXPECT_EQ(loaded_f2->serialize_canonical(), f2_taken->run_record.serialize_canonical());
+
+        const auto rows = reopened.load_child_relations("owner-a", "run-1");
+        ASSERT_EQ(rows.size(), 2U);
+        for (std::size_t i = 0; i < 2U; ++i) {
+            EXPECT_EQ(rows[i].id(), expected_v2_rows[i].id());
+            EXPECT_EQ(rows[i].serialize_canonical(), expected_v2_rows[i].serialize_canonical());
+            EXPECT_EQ(json::parse(rows[i].serialize_canonical()).at("storage_schema_version").get<int>(),
+                      2);
+        }
+        const auto open_rows = reopened.load_child_relations("owner-a", "run-1", true);
+        ASSERT_EQ(open_rows.size(), 1U);
+        EXPECT_EQ(open_rows.front().id(), expected_v2_rows[1].id());
+    }
+}
+
 namespace {
 using PostgresTestStore = OwnedTransitionStore<PostgreSQLProgramTransitionStore>;
 
 PostgreSQLProgramTransitionStore::Options postgres_test_options(bool batched) {
     PostgreSQLProgramTransitionStore::Options options;
+    options.write_format        = 2;
     options.batched_publication = batched;
     return options;
 }
@@ -5931,6 +7271,106 @@ TEST_P(ProgramTransitionStoreConformance, StoreRefusesASkippedHookTransition) {
               ProgramTransitionPublishResult::Conflict);
 }
 
+// A run's hook heads come back in invocation-id order, one per invocation, whatever order the publications listed
+// them in.
+TEST_P(ProgramTransitionStoreConformance, HookHeadsAreReturnedInInvocationIdOrder) {
+    auto& store = primary_store();
+    std::vector<neograph::HookOutboxEntry> hooks{pending_hook_outbox_entry('d'),
+                                                 pending_hook_outbox_entry('e'),
+                                                 pending_hook_outbox_entry('f')};
+    std::sort(hooks.begin(), hooks.end(), [](const auto& left, const auto& right) {
+        return left.data().invocation.id() < right.data().invocation.id();
+    });
+    const auto& low    = hooks[0];
+    const auto& middle = hooks[1];
+    const auto& high   = hooks[2];
+    ASSERT_LT(low.data().invocation.id(), middle.data().invocation.id());
+    ASSERT_LT(middle.data().invocation.id(), high.data().invocation.id());
+    const auto stored_head_ids = [&] {
+        std::vector<std::string> ids;
+        for (const auto& head : store.load_hook_outbox_entries("owner-a", "run-1"))
+            ids.push_back(head.id());
+        return ids;
+    };
+
+    // The first publication lists its two invocations in descending id order.
+    auto initial = start_publication();
+    initial.hook_outbox_entries = {high, middle};
+    ASSERT_EQ(store.compare_publish("owner-a", {}, 1, initial),
+              ProgramTransitionPublishResult::Published);
+    EXPECT_EQ(stored_head_ids(), (std::vector<std::string>{middle.id(), high.id()}));
+
+    // The next one advances the invocation listed first before, and adds one whose id sorts before both.
+    auto dispatched_data             = high.data();
+    dispatched_data.state            = neograph::HookExecutionState::Dispatched;
+    dispatched_data.attempt_count    = high.data().attempt_count + 1;
+    dispatched_data.fencing_token    = high.data().fencing_token + 1;
+    dispatched_data.lease_expires_at = dispatched_data.deadline;
+    const auto high_dispatched = neograph::HookOutboxEntry::create(std::move(dispatched_data));
+    auto next = javascript_command_publication(initial, javascript_command_entry(1, false), 20);
+    next.hook_outbox_entries = {high_dispatched, low};
+    ASSERT_EQ(store.compare_publish("owner-a", initial.journal_record.id, 1, next),
+              ProgramTransitionPublishResult::Published);
+    EXPECT_EQ(stored_head_ids(),
+              (std::vector<std::string>{low.id(), middle.id(), high_dispatched.id()}));
+}
+
+// A run's hook head moves through its states over several publications: the store keeps the latest head of each
+// invocation, an invocation that a publication does not name keeps its head, and a run that never published a hook
+// has none.
+TEST_P(ProgramTransitionStoreConformance, HookHeadsKeepTheLatestHeadOfEachInvocationAcrossPublications) {
+    auto& store = primary_store();
+    EXPECT_TRUE(store.load_hook_outbox_entries("owner-a", "run-1").empty());
+    std::vector<neograph::HookOutboxEntry> hooks{pending_hook_outbox_entry('d'), pending_hook_outbox_entry('e')};
+    std::sort(hooks.begin(), hooks.end(), [](const auto& left, const auto& right) {
+        return left.data().invocation.id() < right.data().invocation.id();
+    });
+    const auto& low  = hooks[0];
+    const auto& high = hooks[1];
+    ASSERT_LT(low.data().invocation.id(), high.data().invocation.id());
+    const auto stored_head_ids = [&] {
+        std::vector<std::string> ids;
+        for (const auto& head : store.load_hook_outbox_entries("owner-a", "run-1")) ids.push_back(head.id());
+        return ids;
+    };
+
+    const auto initial = start_publication();
+    ASSERT_EQ(store.compare_publish("owner-a", {}, 1, initial), ProgramTransitionPublishResult::Published);
+    EXPECT_TRUE(stored_head_ids().empty());
+
+    auto first = javascript_command_publication(initial, javascript_command_entry(1, false), 20);
+    first.hook_outbox_entries = {high, low};
+    ASSERT_EQ(store.compare_publish("owner-a", initial.journal_record.id, 1, first),
+              ProgramTransitionPublishResult::Published);
+    EXPECT_EQ(stored_head_ids(), (std::vector<std::string>{low.id(), high.id()}));
+
+    auto dispatched_data             = low.data();
+    dispatched_data.state            = neograph::HookExecutionState::Dispatched;
+    dispatched_data.attempt_count    = low.data().attempt_count + 1;
+    dispatched_data.fencing_token    = low.data().fencing_token + 1;
+    dispatched_data.lease_expires_at = dispatched_data.deadline;
+    const auto low_dispatched        = neograph::HookOutboxEntry::create(std::move(dispatched_data));
+    auto second = javascript_command_publication(first, javascript_command_entry(2, true), 30);
+    second.hook_outbox_entries = {low_dispatched};
+    ASSERT_EQ(store.compare_publish("owner-a", first.journal_record.id, 1, second),
+              ProgramTransitionPublishResult::Published);
+    EXPECT_EQ(stored_head_ids(), (std::vector<std::string>{low_dispatched.id(), high.id()}));
+
+    const auto low_succeeded =
+        hook_outbox_entry_with_state(low_dispatched, neograph::HookExecutionState::Succeeded);
+    auto third = javascript_command_publication(second, javascript_command_entry(3, false, 2), 40);
+    third.hook_outbox_entries = {low_succeeded};
+    ASSERT_EQ(store.compare_publish("owner-a", second.journal_record.id, 1, third),
+              ProgramTransitionPublishResult::Published);
+    EXPECT_EQ(stored_head_ids(), (std::vector<std::string>{low_succeeded.id(), high.id()}));
+
+    // A publication that names no hook leaves every head as it is.
+    auto fourth = javascript_command_publication(third, javascript_command_entry(4, true, 2), 50);
+    ASSERT_EQ(store.compare_publish("owner-a", third.journal_record.id, 1, fourth),
+              ProgramTransitionPublishResult::Published);
+    EXPECT_EQ(stored_head_ids(), (std::vector<std::string>{low_succeeded.id(), high.id()}));
+}
+
 TEST_P(ProgramTransitionStoreConformance, TimedOutMandatoryHookBlocksReplacement) {
     auto& store = primary_store();
     const auto boundary = publish_replacement_boundary(store);
@@ -6045,7 +7485,7 @@ void expect_fault_leaves_state_then_retries(StoreDeployment&                    
 // committed state stays exactly as it was, and the same publication then publishes.
 TEST_P(ProgramTransitionStoreConformance, FailedWriteLeavesNoPartialPublication) {
     for (const auto stage : {WriteStage::Run, WriteStage::Events}) {
-        StoreDeployment dep(GetParam().backend, GetParam().form);
+        StoreDeployment dep = fresh_deployment();
         const auto      store = dep.blocking_transition_store();
         const auto      start = start_publication();
         ASSERT_EQ(store->compare_publish("owner-a", {}, 1, start),
@@ -6061,7 +7501,7 @@ TEST_P(ProgramTransitionStoreConformance, FailedWriteLeavesNoPartialPublication)
         EXPECT_EQ(store->load_events("owner-a", "run-1").size(), 2U);
     }
     {
-        StoreDeployment dep(GetParam().backend, GetParam().form);
+        StoreDeployment dep = fresh_deployment();
         const auto      store = dep.blocking_transition_store();
         const auto      start = start_publication();
         ASSERT_EQ(store->compare_publish("owner-a", {}, 1, start),
@@ -6076,7 +7516,7 @@ TEST_P(ProgramTransitionStoreConformance, FailedWriteLeavesNoPartialPublication)
         EXPECT_EQ(store->load_effects("owner-a", "run-1").size(), 1U);
     }
     {
-        StoreDeployment dep(GetParam().backend, GetParam().form);
+        StoreDeployment dep = fresh_deployment();
         const auto      store   = dep.blocking_transition_store();
         auto            initial = start_publication();
         initial.context_publication = context_publication(1);
@@ -6089,7 +7529,7 @@ TEST_P(ProgramTransitionStoreConformance, FailedWriteLeavesNoPartialPublication)
         EXPECT_EQ(store->load_context_publications("owner-a", "run-1").size(), 1U);
     }
     {
-        StoreDeployment dep(GetParam().backend, GetParam().form);
+        StoreDeployment dep = fresh_deployment();
         const auto      store   = dep.blocking_transition_store();
         auto            initial = start_publication();
         initial.hook_outbox_entries = {pending_hook_outbox_entry()};
@@ -6102,7 +7542,7 @@ TEST_P(ProgramTransitionStoreConformance, FailedWriteLeavesNoPartialPublication)
         EXPECT_EQ(store->load_hook_outbox_entries("owner-a", "run-1").size(), 1U);
     }
     {
-        StoreDeployment dep(GetParam().backend, GetParam().form);
+        StoreDeployment dep = fresh_deployment();
         const auto      store   = dep.blocking_transition_store();
         auto            initial = start_publication();
         attach_initial_lineage(initial);
@@ -6118,10 +7558,57 @@ TEST_P(ProgramTransitionStoreConformance, FailedWriteLeavesNoPartialPublication)
     }
 }
 
+// The steps of the v3 write that the in-memory store stages beside its own layout (and that the JavaScript backend reaches
+// through it): a fault at any of them leaves the committed state exactly as it was, and the same publication then
+// publishes. The point that fired is the armed one.
+TEST_P(ProgramTransitionStoreConformance, FaultAtAV3StepLeavesNoPartialPublication) {
+    if (!neograph::program::test_support::backend_has_v3_write_steps(GetParam().backend))
+        GTEST_SKIP() << "the backend has no v3 write steps";
+    for (const auto point : neograph::program::test_support::v3_publication_fault_points()) {
+        SCOPED_TRACE(static_cast<int>(point));
+        StoreDeployment dep(GetParam().backend, GetParam().form, GetParam().path,
+                            neograph::program::test_support::MemoryStoreKind::WithLayout);
+        const auto      store = dep.blocking_transition_store();
+        const auto      start = start_publication();
+        ASSERT_EQ(store->compare_publish("owner-a", {}, 1, start), ProgramTransitionPublishResult::Published);
+        const auto terminal = terminal_publication(start, ProgramTerminalStatus::Completed, ContinuationState::Completed);
+        dep.arm_v3_fault(point);
+        EXPECT_THROW((void)store->compare_publish("owner-a", start.journal_record.id, 1, terminal), std::runtime_error);
+        EXPECT_EQ(store->latest("owner-a", "run-1")->id, start.journal_record.id);
+        EXPECT_FALSE(store->load("owner-a", "run-1")->terminal_result());
+        EXPECT_EQ(store->load_events("owner-a", "run-1").size(), 1U);
+        EXPECT_EQ(store->compare_publish("owner-a", start.journal_record.id, 1, terminal),
+                  ProgramTransitionPublishResult::Published);
+        EXPECT_EQ(store->load_events("owner-a", "run-1").size(), 2U);
+    }
+}
+
+// A spawn stages a relation segment and a relation ref move besides the run's: a fault at either leaves the parent's
+// relation set and the child as they were.
+TEST_P(ProgramTransitionStoreConformance, FaultAtTheRelationStepsOfASpawnLeavesNoPartialPublication) {
+    if (!neograph::program::test_support::backend_has_v3_write_steps(GetParam().backend))
+        GTEST_SKIP() << "the backend has no v3 write steps";
+    for (const auto point : {ProgramTransitionFaultPoint::AfterRelationSegment, ProgramTransitionFaultPoint::AfterRelationRefMove}) {
+        SCOPED_TRACE(static_cast<int>(point));
+        StoreDeployment dep(GetParam().backend, GetParam().form, GetParam().path,
+                            neograph::program::test_support::MemoryStoreKind::WithLayout);
+        const auto      store = dep.blocking_transition_store();
+        ASSERT_EQ(store->compare_publish("owner-a", {}, 1, relation_parent_start()), ProgramTransitionPublishResult::Published);
+        const auto spawn = relation_spawn_publication("child-1", 1);
+        dep.arm_v3_fault(point);
+        EXPECT_THROW((void)store->compare_publish("owner-a", {}, 1, spawn), std::runtime_error);
+        EXPECT_FALSE(store->load("owner-a", "child-1").has_value());
+        EXPECT_FALSE(store->load_child_relation_head("owner-a", "run-1").has_value());
+        EXPECT_FALSE(store->load_child_relation("owner-a", "run-1", "child-1").has_value());
+        EXPECT_EQ(store->compare_publish("owner-a", {}, 1, spawn), ProgramTransitionPublishResult::Published);
+        EXPECT_EQ(store->load_child_relation_head("owner-a", "run-1")->count(), 1U);
+    }
+}
+
 // A replacement moves the source's context and hook ownership in the same unit as the new
 // generation: a failed write leaves the source as the only owner.
 TEST_P(ProgramTransitionStoreConformance, ChildRelationWritesCommitWithTheirPublicationOrNotAtAll) {
-    StoreDeployment dep(GetParam().backend, GetParam().form);
+    StoreDeployment dep = fresh_deployment();
     const auto      store = dep.blocking_transition_store();
     ASSERT_EQ(store->compare_publish("owner-a", {}, 1, relation_parent_start()),
               ProgramTransitionPublishResult::Published);
@@ -6138,7 +7625,7 @@ TEST_P(ProgramTransitionStoreConformance, ChildRelationWritesCommitWithTheirPubl
 TEST_P(ProgramTransitionStoreConformance, FailedWriteLeavesTheSourceAsTheOnlyOwnerAcrossAReplacement) {
     for (const auto stage : {WriteStage::Run, WriteStage::Context, WriteStage::Lineage}) {
         SCOPED_TRACE(neograph::program::test_support::write_stage_name(stage));
-        StoreDeployment dep(GetParam().backend, GetParam().form);
+        StoreDeployment dep = fresh_deployment();
         const auto      store_owner = dep.blocking_transition_store();
         auto&           store       = *store_owner;
         const auto source_context = context_publication(1);
@@ -6514,8 +8001,12 @@ Verdict verdict_of(ProgramTransitionPublishResult result) {
     case ProgramTransitionPublishResult::Published: return "Published";
     case ProgramTransitionPublishResult::AlreadyPresent: return "AlreadyPresent";
     case ProgramTransitionPublishResult::Conflict: return "Conflict";
+    case ProgramTransitionPublishResult::Stale: return "Stale";
+    case ProgramTransitionPublishResult::Unknown: return "Unknown";
+    case ProgramTransitionPublishResult::Collected: return "Collected";
+    case ProgramTransitionPublishResult::RetryableConflict: return "RetryableConflict";
     }
-    return "Unknown";
+    return "a value the enum does not name";
 }
 
 template <typename Call>
@@ -7065,7 +8556,7 @@ const std::vector<GoldenRow>& golden_rows() {
 TEST_P(ProgramTransitionStoreConformance, GoldenVerdictsAreTheSameOnEveryBackend) {
     for (const auto& row : golden_rows()) {
         SCOPED_TRACE(row.name);
-        StoreDeployment dep(GetParam().backend, GetParam().form);
+        StoreDeployment dep = fresh_deployment();
         const auto      store = dep.blocking_transition_store();
         EXPECT_EQ(row.run(*store), row.expected) << row.name;
     }
@@ -7074,7 +8565,7 @@ TEST_P(ProgramTransitionStoreConformance, GoldenVerdictsAreTheSameOnEveryBackend
 // Error kinds. A refusal is a Conflict, never an exception; a failed write is a
 // runtime_error; and nothing that is thrown leaves a partial publication behind.
 TEST_P(ProgramTransitionStoreConformance, ErrorsAreConflictsOrRuntimeErrors) {
-    StoreDeployment dep(GetParam().backend, GetParam().form);
+    StoreDeployment dep = fresh_deployment();
     const auto      store = dep.blocking_transition_store();
     const auto      start = start_publication();
     dep.arm_fault(WriteStage::Run);
@@ -7649,8 +9140,11 @@ TEST_P(ProgramTransitionStoreConformance,
     };
 
     auto verify_with_capacity = [&](std::size_t capacity) {
+        // The run record cache alone: a store that keeps decoded frames also keeps a run's head records with them,
+        // bounded by its kept budget (SqliteV3HeadContent.TwoHeadReadsShareTheKeptRunRecordAndNoneWithoutAKeptBudget),
+        // so the store this test reads through keeps none.
         auto store =
-            deployment().blocking_transition_store_with_run_record_cache_capacity(capacity);
+            deployment().blocking_transition_store_with_run_record_cache_capacity(capacity, std::int64_t{0});
         const std::string owner    = "owner-a";
         const std::string prefix   = "cap-" + std::to_string(capacity) + "-";
         const std::string run_1_id = prefix + "run-1";
@@ -7826,19 +9320,19 @@ TEST_P(ProgramTransitionStoreConformance,
     EXPECT_EQ(taken_journal->continuation.fence, 2U);
     EXPECT_EQ(taken_run->journal_head(), taken_journal->id);
 
-    // A second takeover with the old fence (or old journal head) is refused.
-    EXPECT_EQ(store->compare_publish_takeover("owner-a", "run-1", start.journal_record.id, 1),
-              ProgramTransitionPublishResult::Conflict);
-    EXPECT_EQ(store->compare_publish_takeover("owner-a", "run-1", taken_journal->id, 1),
-              ProgramTransitionPublishResult::Conflict);
+    // A second takeover with the old fence (or old journal head) is refused; the fence is below the stored one.
+    const auto below = deployment().verdict_below_stored_fence();
+    EXPECT_EQ(store->compare_publish_takeover("owner-a", "run-1", start.journal_record.id, 1), below);
+    EXPECT_EQ(store->compare_publish_takeover("owner-a", "run-1", taken_journal->id, 1), below);
 
     // A publication from the stale writer (carrying fence 1, even against the new journal head)
     // is refused.
     ProgramTransitionPublication taken_base{*taken_run, *taken_journal, {}, {}};
     const auto                   progressed_fence_2 =
         javascript_command_publication(taken_base, javascript_command_entry(1, false), 20);
-    EXPECT_EQ(store->compare_publish("owner-a", start.journal_record.id, 1, stale_progress),
-              ProgramTransitionPublishResult::Conflict);
+    EXPECT_EQ(store->compare_publish("owner-a", start.journal_record.id, 1, stale_progress), below);
+    // The publication carries fence 2 but names fence 1: the writer's own fences disagree, which is a refusal of the
+    // request, not a writer below the stored fence.
     EXPECT_EQ(store->compare_publish("owner-a", taken_journal->id, 1, progressed_fence_2),
               ProgramTransitionPublishResult::Conflict);
 
@@ -7853,8 +9347,7 @@ TEST_P(ProgramTransitionStoreConformance,
         javascript_command_publication(stale_base, javascript_command_entry(1, false), 20);
     ASSERT_EQ(stale_on_new_head.journal_record.previous_id, taken_journal->id);
     ASSERT_EQ(stale_on_new_head.journal_record.continuation.fence, 1U);
-    EXPECT_EQ(store->compare_publish("owner-a", taken_journal->id, 1, stale_on_new_head),
-              ProgramTransitionPublishResult::Conflict);
+    EXPECT_EQ(store->compare_publish("owner-a", taken_journal->id, 1, stale_on_new_head), below);
     EXPECT_EQ(store->compare_publish("owner-a", taken_journal->id, 2, stale_on_new_head),
               ProgramTransitionPublishResult::Conflict);
     const auto still_taken = store->load("owner-a", "run-1");
@@ -7884,8 +9377,7 @@ TEST_P(ProgramTransitionStoreConformance,
         javascript_command_publication(fence_2_base, javascript_command_entry(2, true), 30);
     ASSERT_EQ(fence_2_on_new_head.journal_record.previous_id, second_journal->id);
     ASSERT_EQ(fence_2_on_new_head.journal_record.continuation.fence, 2U);
-    EXPECT_EQ(store->compare_publish("owner-a", second_journal->id, 2, fence_2_on_new_head),
-              ProgramTransitionPublishResult::Conflict);
+    EXPECT_EQ(store->compare_publish("owner-a", second_journal->id, 2, fence_2_on_new_head), below);
     EXPECT_EQ(store->compare_publish("owner-a", second_journal->id, 3, fence_2_on_new_head),
               ProgramTransitionPublishResult::Conflict);
     const ProgramTransitionPublication fence_3_base{*second_run, *second_journal, {}, {}};
@@ -7929,6 +9421,148 @@ TEST_P(ProgramTransitionStoreConformance, AnOrdinaryPublicationCannotRaiseTheFen
     const auto same = javascript_command_publication(same_base, javascript_command_entry(1, false), 20);
     ASSERT_EQ(same.run_record.continuation().fence, 2U);
     EXPECT_EQ(store->compare_publish("owner-a", journal->id, 2, same), ProgramTransitionPublishResult::Published);
+}
+
+namespace {
+// What a run holds for the checks of the fence verdicts: the fence, the journal head and how many events it stored.
+struct StoredRunState {
+    std::uint64_t fence = 0;
+    std::string   journal_head;
+    std::size_t   events = 0;
+    bool operator==(const StoredRunState&) const = default;
+};
+
+StoredRunState stored_run_state(BlockingProgramTransitionStore& store, std::string_view run_id = "run-1") {
+    const auto run = store.load("owner-a", run_id);
+    if (!run) throw std::runtime_error("the run is not stored");
+    return {run->continuation().fence, run->journal_head(), store.load_events("owner-a", run_id, 0).size()};
+}
+}  // namespace
+
+// A writer whose fence is below the stored fence was superseded by a takeover. A backend that declares it answers Stale
+// (tests/fixtures/program_store_backends.h), the others answer Conflict. The answer writes nothing and leaves an armed
+// fault armed.
+TEST_P(ProgramTransitionStoreConformance, AWriterBelowTheStoredFenceGetsTheDeclaredVerdictAndWritesNothing) {
+    auto       store = deployment().blocking_transition_store();
+    const auto start = start_publication();
+    ASSERT_EQ(store->compare_publish("owner-a", {}, 1, start), ProgramTransitionPublishResult::Published);
+    const auto superseded_progress = javascript_command_publication(start, javascript_command_entry(1, false), 20);
+    ASSERT_EQ(store->compare_publish_takeover("owner-a", "run-1", start.journal_record.id, 1),
+              ProgramTransitionPublishResult::Published);
+    const auto taken_run     = store->load("owner-a", "run-1");
+    const auto taken_journal = store->latest("owner-a", "run-1");
+    ASSERT_TRUE(taken_run.has_value());
+    ASSERT_TRUE(taken_journal.has_value());
+    const auto before = stored_run_state(*store);
+    ASSERT_EQ(before.fence, 2U);
+
+    deployment().arm_fault(WriteStage::Run);
+    EXPECT_EQ(store->compare_publish("owner-a", start.journal_record.id, 1, superseded_progress),
+              deployment().verdict_below_stored_fence());
+    EXPECT_EQ(stored_run_state(*store), before);
+
+    // The fault the answer left armed fires at the next write that reaches the store's staging.
+    const ProgramTransitionPublication base{*taken_run, *taken_journal, {}, {}};
+    const auto next = javascript_command_publication(base, javascript_command_entry(1, false), 30);
+    EXPECT_THROW((void)store->compare_publish("owner-a", taken_journal->id, 2, next), std::runtime_error);
+    deployment().disarm_faults();
+    EXPECT_EQ(stored_run_state(*store), before);
+    EXPECT_EQ(store->compare_publish("owner-a", taken_journal->id, 2, next), ProgramTransitionPublishResult::Published);
+}
+
+TEST_P(ProgramTransitionStoreConformance, AWriterAboveTheStoredFenceIsAConflict) {
+    auto       store = deployment().blocking_transition_store();
+    const auto start = start_publication();
+    ASSERT_EQ(store->compare_publish("owner-a", {}, 1, start), ProgramTransitionPublishResult::Published);
+    const auto before = stored_run_state(*store);
+
+    auto raised_data               = copy_run_record_data(*store->load("owner-a", "run-1"));
+    raised_data.continuation.fence = 2;
+    const ProgramTransitionPublication raised_base{ProgramRunRecord::create(std::move(raised_data)),
+                                                   *store->latest("owner-a", "run-1"), {}, {}};
+    const auto raised = javascript_command_publication(raised_base, javascript_command_entry(1, false), 20);
+    const auto lower  = javascript_command_publication(start, javascript_command_entry(1, false), 20);
+    EXPECT_EQ(store->compare_publish("owner-a", start.journal_record.id, 2, lower),
+              ProgramTransitionPublishResult::Conflict);
+    EXPECT_EQ(store->compare_publish("owner-a", start.journal_record.id, 2, raised),
+              ProgramTransitionPublishResult::Conflict);
+    EXPECT_EQ(store->compare_publish_takeover("owner-a", "run-1", start.journal_record.id, 2),
+              ProgramTransitionPublishResult::Conflict);
+    EXPECT_EQ(stored_run_state(*store), before);
+}
+
+TEST_P(ProgramTransitionStoreConformance, AnEqualFenceWithAMovedHeadIsAConflict) {
+    auto       store = deployment().blocking_transition_store();
+    const auto start = start_publication();
+    ASSERT_EQ(store->compare_publish("owner-a", {}, 1, start), ProgramTransitionPublishResult::Published);
+    ASSERT_EQ(store->compare_publish("owner-a", start.journal_record.id, 1,
+                                     terminal_publication(start, ProgramTerminalStatus::Completed,
+                                                          ContinuationState::Completed)),
+              ProgramTransitionPublishResult::Published);
+    const auto before = stored_run_state(*store);
+    ASSERT_EQ(before.fence, 1U);
+
+    // Both name the fence the run still has and the head it had before the move.
+    EXPECT_EQ(store->compare_publish("owner-a", start.journal_record.id, 1,
+                                     terminal_publication(start, ProgramTerminalStatus::Failed,
+                                                          ContinuationState::Failed, 21)),
+              ProgramTransitionPublishResult::Conflict);
+    EXPECT_EQ(store->compare_publish_takeover("owner-a", "run-1", start.journal_record.id, 1),
+              ProgramTransitionPublishResult::Conflict);
+    EXPECT_EQ(stored_run_state(*store), before);
+}
+
+// The fence is compared before the stored bytes: an exact retry stays AlreadyPresent while its writer holds the stored
+// fence, and answers as a writer below the stored fence once a takeover raised it.
+TEST_P(ProgramTransitionStoreConformance, AnExactRetryOfAPrePublicationTakeoverGetsTheDeclaredVerdict) {
+    auto       store = deployment().blocking_transition_store();
+    const auto start = start_publication();
+    ASSERT_EQ(store->compare_publish("owner-a", {}, 1, start), ProgramTransitionPublishResult::Published);
+    const auto progress = javascript_command_publication(start, javascript_command_entry(1, false), 20);
+    ASSERT_EQ(store->compare_publish("owner-a", start.journal_record.id, 1, progress),
+              ProgramTransitionPublishResult::Published);
+    EXPECT_EQ(store->compare_publish("owner-a", start.journal_record.id, 1, progress),
+              ProgramTransitionPublishResult::AlreadyPresent);
+
+    ASSERT_EQ(store->compare_publish_takeover("owner-a", "run-1", progress.journal_record.id, 1),
+              ProgramTransitionPublishResult::Published);
+    const auto before = stored_run_state(*store);
+    ASSERT_EQ(before.fence, 2U);
+    EXPECT_EQ(store->compare_publish("owner-a", start.journal_record.id, 1, progress),
+              deployment().verdict_below_stored_fence());
+    EXPECT_EQ(stored_run_state(*store), before);
+}
+
+TEST_P(ProgramTransitionStoreConformance, ATakeoverBelowTheStoredFenceGetsTheDeclaredVerdict) {
+    auto       store = deployment().blocking_transition_store();
+    const auto start = start_publication();
+    ASSERT_EQ(store->compare_publish("owner-a", {}, 1, start), ProgramTransitionPublishResult::Published);
+    ASSERT_EQ(store->compare_publish_takeover("owner-a", "run-1", start.journal_record.id, 1),
+              ProgramTransitionPublishResult::Published);
+    const auto taken_journal = store->latest("owner-a", "run-1");
+    ASSERT_TRUE(taken_journal.has_value());
+    const auto before = stored_run_state(*store);
+    ASSERT_EQ(before.fence, 2U);
+
+    // The old fence, with the head it named and with the head the takeover wrote.
+    const auto below = deployment().verdict_below_stored_fence();
+    EXPECT_EQ(store->compare_publish_takeover("owner-a", "run-1", start.journal_record.id, 1), below);
+    EXPECT_EQ(store->compare_publish_takeover("owner-a", "run-1", taken_journal->id, 1), below);
+    EXPECT_EQ(stored_run_state(*store), before);
+
+    // The stored fence with a head that has moved, and a fence above the stored one, stay Conflicts.
+    EXPECT_EQ(store->compare_publish_takeover("owner-a", "run-1", start.journal_record.id, 2),
+              ProgramTransitionPublishResult::Conflict);
+    EXPECT_EQ(store->compare_publish_takeover("owner-a", "run-1", taken_journal->id, 3),
+              ProgramTransitionPublishResult::Conflict);
+    EXPECT_EQ(stored_run_state(*store), before);
+
+    // A run that is not stored has no fence to be below.
+    EXPECT_EQ(store->compare_publish_takeover("owner-a", "run-9", taken_journal->id, 1),
+              ProgramTransitionPublishResult::Conflict);
+    ASSERT_EQ(store->compare_publish_takeover("owner-a", "run-1", taken_journal->id, 2),
+              ProgramTransitionPublishResult::Published);
+    EXPECT_EQ(stored_run_state(*store).fence, 3U);
 }
 
 TEST_P(ProgramTransitionStoreConformance, TakeoverAdvancesTheLineageHead) {
@@ -8051,7 +9685,6 @@ TEST_P(ProgramTransitionStoreConformance,
 
     auto legacy_run_json =
         neograph::detail::parse_json_strict(start.run_record.serialize_canonical());
-    legacy_run_json["storage_schema_version"] = 6;
     legacy_run_json["continuation"] = without_key(legacy_run_json["continuation"], "fence");
     legacy_run_json["journal_head"] = legacy_journal.id;
     const auto legacy_run_body      = without_key(legacy_run_json, "id");
@@ -8132,6 +9765,92 @@ TEST(ProgramTransitionStoreTest, RunRecordCacheLruAndFailClosed) {
     EXPECT_THROW((void)disabled.parse("owner-a", "run-1", "broken"), std::exception);
 }
 
+// A write scope changes nothing in the cache while it is open; a discarded scope leaves the cache exactly as it was,
+// order included; a committed one leaves it as the same calls made outside a scope would have.
+TEST(ProgramTransitionStoreTest, RunRecordCacheWriteScopeAppliesInOrderOnCommitAndNothingOtherwise) {
+    using Cache = neograph::program::detail::RunRecordCache;
+    const auto pub_1   = start_publication_for("run-1", digest('1'), digest('2'), budget(), 10);
+    const auto pub_2   = start_publication_for("run-2", digest('1'), digest('2'), budget(), 20);
+    const auto pub_3   = start_publication_for("run-3", digest('1'), digest('2'), budget(), 30);
+    const auto bytes_1 = pub_1.run_record.serialize_canonical();
+    const auto bytes_2 = pub_2.run_record.serialize_canonical();
+    const auto bytes_3 = pub_3.run_record.serialize_canonical();
+    // The run ids and stored bytes the cache holds, most recent first.
+    const auto held = [](const Cache& cache) {
+        std::vector<std::pair<std::string, std::string>> out;
+        for (const auto& entry : cache.snapshot()) {
+            EXPECT_EQ(entry.record.run_id(), entry.run_id);
+            out.emplace_back(entry.run_id, entry.stored_bytes);
+        }
+        return out;
+    };
+    const auto calls = [&](Cache& cache) {
+        EXPECT_EQ(cache.parse("owner-a", "run-1", bytes_1).id(), pub_1.run_record.id());
+        EXPECT_EQ(cache.parse("owner-a", "run-3", bytes_3).id(), pub_3.run_record.id());
+        cache.erase("owner-a", "run-2");
+        EXPECT_EQ(cache.intern("owner-a", "run-2", pub_2.run_record).id(), pub_2.run_record.id());
+        EXPECT_EQ(cache.parse("owner-a", "run-1", bytes_1).id(), pub_1.run_record.id());
+    };
+
+    Cache cache(3);
+    cache.put("owner-a", "run-1", bytes_1, pub_1.run_record);
+    cache.put("owner-a", "run-2", bytes_2, pub_2.run_record);
+    const auto before = held(cache);
+    Cache      immediate(cache);
+    calls(immediate);
+
+    cache.open_write_scope();
+    EXPECT_TRUE(cache.write_scope_open());
+    EXPECT_THROW(cache.open_write_scope(), std::logic_error);
+    calls(cache);
+    EXPECT_EQ(held(cache), before) << "nothing changes while the scope is open";
+    EXPECT_EQ(cache.write_scope_entries(), 4U) << "one per call that returned a record: three served by a held entry, one decoded";
+    cache.discard_write_scope();
+    EXPECT_FALSE(cache.write_scope_open());
+    EXPECT_EQ(held(cache), before) << "a discarded scope leaves the cache as it was, order included";
+
+    cache.open_write_scope();
+    calls(cache);
+    cache.commit_write_scope();
+    EXPECT_EQ(held(cache), held(immediate)) << "a committed scope leaves what the calls made at once leave";
+
+    // A held entry that a read of the scope was served by, and that an earlier change of the same scope evicted, is put
+    // back when the scope commits, as the read would have put it after missing.
+    Cache small(1);
+    small.put("owner-a", "run-1", bytes_1, pub_1.run_record);
+    Cache small_immediate(small);
+    const auto evict_then_read = [&](Cache& c) {
+        EXPECT_EQ(c.parse("owner-a", "run-2", bytes_2).id(), pub_2.run_record.id());
+        EXPECT_EQ(c.parse("owner-a", "run-1", bytes_1).id(), pub_1.run_record.id());
+    };
+    evict_then_read(small_immediate);
+    small.open_write_scope();
+    evict_then_read(small);
+    small.commit_write_scope();
+    EXPECT_EQ(held(small), held(small_immediate));
+    ASSERT_EQ(held(small).size(), 1U);
+    EXPECT_EQ(held(small).front().first, "run-1");
+
+    // A read inside the scope is not served by an entry the same scope put: it decodes the bytes it is given.
+    Cache staged(2);
+    staged.open_write_scope();
+    staged.put("owner-a", "run-1", "unparseable-sentinel-1", pub_1.run_record);
+    EXPECT_THROW((void)staged.parse("owner-a", "run-1", "unparseable-sentinel-1"), std::exception);
+    EXPECT_EQ(staged.parse("owner-a", "run-1", bytes_1).id(), pub_1.run_record.id());
+    staged.commit_write_scope();
+    ASSERT_EQ(held(staged).size(), 1U);
+    EXPECT_EQ(held(staged).front().second, bytes_1);
+
+    // A cache of capacity 0 holds nothing in a scope either.
+    Cache disabled(0);
+    disabled.open_write_scope();
+    EXPECT_EQ(disabled.parse("owner-a", "run-1", bytes_1).id(), pub_1.run_record.id());
+    disabled.put("owner-a", "run-2", bytes_2, pub_2.run_record);
+    EXPECT_EQ(disabled.write_scope_entries(), 0U);
+    disabled.commit_write_scope();
+    EXPECT_TRUE(held(disabled).empty());
+}
+
 #ifdef NEOGRAPH_PROGRAM_TESTS_HAVE_SQLITE
 namespace {
 
@@ -8202,6 +9921,9 @@ void expect_sqlite_journal_mode_keeps_every_publication(SQLiteProgramTransitionS
 }  // namespace
 
 TEST(ProgramTransitionStoreTest, SQLiteWalModeReadsEveryCommittedPublicationAfterReopen) {
+#if defined(__EMSCRIPTEN__) || defined(__wasi__)
+    GTEST_SKIP() << "a WebAssembly host has no shared memory for the WAL index; the rollback journal is used there";
+#endif
     expect_sqlite_journal_mode_keeps_every_publication(SQLiteProgramTransitionStore::JournalMode::Wal, "wal");
 }
 
@@ -8220,10 +9942,22 @@ void expect_sorted_and_unique(const neograph::program::detail::transition::Publi
         return std::adjacent_find(values.begin(), values.end(),
                                   [](const auto& a, const auto& b) { return !(a < b); }) == values.end();
     };
+    const auto lock_ids_match = [](const std::vector<neograph::program::detail::transition::StreamLock>& locks,
+                                   const std::vector<std::string>&                                       ids) {
+        if (locks.size() != ids.size()) return false;
+        for (std::size_t i = 0; i < ids.size(); ++i) {
+            if (locks[i].id != ids[i]) return false;
+        }
+        return true;
+    };
     EXPECT_TRUE(strictly_ascending(plan.lineage_ids));
     EXPECT_TRUE(strictly_ascending(plan.run_ids));
     EXPECT_TRUE(strictly_ascending(plan.relation_parent_ids));
     EXPECT_TRUE(strictly_ascending(plan.relation_rows));
+    EXPECT_TRUE(lock_ids_match(plan.lineage_locks, plan.lineage_ids));
+    EXPECT_TRUE(lock_ids_match(plan.run_locks, plan.run_ids));
+    EXPECT_TRUE(lock_ids_match(plan.relation_locks, plan.relation_parent_ids));
+    EXPECT_TRUE(strictly_ascending(plan.generation_runs));
 }
 
 std::vector<std::string> sorted(std::vector<std::string> values) {
@@ -8252,7 +9986,8 @@ TEST(ProgramTransitionStoreTest, PostgreSQLPublicationPlanLocksInOneOrder) {
     ASSERT_EQ(spawn_plan.relation_rows.size(), 1U);
     EXPECT_EQ(spawn_plan.relation_rows.front(), std::make_pair(std::string("run-1"), std::string("child-1")));
 
-    // A completion names the child's lineage only when the row records a generation that produced the result.
+    // A completion always locks the parent's lineage and run (`Share`) alongside the child's run (`Update`), and
+    // names the child's lineage and generation run only when the row records a generation that produced the result.
     auto terminal = relation_child_terminal(relation_spawn_publication("child-1", 1), "child-1");
     ProgramChildRelationPart part;
     part.completion = ProgramChildRelationCompletion{
@@ -8260,14 +9995,24 @@ TEST(ProgramTransitionStoreTest, PostgreSQLPublicationPlanLocksInOneOrder) {
     terminal.child_relations = part;
     const auto without_generation = plan_of(terminal);
     expect_sorted_and_unique(without_generation);
-    EXPECT_TRUE(without_generation.lineage_ids.empty());
+    namespace transition = neograph::program::detail::transition;
+    EXPECT_EQ(without_generation.lineage_ids, (std::vector<std::string>{lineage_of("run-1")}));
+    EXPECT_EQ(without_generation.lineage_locks,
+              (std::vector<transition::StreamLock>{{lineage_of("run-1"), transition::LockMode::Share}}));
+    EXPECT_EQ(without_generation.run_ids, (std::vector<std::string>{"child-1", "run-1"}));
+    EXPECT_EQ(without_generation.run_locks,
+              (std::vector<transition::StreamLock>{{"child-1", transition::LockMode::Update},
+                                                   {"run-1", transition::LockMode::Share}}));
     EXPECT_EQ(without_generation.relation_parent_ids, (std::vector<std::string>{"child-1", "run-1"}));
     ASSERT_EQ(without_generation.relation_rows.size(), 1U);
+    EXPECT_TRUE(without_generation.generation_runs.empty());
     terminal.child_relations->completion->child.terminal_generation = 2;
     const auto with_generation = plan_of(terminal);
     expect_sorted_and_unique(with_generation);
-    EXPECT_EQ(with_generation.lineage_ids, (std::vector<std::string>{lineage_of("child-1")}));
-    EXPECT_EQ(with_generation.run_ids, (std::vector<std::string>{"child-1"}));
+    EXPECT_EQ(with_generation.lineage_ids, sorted({lineage_of("child-1"), lineage_of("run-1")}));
+    EXPECT_EQ(with_generation.run_ids, (std::vector<std::string>{"child-1", "run-1"}));
+    EXPECT_EQ(with_generation.generation_runs,
+              (std::vector<std::pair<std::string, std::uint64_t>>{{lineage_of("child-1"), 2U}}));
 
     // A fork also locks the source lineage it debits; a recorded replay also locks its source lineage and run.
     auto source = start_publication();
@@ -8385,6 +10130,7 @@ constexpr PostgresPublicationPath POSTGRES_PATHS[] = {
 
 PostgreSQLProgramTransitionStore::Options postgres_path_options(const PostgresPublicationPath& path) {
     PostgreSQLProgramTransitionStore::Options options;
+    options.write_format        = 2;
     options.batched_publication = path.batched;
     options.use_pipeline        = path.pipeline;
     return options;
@@ -8396,11 +10142,15 @@ std::string postgres_verdict(const std::function<ProgramTransitionPublishResult(
         case ProgramTransitionPublishResult::Published: return "Published";
         case ProgramTransitionPublishResult::AlreadyPresent: return "AlreadyPresent";
         case ProgramTransitionPublishResult::Conflict: return "Conflict";
+        case ProgramTransitionPublishResult::Stale: return "Stale";
+        case ProgramTransitionPublishResult::Unknown: return "Unknown";
+        case ProgramTransitionPublishResult::Collected: return "Collected";
+        case ProgramTransitionPublishResult::RetryableConflict: return "RetryableConflict";
         }
     } catch (const std::exception& error) {
         return std::string("throws ") + error.what();
     }
-    return "unknown";
+    return "a value the enum does not name";
 }
 
 // Every row of one table, as the server writes it, in an order that does not depend on how the rows were written.
@@ -9280,3 +11030,2301 @@ TEST(ProgramTransitionStoreTest, PostgreSQLRefusesASelfParentRelationBeforeAnySt
     EXPECT_EQ(store.store().statements_sent(), statements_before) << "refused before any statement is sent";
 }
 #endif
+
+// ---------------------------------------------------------------------------
+// The context-chain check and the hook-head fold every transition store shares (transition_history_fold.h). They
+// take typed records in append order.
+// ---------------------------------------------------------------------------
+namespace {
+namespace history_fold = neograph::program::detail::transition;
+
+// Epochs 1..length of run-1, each naming the one before it.
+std::vector<ProgramContextPublication> intact_context_chain(std::size_t length) {
+    std::vector<ProgramContextPublication> chain;
+    for (std::uint64_t sequence = 1; sequence <= length; ++sequence) {
+        chain.push_back(context_publication(
+            sequence, chain.empty() ? std::nullopt : std::optional<std::string>(chain.back().epoch.id())));
+    }
+    return chain;
+}
+
+// The pending hook head of three invocations of run-1, in invocation-id order.
+std::array<neograph::HookOutboxEntry, 3> pending_hooks_in_id_order() {
+    std::array<neograph::HookOutboxEntry, 3> hooks{pending_hook_outbox_entry('d'), pending_hook_outbox_entry('e'),
+                                                   pending_hook_outbox_entry('f')};
+    std::sort(hooks.begin(), hooks.end(), [](const auto& left, const auto& right) {
+        return left.data().invocation.id() < right.data().invocation.id();
+    });
+    return hooks;
+}
+
+// The head that follows a pending one: its one fenced attempt, leased up to the deadline.
+neograph::HookOutboxEntry dispatched_hook_of(const neograph::HookOutboxEntry& pending) {
+    auto data             = pending.data();
+    data.state            = neograph::HookExecutionState::Dispatched;
+    data.attempt_count    = pending.data().attempt_count + 1;
+    data.fencing_token    = pending.data().fencing_token + 1;
+    data.lease_expires_at = data.deadline;
+    return neograph::HookOutboxEntry::create(std::move(data));
+}
+
+std::vector<std::string> ids_of(const std::vector<neograph::HookOutboxEntry>& heads) {
+    std::vector<std::string> ids;
+    for (const auto& head : heads) ids.push_back(head.id());
+    return ids;
+}
+}  // namespace
+
+TEST(ProgramTransitionHistoryFoldTest, ContextChainOfNoEpochsOneEpochAndSeveralIsIntact) {
+    for (const std::size_t length : {0U, 1U, 2U, 5U})
+        EXPECT_TRUE(history_fold::context_chain_is_intact(intact_context_chain(length))) << length;
+}
+
+// An epoch cannot be built with sequence 1 and a predecessor, or with a later sequence and none, so a chain that does
+// not start at its first epoch starts at a later epoch that names one that is not stored.
+TEST(ProgramTransitionHistoryFoldTest, ContextChainThatDoesNotStartAtItsFirstEpochIsBroken) {
+    const auto second = context_publication(2, digest('e'));
+    EXPECT_FALSE(history_fold::context_chain_is_intact({second}));
+    const auto third = context_publication(3, second.epoch.id());
+    EXPECT_FALSE(history_fold::context_chain_is_intact({second, third}));
+}
+
+TEST(ProgramTransitionHistoryFoldTest, ContextChainBrokenInTheMiddleIsRefused) {
+    const auto chain = intact_context_chain(4);
+    // The third epoch names an epoch that is not the second.
+    EXPECT_FALSE(history_fold::context_chain_is_intact(
+        {chain[0], chain[1], context_publication(3, digest('e')), chain[3]}));
+    // The second epoch is missing.
+    EXPECT_FALSE(history_fold::context_chain_is_intact({chain[0], chain[2], chain[3]}));
+    // Two epochs are swapped.
+    EXPECT_FALSE(history_fold::context_chain_is_intact({chain[0], chain[2], chain[1], chain[3]}));
+}
+
+TEST(ProgramTransitionHistoryFoldTest, ContextChainBrokenAtItsLastEpochIsRefused) {
+    const auto chain = intact_context_chain(3);
+    // The last epoch names the first instead of the second.
+    EXPECT_FALSE(history_fold::context_chain_is_intact(
+        {chain[0], chain[1], context_publication(3, chain[0].epoch.id())}));
+    // The last epoch is the second one again.
+    EXPECT_FALSE(history_fold::context_chain_is_intact({chain[0], chain[1], chain[1]}));
+}
+
+// A claim to extend the predecessor's request prefix has to hold for every epoch of the chain.
+TEST(ProgramTransitionHistoryFoldTest, ContextChainWithAnExtendsClaimThatDoesNotHoldIsBroken) {
+    const auto skill   = context_skill("Verify before editing.");
+    const auto first   = ordered_context_publication(1, std::nullopt, 3, {skill, context_note("reading 1")}, std::nullopt);
+    const auto grown   = ordered_context_publication(2, first.epoch.id(), 5, {skill, context_note("reading 2")},
+                                                     ContextPrefixClaim::Extends);
+    const auto stalled = ordered_context_publication(2, first.epoch.id(), 3, {skill, context_note("reading 2")},
+                                                     ContextPrefixClaim::Extends);
+    EXPECT_TRUE(history_fold::context_chain_is_intact({first, grown}));
+    EXPECT_FALSE(history_fold::context_chain_is_intact({first, stalled}));
+}
+
+TEST(ProgramTransitionHistoryFoldTest, HookHeadFoldOfNoEntriesHasNoHeads) {
+    history_fold::HookHeadFold folded;
+    EXPECT_TRUE(std::move(folded).heads().empty());
+}
+
+TEST(ProgramTransitionHistoryFoldTest, HookHeadFoldOfOneEntryHoldsIt) {
+    const auto run     = start_publication().run_record;
+    const auto pending = pending_hook_outbox_entry();
+    history_fold::HookHeadFold folded;
+    ASSERT_TRUE(folded.append_checked(pending, run));
+    EXPECT_EQ(ids_of(std::move(folded).heads()), (std::vector<std::string>{pending.id()}));
+}
+
+TEST(ProgramTransitionHistoryFoldTest, HookHeadFoldKeepsTheLatestHeadOfEachInvocationInInvocationIdOrder) {
+    const auto run                 = start_publication().run_record;
+    const auto [low, middle, high] = pending_hooks_in_id_order();
+    const auto high_dispatched     = dispatched_hook_of(high);
+    const auto high_succeeded =
+        hook_outbox_entry_with_state(high_dispatched, neograph::HookExecutionState::Succeeded);
+    history_fold::HookHeadFold folded;
+    // The highest id first, advanced twice between the others.
+    for (const auto* entry : {&high, &middle, &high_dispatched, &low, &high_succeeded})
+        ASSERT_TRUE(folded.append_checked(*entry, run));
+    EXPECT_EQ(ids_of(std::move(folded).heads()),
+              (std::vector<std::string>{low.id(), middle.id(), high_succeeded.id()}));
+}
+
+TEST(ProgramTransitionHistoryFoldTest, HookHeadFoldRefusesAnEntryThatDoesNotFollowItsHeadAndKeepsTheHead) {
+    const auto run       = start_publication().run_record;
+    const auto pending   = pending_hook_outbox_entry();
+    const auto succeeded = hook_outbox_entry_with_state(pending, neograph::HookExecutionState::Succeeded);
+    const auto dispatched = dispatched_hook_of(pending);
+    history_fold::HookHeadFold folded;
+    ASSERT_TRUE(folded.append_checked(pending, run));
+    EXPECT_FALSE(folded.append_checked(succeeded, run));  // skips Dispatched
+    EXPECT_FALSE(folded.append_checked(pending, run));    // the head again
+    // Had a refused entry replaced the head, Succeeded would be terminal and Dispatched could not follow it.
+    ASSERT_TRUE(folded.append_checked(dispatched, run));
+    EXPECT_EQ(ids_of(std::move(folded).heads()), (std::vector<std::string>{dispatched.id()}));
+}
+
+// An invocation with no head yet takes any first entry that binds the run, whatever its state.
+TEST(ProgramTransitionHistoryFoldTest, HookHeadFoldTakesAnyFirstEntryOfAnInvocation) {
+    const auto run        = start_publication().run_record;
+    const auto dispatched = dispatched_hook_of(pending_hook_outbox_entry());
+    history_fold::HookHeadFold folded;
+    ASSERT_TRUE(folded.append_checked(dispatched, run));
+    EXPECT_EQ(ids_of(std::move(folded).heads()), (std::vector<std::string>{dispatched.id()}));
+}
+
+// An entry that does not bind the run is not a refusal the fold answers: what the validator throws propagates.
+TEST(ProgramTransitionHistoryFoldTest, HookHeadFoldLetsAnEntryOfAnotherRunThrow) {
+    const auto other_run = start_publication_for("run-2", digest('1'), digest('2'), budget(), 10).run_record;
+    history_fold::HookHeadFold folded;
+    EXPECT_THROW((void)folded.append_checked(pending_hook_outbox_entry(), other_run), std::invalid_argument);
+}
+
+TEST(ProgramTransitionHistoryFoldTest, HookHeadFoldStartedFromHeadsTakesTheLaterHeadOfAnInvocation) {
+    const auto pending    = pending_hook_outbox_entry();
+    const auto dispatched = dispatched_hook_of(pending);
+    history_fold::HookHeadFold folded(std::vector<neograph::HookOutboxEntry>{pending, dispatched});
+    EXPECT_EQ(ids_of(std::move(folded).heads()), (std::vector<std::string>{dispatched.id()}));
+}
+
+TEST(ProgramTransitionHistoryFoldTest, HookHeadsAfterAPublicationReplaceTheNamedHeadsAndKeepInvocationIdOrder) {
+    const auto [low, middle, high] = pending_hooks_in_id_order();
+    const std::vector<neograph::HookOutboxEntry> heads{low, high};
+    EXPECT_EQ(ids_of(history_fold::hook_heads_after(heads, {})), ids_of(heads));
+
+    const auto high_dispatched = dispatched_hook_of(high);
+    EXPECT_EQ(ids_of(history_fold::hook_heads_after(heads, {high_dispatched, middle})),
+              (std::vector<std::string>{low.id(), middle.id(), high_dispatched.id()}));
+
+    // The merge does not check the step: the publication was validated before it reached the store.
+    const auto high_succeeded = hook_outbox_entry_with_state(high, neograph::HookExecutionState::Succeeded);
+    EXPECT_EQ(ids_of(history_fold::hook_heads_after(heads, {high_succeeded})),
+              (std::vector<std::string>{low.id(), high_succeeded.id()}));
+}
+
+// The limits of a publication's text. Each record in it is checked when it is written; the publication nests them a level
+// or more deeper and charges them together. The writer refuses a publication whose text the parser would refuse, so every
+// store either refuses it before it writes anything, or stores one that it reads back and continues.
+namespace {
+json input_nested(std::size_t levels) {
+    std::string text(levels, '[');
+    text += "1";
+    text += std::string(levels, ']');
+    return json::parse(text, levels + 1);
+}
+json input_string(std::size_t length) { return json(std::string(length, 'a')); }
+json input_members(std::size_t count) {
+    std::string text = "[";
+    for (std::size_t i = 0; i < count; ++i) text += i == 0 ? "1" : ",1";
+    text += "]";
+    return json::parse(text);
+}
+
+// The first publication of run-1, with a lineage, whose invocation carries `input`.
+ProgramTransitionPublication start_with_input(const json& input) {
+    auto journal = start_journal();
+    auto data    = copy_run_record_data(start_run(journal));
+    data.invocation.input = input;
+    ProgramTransitionPublication publication{ProgramRunRecord::create(std::move(data)), journal,
+                                             {event(1, ProgramEventKind::Started, ProgramStartedEvent{budget()})}, {}};
+    attach_initial_lineage(publication);
+    return publication;
+}
+
+struct InputShape {
+    std::function<json(std::size_t)> make;
+    std::size_t                      upper;  // a size the writer refuses
+};
+
+bool writer_accepts(const InputShape& shape, std::size_t size) {
+    try {
+        (void)start_with_input(shape.make(size)).serialize_canonical();
+        return true;
+    } catch (const std::invalid_argument&) {
+        return false;
+    }
+}
+
+// The largest size of `shape` whose publication the writer accepts.
+std::size_t largest_accepted(const InputShape& shape) {
+    std::size_t low = 1, high = shape.upper;
+    if (!writer_accepts(shape, low) || writer_accepts(shape, high)) throw std::logic_error("the shape has no bound");
+    while (high - low > 1) {
+        const std::size_t middle = low + (high - low) / 2;
+        (writer_accepts(shape, middle) ? low : high) = middle;
+    }
+    return low;
+}
+
+const InputShape& nesting_shape() {
+    static const InputShape shape{input_nested, 2 * neograph::detail::MAX_JSON_DEPTH};
+    return shape;
+}
+const InputShape& string_shape() {
+    static const InputShape shape{input_string, neograph::detail::MAX_JSON_BYTES};
+    return shape;
+}
+const InputShape& members_shape() {
+    static const InputShape shape{input_members, neograph::detail::MAX_JSON_BYTES / 8};
+    return shape;
+}
+std::size_t deepest_nesting() {
+    static const std::size_t size = largest_accepted(nesting_shape());
+    return size;
+}
+std::size_t longest_string() {
+    static const std::size_t size = largest_accepted(string_shape());
+    return size;
+}
+std::size_t most_members() {
+    static const std::size_t size = largest_accepted(members_shape());
+    return size;
+}
+
+using neograph::detail::JsonLimit;
+using neograph::program::test_support::StoreBackend;
+
+// The one place that reads a thrown limit: a publication over a stored document's limits raises
+// neograph::detail::JsonLimitExceeded, carried out of the store unchanged, and the limit it names is read from the
+// typed value, never from the message text.
+template <class Fn>
+void expect_limit_throw(JsonLimit expected, Fn&& fn) {
+    try {
+        fn();
+        ADD_FAILURE() << "expected a JsonLimitExceeded";
+    } catch (const neograph::detail::JsonLimitExceeded& limit) {
+        EXPECT_EQ(limit.limit(), expected);
+    } catch (const std::exception& error) {
+        ADD_FAILURE() << "expected a JsonLimitExceeded, caught: " << error.what();
+    }
+}
+
+class ProgramTransitionTextLimits : public ProgramTransitionStoreConformance {
+protected:
+    // The publication is stored, read back before and after a restart, and the run continues.
+    void expect_stored_and_continued(const ProgramTransitionPublication& start) {
+        const auto text = start.serialize_canonical();
+        EXPECT_EQ(ProgramTransitionPublication::parse(text).serialize_canonical(), text);
+        ASSERT_EQ(primary_store().compare_publish("owner-a", {}, 1, start), ProgramTransitionPublishResult::Published);
+        auto second = next_publication_with_fences(start, 1, 1);
+        attach_same_generation_lineage(second, *start.run_lineage);
+        EXPECT_EQ(primary_store().compare_publish("owner-a", start.journal_record.id, 1, second),
+                  ProgramTransitionPublishResult::Published);
+        for (int pass = 0; pass < 2; ++pass) {
+            SCOPED_TRACE(pass == 0 ? "before a restart" : "after a restart");
+            const auto run = primary_store().load("owner-a", "run-1");
+            ASSERT_TRUE(run.has_value());
+            EXPECT_EQ(run->id(), second.run_record.id());
+            const auto latest = primary_store().latest("owner-a", "run-1");
+            ASSERT_TRUE(latest.has_value());
+            EXPECT_EQ(latest->id, second.journal_record.id);
+            const auto initial =
+                primary_store().load_generation_initial_publication("owner-a", start.run_lineage->lineage_id(), 1);
+            ASSERT_TRUE(initial.has_value());
+            EXPECT_EQ(initial->serialize_canonical(), text);
+            restart_store();
+        }
+    }
+    // The first publication of a run is over the limit: its text raises the typed limit, the store raises the same
+    // limit instead of a Conflict, and nothing is stored.
+    void expect_first_publication_refused(const ProgramTransitionPublication& over, JsonLimit limit) {
+        expect_limit_throw(limit, [&] { (void)over.serialize_canonical(); });
+        expect_limit_throw(limit, [&] { (void)primary_store().compare_publish("owner-a", {}, 1, over); });
+        EXPECT_FALSE(primary_store().load("owner-a", "run-1").has_value());
+        EXPECT_FALSE(primary_store().latest("owner-a", "run-1").has_value());
+    }
+};
+
+INSTANTIATE_TEST_SUITE_P(
+    Backends, ProgramTransitionTextLimits,
+    ::testing::ValuesIn(neograph::program::test_support::transition_store_cases()),
+    [](const ::testing::TestParamInfo<StoreCase>& info) {
+        return neograph::program::test_support::case_name(info.param);
+    });
+}  // namespace
+
+// Every store: the depth shape, accepted at the boundary and refused one level deeper.
+TEST_P(ProgramTransitionTextLimits, TheDeepestInputTheWriterAcceptsIsStoredReadBackAndContinued) {
+    expect_stored_and_continued(start_with_input(input_nested(deepest_nesting())));
+}
+TEST_P(ProgramTransitionTextLimits, AnInputOneLevelDeeperIsRefusedAsTheTypedLimit) {
+    expect_first_publication_refused(start_with_input(input_nested(deepest_nesting() + 1)), JsonLimit::Depth);
+}
+// Every store: a run exists, and its later publication is over the limit: the store raises the typed limit, the stored
+// run is unchanged (still its start, not terminal), and the head does not move.
+TEST_P(ProgramTransitionTextLimits, ALaterPublicationOverTheLimitLeavesTheRunUnchanged) {
+    auto start = start_with_input(input_nested(deepest_nesting()));
+    ASSERT_EQ(primary_store().compare_publish("owner-a", {}, 1, start), ProgramTransitionPublishResult::Published);
+    const auto over = start_with_input(input_nested(deepest_nesting() + 1));
+    expect_limit_throw(JsonLimit::Depth,
+                       [&] { (void)primary_store().compare_publish("owner-a", start.journal_record.id, 1, over); });
+    const auto run = primary_store().load("owner-a", "run-1");
+    ASSERT_TRUE(run.has_value());
+    EXPECT_EQ(run->id(), start.run_record.id());
+    EXPECT_FALSE(run->terminal_result().has_value());
+    const auto latest = primary_store().latest("owner-a", "run-1");
+    ASSERT_TRUE(latest.has_value());
+    EXPECT_EQ(latest->id, start.journal_record.id);
+}
+
+// Every store: a publication whose records each fit, but which carries the same content in two of its parts (the run's
+// input and a command's arguments) so that its assembled text exceeds the byte limit, is refused with the typed byte
+// limit, never a Conflict, and nothing is stored.
+TEST_P(ProgramTransitionTextLimits, APublicationWhosePartsTogetherExceedTheByteLimitIsRefusedAsTheTypedLimit) {
+    const auto half = input_string(neograph::detail::MAX_JSON_BYTES / 2 + 1);
+    auto       over = start_with_input(half);
+    over.commands   = {ProgramJavaScriptCommandJournalEntry(ProgramJavaScriptCommandJournalEntryData{
+        1, digest('2'), 1, JavaScriptCommand::call_core("journal:store", "main", half), digest('8'), std::nullopt})};
+    ASSERT_LT(over.run_record.serialize_canonical().size(), neograph::detail::MAX_JSON_BYTES);
+    ASSERT_LT(over.commands.front().serialize_canonical().size(), neograph::detail::MAX_JSON_BYTES);
+    expect_first_publication_refused(over, JsonLimit::Bytes);
+}
+
+// One store: the 16 MiB shapes, a long string and many small members, accepted at the boundary and refused one over.
+TEST_P(ProgramTransitionTextLimits, TheLongestStringTheWriterAcceptsIsStoredReadBackAndContinued) {
+    if (GetParam().backend != StoreBackend::InMemory)
+        GTEST_SKIP() << "the 16 MiB round trip runs on one store; every store runs the depth shape";
+    expect_stored_and_continued(start_with_input(input_string(longest_string())));
+}
+TEST_P(ProgramTransitionTextLimits, AStringOneByteLongerIsRefusedAsTheTypedLimit) {
+    if (GetParam().backend != StoreBackend::InMemory)
+        GTEST_SKIP() << "the 16 MiB round trip runs on one store; every store runs the depth shape";
+    expect_first_publication_refused(start_with_input(input_string(longest_string() + 1)), JsonLimit::Bytes);
+}
+TEST_P(ProgramTransitionTextLimits, TheMostMembersTheWriterAcceptsAreStoredReadBackAndContinued) {
+    if (GetParam().backend != StoreBackend::InMemory)
+        GTEST_SKIP() << "the 16 MiB round trip runs on one store; every store runs the depth shape";
+    expect_stored_and_continued(start_with_input(input_members(most_members())));
+}
+TEST_P(ProgramTransitionTextLimits, OneMoreMemberIsRefusedAsTheTypedLimit) {
+    if (GetParam().backend != StoreBackend::InMemory)
+        GTEST_SKIP() << "the 16 MiB round trip runs on one store; every store runs the depth shape";
+    expect_first_publication_refused(start_with_input(input_members(most_members() + 1)), JsonLimit::Bytes);
+}
+
+// The in-memory store that writes its typed maps only answers every request as the store that writes the v3 layout beside
+// them does. The conformance suite runs on the two of them given the same calls (the InMemoryDifferential cases); the tests
+// below add the requests that reach each refusal the v3 layout's writer and stage check can make, each refused first by a
+// typed check, and show that a refusal made by the v3 layout alone is found as a difference.
+namespace {
+using neograph::program::test_support::DifferentialMemoryTransitionStore;
+using neograph::program::test_support::DifferentialReport;
+
+class ProgramTransitionStoreLayoutDifferential : public ProgramTransitionStoreConformance {};
+
+INSTANTIATE_TEST_SUITE_P(
+    Backends, ProgramTransitionStoreLayoutDifferential,
+    ::testing::ValuesIn(neograph::program::test_support::memory_differential_cases()),
+    [](const ::testing::TestParamInfo<StoreCase>& info) {
+        return neograph::program::test_support::case_name(info.param);
+    });
+
+// The next publication of run-1 after `previous` whose journal record carries `sequence`.
+ProgramTransitionPublication next_publication_at_sequence(const ProgramTransitionPublication& previous,
+                                                          std::uint64_t                       sequence) {
+    auto journal = ProgramJournalRecord::create({previous.journal_record.id,
+                                                 "run-1",
+                                                 digest('1'),
+                                                 digest('2'),
+                                                 sequence,
+                                                 {"root", ContinuationState::Running, 1},
+                                                 budget(),
+                                                 {},
+                                                 std::nullopt,
+                                                 20});
+    auto data          = copy_run_record_data(previous.run_record);
+    data.continuation  = journal.continuation;
+    data.journal_head  = journal.id;
+    data.updated_at_ms = 20;
+    return {ProgramRunRecord::create(std::move(data)), std::move(journal), {}, {}};
+}
+
+// The deepest terminal result output whose terminal publication the writer accepts.
+bool terminal_output_accepted(std::size_t levels) {
+    try {
+        (void)terminal_publication(start_publication(), ProgramTerminalStatus::Completed, ContinuationState::Completed, 20,
+                                   false, input_nested(levels))
+            .serialize_canonical();
+        return true;
+    } catch (const std::invalid_argument&) {
+        return false;
+    }
+}
+std::size_t deepest_terminal_output() {
+    static const std::size_t size = [] {
+        std::size_t low = 1, high = 2 * neograph::detail::MAX_JSON_DEPTH;
+        if (!terminal_output_accepted(low) || terminal_output_accepted(high))
+            throw std::logic_error("the terminal output has no bound");
+        while (high - low > 1) {
+            const std::size_t middle = low + (high - low) / 2;
+            (terminal_output_accepted(middle) ? low : high) = middle;
+        }
+        return low;
+    }();
+    return size;
+}
+
+// A request whose builder refuses it: the store is never called.
+constexpr const char* REFUSED_WHEN_BUILT = "refused when built";
+
+template <typename Build, typename Send>
+Verdict verdict_of_built(Build&& build, Send&& send) {
+    std::optional<ProgramTransitionPublication> publication;
+    try {
+        publication.emplace(build());
+    } catch (const std::invalid_argument&) {
+        return REFUSED_WHEN_BUILT;
+    }
+    return verdict_of_call([&] { return send(*publication); });
+}
+
+// One request that reaches a refusal of the v3 layout's writer or stage check, and the answer of the typed side.
+struct LayoutRefusalRow {
+    const char* refusal;   // the v3 layout's refusal the request reaches
+    const char* request;
+    Verdict     expected;  // REFUSED_WHEN_BUILT: the typed side refuses the request where it is built
+    std::function<Verdict(BlockingProgramTransitionStore&)> run;
+};
+
+const std::vector<LayoutRefusalRow>& layout_refusal_rows() {
+    static const std::vector<LayoutRefusalRow> rows{
+        {"OwnerMismatch", "a first publication under another owner than its run's", "Conflict",
+         [](auto& store) {
+             return verdict_of_call([&] { return store.compare_publish("owner-b", {}, 1, start_publication()); });
+         }},
+        {"OwnerMismatch", "a takeover naming another owner than the run's", "Conflict",
+         [](auto& store) {
+             const auto start = published_start(store);
+             return verdict_of_call(
+                 [&] { return store.compare_publish_takeover("owner-b", "run-1", start.journal_record.id, 1); });
+         }},
+        {"OwnerMismatch", "a takeover by the run's owner (the control)", "Published",
+         [](auto& store) {
+             const auto start = published_start(store);
+             return verdict_of_call(
+                 [&] { return store.compare_publish_takeover("owner-a", "run-1", start.journal_record.id, 1); });
+         }},
+        {"GenerationWithoutLineage", "a generation without its lineage head", "Conflict",
+         [](auto& store) {
+             auto start = start_publication();
+             attach_initial_lineage(start);
+             start.run_lineage.reset();
+             return verdict_of_call([&] { return store.compare_publish("owner-a", {}, 1, start); });
+         }},
+        {"GenerationLineageMismatch", "a generation of another lineage than its lineage head", "Conflict",
+         [](auto& store) {
+             auto start = start_publication();
+             attach_initial_lineage(start);
+             auto other = start_publication_for("run-2", digest('1'), digest('2'), budget(), 10);
+             attach_initial_lineage(other);
+             start.run_generation = other.run_generation;
+             return verdict_of_call([&] { return store.compare_publish("owner-a", {}, 1, start); });
+         }},
+        {"ForkAndReplay", "a fork with its source debit (the control)", "Published",
+         [](auto& store) {
+             const auto source = published_interrupted_source(store);
+             return verdict_of_call([&] { return store.compare_publish("owner-a", {}, 1, fork_of(source, "run-2")); });
+         }},
+        {"ForkAndReplay", "a fork that also names a recorded replay source", "Conflict",
+         [](auto& store) {
+             const auto source = published_interrupted_source(store);
+             auto       target = fork_of(source, "run-2");
+             target.recorded_replay_source = ProgramRecordedReplaySource{
+                 source.run_record.run_id(), source.run_record.id(), source.run_record.journal_head(),
+                 source.run_lineage->id()};
+             target.recorded_replay_source_lineage = target.fork_source_lineage;
+             return verdict_of_call([&] { return store.compare_publish("owner-a", {}, 1, target); });
+         }},
+        {"SourceWithoutOwnLineage", "a fork source debit without the target's own lineage", "Conflict",
+         [](auto& store) {
+             const auto source = published_interrupted_source(store);
+             auto       target = fork_of(source, "run-2");
+             target.run_lineage.reset();
+             target.run_generation.reset();
+             return verdict_of_call([&] { return store.compare_publish("owner-a", {}, 1, target); });
+         }},
+        {"SourceIsOwnLineage", "a fork whose source debit names the target's own lineage", "Conflict",
+         [](auto& store) {
+             const auto source = published_interrupted_source(store);
+             auto       target = fork_of(source, "run-2");
+             target.fork_source_lineage = target.run_lineage;
+             return verdict_of_call([&] { return store.compare_publish("owner-a", {}, 1, target); });
+         }},
+        {"SourceIsOwnLineage", "a recorded replay whose source debit names the replay's own lineage", "Conflict",
+         [](auto& store) {
+             const auto source = published_finished_source(store);
+             auto       target = recorded_replay_publication(source);
+             target.recorded_replay_source_lineage = target.run_lineage;
+             return verdict_of_call([&] { return store.compare_publish("owner-a", {}, 1, target); });
+         }},
+        {"TwoRelationWritesToOneSet", "a child's first publication that carries a spawn and a completion", "Conflict",
+         [](auto& store) {
+             published(store, relation_parent_start());
+             auto spawn = relation_spawn_publication("child-1", 1);
+             spawn.child_relations->completion = ProgramChildRelationCompletion{
+                 "run-1", 1, std::nullopt, relation_child_after(relation_child("child-1"), ProgramChildState::Completed)};
+             return verdict_of_call([&] { return store.compare_publish("owner-a", {}, 1, spawn); });
+         }},
+        {"TwoRelationWritesToOneSet", "a spawn that names the child itself as its parent", "Conflict",
+         [](auto& store) {
+             published(store, relation_parent_start());
+             auto spawn = relation_spawn_publication("child-1", 1);
+             spawn.child_relations->spawn->parent_run_id = "child-1";
+             return verdict_of_call([&] { return store.compare_publish("owner-a", {}, 1, spawn); });
+         }},
+        {"TwoRelationWritesToOneSet", "a spawn into the parent's set (the control)", "Published",
+         [](auto& store) {
+             published(store, relation_parent_start());
+             return verdict_of_call(
+                 [&] { return store.compare_publish("owner-a", {}, 1, relation_spawn_publication("child-1", 1)); });
+         }},
+        {"RunSequenceMismatch", "an increment whose journal record skips a sequence", "Conflict",
+         [](auto& store) {
+             const auto start = published_start(store);
+             return verdict_of_call([&] {
+                 return store.compare_publish("owner-a", start.journal_record.id, 1,
+                                              next_publication_at_sequence(start, start.journal_record.sequence + 2));
+             });
+         }},
+        {"RunSequenceMismatch", "the increment at the next sequence (the control)", "Published",
+         [](auto& store) {
+             const auto start = published_start(store);
+             return verdict_of_call([&] {
+                 return store.compare_publish("owner-a", start.journal_record.id, 1,
+                                              next_publication_at_sequence(start, start.journal_record.sequence + 1));
+             });
+         }},
+        {"RunLineageOrdinalSet", "an increment of a run of one lineage that names another run's lineage", "Conflict",
+         [](auto& store) {
+             const auto start = published_start(store, true);
+             auto       other = start_publication_for("run-2", digest('1'), digest('2'), budget(), 10);
+             attach_initial_lineage(other);
+             published(store, other);
+             auto next = terminal_publication(start, ProgramTerminalStatus::Completed, ContinuationState::Completed);
+             attach_same_generation_lineage(next, *other.run_lineage);
+             return verdict_of_call([&] { return store.compare_publish("owner-a", start.journal_record.id, 1, next); });
+         }},
+        {"UniqueKeyTaken (generation)", "an increment that carries the lineage's first generation again", "Conflict",
+         [](auto& store) {
+             const auto start = published_start(store, true);
+             auto next = terminal_publication(start, ProgramTerminalStatus::Completed, ContinuationState::Completed);
+             attach_same_generation_lineage(next, *start.run_lineage);
+             next.run_generation = start.run_generation;
+             return verdict_of_call([&] { return store.compare_publish("owner-a", start.journal_record.id, 1, next); });
+         }},
+        {"EncodeRefused (depth)", "a terminal publication whose result output is the deepest the writer accepts",
+         "Published",
+         [](auto& store) {
+             const auto start = published_start(store);
+             return verdict_of_built(
+                 [&] {
+                     return terminal_publication(start, ProgramTerminalStatus::Completed, ContinuationState::Completed,
+                                                 20, false, input_nested(deepest_terminal_output()));
+                 },
+                 [&](const auto& terminal) {
+                     return store.compare_publish("owner-a", start.journal_record.id, 1, terminal);
+                 });
+         }},
+        {"EncodeRefused (depth)", "a terminal publication whose result output is one level deeper",
+         "throws invalid_argument",
+         [](auto& store) {
+             const auto start = published_start(store);
+             return verdict_of_built(
+                 [&] {
+                     return terminal_publication(start, ProgramTerminalStatus::Completed, ContinuationState::Completed,
+                                                 20, false, input_nested(deepest_terminal_output() + 1));
+                 },
+                 [&](const auto& terminal) {
+                     return store.compare_publish("owner-a", start.journal_record.id, 1, terminal);
+                 });
+         }},
+        {"EncodeRefused (BadUtf8)", "a first publication whose input holds a string that is not UTF-8",
+         REFUSED_WHEN_BUILT,
+         [](auto& store) {
+             return verdict_of_built([] { return start_with_input(json(std::string("\xc3\x28"))); },
+                                     [&](const auto& start) { return store.compare_publish("owner-a", {}, 1, start); });
+         }},
+        {"EncodeRefused (UnsupportedFloat)", "a first publication whose input holds a number that is not finite",
+         REFUSED_WHEN_BUILT,
+         [](auto& store) {
+             return verdict_of_built(
+                 [] { return start_with_input(json(std::numeric_limits<double>::quiet_NaN())); },
+                 [&](const auto& start) { return store.compare_publish("owner-a", {}, 1, start); });
+         }},
+    };
+    return rows;
+}
+}  // namespace
+
+// Each request that reaches a refusal of the v3 layout gets the same answer from the store that writes its typed maps only
+// as from the store that writes both, and the v3 layout refuses none of them itself.
+TEST_P(ProgramTransitionStoreLayoutDifferential, EveryRequestOfTheLayoutsRefusalsIsAnsweredTheSameWithoutTheLayout) {
+    std::size_t compared = 0;
+    for (const auto& row : layout_refusal_rows()) {
+        SCOPED_TRACE(std::string(row.refusal) + ": " + row.request);
+        StoreDeployment dep   = fresh_deployment();
+        const auto      store = dep.blocking_transition_store();
+        EXPECT_EQ(row.run(*store), row.expected);
+        const auto& pair = *dep.memory_differential();
+        EXPECT_TRUE(pair.differences().empty());
+        EXPECT_EQ(pair.layout_refusals(), 0U);
+        compared += pair.writes_compared();
+    }
+    EXPECT_GE(compared, layout_refusal_rows().size());
+}
+
+// The case's deployment hands out the two stores: a write through it is compared, and so is a read.
+TEST_P(ProgramTransitionStoreLayoutDifferential, TheCasesStoreIsTheTwoStoresComparedOnEveryCall) {
+    auto* pair = deployment().memory_differential();
+    ASSERT_NE(pair, nullptr);
+    const auto start = start_publication();
+    EXPECT_EQ(primary_store().compare_publish("owner-a", {}, 1, start), ProgramTransitionPublishResult::Published);
+    EXPECT_EQ(primary_store().latest("owner-a", "run-1")->id, start.journal_record.id);
+    EXPECT_EQ(pair->writes_compared(), 1U);
+    EXPECT_TRUE(pair->differences().empty());
+    EXPECT_TRUE(pair->maps_only().latest_sync("owner-a", "run-1").has_value());
+}
+
+// A write that only the v3 layout refuses is found: the store that writes both layouts refuses a stage that misses its run
+// ref move, the store that writes its maps only publishes, and the request is named as one difference.
+TEST_P(ProgramTransitionStoreLayoutDifferential, AWriteThatOnlyTheLayoutRefusesIsFoundAsADifference) {
+    const auto pair = std::make_shared<DifferentialMemoryTransitionStore>(DifferentialReport::Record);
+    BlockingProgramTransitionStore store(std::shared_ptr<ProgramTransitionStore>(pair),
+                                         neograph::program::test_support::form_policy(GetParam().form));
+    const auto start = start_publication();
+    ASSERT_EQ(store.compare_publish("owner-a", {}, 1, start), ProgramTransitionPublishResult::Published);
+    ASSERT_TRUE(pair->differences().empty());
+    neograph::program::detail::InMemoryStoreShadowAccess::set_plan_hook(
+        pair->both_layouts(), [](neograph::program::detail::memory_v3::WritePlan& plan) { plan.run_moves.clear(); });
+    const auto terminal = terminal_publication(start, ProgramTerminalStatus::Completed, ContinuationState::Completed);
+    EXPECT_THROW((void)store.compare_publish("owner-a", start.journal_record.id, 1, terminal),
+                 neograph::program::detail::ShadowDisagreement);
+    EXPECT_EQ(pair->layout_refusals(), 1U);
+    const auto found = pair->differences();
+    ASSERT_EQ(found.size(), 1U);
+    EXPECT_NE(found.front().find(terminal.journal_record.id), std::string::npos) << found.front();
+    EXPECT_TRUE(pair->maps_only().latest_sync("owner-a", "run-1").has_value());
+    EXPECT_EQ(pair->maps_only().latest_sync("owner-a", "run-1")->id, terminal.journal_record.id);
+}
+
+// The layout work counters and the process default are part of the Program test access (a testing build).
+#if defined(NEOGRAPH_PROGRAM_TESTING)
+// The option that decides whether an in-memory store writes the binary record layout beside its typed maps. A store built
+// without it does the shipping store's work only: for a publication, a takeover and a relation write it plans and stages
+// nothing of the layout, takes no write gate, holds no layout, and refuses a check, a plan hook and a layout access. A
+// store that asks for the layout plans every one of those writes for it.
+namespace {
+using neograph::program::detail::InMemoryStoreShadowAccess;
+using neograph::program::detail::LayoutWorkCounts;
+using neograph::program::detail::RecordLayoutNotWritten;
+
+// A publication, a takeover and a relation write, each answered as written, on stores of `options`; the layout work of
+// the two stores together.
+LayoutWorkCounts layout_work_of_each_write_kind(InMemoryStoreShadowAccess::InternalOptions options) {
+    auto runs = InMemoryStoreShadowAccess::make_store(options);
+    const auto                     start = start_publication();
+    EXPECT_EQ(runs.compare_publish_sync("owner-a", {}, 1, start), ProgramTransitionPublishResult::Published);
+    EXPECT_EQ(runs.compare_publish_takeover_sync("owner-a", "run-1", start.journal_record.id, 1),
+              ProgramTransitionPublishResult::Published);
+    auto relations = InMemoryStoreShadowAccess::make_store(options);
+    EXPECT_EQ(relations.compare_publish_sync("owner-a", {}, 1, relation_parent_start()),
+              ProgramTransitionPublishResult::Published);
+    EXPECT_EQ(relations.insert_child_relation_sync("owner-a", "run-1", 1, relation_child("child-1")).status,
+              ProgramChildRelationStatus::Applied);
+    const auto a = InMemoryStoreShadowAccess::layout_work(runs);
+    const auto b = InMemoryStoreShadowAccess::layout_work(relations);
+    return LayoutWorkCounts{a.publication_plans + b.publication_plans, a.takeover_plans + b.takeover_plans,
+                            a.relation_plans + b.relation_plans, a.staged_bytes + b.staged_bytes,
+                            a.gate_holds + b.gate_holds};
+}
+void expect_no_layout_work(const LayoutWorkCounts& work) {
+    EXPECT_EQ(work.publication_plans, 0U);
+    EXPECT_EQ(work.takeover_plans, 0U);
+    EXPECT_EQ(work.relation_plans, 0U);
+    EXPECT_EQ(work.staged_bytes, 0U);
+    EXPECT_EQ(work.gate_holds, 0U);
+}
+}  // namespace
+
+TEST(InMemoryProgramTransitionStoreLayoutOption, AStoreBuiltWithoutTheLayoutDoesNoLayoutWorkForAnyWriteKind) {
+    SCOPED_TRACE("asked not to write the layout");
+    expect_no_layout_work(layout_work_of_each_write_kind(InMemoryStoreShadowAccess::InternalOptions{false}));
+    {
+        SCOPED_TRACE("asked explicitly for write_format 2");
+        InMemoryStoreShadowAccess::InternalOptions wf2;
+        wf2.write_format = 2;
+        expect_no_layout_work(layout_work_of_each_write_kind(wf2));
+    }
+    // Without the shadow-mode default override, an option-free store writes format 3 authoritatively with no shadow gate.
+    if (!InMemoryStoreShadowAccess::layout_written_by_default()) {
+        SCOPED_TRACE("built without options (default write_format = 3)");
+        const auto work = layout_work_of_each_write_kind(InMemoryStoreShadowAccess::InternalOptions{});
+        EXPECT_EQ(work.publication_plans, 2U);
+        EXPECT_EQ(work.takeover_plans, 1U);
+        EXPECT_EQ(work.relation_plans, 1U);
+        EXPECT_GT(work.staged_bytes, 0U);
+        EXPECT_EQ(work.gate_holds, 0U);
+    }
+}
+
+TEST(InMemoryProgramTransitionStoreLayoutOption, AStoreThatAsksForTheLayoutPlansEachWriteKindForIt) {
+    const auto work = layout_work_of_each_write_kind(InMemoryStoreShadowAccess::InternalOptions{true});
+    EXPECT_EQ(work.publication_plans, 2U);
+    EXPECT_EQ(work.takeover_plans, 1U);
+    EXPECT_EQ(work.relation_plans, 1U);
+    EXPECT_GT(work.staged_bytes, 0U);
+    EXPECT_EQ(work.gate_holds, 4U);
+}
+
+TEST(InMemoryProgramTransitionStoreLayoutOption, ACheckAPlanHookOrALayoutAccessOnAStoreWithoutTheLayoutIsRefused) {
+    const auto check = [](const InMemoryProgramTransitionStore&, const neograph::program::detail::memory_v3::MemoryV3Storage&,
+                          const neograph::program::detail::ShadowWrite&) noexcept {};
+    const auto verify_no_layout_refusals = [&](InMemoryProgramTransitionStore& store) {
+        EXPECT_FALSE(InMemoryStoreShadowAccess::writes_layout(store));
+        EXPECT_EQ(InMemoryStoreShadowAccess::write_format(store), 2);
+        EXPECT_THROW(InMemoryStoreShadowAccess::install(store, check), RecordLayoutNotWritten);
+        EXPECT_THROW(InMemoryStoreShadowAccess::set_plan_hook(store, [](neograph::program::detail::memory_v3::WritePlan&) {}),
+                     RecordLayoutNotWritten);
+        EXPECT_THROW((void)InMemoryStoreShadowAccess::storage(store), RecordLayoutNotWritten);
+        EXPECT_THROW((void)InMemoryStoreShadowAccess::mutable_storage(store), RecordLayoutNotWritten);
+        EXPECT_THROW((void)InMemoryStoreShadowAccess::layout_options(store), RecordLayoutNotWritten);
+        EXPECT_EQ(store.compare_publish_sync("owner-a", {}, 1, start_publication()),
+                  ProgramTransitionPublishResult::Published);
+        expect_no_layout_work(InMemoryStoreShadowAccess::layout_work(store));
+    };
+
+    {
+        auto without = InMemoryStoreShadowAccess::make_store(InMemoryStoreShadowAccess::InternalOptions{false});
+        verify_no_layout_refusals(without);
+    }
+    {
+        InMemoryStoreShadowAccess::InternalOptions opts;
+        opts.write_format = 2;
+        auto wf2          = InMemoryStoreShadowAccess::make_store(opts);
+        verify_no_layout_refusals(wf2);
+    }
+
+    auto with = InMemoryStoreShadowAccess::make_store(InMemoryStoreShadowAccess::InternalOptions{true});
+    EXPECT_TRUE(InMemoryStoreShadowAccess::writes_layout(with));
+    EXPECT_EQ(InMemoryStoreShadowAccess::write_format(with), 2);
+    EXPECT_NO_THROW(InMemoryStoreShadowAccess::install(with, check));
+    EXPECT_NO_THROW(InMemoryStoreShadowAccess::set_plan_hook(with, {}));
+    EXPECT_NO_THROW((void)InMemoryStoreShadowAccess::storage(with));
+    EXPECT_NO_THROW((void)InMemoryStoreShadowAccess::layout_options(with));
+
+    InMemoryStoreShadowAccess::InternalOptions v3_opts;
+    v3_opts.write_format = 3;
+    auto v3              = InMemoryStoreShadowAccess::make_store(v3_opts);
+    EXPECT_TRUE(InMemoryStoreShadowAccess::writes_layout(v3));
+    EXPECT_EQ(InMemoryStoreShadowAccess::write_format(v3), 3);
+    EXPECT_THROW(InMemoryStoreShadowAccess::install(v3, check), std::invalid_argument);
+    EXPECT_NO_THROW(InMemoryStoreShadowAccess::set_plan_hook(v3, {}));
+    EXPECT_NO_THROW((void)InMemoryStoreShadowAccess::storage(v3));
+    EXPECT_NO_THROW((void)InMemoryStoreShadowAccess::layout_options(v3));
+}
+#endif  // NEOGRAPH_PROGRAM_TESTING
+
+#if defined(NEOGRAPH_PROGRAM_TESTING) && defined(NEOGRAPH_PROGRAM_TESTS_HAVE_SQLITE)
+#include "fixtures/unique_temp_dir.h"
+#include "sqlite_v3_store_shadow.h"
+
+#include <exception>
+#include <typeinfo>
+
+namespace {
+using namespace neograph::program;
+
+// What a store's own-head hint of a run says: none, or its journal head, the latest command it knows (or that it does
+// not know it) and the lineage head it holds.
+std::string batch_hint_of(const SQLiteProgramTransitionStore& store, const std::string& run) {
+    const auto hint = store.own_head_hint("owner-a", run);
+    if (!hint) return "none";
+    std::string latest = "unknown";
+    if (hint->latest_command_known) latest = hint->latest_command ? hint->latest_command->id() : "none";
+    return "head " + hint->journal_record.id + ", latest command " + latest + ", lineage head " +
+           (hint->lineage ? hint->lineage->id() : "none");
+}
+
+// What a member was answered: its verdict, or the dynamic type of its error.
+std::string batch_answer_of(const ProgramPublicationMemberResult& member) {
+    if (!member.error) return "verdict " + std::to_string(static_cast<int>(member.result));
+    try {
+        std::rethrow_exception(member.error);
+    } catch (const std::exception& error) {
+        return std::string("error ") + typeid(error).name();
+    } catch (...) {
+        return "error of no std::exception type";
+    }
+}
+
+std::vector<ProgramPublicationMemberResult> batch_one_by_one(SQLiteProgramTransitionStore&       store,
+                                                             std::vector<ProgramPublicationCall> calls) {
+    std::vector<ProgramPublicationMemberResult> out(calls.size());
+    for (std::size_t i = 0; i < calls.size(); ++i) {
+        try {
+            out[i].result = store.compare_publish_sync(calls[i].owner_scope, calls[i].expected_journal_head,
+                                                       calls[i].expected_fence, std::move(calls[i].publication));
+        } catch (...) {
+            out[i].error = std::current_exception();
+        }
+    }
+    return out;
+}
+
+std::vector<std::string> batch_answers_of(const std::vector<ProgramPublicationMemberResult>& members) {
+    std::vector<std::string> out;
+    for (const auto& member : members) out.push_back(batch_answer_of(member));
+    return out;
+}
+
+// Every row of every table of the store's file, each column as SQLite returns it (integers, text, blobs in hex, nulls),
+// the rows of each table in sorted order.
+std::vector<std::string> batch_rows_of(const SQLiteProgramTransitionStore& store) {
+    sqlite3* const           db = detail::SqliteStoreShadowAccess::database_handle(store);
+    std::vector<std::string> tables;
+    sqlite3_stmt*            statement = nullptr;
+    if (sqlite3_prepare_v2(db, "SELECT name FROM main.sqlite_master WHERE type = 'table' ORDER BY name;", -1,
+                           &statement, nullptr) != SQLITE_OK) {
+        ADD_FAILURE() << "cannot list the tables: " << sqlite3_errmsg(db);
+        return {};
+    }
+    while (sqlite3_step(statement) == SQLITE_ROW)
+        tables.emplace_back(reinterpret_cast<const char*>(sqlite3_column_text(statement, 0)));
+    sqlite3_finalize(statement);
+    std::vector<std::string> out;
+    for (const auto& table : tables) {
+        const std::string sql = "SELECT * FROM main.\"" + table + "\";";
+        if (sqlite3_prepare_v2(db, sql.c_str(), -1, &statement, nullptr) != SQLITE_OK) {
+            ADD_FAILURE() << "cannot read " << table << ": " << sqlite3_errmsg(db);
+            continue;
+        }
+        std::vector<std::string> rows;
+        while (sqlite3_step(statement) == SQLITE_ROW) {
+            std::string row = table + ":";
+            for (int column = 0; column < sqlite3_column_count(statement); ++column) {
+                row += " | ";
+                switch (sqlite3_column_type(statement, column)) {
+                    case SQLITE_NULL: row += "null"; break;
+                    case SQLITE_INTEGER: row += std::to_string(sqlite3_column_int64(statement, column)); break;
+                    case SQLITE_BLOB: {
+                        const auto* bytes = static_cast<const unsigned char*>(sqlite3_column_blob(statement, column));
+                        static constexpr char kHex[] = "0123456789abcdef";
+                        for (int i = 0; i < sqlite3_column_bytes(statement, column); ++i) {
+                            row += kHex[bytes[i] >> 4];
+                            row += kHex[bytes[i] & 0x0f];
+                        }
+                        break;
+                    }
+                    default: row += reinterpret_cast<const char*>(sqlite3_column_text(statement, column)); break;
+                }
+            }
+            rows.push_back(std::move(row));
+        }
+        sqlite3_finalize(statement);
+        std::sort(rows.begin(), rows.end());
+        out.insert(out.end(), rows.begin(), rows.end());
+    }
+    return out;
+}
+
+std::vector<std::string> batch_checks_of(const SQLiteProgramTransitionStore& store) {
+    std::vector<std::string> out;
+    for (const auto& evaluation : detail::SqliteStoreShadowAccess::publication_evaluations(store))
+        out.push_back(evaluation.run_id + ": context histories " + std::to_string(evaluation.context_histories) +
+                      ", hook heads " + std::to_string(evaluation.hook_heads) + ", latest commands read " +
+                      std::to_string(evaluation.latest_commands_read) + ", seeded " +
+                      std::to_string(evaluation.latest_commands_seeded));
+    return out;
+}
+
+// A run's successor generation and the replaced run's next increment in one batch of the SQLite store at write format
+// 3: the successor's first publication moves the lineage both runs belong to, so made one by one the replaced run reads
+// no own-head hint at its turn and its stored histories are read in full before it is refused. The batch answers it,
+// reads its histories and leaves the hints as the calls one by one do.
+TEST(ProgramTransitionStoreBatchHints, TheReplacedRunAfterItsSuccessorInOneBatchIsCheckedAsOneByOne) {
+    neograph::graph::test_support::UniqueTempDir dir("neograph-batch-hints-");
+    SQLiteProgramTransitionStore::Options        options;
+    options.write_format = 3;
+    SQLiteProgramTransitionStore   batch(dir.file("batch.db"), options);
+    SQLiteProgramTransitionStore   oracle(dir.file("oracle.db"), options);
+    BlockingProgramTransitionStore batch_calls(batch);
+    BlockingProgramTransitionStore oracle_calls(oracle);
+    const auto                     boundary = publish_replacement_boundary(batch_calls);
+    (void)publish_replacement_boundary(oracle_calls);
+    ASSERT_NE(batch_hint_of(batch, "run-1"), "none") << "the replaced run holds no hint: nothing to check";
+    ASSERT_EQ(batch_hint_of(batch, "run-1"), batch_hint_of(oracle, "run-1"));
+
+    const auto lineage = batch_calls.load_run_lineage("owner-a", "run-1");
+    ASSERT_TRUE(lineage);
+    const auto predecessor = batch_calls.load_generation("owner-a", lineage->lineage_id(), lineage->active_generation());
+    ASSERT_TRUE(predecessor);
+    const auto input = json{{"handoff", json{{"cursor", 7}, {"state", "ready"}}}, {"previous_run_id", "run-1"}};
+    auto successor   = start_publication_for("run-2", digest('7'), digest('8'),
+                                             program_replacement_remaining_budget(boundary.publication.run_record,
+                                                                                  *lineage, 40),
+                                             40, input);
+    attach_replacement_successor(successor, *lineage, *predecessor, boundary.publication.run_record,
+                                 boundary.completed_checkpoint);
+    // The replaced run's next increment, on the lineage head it holds.
+    const auto& previous = boundary.publication;
+    auto        journal  = ProgramJournalRecord::create(
+        {previous.journal_record.id, previous.run_record.run_id(), previous.run_record.program_version_id(),
+         previous.run_record.bundle_id(), previous.journal_record.sequence + 1, previous.run_record.continuation(),
+         previous.journal_record.remaining_budget, previous.journal_record.inflight_reservation,
+         previous.journal_record.core_checkpoint, 50});
+    auto data          = copy_run_record_data(previous.run_record);
+    data.journal_head  = journal.id;
+    data.updated_at_ms = 50;
+    ProgramTransitionPublication replaced{ProgramRunRecord::create(std::move(data)), std::move(journal), {}, {}};
+    attach_same_generation_lineage(replaced, *previous.run_lineage);
+
+    const auto calls = [&] {
+        std::vector<ProgramPublicationCall> out;
+        out.push_back(ProgramPublicationCall{"owner-a", "", 1, successor, std::nullopt, std::nullopt});
+        out.push_back(ProgramPublicationCall{"owner-a", previous.journal_record.id, 1, replaced, std::nullopt,
+                                             std::nullopt});
+        return out;
+    };
+    detail::SqliteStoreShadowAccess::reset_publication_evaluations(batch);
+    detail::SqliteStoreShadowAccess::reset_publication_evaluations(oracle);
+    const auto one_by_one = batch_one_by_one(oracle, calls());
+    ASSERT_EQ(batch_answers_of(one_by_one),
+              (std::vector<std::string>{"verdict " + std::to_string(static_cast<int>(ProgramTransitionPublishResult::Published)),
+                                        "verdict " + std::to_string(static_cast<int>(ProgramTransitionPublishResult::Conflict))}))
+        << "the successor was not published, or the replaced run was not refused: the pair checks nothing";
+    const auto results = batch.compare_publish_batch_sync(calls());
+    EXPECT_EQ(batch_answers_of(results), batch_answers_of(one_by_one));
+    const auto stored = batch_rows_of(batch);
+    EXPECT_FALSE(stored.empty()) << "no rows read: the comparison would compare nothing";
+    EXPECT_EQ(stored, batch_rows_of(oracle)) << "the batch stored other rows than the calls one by one";
+    for (const std::string run : {"run-1", "run-2"})
+        EXPECT_EQ(batch_hint_of(batch, run), batch_hint_of(oracle, run)) << "the own-head hint of " << run;
+    EXPECT_EQ(batch_checks_of(batch), batch_checks_of(oracle)) << "the members' stored histories were read otherwise";
+    const auto counts = detail::SqliteStoreShadowAccess::batch_hint_counts(batch);
+    EXPECT_EQ(counts.stored_hint_not_one_by_one, 1U) << "the replaced run's hint was not one the calls one by one forget";
+}
+}  // namespace
+#endif  // NEOGRAPH_PROGRAM_TESTING && NEOGRAPH_PROGRAM_TESTS_HAVE_SQLITE
+
+namespace {
+
+ProgramTransitionPublication scale_interrupt_pub(
+    const std::string&                                  expected_journal_id,
+    std::uint64_t                                       next_journal_sequence,
+    const ProgramRunRecord&                             old_run,
+    std::uint64_t                                       fence,
+    std::uint64_t                                       attempt,
+    std::uint64_t                                       eff_seq,
+    std::uint64_t                                       ev_seq,
+    std::int64_t                                        time,
+    std::string                                         effect_id,
+    std::optional<ProgramJavaScriptCommandJournalEntry> command = std::nullopt,
+    std::optional<ProgramContextPublication>            context = std::nullopt,
+    std::vector<neograph::HookOutboxEntry>              hooks   = {}) {
+    ProgramPendingEffectData pending_data;
+    pending_data.operation_id         = "root";
+    pending_data.call_id              = "effect-call";
+    pending_data.effect_id            = std::move(effect_id);
+    pending_data.result_schema        = {{"type", "object"}, {"additionalProperties", true}};
+    pending_data.payload              = {{"kind", "publish"}};
+    pending_data.expires_at_unix_ms   = time + 5000;
+    pending_data.effect_mode          = EffectMode::Brokered;
+    pending_data.idempotency          = ProgramEffectIdempotency::NonIdempotent;
+    pending_data.core_node            = "main";
+    pending_data.core_interrupt_value = {{"value", "effect"}};
+    const ProgramPendingEffect pending(std::move(pending_data));
+    const auto cp      = checkpoint();
+    auto       journal = ProgramJournalRecord::create({expected_journal_id,
+                                                       old_run.run_id(),
+                                                       old_run.program_version_id(),
+                                                       old_run.bundle_id(),
+                                                       next_journal_sequence,
+                                                       {"root", ContinuationState::Interrupted, attempt, fence},
+                                                       budget(),
+                                                       {},
+                                                       cp,
+                                                       time});
+    ProgramResultData result_data;
+    result_data.status             = ProgramTerminalStatus::Interrupted;
+    result_data.run_id             = old_run.run_id();
+    result_data.program_version_id = old_run.program_version_id();
+    result_data.bundle_id          = old_run.bundle_id();
+    result_data.attempt            = attempt;
+    result_data.output             = json::object();
+    result_data.remaining_budget   = budget();
+    result_data.checkpoint         = cp;
+    result_data.interrupt          = ProgramInterrupt{"main", pending.core_interrupt_value(), std::nullopt, pending};
+
+    ProgramRunRecordData data;
+    data.owner_scope         = old_run.owner_scope();
+    data.run_id              = old_run.run_id();
+    data.program_version_id  = old_run.program_version_id();
+    data.bundle_id           = old_run.bundle_id();
+    data.binding_fingerprint = old_run.binding_fingerprint();
+    data.invocation          = old_run.invocation();
+    data.continuation        = journal.continuation;
+    data.remaining_budget    = journal.remaining_budget;
+    data.exact_checkpoint    = cp;
+    data.pending_effect      = pending;
+    data.terminal_result     = ProgramResult::create(std::move(result_data));
+    data.journal_head        = journal.id;
+    data.event_sequence      = ev_seq;
+    data.effect_sequence     = eff_seq;
+    data.created_at_ms       = old_run.created_at_ms();
+    data.updated_at_ms       = time;
+
+    ProgramTransitionPublication pub{
+        ProgramRunRecord::create(std::move(data)),
+        std::move(journal),
+        {event(ev_seq, ProgramEventKind::Terminal, ProgramTerminalEvent{ProgramTerminalStatus::Interrupted}, time,
+               attempt)},
+        {{eff_seq, pending}}};
+    pub.context_publication = std::move(context);
+    if (command) pub.commands.push_back(std::move(*command));
+    pub.hook_outbox_entries = std::move(hooks);
+    return pub;
+}
+
+ProgramTransitionPublication scale_resume_pub(
+    const ProgramTransitionPublication&                 interrupted,
+    std::uint64_t                                       fence,
+    std::uint64_t                                       next_attempt,
+    std::uint64_t                                       eff_seq,
+    std::uint64_t                                       ev_seq,
+    std::int64_t                                        time,
+    std::optional<ProgramJavaScriptCommandJournalEntry> command = std::nullopt,
+    std::optional<ProgramContextPublication>            context = std::nullopt,
+    std::vector<neograph::HookOutboxEntry>              hooks   = {}) {
+    const auto old_run  = interrupted.run_record;
+    const auto pending  = *old_run.pending_effect();
+    const auto consumed = pending.submit(pending.call_id(), pending.effect_id(), json{{"result", "recorded"}}, time)
+                              .value;
+    const auto cp       = checkpoint();
+    auto       journal  = ProgramJournalRecord::create({interrupted.journal_record.id,
+                                                        old_run.run_id(),
+                                                        old_run.program_version_id(),
+                                                        old_run.bundle_id(),
+                                                        interrupted.journal_record.sequence + 1,
+                                                        {"root", ContinuationState::Running, next_attempt, fence},
+                                                        budget(),
+                                                        {},
+                                                        cp,
+                                                        time});
+    ProgramRunRecordData data;
+    data.owner_scope         = old_run.owner_scope();
+    data.run_id              = old_run.run_id();
+    data.program_version_id  = old_run.program_version_id();
+    data.bundle_id           = old_run.bundle_id();
+    data.binding_fingerprint = old_run.binding_fingerprint();
+    data.invocation          = old_run.invocation();
+    data.continuation        = journal.continuation;
+    data.remaining_budget    = journal.remaining_budget;
+    data.exact_checkpoint    = cp;
+    data.pending_effect      = consumed;
+    data.journal_head        = journal.id;
+    data.event_sequence      = ev_seq;
+    data.effect_sequence     = eff_seq;
+    data.created_at_ms       = old_run.created_at_ms();
+    data.updated_at_ms       = time;
+
+    ProgramTransitionPublication pub{
+        ProgramRunRecord::create(std::move(data)),
+        std::move(journal),
+        {event(ev_seq, ProgramEventKind::Started, ProgramStartedEvent{budget()}, time, next_attempt)},
+        {}};
+    pub.context_publication = std::move(context);
+    if (command) pub.commands.push_back(std::move(*command));
+    pub.hook_outbox_entries = std::move(hooks);
+    return pub;
+}
+
+TEST(InMemoryProgramTransitionStoreScaleAndIndex, ScalingAndChunkedHistoryWithIndexedEffects) {
+    auto store = detail::InMemoryStoreShadowAccess::make_store(detail::InMemoryStoreShadowAccess::InternalOptions{false});
+
+    auto prev                    = start_publication();
+    prev.hook_outbox_entries     = {pending_hook_outbox_entry('f')};
+    auto prev_ctx                = context_publication(1);
+    prev.context_publication     = prev_ctx;
+    ASSERT_EQ(store.compare_publish_sync("owner-a", {}, 1, prev), ProgramTransitionPublishResult::Published);
+
+    std::uint64_t ev_seq  = 1;
+    std::uint64_t cmd_seq = 0;
+    std::uint64_t ctx_seq = 1;
+    std::int64_t  time    = 10;
+
+    for (std::uint64_t i = 1; i <= 260; ++i) {
+        ev_seq += 1;
+        cmd_seq += 1;
+        ctx_seq += 1;
+        time += 10;
+        prev_ctx = context_publication(ctx_seq, prev_ctx.epoch.id());
+        auto intr = scale_interrupt_pub(
+            prev.journal_record.id, prev.journal_record.sequence + 1, prev.run_record, 1, i, i, ev_seq, time,
+            "scale-eff-" + std::to_string(i), javascript_command_entry(cmd_seq, false, i), prev_ctx);
+        ASSERT_EQ(store.compare_publish_sync("owner-a", prev.journal_record.id, 1, intr),
+                  ProgramTransitionPublishResult::Published);
+
+        ev_seq += 1;
+        cmd_seq += 1;
+        ctx_seq += 1;
+        time += 10;
+        prev_ctx = context_publication(ctx_seq, prev_ctx.epoch.id());
+        auto res = scale_resume_pub(intr, 1, i + 1, i, ev_seq, time,
+                                    javascript_command_entry(cmd_seq, true, i), prev_ctx);
+        ASSERT_EQ(store.compare_publish_sync("owner-a", intr.journal_record.id, 1, res),
+                  ProgramTransitionPublishResult::Published);
+        prev = std::move(res);
+    }
+
+    const auto all_events = store.load_events_sync("owner-a", "run-1", 0);
+    ASSERT_EQ(all_events.size(), 521U);
+    const auto tail_events = store.load_events_sync("owner-a", "run-1", 510);
+    ASSERT_EQ(tail_events.size(), 11U);
+    EXPECT_EQ(tail_events.front().sequence, 511U);
+    EXPECT_EQ(tail_events.back().sequence, 521U);
+
+    const auto all_effects = store.load_effects_sync("owner-a", "run-1", 0);
+    ASSERT_EQ(all_effects.size(), 260U);
+    const auto tail_effects = store.load_effects_sync("owner-a", "run-1", 250);
+    ASSERT_EQ(tail_effects.size(), 10U);
+    EXPECT_EQ(tail_effects.front().sequence(), 251U);
+    EXPECT_EQ(tail_effects.back().sequence(), 260U);
+
+    const auto all_cmds = store.load_javascript_commands_sync("owner-a", "run-1", 0);
+    ASSERT_EQ(all_cmds.size(), 520U);
+    const auto tail_cmds = store.load_javascript_commands_sync("owner-a", "run-1", 490);
+    ASSERT_EQ(tail_cmds.size(), 30U);
+    EXPECT_EQ(tail_cmds.front().sequence(), 491U);
+    EXPECT_EQ(tail_cmds.back().sequence(), 520U);
+    const auto cmd_head = store.load_command_publication_head_sync("owner-a", "run-1");
+    ASSERT_TRUE(cmd_head.has_value());
+    ASSERT_TRUE(cmd_head->latest_command.has_value());
+    EXPECT_EQ(cmd_head->latest_command->sequence(), 520U);
+
+    const auto all_ctxs = store.load_context_publications_sync("owner-a", "run-1", 0);
+    ASSERT_EQ(all_ctxs.size(), 521U);
+    const auto tail_ctxs = store.load_context_publications_sync("owner-a", "run-1", 490);
+    ASSERT_EQ(tail_ctxs.size(), 31U);
+    EXPECT_EQ(tail_ctxs.front().epoch.sequence(), 491U);
+    EXPECT_EQ(tail_ctxs.back().epoch.sequence(), 521U);
+
+    const auto hooks = store.load_hook_outbox_entries_sync("owner-a", "run-1");
+    ASSERT_EQ(hooks.size(), 1U);
+    EXPECT_EQ(hooks.front().data().state, neograph::HookExecutionState::Pending);
+    EXPECT_TRUE(store.load_child_syntheses_sync("owner-a", "run-1").empty());
+
+    const std::string expected_head = prev.journal_record.id;
+    for (const char* duplicate_id : {"scale-eff-1", "scale-eff-130", "scale-eff-260"}) {
+        const auto dup = scale_interrupt_pub(
+            expected_head, prev.journal_record.sequence + 1, prev.run_record, 1, 261, 261, ev_seq + 1,
+            time + 10, duplicate_id);
+        EXPECT_EQ(store.compare_publish_sync("owner-a", expected_head, 1, dup),
+                  ProgramTransitionPublishResult::Conflict)
+            << duplicate_id;
+        EXPECT_EQ(store.latest_sync("owner-a", "run-1")->id, expected_head);
+    }
+}
+
+TEST(InMemoryProgramTransitionStoreScaleAndIndex, FaultRollbackDoesNotLeakEffectIds) {
+    auto store = detail::InMemoryStoreShadowAccess::make_store(detail::InMemoryStoreShadowAccess::InternalOptions{false});
+
+    const auto start = start_publication();
+    ASSERT_EQ(store.compare_publish_sync("owner-a", {}, 1, start), ProgramTransitionPublishResult::Published);
+
+    const auto intr1 = scale_interrupt_pub(start.journal_record.id, start.journal_record.sequence + 1,
+                                             start.run_record, 1, 1, 1, 2, 20, "fault-eff-1");
+    store.fail_next_publication_for_testing(ProgramTransitionFaultPoint::AfterEffectSnapshot);
+    EXPECT_THROW((void)store.compare_publish_sync("owner-a", start.journal_record.id, 1, intr1), std::runtime_error);
+    EXPECT_EQ(store.latest_sync("owner-a", "run-1")->id, start.journal_record.id);
+    EXPECT_TRUE(store.load_effects_sync("owner-a", "run-1", 0).empty());
+
+    ASSERT_EQ(store.compare_publish_sync("owner-a", start.journal_record.id, 1, intr1),
+              ProgramTransitionPublishResult::Published);
+
+    const auto res1 = scale_resume_pub(intr1, 1, 2, 1, 3, 30);
+    ASSERT_EQ(store.compare_publish_sync("owner-a", intr1.journal_record.id, 1, res1),
+              ProgramTransitionPublishResult::Published);
+
+    const auto intr2 = scale_interrupt_pub(res1.journal_record.id, res1.journal_record.sequence + 1,
+                                             res1.run_record, 1, 2, 2, 4, 40, "fault-eff-2");
+    store.fail_next_publication_for_testing(ProgramTransitionFaultPoint::BeforeCommit);
+    EXPECT_THROW((void)store.compare_publish_sync("owner-a", res1.journal_record.id, 1, intr2), std::runtime_error);
+    EXPECT_EQ(store.latest_sync("owner-a", "run-1")->id, res1.journal_record.id);
+    EXPECT_EQ(store.load_effects_sync("owner-a", "run-1", 0).size(), 1U);
+
+    ASSERT_EQ(store.compare_publish_sync("owner-a", res1.journal_record.id, 1, intr2),
+              ProgramTransitionPublishResult::Published);
+
+    const auto res2 = scale_resume_pub(intr2, 1, 3, 2, 5, 50);
+    ASSERT_EQ(store.compare_publish_sync("owner-a", intr2.journal_record.id, 1, res2),
+              ProgramTransitionPublishResult::Published);
+
+    for (const char* dup_id : {"fault-eff-1", "fault-eff-2"}) {
+        const auto dup = scale_interrupt_pub(res2.journal_record.id, res2.journal_record.sequence + 1,
+                                             res2.run_record, 1, 3, 3, 6, 60, dup_id);
+        EXPECT_EQ(store.compare_publish_sync("owner-a", res2.journal_record.id, 1, dup),
+                  ProgramTransitionPublishResult::Conflict)
+            << dup_id;
+    }
+}
+
+TEST(InMemoryProgramTransitionStoreScaleAndIndex, WriteBinaryRecordLayoutShadowParityAcrossChunksHooksAndTakeover) {
+    auto store = detail::InMemoryStoreShadowAccess::make_store(detail::InMemoryStoreShadowAccess::InternalOptions{true});
+#if defined(NEOGRAPH_PROGRAM_TESTING)
+    std::size_t shadow_checks = 0;
+    detail::InMemoryStoreShadowAccess::install(
+        store,
+        [&](const InMemoryProgramTransitionStore& observed,
+            const detail::memory_v3::MemoryV3Storage& storage,
+            const detail::ShadowWrite& write) {
+            const auto diffs = test_support::compare_after_write(observed, storage, write, true);
+            for (const auto& diff : diffs) {
+                ADD_FAILURE() << "shadow parity mismatch: " << diff;
+            }
+            ++shadow_checks;
+        });
+#endif
+
+    const auto hook_pending = pending_hook_outbox_entry('f');
+    auto       dispatched_data = hook_pending.data();
+    dispatched_data.state            = neograph::HookExecutionState::Dispatched;
+    dispatched_data.attempt_count    = 1;
+    dispatched_data.fencing_token    = 1;
+    dispatched_data.lease_expires_at = dispatched_data.deadline;
+    const auto hook_dispatched       = neograph::HookOutboxEntry::create(std::move(dispatched_data));
+    const auto hook_succeeded        = hook_outbox_entry_with_state(hook_pending, neograph::HookExecutionState::Succeeded);
+
+    auto prev                = start_publication();
+    prev.hook_outbox_entries = {hook_pending};
+    auto prev_ctx            = context_publication(1);
+    prev.context_publication = prev_ctx;
+    ASSERT_EQ(store.compare_publish_sync("owner-a", {}, 1, prev), ProgramTransitionPublishResult::Published);
+
+    std::uint64_t ev_seq  = 1;
+    std::uint64_t cmd_seq = 0;
+    std::uint64_t ctx_seq = 1;
+    std::int64_t  time    = 10;
+
+    for (std::uint64_t i = 1; i <= 24; ++i) {
+        ev_seq += 1;
+        cmd_seq += 1;
+        ctx_seq += 1;
+        time += 10;
+        prev_ctx = context_publication(ctx_seq, prev_ctx.epoch.id());
+        std::vector<neograph::HookOutboxEntry> intr_hooks;
+        if (i == 1) intr_hooks = {hook_dispatched};
+        auto intr = scale_interrupt_pub(
+            prev.journal_record.id, prev.journal_record.sequence + 1, prev.run_record, 1, i, i, ev_seq, time,
+            "shadow-eff-" + std::to_string(i), javascript_command_entry(cmd_seq, false, i), prev_ctx,
+            std::move(intr_hooks));
+        ASSERT_EQ(store.compare_publish_sync("owner-a", prev.journal_record.id, 1, intr),
+                  ProgramTransitionPublishResult::Published);
+
+        ev_seq += 1;
+        cmd_seq += 1;
+        ctx_seq += 1;
+        time += 10;
+        prev_ctx = context_publication(ctx_seq, prev_ctx.epoch.id());
+        std::vector<neograph::HookOutboxEntry> res_hooks;
+        if (i == 1) res_hooks = {hook_succeeded};
+        auto res = scale_resume_pub(
+            intr, 1, i + 1, i, ev_seq, time, javascript_command_entry(cmd_seq, true, i), prev_ctx,
+            std::move(res_hooks));
+        ASSERT_EQ(store.compare_publish_sync("owner-a", intr.journal_record.id, 1, res),
+                  ProgramTransitionPublishResult::Published);
+        prev = std::move(res);
+    }
+
+    ASSERT_EQ(store.compare_publish_takeover_sync("owner-a", "run-1", prev.journal_record.id, 1),
+              ProgramTransitionPublishResult::Published);
+    const auto after_takeover_run     = store.load_sync("owner-a", "run-1");
+    const auto after_takeover_journal = store.latest_sync("owner-a", "run-1");
+    ASSERT_TRUE(after_takeover_run.has_value());
+    ASSERT_TRUE(after_takeover_journal.has_value());
+    EXPECT_EQ(after_takeover_run->continuation().fence, 2U);
+
+    ev_seq += 1;
+    cmd_seq += 1;
+    ctx_seq += 1;
+    time += 10;
+    prev_ctx = context_publication(ctx_seq, prev_ctx.epoch.id());
+    const auto post_intr = scale_interrupt_pub(
+        after_takeover_journal->id, after_takeover_journal->sequence + 1, *after_takeover_run, 2,
+        after_takeover_run->continuation().attempt, 25, ev_seq, time, "shadow-post-takeover-eff",
+        javascript_command_entry(cmd_seq, false, 25), prev_ctx);
+    ASSERT_EQ(store.compare_publish_sync("owner-a", after_takeover_journal->id, 2, post_intr),
+              ProgramTransitionPublishResult::Published);
+
+    ev_seq += 1;
+    cmd_seq += 1;
+    ctx_seq += 1;
+    time += 10;
+    prev_ctx = context_publication(ctx_seq, prev_ctx.epoch.id());
+    const auto post_res = scale_resume_pub(
+        post_intr, 2, after_takeover_run->continuation().attempt + 1, 25, ev_seq, time,
+        javascript_command_entry(cmd_seq, true, 25), prev_ctx);
+    ASSERT_EQ(store.compare_publish_sync("owner-a", post_intr.journal_record.id, 2, post_res),
+              ProgramTransitionPublishResult::Published);
+
+    const auto dup = scale_interrupt_pub(
+        post_res.journal_record.id, post_res.journal_record.sequence + 1, post_res.run_record, 2,
+        post_res.run_record.continuation().attempt, 26, ev_seq + 1, time + 10, "shadow-eff-1");
+    EXPECT_EQ(store.compare_publish_sync("owner-a", post_res.journal_record.id, 2, dup),
+              ProgramTransitionPublishResult::Conflict);
+
+    EXPECT_EQ(store.load_events_sync("owner-a", "run-1", 0).size(), 51U);
+    EXPECT_EQ(store.load_effects_sync("owner-a", "run-1", 0).size(), 25U);
+    EXPECT_EQ(store.load_javascript_commands_sync("owner-a", "run-1", 0).size(), 50U);
+    EXPECT_EQ(store.load_context_publications_sync("owner-a", "run-1", 0).size(), 51U);
+    const auto final_hooks = store.load_hook_outbox_entries_sync("owner-a", "run-1");
+    ASSERT_EQ(final_hooks.size(), 1U);
+    EXPECT_EQ(final_hooks.front().data().state, neograph::HookExecutionState::Succeeded);
+#if defined(NEOGRAPH_PROGRAM_TESTING)
+    EXPECT_GE(shadow_checks, 52U);
+#endif
+}
+
+TEST(ProgramTransitionStoreTest, StoreMethodCountersTrackSyncAndBatchOperationsAcrossStores) {
+    {
+        OwnedTransitionStore<InMemoryProgramTransitionStore> warm;
+        ASSERT_EQ(warm.compare_publish("owner-a", {}, 1, start_publication()),
+                  ProgramTransitionPublishResult::Published);
+        EXPECT_TRUE(warm.load("owner-a", "run-1").has_value());
+        EXPECT_TRUE(warm.latest("owner-a", "run-1").has_value());
+    }
+
+    detail::StoreMethodCountScope scope;
+    EXPECT_EQ(scope.elapsed().total(), 0U);
+
+    {
+        OwnedTransitionStore<InMemoryProgramTransitionStore> mem;
+        const auto pub = start_publication();
+        ASSERT_EQ(mem.compare_publish("owner-a", {}, 1, pub),
+                  ProgramTransitionPublishResult::Published);
+        EXPECT_TRUE(mem.load("owner-a", "run-1").has_value());
+        EXPECT_TRUE(mem.latest("owner-a", "run-1").has_value());
+        EXPECT_TRUE(mem.load_run_publication_head("owner-a", "run-1").has_value());
+        EXPECT_TRUE(mem.load_command_publication_head("owner-a", "run-1").has_value());
+        EXPECT_EQ(mem.load_events("owner-a", "run-1", 0).size(), 1U);
+        EXPECT_TRUE(mem.load_effects("owner-a", "run-1", 0).empty());
+        EXPECT_TRUE(mem.load_javascript_commands("owner-a", "run-1", 0).empty());
+        EXPECT_TRUE(mem.load_context_publications("owner-a", "run-1", 0).empty());
+        EXPECT_TRUE(mem.load_child_syntheses("owner-a", "run-1").empty());
+        EXPECT_TRUE(mem.load_hook_outbox_entries("owner-a", "run-1").empty());
+        EXPECT_FALSE(mem.load_migration_plan("owner-a", "run-1").has_value());
+        EXPECT_FALSE(mem.load_run_lineage("owner-a", "run-1").has_value());
+        EXPECT_TRUE(mem.load_child_relations("owner-a", "run-1", false).empty());
+        EXPECT_EQ(mem.store().compare_publish_batch_sync(
+                      {ProgramPublicationCall{"owner-a", "", 1,
+                                              start_publication_for("mem-batch-2", digest('5'), digest('6'),
+                                                                    budget(), 20)}})
+                      .size(),
+                  1U);
+
+        const auto counts = scope.elapsed();
+        EXPECT_EQ(counts.compare_publish, 2U);  // 1 direct + 1 inside Sync compare_publish_batch_sync
+        EXPECT_EQ(counts.compare_publish_batch, 1U);
+        EXPECT_EQ(counts.load, 1U);
+        EXPECT_EQ(counts.latest, 1U);
+        EXPECT_EQ(counts.load_run_publication_head, 1U);
+        EXPECT_EQ(counts.load_command_publication_head, 1U);
+        EXPECT_EQ(counts.load_events, 1U);
+        EXPECT_EQ(counts.load_effects, 1U);
+        EXPECT_EQ(counts.load_javascript_commands, 1U);
+        EXPECT_EQ(counts.load_context_publications, 1U);
+        EXPECT_EQ(counts.load_child_syntheses, 1U);
+        EXPECT_EQ(counts.load_hook_outbox_entries, 1U);
+        EXPECT_EQ(counts.load_migration_plan, 1U);
+        EXPECT_EQ(counts.load_run_lineage, 1U);
+        EXPECT_EQ(counts.load_child_relations, 1U);
+    }
+
+#ifdef NEOGRAPH_PROGRAM_TESTS_HAVE_SQLITE
+    {
+        scope.reset();
+        EXPECT_EQ(scope.elapsed().total(), 0U);
+        neograph::graph::test_support::UniqueTempDir dir("neograph-store-method-counters-");
+        SQLiteProgramTransitionStore::Options        options;
+        options.write_format = 3;
+        SQLiteProgramTransitionStore store(dir.file("program.db"), options);
+        auto                         first = start_publication_for("sqlite-cnt-1", digest('1'), digest('2'), budget(), 10);
+        ASSERT_EQ(store.compare_publish_sync("owner-a", {}, 1, first),
+                  ProgramTransitionPublishResult::Published);
+        EXPECT_TRUE(store.load_sync("owner-a", "sqlite-cnt-1").has_value());
+        EXPECT_TRUE(store.latest_sync("owner-a", "sqlite-cnt-1").has_value());
+        store.verify_stored_history_sync("owner-a", "sqlite-cnt-1");
+        (void)store.load_effective_runtime_state_sync("owner-a", "sqlite-cnt-1");
+        auto second = start_publication_for("sqlite-cnt-2", digest('3'), digest('4'), budget(), 10);
+        auto third = start_publication_for("sqlite-cnt-3", digest('5'), digest('6'), budget(), 20);
+        const auto batch = store.compare_publish_batch_sync(
+            {ProgramPublicationCall{"owner-a", {}, 1, third},
+             ProgramPublicationCall{"owner-a", {}, 1, second}});
+        ASSERT_EQ(batch.size(), 2U);
+        EXPECT_EQ(batch[0].result, ProgramTransitionPublishResult::Published);
+        EXPECT_EQ(batch[1].result, ProgramTransitionPublishResult::Published);
+
+        const auto counts = scope.elapsed();
+        EXPECT_EQ(counts.compare_publish, 1U);  // prepared v3 batch executes once without per-member compare_publish_sync
+        EXPECT_EQ(counts.compare_publish_batch, 1U);
+        EXPECT_EQ(counts.verify_stored_history, 1U);
+        EXPECT_EQ(counts.load_effective_runtime_state, 1U);
+        EXPECT_GE(counts.load, 2U);
+        EXPECT_EQ(counts.latest, 1U);
+    }
+#endif
+}
+
+TEST(ProgramTransitionStoreTest, VouchedHistorySkipsFullContextAndHookScansAndEnforcesAppendRules) {
+    const auto make_step = [](const ProgramTransitionPublication& prev, std::int64_t time,
+                              std::optional<ProgramContextPublication> ctx = std::nullopt,
+                              std::vector<neograph::HookOutboxEntry>   hooks = {}) {
+        const auto& old = prev.run_record;
+        auto journal = ProgramJournalRecord::create({prev.journal_record.id,
+                                                     old.run_id(),
+                                                     old.program_version_id(),
+                                                     old.bundle_id(),
+                                                     prev.journal_record.sequence + 1,
+                                                     old.continuation(),
+                                                     budget(),
+                                                     {},
+                                                     prev.journal_record.core_checkpoint,
+                                                     time});
+        auto data          = copy_run_record_data(old);
+        data.journal_head  = journal.id;
+        data.updated_at_ms = time;
+        ProgramTransitionPublication pub{
+            ProgramRunRecord::create(std::move(data)), std::move(journal), {}, {}};
+        pub.context_publication = std::move(ctx);
+        pub.hook_outbox_entries = std::move(hooks);
+        return pub;
+    };
+
+    const auto make_dispatched = [](const neograph::HookOutboxEntry& prev) {
+        auto data             = prev.data();
+        data.state            = neograph::HookExecutionState::Dispatched;
+        data.attempt_count    = prev.data().attempt_count + 1;
+        data.fencing_token    = prev.data().fencing_token + 1;
+        data.lease_expires_at = data.deadline;
+        data.receipt.reset();
+        return neograph::HookOutboxEntry::create(std::move(data));
+    };
+
+    const auto exercise_store = [&](SyncProgramTransitionStore& store) {
+        const auto hook_a_pending   = pending_hook_outbox_entry('a');
+        const auto hook_b_pending   = pending_hook_outbox_entry('b');
+        const auto hook_c_pending   = pending_hook_outbox_entry('c');
+        const auto hook_a_disp      = make_dispatched(hook_a_pending);
+        const auto hook_a_succeeded      = hook_outbox_entry_with_state(hook_a_pending, neograph::HookExecutionState::Succeeded);
+        const auto hook_b_disp           = make_dispatched(hook_b_pending);
+        auto       hook_b_cancelled_data = hook_b_disp.data();
+        hook_b_cancelled_data.state            = neograph::HookExecutionState::Cancelled;
+        hook_b_cancelled_data.lease_expires_at = {};
+        hook_b_cancelled_data.receipt          = neograph::HookExecutionReceipt::create(
+            {hook_b_pending.data().invocation.id(), 1, neograph::HookExecutionState::Cancelled, {}, "cancelled"});
+        const auto hook_b_cancelled = neograph::HookOutboxEntry::create(std::move(hook_b_cancelled_data));
+
+        auto prev      = start_publication();
+        auto prev_ctx  = context_publication(1, std::nullopt, {}, "run-1");
+        prev.context_publication = prev_ctx;
+        prev.hook_outbox_entries = {hook_a_pending, hook_b_pending};
+        ASSERT_EQ(store.compare_publish_sync("owner-a", {}, 1, prev), ProgramTransitionPublishResult::Published);
+
+        std::uint64_t ctx_seq = 1;
+        std::int64_t  time    = 20;
+        for (int i = 0; i < 20; ++i) {
+            ctx_seq += 1;
+            time += 10;
+            prev_ctx = context_publication(ctx_seq, prev_ctx.epoch.id(), {}, "run-1");
+            std::vector<neograph::HookOutboxEntry> hooks;
+            if (i == 0) hooks = {hook_a_disp};
+            else if (i == 1) hooks = {hook_a_succeeded, hook_b_disp};
+            else if (i == 2) hooks = {hook_b_cancelled};
+            else if (i == 19) hooks = {hook_c_pending};
+            auto step = make_step(prev, time, prev_ctx, std::move(hooks));
+            ASSERT_EQ(store.compare_publish_sync("owner-a", prev.journal_record.id, 1, step),
+                      ProgramTransitionPublishResult::Published);
+            prev = std::move(step);
+        }
+
+        // Wrong context sequence is rejected on vouched path.
+        const auto bad_seq_ctx = context_publication(ctx_seq + 2, prev_ctx.epoch.id(), {}, "run-1");
+        EXPECT_EQ(store.compare_publish_sync("owner-a", prev.journal_record.id, 1,
+                                             make_step(prev, time + 10, bad_seq_ctx)),
+                  ProgramTransitionPublishResult::Conflict);
+
+        // Wrong predecessor id is rejected on vouched path.
+        const auto bad_pred_ctx = context_publication(ctx_seq + 1, digest('f'), {}, "run-1");
+        EXPECT_EQ(store.compare_publish_sync("owner-a", prev.journal_record.id, 1,
+                                             make_step(prev, time + 10, bad_pred_ctx)),
+                  ProgramTransitionPublishResult::Conflict);
+
+        // Duplicate invocation within one publication is rejected on vouched path.
+        EXPECT_EQ(store.compare_publish_sync("owner-a", prev.journal_record.id, 1,
+                                             make_step(prev, time + 10, std::nullopt,
+                                                       {make_dispatched(hook_c_pending),
+                                                        make_dispatched(hook_c_pending)})),
+                  ProgramTransitionPublishResult::Conflict);
+
+        // Invalid transition from terminal hook state is rejected on vouched path.
+        EXPECT_EQ(store.compare_publish_sync("owner-a", prev.journal_record.id, 1,
+                                             make_step(prev, time + 10, std::nullopt,
+                                                       {make_dispatched(hook_a_succeeded)})),
+                  ProgramTransitionPublishResult::Conflict);
+
+        EXPECT_EQ(store.load_context_publications_sync("owner-a", "run-1", 0).size(), 21U);
+        EXPECT_EQ(store.load_hook_outbox_entries_sync("owner-a", "run-1").size(), 3U);
+    };
+
+    {
+        auto mem = detail::InMemoryStoreShadowAccess::make_store(detail::InMemoryStoreShadowAccess::InternalOptions{false});
+        exercise_store(mem);
+    }
+
+#if defined(NEOGRAPH_PROGRAM_TESTS_HAVE_SQLITE)
+    for (const std::int64_t format : {2, 3}) {
+        neograph::graph::test_support::UniqueTempDir dir("neograph-vouched-tail-");
+        SQLiteProgramTransitionStore::Options        opts;
+        opts.write_format = format;
+        {
+            SQLiteProgramTransitionStore store(dir.file("program.db"), opts);
+            exercise_store(store);
+#if defined(NEOGRAPH_PROGRAM_TESTING)
+            if (format == 3) {
+                const auto evals = detail::SqliteStoreShadowAccess::publication_evaluations(store);
+                ASSERT_GE(evals.size(), 21U);
+                for (std::size_t i = 1; i <= 20; ++i) {
+                    EXPECT_EQ(evals[i].context_histories, 0U) << "step " << i;
+                    EXPECT_EQ(evals[i].hook_heads, 0U) << "step " << i;
+                }
+            }
+#endif
+        }
+#if defined(NEOGRAPH_PROGRAM_TESTING)
+        if (format == 3) {
+            // Reopening clears own_head_hint -> first publish verifies full history once, next publish returns to O(1).
+            SQLiteProgramTransitionStore reopened(dir.file("program.db"), opts);
+            const auto head_rec = reopened.load_sync("owner-a", "run-1");
+            const auto head_jrn = reopened.latest_sync("owner-a", "run-1");
+            const auto ctxs     = reopened.load_context_publications_sync("owner-a", "run-1", 0);
+            ASSERT_TRUE(head_rec && head_jrn);
+            ASSERT_FALSE(ctxs.empty());
+
+            const auto ctx22 = context_publication(ctxs.back().epoch.sequence() + 1, ctxs.back().epoch.id(), {}, "run-1");
+            auto j22 = ProgramJournalRecord::create({head_jrn->id, "run-1", head_rec->program_version_id(),
+                                                     head_rec->bundle_id(), head_jrn->sequence + 1,
+                                                     head_rec->continuation(), budget(), {},
+                                                     head_jrn->core_checkpoint, 500});
+            auto d22 = copy_run_record_data(*head_rec);
+            d22.journal_head  = j22.id;
+            d22.updated_at_ms = 500;
+            ProgramTransitionPublication p22{ProgramRunRecord::create(std::move(d22)), std::move(j22), {}, {}};
+            p22.context_publication = ctx22;
+            ASSERT_EQ(reopened.compare_publish_sync("owner-a", head_jrn->id, 1, p22),
+                      ProgramTransitionPublishResult::Published);
+
+            const auto ctx23 = context_publication(ctx22.epoch.sequence() + 1, ctx22.epoch.id(), {}, "run-1");
+            auto p23         = make_step(p22, 510, ctx23);
+            ASSERT_EQ(reopened.compare_publish_sync("owner-a", p22.journal_record.id, 1, p23),
+                      ProgramTransitionPublishResult::Published);
+
+            const auto post_evals = detail::SqliteStoreShadowAccess::publication_evaluations(reopened);
+            ASSERT_EQ(post_evals.size(), 2U);
+            EXPECT_GE(post_evals[0].context_histories, 1U);
+            EXPECT_GE(post_evals[0].hook_heads, 1U);
+            EXPECT_EQ(post_evals[1].context_histories, 0U);
+            EXPECT_EQ(post_evals[1].hook_heads, 0U);
+        }
+#endif
+    }
+#endif
+}
+
+#if defined(NEOGRAPH_PROGRAM_TESTS_HAVE_SQLITE) && defined(NEOGRAPH_PROGRAM_TESTING)
+TEST(ProgramTransitionStoreTest, PostReopenUnvouchedVerifyStillRejectsTamperedEarlierContextAndHookRows) {
+    const auto make_step = [](const ProgramTransitionPublication& prev, std::int64_t time,
+                              std::optional<ProgramContextPublication> ctx = std::nullopt,
+                              std::vector<neograph::HookOutboxEntry>   hooks = {}) {
+        const auto& old = prev.run_record;
+        auto journal = ProgramJournalRecord::create({prev.journal_record.id,
+                                                     old.run_id(),
+                                                     old.program_version_id(),
+                                                     old.bundle_id(),
+                                                     prev.journal_record.sequence + 1,
+                                                     old.continuation(),
+                                                     budget(),
+                                                     {},
+                                                     prev.journal_record.core_checkpoint,
+                                                     time});
+        auto data          = copy_run_record_data(old);
+        data.journal_head  = journal.id;
+        data.updated_at_ms = time;
+        ProgramTransitionPublication pub{
+            ProgramRunRecord::create(std::move(data)), std::move(journal), {}, {}};
+        pub.context_publication = std::move(ctx);
+        pub.hook_outbox_entries = std::move(hooks);
+        return pub;
+    };
+
+    // 1. Corrupt an earlier context epoch row while keeping the newest context epoch intact.
+    {
+        neograph::graph::test_support::UniqueTempDir dir("neograph-tamper-ctx-");
+        SQLiteProgramTransitionStore::Options        opts;
+        opts.write_format = 2;
+        std::optional<ProgramTransitionPublication> last;
+        std::optional<ProgramContextPublication>    ctx3;
+        {
+            SQLiteProgramTransitionStore store(dir.file("ctx.db"), opts);
+            auto ctx1 = context_publication(1, std::nullopt, {}, "run-1");
+            auto ctx2 = context_publication(2, ctx1.epoch.id(), {}, "run-1");
+            ctx3.emplace(context_publication(3, ctx2.epoch.id(), {}, "run-1"));
+            auto p1   = start_publication();
+            p1.context_publication = ctx1;
+            ASSERT_EQ(store.compare_publish_sync("owner-a", {}, 1, p1), ProgramTransitionPublishResult::Published);
+            auto p2 = make_step(p1, 20, ctx2);
+            ASSERT_EQ(store.compare_publish_sync("owner-a", p1.journal_record.id, 1, p2),
+                      ProgramTransitionPublishResult::Published);
+            last.emplace(make_step(p2, 30, *ctx3));
+            ASSERT_EQ(store.compare_publish_sync("owner-a", p2.journal_record.id, 1, *last),
+                      ProgramTransitionPublishResult::Published);
+        }
+        {
+            SQLiteProgramTransitionStore reopened(dir.file("ctx.db"), opts);
+            sqlite3* const db = detail::SqliteStoreShadowAccess::database_handle(reopened);
+            ASSERT_NE(db, nullptr);
+            const auto bad_row = context_publication(2, digest('e'), {}, "run-1");
+            json       artifacts = json::array();
+            const std::string bad_bytes = detail::canonical_json_bytes(
+                json{{"epoch", detail::parse_json_strict(bad_row.epoch.serialize_canonical())},
+                     {"artifacts", std::move(artifacts)},
+                     {"assembly_receipt",
+                      detail::parse_json_strict(bad_row.assembly_receipt.serialize_canonical())}});
+            sqlite3_stmt* stmt = nullptr;
+            ASSERT_EQ(sqlite3_prepare_v2(
+                          db,
+                          "UPDATE program_transition_context_log_v1 SET canonical_bytes = ?1 "
+                          "WHERE owner_scope = 'owner-a' AND run_id = 'run-1' AND sequence = 2",
+                          -1, &stmt, nullptr),
+                      SQLITE_OK);
+            ASSERT_EQ(sqlite3_bind_blob(stmt, 1, bad_bytes.data(), static_cast<int>(bad_bytes.size()), SQLITE_TRANSIENT),
+                      SQLITE_OK);
+            ASSERT_EQ(sqlite3_step(stmt), SQLITE_DONE);
+            sqlite3_finalize(stmt);
+
+            const auto ctx4 = context_publication(4, ctx3->epoch.id(), {}, "run-1");
+            EXPECT_EQ(reopened.compare_publish_sync("owner-a", last->journal_record.id, 1,
+                                                    make_step(*last, 40, ctx4)),
+                      ProgramTransitionPublishResult::Conflict);
+        }
+    }
+
+    // 2. Corrupt an unrelated hook row on disk while appending an update to a different invocation after reopen.
+    {
+        neograph::graph::test_support::UniqueTempDir dir("neograph-tamper-hook-");
+        SQLiteProgramTransitionStore::Options        opts;
+        opts.write_format = 2;
+        std::optional<ProgramTransitionPublication> last;
+        const auto hook_a = pending_hook_outbox_entry('a');
+        const auto hook_b = pending_hook_outbox_entry('b');
+        {
+            SQLiteProgramTransitionStore store(dir.file("hook.db"), opts);
+            last.emplace(start_publication());
+            last->hook_outbox_entries = {hook_a, hook_b};
+            ASSERT_EQ(store.compare_publish_sync("owner-a", {}, 1, *last), ProgramTransitionPublishResult::Published);
+        }
+        {
+            SQLiteProgramTransitionStore reopened(dir.file("hook.db"), opts);
+            sqlite3* const db = detail::SqliteStoreShadowAccess::database_handle(reopened);
+            ASSERT_NE(db, nullptr);
+            sqlite3_stmt* stmt = nullptr;
+            ASSERT_EQ(sqlite3_prepare_v2(
+                          db,
+                          "UPDATE program_transition_hook_outbox_log_v1 SET invocation_id = 'corrupt-id' "
+                          "WHERE owner_scope = 'owner-a' AND run_id = 'run-1' AND invocation_id = ?1",
+                          -1, &stmt, nullptr),
+                      SQLITE_OK);
+            const auto inv_a = hook_a.data().invocation.id();
+            ASSERT_EQ(sqlite3_bind_text(stmt, 1, inv_a.data(), static_cast<int>(inv_a.size()), SQLITE_TRANSIENT),
+                      SQLITE_OK);
+            ASSERT_EQ(sqlite3_step(stmt), SQLITE_DONE);
+            sqlite3_finalize(stmt);
+
+            auto hook_b_disp_data = hook_b.data();
+            hook_b_disp_data.state           = neograph::HookExecutionState::Dispatched;
+            hook_b_disp_data.attempt_count   = 1;
+            hook_b_disp_data.fencing_token   = 1;
+            hook_b_disp_data.lease_expires_at = hook_b_disp_data.deadline;
+            const auto hook_b_disp           = neograph::HookOutboxEntry::create(std::move(hook_b_disp_data));
+            EXPECT_THROW((void)reopened.compare_publish_sync("owner-a", last->journal_record.id, 1,
+                                                             make_step(*last, 20, std::nullopt, {hook_b_disp})),
+                         std::invalid_argument);
+        }
+    }
+
+    // 3. With write_format = 3, corrupting an earlier non-head-frame run_segment row after reopen still fails
+    // unvouched verification on the first post-reopen publish.
+    {
+        neograph::graph::test_support::UniqueTempDir dir("neograph-tamper-v3-");
+        SQLiteProgramTransitionStore::Options        opts;
+        opts.write_format = 3;
+        std::optional<ProgramTransitionPublication> last;
+        std::optional<ProgramContextPublication>    last_ctx;
+        const auto                                  hook_a = pending_hook_outbox_entry('a');
+        {
+            SQLiteProgramTransitionStore store(dir.file("v3.db"), opts);
+            auto                         ctx = context_publication(1, std::nullopt, {}, "run-1");
+            auto                         p   = start_publication();
+            p.context_publication            = ctx;
+            p.hook_outbox_entries            = {hook_a};
+            ASSERT_EQ(store.compare_publish_sync("owner-a", {}, 1, p), ProgramTransitionPublishResult::Published);
+            // Advance past default restart_frame_k (8) so sequence 2 lies in an earlier frame outside the head frame.
+            for (std::uint64_t seq = 2; seq <= 10; ++seq) {
+                auto next_ctx = context_publication(seq, ctx.epoch.id(), {}, "run-1");
+                auto next_p   = make_step(p, static_cast<std::int64_t>(seq * 10), next_ctx);
+                ASSERT_EQ(store.compare_publish_sync("owner-a", p.journal_record.id, 1, next_p),
+                          ProgramTransitionPublishResult::Published);
+                ctx = std::move(next_ctx);
+                p   = std::move(next_p);
+            }
+            last.emplace(std::move(p));
+            last_ctx.emplace(std::move(ctx));
+        }
+        {
+            SQLiteProgramTransitionStore reopened(dir.file("v3.db"), opts);
+            sqlite3* const               db = detail::SqliteStoreShadowAccess::database_handle(reopened);
+            ASSERT_NE(db, nullptr);
+            sqlite3_stmt* stmt = nullptr;
+            ASSERT_EQ(sqlite3_prepare_v2(
+                          db, "UPDATE run_segment SET body = X'62726f6b656e' WHERE sequence = 2", -1, &stmt, nullptr),
+                      SQLITE_OK);
+            ASSERT_EQ(sqlite3_step(stmt), SQLITE_DONE);
+            ASSERT_EQ(sqlite3_changes(db), 1);
+            sqlite3_finalize(stmt);
+
+            const auto ctx11 = context_publication(11, last_ctx->epoch.id(), {}, "run-1");
+            EXPECT_THROW((void)reopened.compare_publish_sync("owner-a", last->journal_record.id, 1,
+                                                             make_step(*last, 110, ctx11)),
+                         std::invalid_argument);
+        }
+    }
+}
+#endif
+
+#if defined(NEOGRAPH_PROGRAM_TESTING)
+TEST(InMemoryProgramTransitionStoreV3Authority, OptionsValidationAndCompatibility) {
+    EXPECT_EQ(InMemoryProgramTransitionStore::default_write_format(), 3);
+
+    {
+        InMemoryProgramTransitionStore public_default;
+        if (!InMemoryStoreShadowAccess::layout_written_by_default()) {
+            EXPECT_EQ(InMemoryStoreShadowAccess::write_format(public_default), 3);
+            EXPECT_TRUE(InMemoryStoreShadowAccess::writes_layout(public_default));
+        }
+
+        InMemoryProgramTransitionStore::Options pub_opts;
+        pub_opts.own_head_hint_capacity   = 0;
+        pub_opts.kept_scopes_budget_bytes = 0;
+        InMemoryProgramTransitionStore public_custom(pub_opts);
+        if (!InMemoryStoreShadowAccess::layout_written_by_default()) {
+            EXPECT_EQ(InMemoryStoreShadowAccess::write_format(public_custom), 3);
+            EXPECT_EQ(InMemoryStoreShadowAccess::storage(public_custom).codec().kept_scope_options().budget_bytes, 0U);
+        }
+        EXPECT_FALSE(public_custom.own_head_hint("owner-a", "run-1").has_value());
+    }
+
+    for (const std::int64_t bad : {std::int64_t{0}, std::int64_t{1}, std::int64_t{4}}) {
+        InMemoryStoreShadowAccess::InternalOptions opts;
+        opts.write_format = bad;
+        EXPECT_THROW((void)InMemoryStoreShadowAccess::make_store(opts), std::invalid_argument);
+    }
+
+    {
+        InMemoryStoreShadowAccess::InternalOptions conflicting;
+        conflicting.write_format               = 3;
+        conflicting.write_binary_record_layout = false;
+        EXPECT_THROW((void)InMemoryStoreShadowAccess::make_store(conflicting), std::invalid_argument);
+    }
+
+    {
+        auto legacy_false = InMemoryStoreShadowAccess::make_store(InMemoryStoreShadowAccess::InternalOptions{false});
+        EXPECT_EQ(InMemoryStoreShadowAccess::write_format(legacy_false), 2);
+        EXPECT_FALSE(InMemoryStoreShadowAccess::writes_layout(legacy_false));
+    }
+    {
+        auto legacy_true = InMemoryStoreShadowAccess::make_store(InMemoryStoreShadowAccess::InternalOptions{true});
+        EXPECT_EQ(InMemoryStoreShadowAccess::write_format(legacy_true), 2);
+        EXPECT_TRUE(InMemoryStoreShadowAccess::writes_layout(legacy_true));
+    }
+    {
+        InMemoryStoreShadowAccess::InternalOptions cold_budget;
+        cold_budget.write_format             = 3;
+        cold_budget.kept_scopes_budget_bytes = 0;
+        auto store                           = InMemoryStoreShadowAccess::make_store(cold_budget);
+        EXPECT_EQ(InMemoryStoreShadowAccess::write_format(store), 3);
+        EXPECT_EQ(InMemoryStoreShadowAccess::storage(store).codec().kept_scope_options().budget_bytes, 0U);
+    }
+}
+
+TEST(InMemoryProgramTransitionStoreV3Authority, OwnHeadHintLifecycleRollbackCapacityAndColdParity) {
+    InMemoryStoreShadowAccess::InternalOptions opts;
+    opts.write_format           = 3;
+    opts.own_head_hint_capacity = 2;
+    auto store                  = InMemoryStoreShadowAccess::make_store(opts);
+
+    auto start = start_publication_for("run-1", digest('1'), digest('2'), budget(), 10);
+    start.context_publication = context_publication(1, std::nullopt, {}, "run-1");
+    start.hook_outbox_entries = {pending_hook_outbox_entry('a')};
+    attach_initial_lineage(start);
+    ASSERT_EQ(store.compare_publish_sync("owner-a", {}, 1, start), ProgramTransitionPublishResult::Published);
+
+    const auto hint1 = store.own_head_hint("owner-a", "run-1");
+    ASSERT_TRUE(hint1.has_value());
+    EXPECT_EQ(hint1->journal_record.id, start.journal_record.id);
+    EXPECT_TRUE(hint1->latest_command_known);
+    EXPECT_FALSE(hint1->latest_command.has_value());
+    ASSERT_TRUE(hint1->lineage.has_value());
+
+    // Faults roll back both layout state and own_head_hint across v3 points and legacy snapshot aliases.
+    auto cmd1 = javascript_command_publication(start, javascript_command_entry(1, false), 20);
+    cmd1.context_publication = context_publication(2, start.context_publication->epoch.id(), {}, "run-1");
+    attach_same_generation_lineage(cmd1, *start.run_lineage);
+    for (const auto point : {ProgramTransitionFaultPoint::AfterValidate, ProgramTransitionFaultPoint::AfterEncode,
+                             ProgramTransitionFaultPoint::AfterRunSegment, ProgramTransitionFaultPoint::AfterIndexRows,
+                             ProgramTransitionFaultPoint::AfterRunRefMove, ProgramTransitionFaultPoint::AfterRunSnapshot,
+                             ProgramTransitionFaultPoint::AfterLineageSnapshot,
+                             ProgramTransitionFaultPoint::AfterEffectSnapshot,
+                             ProgramTransitionFaultPoint::BeforeCommit}) {
+        store.fail_next_publication_for_testing(point);
+        EXPECT_THROW((void)store.compare_publish_sync("owner-a", start.journal_record.id, 1, cmd1),
+                     std::runtime_error);
+        EXPECT_FALSE(store.own_head_hint("owner-a", "run-1").has_value());
+        EXPECT_EQ(store.latest_sync("owner-a", "run-1")->id, start.journal_record.id);
+    }
+
+    // Re-publish cleanly to repopulate own_head_hint, then verify AlreadyPresent and Stale clear the hint.
+    ASSERT_EQ(store.compare_publish_sync("owner-a", start.journal_record.id, 1, cmd1),
+              ProgramTransitionPublishResult::Published);
+    EXPECT_TRUE(store.own_head_hint("owner-a", "run-1").has_value());
+    EXPECT_EQ(store.compare_publish_sync("owner-a", start.journal_record.id, 1, cmd1),
+              ProgramTransitionPublishResult::AlreadyPresent);
+    EXPECT_FALSE(store.own_head_hint("owner-a", "run-1").has_value());
+
+    // Continue cleanly then check Stale clears any present hint and forget_own_head works.
+    auto cmd2 = javascript_command_publication(cmd1, javascript_command_entry(2, true), 30);
+    attach_same_generation_lineage(cmd2, *cmd1.run_lineage);
+    ASSERT_EQ(store.compare_publish_sync("owner-a", cmd1.journal_record.id, 1, cmd2),
+              ProgramTransitionPublishResult::Published);
+    EXPECT_TRUE(store.own_head_hint("owner-a", "run-1").has_value());
+    store.forget_own_head("owner-a", "run-1");
+    EXPECT_FALSE(store.own_head_hint("owner-a", "run-1").has_value());
+
+    // Cold read parity after dropping all caches.
+    const auto warm_head     = store.load_command_publication_head_sync("owner-a", "run-1");
+    const auto warm_contexts = store.load_context_publications_sync("owner-a", "run-1", 0);
+    const auto warm_hooks    = store.load_hook_outbox_entries_sync("owner-a", "run-1");
+    const auto warm_gen      = store.load_generation_sync("owner-a", start.run_lineage->lineage_id(), 1);
+    InMemoryStoreShadowAccess::drop_caches(store);
+    EXPECT_FALSE(store.own_head_hint("owner-a", "run-1").has_value());
+    EXPECT_EQ(InMemoryStoreShadowAccess::storage(store).codec().scope_stats().kept_streams, 0U);
+    ASSERT_TRUE(warm_head.has_value());
+    const auto cold_head     = store.load_command_publication_head_sync("owner-a", "run-1");
+    const auto cold_contexts = store.load_context_publications_sync("owner-a", "run-1", 0);
+    const auto cold_hooks    = store.load_hook_outbox_entries_sync("owner-a", "run-1");
+    const auto cold_gen      = store.load_generation_sync("owner-a", start.run_lineage->lineage_id(), 1);
+    ASSERT_TRUE(cold_head.has_value());
+    EXPECT_EQ(cold_head->journal_record.id, warm_head->journal_record.id);
+    EXPECT_EQ(cold_contexts.size(), warm_contexts.size());
+    EXPECT_EQ(cold_hooks.size(), warm_hooks.size());
+    ASSERT_TRUE(warm_gen.has_value() && cold_gen.has_value());
+    EXPECT_EQ(cold_gen->id(), warm_gen->id());
+
+    // Capacity = 2 evicts LRU entry when run-2 and run-3 publish.
+    ASSERT_EQ(store.compare_publish_sync("owner-a", cmd2.journal_record.id, 1,
+                                         javascript_command_publication(cmd2, javascript_command_entry(3, false, 2), 40)),
+              ProgramTransitionPublishResult::Conflict);
+    // Attach matching lineage and re-publish on run-1 cleanly so run-1 is oldest hint, then publish run-2 & run-3.
+    auto cmd3 = javascript_command_publication(cmd2, javascript_command_entry(3, false, 2), 41);
+    attach_same_generation_lineage(cmd3, *cmd2.run_lineage);
+    ASSERT_EQ(store.compare_publish_sync("owner-a", cmd2.journal_record.id, 1, cmd3),
+              ProgramTransitionPublishResult::Published);
+    ASSERT_EQ(store.compare_publish_sync("owner-a", {}, 1,
+                                         start_publication_for("run-2", digest('1'), digest('2'), budget(), 50)),
+              ProgramTransitionPublishResult::Published);
+    ASSERT_EQ(store.compare_publish_sync("owner-a", {}, 1,
+                                         start_publication_for("run-3", digest('1'), digest('2'), budget(), 60)),
+              ProgramTransitionPublishResult::Published);
+    EXPECT_FALSE(store.own_head_hint("owner-a", "run-1").has_value());
+    EXPECT_TRUE(store.own_head_hint("owner-a", "run-2").has_value());
+    EXPECT_TRUE(store.own_head_hint("owner-a", "run-3").has_value());
+
+    // Stale fence clears own_head_hint after takeover.
+    ASSERT_EQ(store.compare_publish_takeover_sync("owner-a", "run-2",
+                                                  store.own_head_hint("owner-a", "run-2")->journal_record.id, 1),
+              ProgramTransitionPublishResult::Published);
+    EXPECT_FALSE(store.own_head_hint("owner-a", "run-2").has_value());
+    const auto stale_after_takeover =
+        start_publication_for("run-2", digest('1'), digest('2'), budget(), 70);
+    EXPECT_EQ(store.compare_publish_sync("owner-a", {}, 1, stale_after_takeover),
+              ProgramTransitionPublishResult::Stale);
+}
+
+ProgramChildRecord relation_child_for(std::string parent_id, std::string child_id) {
+    return ProgramChildRecord{
+        std::move(child_id), digest('7'), "link-receipt",
+        ProgramPersistedInvocation{{{"child", true}}, relation_child_grant(), "child-trace", std::move(parent_id), 1},
+        ProgramChildState::Publishing};
+}
+
+TEST(InMemoryProgramTransitionStoreV3Authority, ChildRelationsAndGenerationsAcrossReplacementWarmAndCold) {
+    detail::InMemoryStoreShadowAccess::InternalOptions opts;
+    opts.write_format = 3;
+    auto store        = detail::InMemoryStoreShadowAccess::make_shared_store(opts);
+    BlockingProgramTransitionStore blocking(store);
+
+    const auto boundary = publish_replacement_boundary(blocking);
+    ASSERT_EQ(store->compare_publish_sync(
+                  "owner-a", {}, 1,
+                  start_publication_for("rel-parent", digest('1'), digest('2'), relation_parent_budget(), 15)),
+              ProgramTransitionPublishResult::Published);
+    const auto c1 = relation_child_for("rel-parent", "child-1");
+    ASSERT_EQ(store->insert_child_relation_sync("owner-a", "rel-parent", 1, c1).status,
+              ProgramChildRelationStatus::Applied);
+    ASSERT_EQ(store->update_child_relation_sync(
+                  "owner-a", "rel-parent", 1, std::nullopt,
+                  relation_child_after(c1, ProgramChildState::Completed))
+                  .status,
+              ProgramChildRelationStatus::Applied);
+
+    const auto prev_lineage = *store->load_run_lineage_sync("owner-a", "run-1");
+    const auto prev_gen     = *store->load_generation_sync("owner-a", prev_lineage.lineage_id(), 1);
+    const auto input = json{{"handoff", json{{"cursor", 7}, {"state", "ready"}}}, {"previous_run_id", "run-1"}};
+    const auto successor_budget = program_replacement_remaining_budget(boundary.publication.run_record, prev_lineage, 80);
+    auto       successor        = start_publication_for("run-2", digest('4'), digest('5'), successor_budget, 80, input);
+    attach_replacement_successor(successor, prev_lineage, prev_gen, boundary.publication.run_record,
+                                 boundary.completed_checkpoint);
+    ASSERT_EQ(store->compare_publish_sync("owner-a", {}, 1, successor),
+              ProgramTransitionPublishResult::Published);
+
+    InMemoryStoreShadowAccess::drop_caches(*store);
+    const auto gen1     = store->load_generation_sync("owner-a", prev_lineage.lineage_id(), 1);
+    const auto gen2     = store->load_generation_sync("owner-a", prev_lineage.lineage_id(), 2);
+    const auto init_pub = store->load_generation_initial_publication_sync("owner-a", prev_lineage.lineage_id(), 2);
+    const auto rels     = store->load_child_relations_sync("owner-a", "rel-parent", false);
+    ASSERT_TRUE(gen1.has_value() && gen2.has_value() && init_pub.has_value());
+    EXPECT_EQ(gen2->run_id(), "run-2");
+    EXPECT_EQ(init_pub->run_record.run_id(), "run-2");
+    ASSERT_EQ(rels.size(), 1U);
+    EXPECT_EQ(rels.front().child().state, ProgramChildState::Completed);
+}
+
+TEST(InMemoryProgramTransitionStoreV3Authority, VerifyStoredHistoryValidAndDetectsTamper) {
+    {
+        detail::InMemoryStoreShadowAccess::InternalOptions wf2_opts;
+        wf2_opts.write_format = 2;
+        auto wf2              = detail::InMemoryStoreShadowAccess::make_store(wf2_opts);
+        EXPECT_NO_THROW(wf2.verify_stored_history_sync("owner-a", "run-1"));
+    }
+
+    detail::InMemoryStoreShadowAccess::InternalOptions opts;
+    opts.write_format = 3;
+    auto store        = detail::InMemoryStoreShadowAccess::make_store(opts);
+    auto                           p1 = start_publication();
+    p1.context_publication            = context_publication(1, std::nullopt, {}, "run-1");
+    p1.hook_outbox_entries            = {pending_hook_outbox_entry('a')};
+    ASSERT_EQ(store.compare_publish_sync("owner-a", {}, 1, p1), ProgramTransitionPublishResult::Published);
+    EXPECT_NO_THROW(store.verify_stored_history_sync("owner-a", "run-1"));
+    InMemoryStoreShadowAccess::drop_caches(store);
+    EXPECT_NO_THROW(store.verify_stored_history_sync("owner-a", "run-1"));
+
+    InMemoryStoreShadowAccess::set_plan_hook(
+        store, [](detail::memory_v3::WritePlan& plan) {
+            if (!plan.segments.empty()) plan.segments[0].segment.body = "corrupt-v3-segment-body";
+        });
+    auto p2                = javascript_command_publication(p1, javascript_command_entry(1, false), 20);
+    p2.context_publication = context_publication(2, p1.context_publication->epoch.id(), {}, "run-1");
+    const auto p2_result   = store.compare_publish_sync("owner-a", p1.journal_record.id, 1, p2);
+    InMemoryStoreShadowAccess::set_plan_hook(store, {});
+    ASSERT_EQ(p2_result, ProgramTransitionPublishResult::Published);
+    InMemoryStoreShadowAccess::drop_caches(store);
+    EXPECT_THROW(store.verify_stored_history_sync("owner-a", "run-1"), std::invalid_argument);
+}
+
+TEST(InMemoryProgramTransitionStoreV3Authority, KeptHeadAndChildRelationCacheHitsAndZeroBudget) {
+    {
+        detail::InMemoryStoreShadowAccess::InternalOptions opts;
+        opts.write_format = 3;
+        auto store        = detail::InMemoryStoreShadowAccess::make_store(opts);
+
+        auto parent = start_publication_for("parent-1", digest('1'), digest('2'), relation_parent_budget(), 10);
+        attach_initial_lineage(parent);
+        ASSERT_EQ(store.compare_publish_sync("owner-a", {}, 1, parent), ProgramTransitionPublishResult::Published);
+        const auto c1 = relation_child_for("parent-1", "child-1");
+        ASSERT_EQ(store.insert_child_relation_sync("owner-a", "parent-1", 1, c1).status,
+                  ProgramChildRelationStatus::Applied);
+        ASSERT_EQ(
+            store.insert_child_relation_sync("owner-a", "parent-1", 1, relation_child_for("parent-1", "child-2")).status,
+            ProgramChildRelationStatus::Applied);
+        ASSERT_EQ(store.update_child_relation_sync(
+                      "owner-a", "parent-1", 1, std::nullopt,
+                      relation_child_after(c1, ProgramChildState::Completed))
+                      .status,
+                  ProgramChildRelationStatus::Applied);
+
+        const auto& codec  = InMemoryStoreShadowAccess::storage(store).codec();
+        const auto  before = codec.scope_stats();
+
+        const auto loaded_parent = store.load_sync("owner-a", "parent-1");
+        const auto rel_head      = store.load_child_relation_head_sync("owner-a", "parent-1");
+        const auto rel_c1        = store.load_child_relation_sync("owner-a", "parent-1", "child-1");
+        const auto rels          = store.load_child_relations_sync("owner-a", "parent-1", false);
+        ASSERT_TRUE(loaded_parent.has_value());
+        ASSERT_TRUE(rel_head.has_value());
+        ASSERT_TRUE(rel_c1.has_value());
+        EXPECT_EQ(rel_c1->child().state, ProgramChildState::Completed);
+        ASSERT_EQ(rels.size(), 2U);
+        EXPECT_EQ(rels[0].child().state, ProgramChildState::Completed);
+
+        const auto after_warm = codec.scope_stats();
+        EXPECT_GT(after_warm.content_hits, before.content_hits);
+        EXPECT_GT(after_warm.relation_content_hits, before.relation_content_hits);
+        EXPECT_GT(after_warm.kept, before.kept);
+
+        InMemoryStoreShadowAccess::drop_caches(store);
+        EXPECT_EQ(codec.scope_stats().kept_streams, 0U);
+
+        // Cold read of historical/head child relations populates the child-relation sidecar LRU for warm reuse.
+        const auto cold_c1   = store.load_child_relation_sync("owner-a", "parent-1", "child-1");
+        const auto cold_rels = store.load_child_relations_sync("owner-a", "parent-1", false);
+        ASSERT_TRUE(cold_c1.has_value());
+        EXPECT_EQ(cold_c1->child().state, ProgramChildState::Completed);
+        ASSERT_EQ(cold_rels.size(), 2U);
+        const auto after_cold = codec.scope_stats();
+
+        const auto warm2_c1   = store.load_child_relation_sync("owner-a", "parent-1", "child-1");
+        const auto warm2_rels = store.load_child_relations_sync("owner-a", "parent-1", false);
+        ASSERT_TRUE(warm2_c1.has_value());
+        EXPECT_EQ(warm2_rels.size(), 2U);
+        const auto after_warm2 = codec.scope_stats();
+        EXPECT_GT(after_warm2.kept, after_cold.kept);
+    }
+
+    {
+        detail::InMemoryStoreShadowAccess::InternalOptions zero_opts;
+        zero_opts.write_format             = 3;
+        zero_opts.kept_scopes_budget_bytes = 0;
+        auto store                         = detail::InMemoryStoreShadowAccess::make_store(zero_opts);
+
+        auto parent = start_publication_for("parent-zero", digest('1'), digest('2'), relation_parent_budget(), 10);
+        ASSERT_EQ(store.compare_publish_sync("owner-a", {}, 1, parent), ProgramTransitionPublishResult::Published);
+        ASSERT_EQ(
+            store.insert_child_relation_sync("owner-a", "parent-zero", 1, relation_child_for("parent-zero", "child-1"))
+                .status,
+            ProgramChildRelationStatus::Applied);
+        ASSERT_TRUE(store.load_sync("owner-a", "parent-zero").has_value());
+        ASSERT_TRUE(store.load_child_relation_head_sync("owner-a", "parent-zero").has_value());
+        ASSERT_TRUE(store.load_child_relation_sync("owner-a", "parent-zero", "child-1").has_value());
+
+        const auto stats = InMemoryStoreShadowAccess::storage(store).codec().scope_stats();
+        EXPECT_EQ(stats.content_hits, 0U);
+        EXPECT_EQ(stats.relation_content_hits, 0U);
+        EXPECT_EQ(stats.kept, 0U);
+        EXPECT_EQ(stats.kept_streams, 0U);
+    }
+}
+
+TEST(InMemoryProgramTransitionStoreV3Authority, DataVersionInvalidationOnGcAndDirectStorageMutation) {
+    detail::InMemoryStoreShadowAccess::InternalOptions opts;
+    opts.write_format = 3;
+    auto store        = detail::InMemoryStoreShadowAccess::make_store(opts);
+
+    auto p_keep   = start_publication_for("run-keep", digest('1'), digest('2'), relation_parent_budget(), 10);
+    auto p_retire = start_publication_for("run-retire", digest('1'), digest('2'), budget(), 11);
+    ASSERT_EQ(store.compare_publish_sync("owner-a", {}, 1, p_keep), ProgramTransitionPublishResult::Published);
+    ASSERT_EQ(store.compare_publish_sync("owner-a", {}, 1, p_retire), ProgramTransitionPublishResult::Published);
+    ASSERT_EQ(
+        store.insert_child_relation_sync("owner-a", "run-keep", 1, relation_child_for("run-keep", "child-k1")).status,
+        ProgramChildRelationStatus::Applied);
+
+    const auto& storage     = InMemoryStoreShadowAccess::storage(store);
+    const auto  dv_initial  = storage.layout().data_version();
+    ASSERT_TRUE(store.load_sync("owner-a", "run-keep").has_value());
+    ASSERT_TRUE(store.load_child_relation_sync("owner-a", "run-keep", "child-k1").has_value());
+    const auto warm_stats = storage.codec().scope_stats();
+    EXPECT_GT(warm_stats.content_hits, 0U);
+
+    ProgramTransitionGcOptions gc_opts;
+    gc_opts.retire_run_ids.emplace_back("run-retire");
+    const auto gc = store.collect_garbage_sync("owner-a", gc_opts);
+    EXPECT_EQ(gc.status, ProgramTransitionGcStatus::Collected);
+    EXPECT_GT(storage.layout().data_version(), dv_initial);
+    EXPECT_EQ(storage.codec().scope_stats().kept_streams, 0U);
+
+    // First read after GC decodes fresh; second hits the newly populated cache.
+    const auto post_gc_cold = store.load_sync("owner-a", "run-keep");
+    ASSERT_TRUE(post_gc_cold.has_value());
+    const auto after_post_gc_cold = storage.codec().scope_stats();
+    EXPECT_GT(after_post_gc_cold.content_decoded, warm_stats.content_decoded);
+    ASSERT_TRUE(store.load_sync("owner-a", "run-keep").has_value());
+    EXPECT_GT(storage.codec().scope_stats().content_hits, after_post_gc_cold.content_hits);
+
+    // Direct storage mutation via mutable_storage bumps data_version, drops caches/hints, and exposes new state.
+    const auto dv_before_tamper = storage.layout().data_version();
+    {
+        const auto run     = *store.load_sync("owner-a", "run-keep");
+        const auto journal = *store.latest_sync("owner-a", "run-keep");
+        auto       taken   = detail::transition::prepare_takeover(
+            "owner-a", "run-keep", journal.id, run.continuation().fence, run, journal);
+        ASSERT_TRUE(taken.has_value());
+        detail::memory_v3::MemoryV3Storage& mut = InMemoryStoreShadowAccess::mutable_storage(store);
+        const detail::memory_v3::TakeoverWrite write{"owner-a", journal.id, run.continuation().fence, *taken, nullptr};
+        detail::memory_v3::Stage               stage = mut.codec().write_takeover(mut.layout(), write);
+        ASSERT_TRUE(stage.check().ok());
+        ASSERT_TRUE(stage.commit());
+    }
+    EXPECT_GT(storage.layout().data_version(), dv_before_tamper);
+    EXPECT_FALSE(store.own_head_hint("owner-a", "run-keep").has_value());
+    const auto after_takeover = store.load_sync("owner-a", "run-keep");
+    ASSERT_TRUE(after_takeover.has_value());
+    EXPECT_EQ(after_takeover->continuation().fence, 2U);
+
+    // Corrupting a newly staged segment body is detected once caches are cleared.
+    InMemoryStoreShadowAccess::set_plan_hook(
+        store, [](detail::memory_v3::WritePlan& plan) {
+            if (!plan.segments.empty()) plan.segments[0].segment.body = "corrupt-v3-segment-body";
+        });
+    auto bad_pub = start_publication_for("run-tamper", digest('1'), digest('2'), budget(), 20);
+    ASSERT_EQ(store.compare_publish_sync("owner-a", {}, 1, bad_pub), ProgramTransitionPublishResult::Published);
+    InMemoryStoreShadowAccess::set_plan_hook(store, {});
+    InMemoryStoreShadowAccess::drop_caches(store);
+    EXPECT_THROW((void)store.load_sync("owner-a", "run-tamper"), detail::record_v3::RecordV3Error);
+}
+
+#if NEOGRAPH_BUILD_THREADS
+TEST(InMemoryProgramTransitionStoreV3Authority, ConcurrentPublishCasAndReaderGcRace) {
+    detail::InMemoryStoreShadowAccess::InternalOptions opts;
+    opts.write_format = 3;
+    auto store        = detail::InMemoryStoreShadowAccess::make_store(opts);
+
+    auto start = start_publication_for("race-run", digest('1'), digest('2'), budget(), 10);
+    ASSERT_EQ(store.compare_publish_sync("owner-a", {}, 1, start), ProgramTransitionPublishResult::Published);
+
+    auto rel_parent = start_publication_for("rel-parent", digest('1'), digest('2'), relation_parent_budget(), 11);
+    ASSERT_EQ(store.compare_publish_sync("owner-a", {}, 1, rel_parent), ProgramTransitionPublishResult::Published);
+    const auto rel_c0 = relation_child_for("rel-parent", "rel-c0");
+    ASSERT_EQ(store.insert_child_relation_sync("owner-a", "rel-parent", 1, rel_c0).status,
+              ProgramChildRelationStatus::Applied);
+    ASSERT_EQ(
+        store.insert_child_relation_sync("owner-a", "rel-parent", 1, relation_child_for("rel-parent", "rel-c1")).status,
+        ProgramChildRelationStatus::Applied);
+
+    // Seed an independent retired run in the same owner scope for concurrent GC.
+    ASSERT_EQ(store.compare_publish_sync("owner-a", {}, 1,
+                                         start_publication_for("retire-run", digest('1'), digest('2'), budget(), 12)),
+              ProgramTransitionPublishResult::Published);
+
+    constexpr std::size_t kCasWriters      = 4;
+    constexpr std::size_t kDistinctWriters = 3;
+    constexpr int         kDistinctSteps   = 4;
+    std::barrier          gate(kCasWriters + kDistinctWriters + 3);
+    std::atomic<int>      winners{0};
+    std::atomic<int>      conflicts{0};
+    std::atomic<bool>     workers_ok{true};
+
+    std::vector<std::thread> threads;
+    for (std::size_t i = 0; i < kCasWriters; ++i) {
+        threads.emplace_back([&, i] {
+            auto candidate = javascript_command_publication(
+                start, javascript_command_entry(1, false, 1),
+                20 + static_cast<std::int64_t>(i));
+            gate.arrive_and_wait();
+            const auto res = store.compare_publish_sync("owner-a", start.journal_record.id, 1, std::move(candidate));
+            if (res == ProgramTransitionPublishResult::Published)
+                winners.fetch_add(1, std::memory_order_relaxed);
+            else if (res == ProgramTransitionPublishResult::Conflict)
+                conflicts.fetch_add(1, std::memory_order_relaxed);
+        });
+    }
+    std::vector<std::string> distinct_expected_heads(kDistinctWriters);
+    for (std::size_t d = 0; d < kDistinctWriters; ++d) {
+        threads.emplace_back([&, d] {
+            const std::string run_id = "distinct-" + std::to_string(d);
+            gate.arrive_and_wait();
+            auto pub = start_publication_for(run_id, digest('1'), digest('2'), budget(),
+                                             100 + static_cast<std::int64_t>(d) * 20);
+            if (store.compare_publish_sync("owner-a", {}, 1, pub) != ProgramTransitionPublishResult::Published) {
+                workers_ok.store(false, std::memory_order_relaxed);
+                return;
+            }
+            for (int step = 1; step < kDistinctSteps; ++step) {
+                const auto seq  = static_cast<std::uint64_t>(step);
+                const auto cmd  = javascript_command_entry(seq, seq % 2 == 0, (seq + 1) / 2);
+                auto       next = javascript_command_publication(
+                    pub, cmd, 100 + static_cast<std::int64_t>(d) * 20 + step);
+                if (store.compare_publish_sync("owner-a", pub.journal_record.id, 1, next) !=
+                    ProgramTransitionPublishResult::Published) {
+                    workers_ok.store(false, std::memory_order_relaxed);
+                    return;
+                }
+                pub = std::move(next);
+            }
+            distinct_expected_heads[d] = pub.journal_record.id;
+        });
+    }
+    threads.emplace_back([&] {
+        gate.arrive_and_wait();
+        if (store.update_child_relation_sync(
+                "owner-a", "rel-parent", 1, std::nullopt,
+                relation_child_after(rel_c0, ProgramChildState::Completed))
+                .status != ProgramChildRelationStatus::Applied) {
+            workers_ok.store(false, std::memory_order_relaxed);
+        }
+        for (const char* child_id : {"rel-c2", "rel-c3"}) {
+            if (store.insert_child_relation_sync("owner-a", "rel-parent", 1,
+                                                 relation_child_for("rel-parent", child_id))
+                    .status != ProgramChildRelationStatus::Applied) {
+                workers_ok.store(false, std::memory_order_relaxed);
+            }
+        }
+    });
+    threads.emplace_back([&] {
+        gate.arrive_and_wait();
+        for (int iter = 0; iter < 16; ++iter) {
+            const auto head     = store.load_sync("owner-a", "race-run");
+            const auto rel_head = store.load_child_relation_head_sync("owner-a", "rel-parent");
+            const auto rel_c0   = store.load_child_relation_sync("owner-a", "rel-parent", "rel-c0");
+            const auto rels     = store.load_child_relations_sync("owner-a", "rel-parent", false);
+            (void)store.own_head_hint("owner-a", "race-run");
+            (void)store.load_events_sync("owner-a", "race-run", 0);
+            if (!head || !rel_head || !rel_c0 || rels.size() < 2U) {
+                workers_ok.store(false, std::memory_order_relaxed);
+            }
+        }
+    });
+    threads.emplace_back([&] {
+        gate.arrive_and_wait();
+        ProgramTransitionGcOptions gc_opts;
+        gc_opts.retire_run_ids.emplace_back("retire-run");
+        const auto gc = store.collect_garbage_sync("owner-a", gc_opts);
+        if (gc.status != ProgramTransitionGcStatus::Collected &&
+            gc.status != ProgramTransitionGcStatus::NothingToCollect) {
+            workers_ok.store(false, std::memory_order_relaxed);
+        }
+    });
+    for (auto& t : threads) t.join();
+
+    EXPECT_EQ(winners.load(), 1);
+    EXPECT_EQ(conflicts.load(), static_cast<int>(kCasWriters - 1));
+    EXPECT_TRUE(workers_ok.load());
+    EXPECT_FALSE(store.load_sync("owner-a", "retire-run").has_value());
+    for (std::size_t d = 0; d < kDistinctWriters; ++d) {
+        const auto loaded = store.latest_sync("owner-a", "distinct-" + std::to_string(d));
+        ASSERT_TRUE(loaded.has_value());
+        EXPECT_EQ(loaded->id, distinct_expected_heads[d]);
+    }
+    const auto final_rels = store.load_child_relations_sync("owner-a", "rel-parent", false);
+    EXPECT_EQ(final_rels.size(), 4U);
+    const auto final_c0 = store.load_child_relation_sync("owner-a", "rel-parent", "rel-c0");
+    ASSERT_TRUE(final_c0.has_value());
+    EXPECT_EQ(final_c0->child().state, ProgramChildState::Completed);
+}
+#endif
+#endif
+
+}  // namespace

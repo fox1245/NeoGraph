@@ -1,5 +1,8 @@
 #include <neograph/program/postgres_store.h>
 
+#include "../core/process_generation.h"
+#include "postgres_pipeline.h"
+
 #include <libpq-fe.h>
 
 #include <algorithm>
@@ -77,12 +80,8 @@ PgResult exec_sql(PGconn* connection, std::string_view sql) {
 
 PgResult exec_params(PGconn* connection, std::string_view sql,
                     const std::vector<std::string>& params) {
-    std::vector<const char*> values;
-    values.reserve(params.size());
-    for (const auto& param : params) values.push_back(param.c_str());
-    PgResult result(PQexecParams(connection, std::string(sql).c_str(),
-                                 static_cast<int>(values.size()), nullptr,
-                                 values.empty() ? nullptr : values.data(), nullptr, nullptr, 0));
+    const auto wire_params = detail::text_params(params);  // refuses a value a C string would cut short
+    PgResult   result(detail::exec_params_formatted(connection, sql, wire_params).release());
     check_result(connection, result, "PostgreSQL parameterized command");
     return result;
 }
@@ -190,10 +189,16 @@ struct PostgreSQLProgramStore::Impl {
     ~Impl() {
         if (connection) PQfinish(connection);
     }
+    [[nodiscard]] std::lock_guard<std::mutex> enter() const {
+        opened.check("PostgreSQLProgramStore");
+        return std::lock_guard<std::mutex>(mutex);
+    }
 
-    std::string       connection_string;
-    PGconn*           connection = nullptr;
-    mutable std::mutex mutex;
+    // First, so that it is recorded before the connection is opened.
+    neograph::detail::OpenedInProcess opened;
+    std::string                       connection_string;
+    PGconn*                           connection = nullptr;
+    mutable std::mutex                mutex;
 };
 
 PostgreSQLProgramStore::PostgreSQLProgramStore(std::string connection_string)
@@ -236,17 +241,28 @@ PostgreSQLProgramStore::PostgreSQLProgramStore(std::string connection_string)
 }
 
 PostgreSQLProgramStore::PostgreSQLProgramStore(PostgreSQLProgramStore&&) noexcept = default;
-PostgreSQLProgramStore& PostgreSQLProgramStore::operator=(PostgreSQLProgramStore&&) noexcept = default;
-PostgreSQLProgramStore::~PostgreSQLProgramStore() = default;
+PostgreSQLProgramStore& PostgreSQLProgramStore::operator=(PostgreSQLProgramStore&& other) noexcept {
+    if (this != &other) {
+        neograph::detail::release_if_inherited(impl_);
+        impl_ = std::move(other.impl_);
+    }
+    return *this;
+}
+PostgreSQLProgramStore::~PostgreSQLProgramStore() { neograph::detail::release_if_inherited(impl_); }
+
+bool PostgreSQLProgramStore::offloads() const noexcept {
+    return impl_ && !impl_->opened.inherited();
+}
 
 void PostgreSQLProgramStore::publish_admitted_sync(const ProgramBundle& bundle,
                                               const ProgramVersion& version) {
+    impl_->opened.check("PostgreSQLProgramStore");
     if (version.bundle_id() != bundle.id())
         throw std::invalid_argument("Program version does not bind the published bundle");
     const auto bundle_bytes  = bundle.serialize_canonical();
     const auto version_bytes = version.serialize_canonical();
 
-    std::lock_guard lock(impl_->mutex);
+    const auto lock = impl_->enter();
     Transaction transaction(impl_->connection);
     verify_existing(select_bytes(impl_->connection,
                                  "SELECT canonical_bytes FROM neograph_program_bundles "
@@ -270,7 +286,7 @@ void PostgreSQLProgramStore::publish_admitted_sync(const ProgramBundle& bundle,
 }
 
 std::optional<ProgramBundle> PostgreSQLProgramStore::get_bundle_sync(std::string_view id) const {
-    std::lock_guard lock(impl_->mutex);
+    const auto lock = impl_->enter();
     const auto bytes = select_bytes(impl_->connection,
                                     "SELECT canonical_bytes FROM neograph_program_bundles "
                                     "WHERE id = $1",
@@ -280,7 +296,7 @@ std::optional<ProgramBundle> PostgreSQLProgramStore::get_bundle_sync(std::string
 }
 
 std::optional<ProgramVersion> PostgreSQLProgramStore::get_version_sync(std::string_view id) const {
-    std::lock_guard lock(impl_->mutex);
+    const auto lock = impl_->enter();
     const auto bytes = select_bytes(impl_->connection,
                                     "SELECT canonical_bytes FROM neograph_program_versions "
                                     "WHERE id = $1",
@@ -291,8 +307,9 @@ std::optional<ProgramVersion> PostgreSQLProgramStore::get_version_sync(std::stri
 
 std::optional<ProgramVersion>
 PostgreSQLProgramStore::get_version_sync(std::string_view owner_scope, std::string_view id) const {
+    impl_->opened.check("PostgreSQLProgramStore");
     if (owner_scope.empty()) return std::nullopt;
-    std::lock_guard lock(impl_->mutex);
+    const auto lock = impl_->enter();
     auto result = exec_params(
         impl_->connection,
         "SELECT bundle_id, owner_scope, canonical_bytes FROM neograph_program_versions "
@@ -318,8 +335,9 @@ PostgreSQLProgramStore::get_version_sync(std::string_view owner_scope, std::stri
 
 std::optional<ProgramBundle>
 PostgreSQLProgramStore::get_bundle_sync(std::string_view owner_scope, std::string_view id) const {
+    impl_->opened.check("PostgreSQLProgramStore");
     if (owner_scope.empty()) return std::nullopt;
-    std::lock_guard lock(impl_->mutex);
+    const auto lock = impl_->enter();
     const auto visible = select_bytes(
         impl_->connection,
         "SELECT bundle_id FROM neograph_program_versions "
@@ -339,15 +357,16 @@ PostgreSQLProgramStore::get_bundle_sync(std::string_view owner_scope, std::strin
 
 std::optional<ProgramActivation>
 PostgreSQLProgramStore::get_activation_sync(std::string_view owner_scope) const {
-    std::lock_guard lock(impl_->mutex);
+    const auto lock = impl_->enter();
     const auto activation = load_activation(impl_->connection, owner_scope);
     if (activation) verify_activation_target(impl_->connection, *activation);
     return activation;
 }
 std::optional<ProgramActivationBinding>
 PostgreSQLProgramStore::get_active_binding_sync(std::string_view owner_scope) const {
+    impl_->opened.check("PostgreSQLProgramStore");
     if (owner_scope.empty()) return std::nullopt;
-    std::lock_guard lock(impl_->mutex);
+    const auto lock = impl_->enter();
     Transaction transaction(impl_->connection);
     const auto active = load_activation(impl_->connection, owner_scope);
     if (!active) {
@@ -375,9 +394,10 @@ ProgramActivationResult PostgreSQLProgramStore::compare_activate_sync(
     std::uint64_t    expected_generation,
     std::string_view version_id,
     std::string_view policy_snapshot_hash) {
+    impl_->opened.check("PostgreSQLProgramStore");
     if (owner_scope.empty())
         throw std::invalid_argument("Program activation owner scope must not be empty");
-    std::lock_guard lock(impl_->mutex);
+    const auto lock = impl_->enter();
     Transaction transaction(impl_->connection);
     const auto version_bytes = select_bytes(
         impl_->connection,
@@ -439,9 +459,10 @@ ProgramActivationResult PostgreSQLProgramStore::compare_activate_sync(
 
 std::vector<ProgramVersion>
 PostgreSQLProgramStore::list_versions_sync(std::string_view owner_scope) const {
+    impl_->opened.check("PostgreSQLProgramStore");
     if (owner_scope.empty())
         throw std::invalid_argument("Program version owner scope must not be empty");
-    std::lock_guard lock(impl_->mutex);
+    const auto lock = impl_->enter();
     auto result = exec_params(
         impl_->connection,
         "SELECT id, bundle_id, owner_scope, canonical_bytes FROM neograph_program_versions "
@@ -472,9 +493,10 @@ PostgreSQLProgramStore::list_versions_sync(std::string_view owner_scope) const {
 ProgramRetentionReport PostgreSQLProgramStore::collect_garbage_sync(
     std::string_view owner_scope,
     const std::vector<std::string>& pinned_version_ids) {
+    impl_->opened.check("PostgreSQLProgramStore");
     if (owner_scope.empty())
         throw std::invalid_argument("Program retention owner scope must not be empty");
-    std::lock_guard lock(impl_->mutex);
+    const auto lock = impl_->enter();
     Transaction transaction(impl_->connection);
     for (const auto& pinned_id : pinned_version_ids) {
         const auto bytes = select_bytes(

@@ -1,5 +1,8 @@
 #include <neograph/program/sqlite_store.h>
 
+#include "../core/process_generation.h"
+#include "sqlite_v3_source.h"
+
 #include <sqlite3.h>
 
 #include <algorithm>
@@ -167,13 +170,22 @@ struct SQLiteProgramStore::Impl {
     ~Impl() {
         if (db) sqlite3_close_v2(db);
     }
+    [[nodiscard]] std::lock_guard<std::mutex> enter() const {
+        opened.check("SQLiteProgramStore");
+        return std::lock_guard<std::mutex>(mutex);
+    }
 
-    std::string       path;
-    sqlite3*          db = nullptr;
-    mutable std::mutex mutex;
+    // First, so that it is recorded before the connection is opened.
+    neograph::detail::OpenedInProcess opened;
+    std::string                       path;
+    sqlite3*                          db = nullptr;
+    mutable std::mutex                mutex;
 };
 
 SQLiteProgramStore::SQLiteProgramStore(std::string database_path)
+    : SQLiteProgramStore(std::move(database_path), Options{}) {}
+
+SQLiteProgramStore::SQLiteProgramStore(std::string database_path, Options options)
     : impl_(std::make_unique<Impl>(std::move(database_path))) {
     if (impl_->path.empty()) throw std::invalid_argument("SQLite ProgramStore path must not be empty");
     const int flags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX;
@@ -182,7 +194,11 @@ SQLiteProgramStore::SQLiteProgramStore(std::string database_path)
     try {
         if (sqlite3_busy_timeout(impl_->db, 5000) != SQLITE_OK)
             throw_sqlite(impl_->db, "busy timeout");
-        exec(impl_->db, "PRAGMA foreign_keys = ON");
+        detail::sqlite_v3::apply_and_verify_sqlite_foreign_keys(impl_->db);
+        exec(impl_->db,
+             options.journal_mode == JournalMode::Wal ? "PRAGMA journal_mode = WAL"
+                                                      : "PRAGMA journal_mode = DELETE");
+        exec(impl_->db, "PRAGMA synchronous = FULL");
         exec(impl_->db,
              "CREATE TABLE IF NOT EXISTS program_bundles ("
              "id TEXT PRIMARY KEY NOT NULL, canonical_bytes BLOB NOT NULL)");
@@ -205,16 +221,29 @@ SQLiteProgramStore::SQLiteProgramStore(std::string database_path)
 }
 
 SQLiteProgramStore::SQLiteProgramStore(SQLiteProgramStore&&) noexcept = default;
-SQLiteProgramStore& SQLiteProgramStore::operator=(SQLiteProgramStore&&) noexcept = default;
-SQLiteProgramStore::~SQLiteProgramStore() = default;
+SQLiteProgramStore& SQLiteProgramStore::operator=(SQLiteProgramStore&& other) noexcept {
+    if (this != &other) {
+        neograph::detail::release_if_inherited(impl_);
+        impl_ = std::move(other.impl_);
+    }
+    return *this;
+}
+SQLiteProgramStore::~SQLiteProgramStore() { neograph::detail::release_if_inherited(impl_); }
+
+#if defined(NEOGRAPH_PROGRAM_TESTING)
+sqlite3* SQLiteProgramStore::connection_for_testing() const noexcept {
+    return impl_ ? impl_->db : nullptr;
+}
+#endif
 
 void SQLiteProgramStore::publish_admitted_sync(const ProgramBundle& bundle, const ProgramVersion& version) {
+    impl_->opened.check("SQLiteProgramStore");
     if (version.bundle_id() != bundle.id())
         throw std::invalid_argument("Program version does not bind the published bundle");
     const auto bundle_bytes  = bundle.serialize_canonical();
     const auto version_bytes = version.serialize_canonical();
 
-    std::lock_guard lock(impl_->mutex);
+    const auto lock = impl_->enter();
     Transaction transaction(impl_->db);
     verify_existing(stored_bytes(impl_->db, "program_bundles", bundle.id()), bundle_bytes, "bundle");
     verify_existing(stored_bytes(impl_->db, "program_versions", version.id()), version_bytes,
@@ -241,14 +270,14 @@ void SQLiteProgramStore::publish_admitted_sync(const ProgramBundle& bundle, cons
 }
 
 std::optional<ProgramBundle> SQLiteProgramStore::get_bundle_sync(std::string_view id) const {
-    std::lock_guard lock(impl_->mutex);
+    const auto lock = impl_->enter();
     const auto bytes = stored_bytes(impl_->db, "program_bundles", id);
     if (!bytes) return std::nullopt;
     return ProgramBundle::parse(*bytes);
 }
 
 std::optional<ProgramVersion> SQLiteProgramStore::get_version_sync(std::string_view id) const {
-    std::lock_guard lock(impl_->mutex);
+    const auto lock = impl_->enter();
     const auto bytes = stored_bytes(impl_->db, "program_versions", id);
     if (!bytes) return std::nullopt;
     return ProgramVersion::parse(*bytes);
@@ -256,8 +285,9 @@ std::optional<ProgramVersion> SQLiteProgramStore::get_version_sync(std::string_v
 
 std::optional<ProgramVersion>
 SQLiteProgramStore::get_version_sync(std::string_view owner_scope, std::string_view id) const {
+    impl_->opened.check("SQLiteProgramStore");
     if (owner_scope.empty()) return std::nullopt;
-    std::lock_guard lock(impl_->mutex);
+    const auto lock = impl_->enter();
     Statement statement(impl_->db,
                         "SELECT bundle_id, owner_scope, canonical_bytes FROM program_versions "
                         "WHERE owner_scope = ?1 AND id = ?2");
@@ -275,17 +305,18 @@ SQLiteProgramStore::get_version_sync(std::string_view owner_scope, std::string_v
 
 std::optional<ProgramBundle>
 SQLiteProgramStore::get_bundle_sync(std::string_view owner_scope, std::string_view id) const {
+    impl_->opened.check("SQLiteProgramStore");
     if (owner_scope.empty()) return std::nullopt;
-    std::lock_guard lock(impl_->mutex);
-    Statement owner(impl_->db,
-                    "SELECT 1 FROM program_versions "
-                    "WHERE owner_scope = ?1 AND bundle_id = ?2 LIMIT 1");
-    owner.bind_text(1, owner_scope);
-    owner.bind_text(2, id);
-    if (!owner.step_row()) return std::nullopt;
-    const auto bytes = stored_bytes(impl_->db, "program_bundles", id);
-    if (!bytes) return std::nullopt;
-    const auto bundle = ProgramBundle::parse(*bytes);
+    const auto lock = impl_->enter();
+    Statement statement(impl_->db,
+                        "SELECT b.canonical_bytes FROM program_bundles b "
+                        "WHERE b.id = ?1 "
+                        "AND EXISTS (SELECT 1 FROM program_versions v "
+                        "WHERE v.owner_scope = ?2 AND v.bundle_id = b.id)");
+    statement.bind_text(1, id);
+    statement.bind_text(2, owner_scope);
+    if (!statement.step_row()) return std::nullopt;
+    const auto bundle = ProgramBundle::parse(column_bytes(statement.get(), 0));
     if (bundle.id() != id)
         throw std::runtime_error("SQLite Program bundle metadata does not match its canonical value");
     return bundle;
@@ -293,15 +324,16 @@ SQLiteProgramStore::get_bundle_sync(std::string_view owner_scope, std::string_vi
 
 std::optional<ProgramActivation>
 SQLiteProgramStore::get_activation_sync(std::string_view owner_scope) const {
-    std::lock_guard lock(impl_->mutex);
+    const auto lock = impl_->enter();
     const auto activation = load_activation(impl_->db, owner_scope);
     if (activation) verify_activation_target(impl_->db, *activation);
     return activation;
 }
 std::optional<ProgramActivationBinding>
 SQLiteProgramStore::get_active_binding_sync(std::string_view owner_scope) const {
+    impl_->opened.check("SQLiteProgramStore");
     if (owner_scope.empty()) return std::nullopt;
-    std::lock_guard lock(impl_->mutex);
+    const auto lock = impl_->enter();
     Transaction transaction(impl_->db);
     const auto active = load_activation(impl_->db, owner_scope);
     if (!active) {
@@ -326,9 +358,10 @@ ProgramActivationResult SQLiteProgramStore::compare_activate_sync(
     std::uint64_t expected_generation,
     std::string_view version_id,
     std::string_view policy_snapshot_hash) {
+    impl_->opened.check("SQLiteProgramStore");
     if (owner_scope.empty())
         throw std::invalid_argument("Program activation owner scope must not be empty");
-    std::lock_guard lock(impl_->mutex);
+    const auto lock = impl_->enter();
     Transaction transaction(impl_->db);
 
     const auto bytes = stored_bytes(impl_->db, "program_versions", version_id);
@@ -378,9 +411,10 @@ ProgramActivationResult SQLiteProgramStore::compare_activate_sync(
 
 std::vector<ProgramVersion>
 SQLiteProgramStore::list_versions_sync(std::string_view owner_scope) const {
+    impl_->opened.check("SQLiteProgramStore");
     if (owner_scope.empty())
         throw std::invalid_argument("Program version owner scope must not be empty");
-    std::lock_guard lock(impl_->mutex);
+    const auto lock = impl_->enter();
     Statement statement(impl_->db,
                         "SELECT id, bundle_id, owner_scope, canonical_bytes FROM program_versions "
                         "WHERE owner_scope = ?1 ORDER BY id");
@@ -403,9 +437,10 @@ SQLiteProgramStore::list_versions_sync(std::string_view owner_scope) const {
 ProgramRetentionReport SQLiteProgramStore::collect_garbage_sync(
     std::string_view owner_scope,
     const std::vector<std::string>& pinned_version_ids) {
+    impl_->opened.check("SQLiteProgramStore");
     if (owner_scope.empty())
         throw std::invalid_argument("Program retention owner scope must not be empty");
-    std::lock_guard lock(impl_->mutex);
+    const auto lock = impl_->enter();
     Transaction transaction(impl_->db);
     for (const auto& pinned_id : pinned_version_ids) {
         const auto bytes = stored_bytes(impl_->db, "program_versions", pinned_id);

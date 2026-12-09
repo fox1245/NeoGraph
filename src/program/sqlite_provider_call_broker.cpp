@@ -5,8 +5,10 @@
 #include <neograph/hook_outbox.h>
 
 #include "../core/canonical_json.h"
+#include "../core/process_generation.h"
 #include "../core/sqlite_wal.h"
 #include "monetary.h"
+#include "sqlite_v3_source.h"
 
 #include <sqlite3.h>
 
@@ -132,6 +134,7 @@ struct SQLiteProgramProviderCallJournal::Impl {
             if (neograph::detail::sqlite_enable_wal(db, std::chrono::milliseconds(5000)) != SQLITE_OK)
                 sql_error(db);
             execute(db, "PRAGMA synchronous=FULL");
+            detail::sqlite_v3::apply_and_verify_sqlite_foreign_keys(db);
             execute(db, "CREATE TABLE IF NOT EXISTS ng_program_provider_calls("
                         "owner_scope TEXT NOT NULL, dispatch_id TEXT NOT NULL,"
                         "slot TEXT NOT NULL, request_digest TEXT NOT NULL,"
@@ -195,6 +198,13 @@ struct SQLiteProgramProviderCallJournal::Impl {
         }
     }
     ~Impl() { sqlite3_close_v2(db); }
+    [[nodiscard]] std::lock_guard<std::mutex> enter() const {
+        opened.check("SQLiteProgramProviderCallJournal");
+        return std::lock_guard<std::mutex>(mutex);
+    }
+
+    // First, so that it is recorded before the connection is opened.
+    neograph::detail::OpenedInProcess opened;
     sqlite3* db = nullptr;
     mutable std::mutex mutex;
     std::shared_ptr<sp::NativeArchive> archive;
@@ -761,6 +771,7 @@ private:
         std::function<void(ProgramCoreProviderCallDiagnostic)> diagnostic,
         graph::ProviderCallIdentity identity, std::shared_ptr<Provider> provider,
         ProviderRequest request) {
+        impl->opened.check("SQLiteProgramProviderCallJournal");
         if (!provider || identity.owner_scope != owner || identity.run_id != run ||
             identity.thread_id.empty() || identity.task_id.empty() || identity.node_name.empty())
             throw std::invalid_argument("Program provider journal invocation scope is invalid");
@@ -822,6 +833,7 @@ private:
         ProviderBudgetClaim claim;
         Diagnostics pending;
         {
+            impl->opened.check("SQLiteProgramProviderCallJournal");
             std::unique_lock lock(impl->mutex);
             Transaction tx(impl->db);
             const auto existing = load(impl->db, owner, id, impl->archive);
@@ -938,6 +950,21 @@ private:
             if (identity.usage && !identity.usage->remember_provider_effect(accounting_key(owner, id, admitted)))
                 throw std::runtime_error("Program provider effect was accounted without its expected durable receipt");
         }
+        const auto mark_reconciliation_required = [&] {
+            impl->opened.check("SQLiteProgramProviderCallJournal");
+            // No exception proves non-delivery. The immutable marker remains
+            // authoritative even when this best-effort annotation fails. The
+            // provisional monetary record (the hold) stays the charge.
+            hold.settle_unknown("the dispatch raised without an outcome");
+            try {
+                const auto lock = impl->enter();
+                Transaction tx(impl->db);
+                save_outcome(impl->db, owner, id, "reconciliation_required", "", "", "", admitted.claim);
+                tx.commit();
+            } catch (const neograph::StoreOpenedInAnotherProcess&) {
+                throw;
+            } catch (...) {}
+        };
         sp::runtime::Result result;
         std::exception_ptr observer_error;
         try {
@@ -946,22 +973,18 @@ private:
         } catch (const ProviderOutcomeError& error) {
             result = error.outcome();
             observer_error = std::current_exception();
-            if (!result) throw;
+            if (!result) {
+                mark_reconciliation_required();
+                throw;
+            }
         } catch (...) {
-            // No exception proves non-delivery. The immutable marker remains
-            // authoritative even when this best-effort annotation fails. The
-            // provisional monetary record (the hold) stays the charge.
-            hold.settle_unknown("the dispatch raised without an outcome");
-            try {
-                std::lock_guard lock(impl->mutex);
-                Transaction tx(impl->db);
-                save_outcome(impl->db, owner, id, "reconciliation_required", "", "", "", admitted.claim);
-                tx.commit();
-            } catch (...) {}
+            mark_reconciliation_required();
             // Run control keeps its type. Anything else becomes a typed
             // uncertain outcome, so no retry, from this slot or a fresh one,
             // sends the request again (#364). It keeps the transport's message.
             try {
+                throw;
+            } catch (const neograph::StoreOpenedInAnotherProcess&) {
                 throw;
             } catch (const graph::CancelledException&) {
                 throw;
@@ -977,6 +1000,7 @@ private:
                     std::current_exception());
             }
         }
+        impl->opened.check("SQLiteProgramProviderCallJournal");
         if (claim.active()) admitted.committed = claim.settle(result);
         else {
             admitted.committed = committed_amount(*result, 0);
@@ -1004,13 +1028,15 @@ private:
             const auto* completion = std::get_if<sp::Completion>(result.get());
             const auto withheld = admitted.opens_upload && completion && !completion->secret.empty()
                 ? secret_identity(completion->secret) : std::string();
-            std::lock_guard lock(impl->mutex);
+            const auto lock = impl->enter();
             Transaction tx(impl->db);
             save_outcome(impl->db, owner, id, state, canonical, outcome, "", admitted.committed,
                          monetary_bytes ? std::optional<std::string_view>(*monetary_bytes)
                                         : std::nullopt,
                          withheld);
             tx.commit();
+        } catch (const neograph::StoreOpenedInAnotherProcess&) {
+            throw;
         } catch (...) {
             // Preserve the actual model result and original storage cause;
             // the already-durable marker remains nonredispatchable.
@@ -1032,8 +1058,16 @@ private:
 
 SQLiteProgramProviderCallJournal::SQLiteProgramProviderCallJournal(
     std::string path, std::shared_ptr<sp::NativeArchive> archive)
-    : impl_(std::make_shared<Impl>(path, std::move(archive))) {}
+    : impl_(new Impl(path, std::move(archive)), [](Impl* ptr) noexcept {
+          if (ptr && !ptr->opened.inherited()) delete ptr;
+      }) {}
 SQLiteProgramProviderCallJournal::~SQLiteProgramProviderCallJournal() = default;
+
+#if defined(NEOGRAPH_PROGRAM_TESTING)
+sqlite3* SQLiteProgramProviderCallJournal::connection_for_testing() const noexcept {
+    return impl_ ? impl_->db : nullptr;
+}
+#endif
 
 ProgramProviderForkResendRefusedError::ProgramProviderForkResendRefusedError(
     Reason reason, std::string call_id, std::string source_run_id, std::string source_call_id)
@@ -1079,6 +1113,7 @@ ProgramCoreProviderCallBinding SQLiteProgramProviderCallJournal::bind(
 
 ProgramCoreProviderCallBinding SQLiteProgramProviderCallJournal::bind_priced(
     const ProgramCoreProviderCallContext& context, std::string provider_identity) {
+    impl_->opened.check("SQLiteProgramProviderCallJournal");
     validate_context(context);
     if (impl_->archive && impl_->archive->owner_scope() != context.owner_scope)
         throw std::invalid_argument("Program provider archive owner scope mismatch");
@@ -1091,14 +1126,14 @@ ProgramCoreProviderCallBinding SQLiteProgramProviderCallJournal::bind_priced(
     if (context.monetary_account) {
         // Charge this operation's calls journaled by this attempt before a
         // restart now, even when the restarted Core never calls them again.
-        std::lock_guard lock(impl_->mutex);
+        const auto lock = impl_->enter();
         hydrate_monetary_scope(impl_->db, context.owner_scope, scope, impl_->archive,
                                context.monetary_account);
     }
     if (context.journaled_usage) {
         // An attempt settled without running again is charged the tokens of
         // its journaled calls here, as its money above (#381).
-        std::lock_guard lock(impl_->mutex);
+        const auto lock = impl_->enter();
         graph::ProviderCallIdentity identity;
         identity.owner_scope = std::string(context.owner_scope);
         identity.run_id      = std::string(context.run_id);
@@ -1114,7 +1149,7 @@ ProgramCoreProviderCallBinding SQLiteProgramProviderCallJournal::bind_priced(
 
 std::optional<SQLiteProgramProviderCallJournal::Record>
 SQLiteProgramProviderCallJournal::inspect(std::string_view owner, std::string_view id) const {
-    std::lock_guard lock(impl_->mutex);
+    const auto lock = impl_->enter();
     const auto stored = load(impl_->db, owner, id, impl_->archive);
     if (!stored) return std::nullopt;
     if (!stored->completion.empty()) {
@@ -1139,7 +1174,7 @@ SQLiteProgramProviderCallJournal::inspect(std::string_view owner, std::string_vi
 
 std::vector<SQLiteProgramProviderCallJournal::Restart>
 SQLiteProgramProviderCallJournal::restarts(std::string_view owner, std::string_view id) const {
-    std::lock_guard lock(impl_->mutex);
+    const auto lock = impl_->enter();
     Statement rows(impl_->db, "SELECT attempt,reason,replaced_state,replaced_outcome "
                               "FROM ng_program_provider_call_restarts "
                               "WHERE owner_scope=?1 AND dispatch_id=?2 ORDER BY restart");
@@ -1161,7 +1196,7 @@ SQLiteProgramProviderCallJournal::restarts(std::string_view owner, std::string_v
 
 std::vector<SQLiteProgramProviderCallJournal::PolicyChange>
 SQLiteProgramProviderCallJournal::policy_changes(std::string_view owner, std::string_view id) const {
-    std::lock_guard lock(impl_->mutex);
+    const auto lock = impl_->enter();
     Statement rows(impl_->db, "SELECT journaled_policy,observed_policy,attempt,via "
                               "FROM ng_program_provider_call_policy_changes "
                               "WHERE owner_scope=?1 AND dispatch_id=?2 ORDER BY rowid");
@@ -1181,10 +1216,11 @@ SQLiteProgramProviderCallJournal::policy_changes(std::string_view owner, std::st
 void SQLiteProgramProviderCallJournal::reconcile_success(
     std::string_view owner, std::string_view id, std::string evidence,
     sp::runtime::Result completion) {
+    impl_->opened.check("SQLiteProgramProviderCallJournal");
     if (owner.empty() || id.empty() || !neograph::detail::is_sha256_identity(evidence) ||
         !completion || !std::holds_alternative<sp::Completion>(*completion))
         throw std::invalid_argument("Program provider reconciliation needs a full completion and scoped external evidence identity");
-    std::lock_guard lock(impl_->mutex);
+    const auto lock = impl_->enter();
     Transaction tx(impl_->db);
     const auto existing = load(impl_->db, owner, id, impl_->archive);
     if (!existing) throw std::out_of_range("Program provider reconciliation has no dispatched marker");

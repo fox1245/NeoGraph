@@ -59,6 +59,9 @@ inline json budget_requirements() {
         json{{"resource", "max_total_children"}, {"minimum", 0}, {"maximum", 0}},
     });
 }
+// A child wall-time budget for tests whose subject is not time.
+inline constexpr std::uint64_t kGenerousChildWallTimeMs = 3000;
+
 inline json                      program_document(std::string node_type);
 inline TaskGraphTemplateContract expansion_template_contract() {
     TaskGraphTemplateContract contract;
@@ -66,7 +69,7 @@ inline TaskGraphTemplateContract expansion_template_contract() {
     contract.content_identity = digest('a');
     contract.input_fields     = {"/item"};
     contract.output_artifacts = {TaskGraphArtifactContract{"result", {"/channels/value/value"}}};
-    contract.budget_ceiling   = TaskGraphBudget{1000, 100, 100, 4096};
+    contract.budget_ceiling   = TaskGraphBudget{kGenerousChildWallTimeMs, 100, 100, 4096};
     contract.child_binding    = "child";
     contract.kind             = "program";
     return contract;
@@ -77,13 +80,13 @@ inline TaskGraphExpansionPolicy expansion_policy() {
     policy.limits.max_tasks               = 4;
     policy.limits.max_edges               = 8;
     policy.limits.max_depth               = 4;
-    policy.limits.per_task_budget_ceiling = TaskGraphBudget{1000, 100, 100, 4096};
-    policy.limits.total_budget_ceiling    = TaskGraphBudget{4000, 400, 400, 8192};
+    policy.limits.per_task_budget_ceiling = TaskGraphBudget{kGenerousChildWallTimeMs, 100, 100, 4096};
+    policy.limits.total_budget_ceiling    = TaskGraphBudget{2 * kGenerousChildWallTimeMs, 400, 400, 8192};
     policy.template_allowlist             = {expansion_template_contract()};
     return policy;
 }
 
-inline json expansion_proposal() {
+inline json expansion_proposal(std::uint64_t wall_time_ms = 100) {
     return json{
         {"schema_version", 1},
         {"tasks", json::array({
@@ -95,12 +98,12 @@ inline json expansion_proposal() {
                                                             {"field", "/channels/value/value"}}},
                                               {"to", json{{"field", "/item"}}}}})},
                            {"depends_on", json::array({"seed"})},
-                           {"budget", json{{"wall_time_ms", 100}, {"model_tokens", 1}}}},
+                           {"budget", json{{"wall_time_ms", wall_time_ms}, {"model_tokens", 1}}}},
                       json{{"id", "seed"},
                            {"template", "runtime-map/v1"},
                            {"input_bindings", json::array()},
                            {"depends_on", json::array()},
-                           {"budget", json{{"wall_time_ms", 100}, {"model_tokens", 1}}}},
+                           {"budget", json{{"wall_time_ms", wall_time_ms}, {"model_tokens", 1}}}},
                   })},
         {"join", json{{"kind", "all"}}},
     };
@@ -114,7 +117,7 @@ inline json expand_task_graph_document(json          proposal,
     auto document                                          = program_document("runtime-completed");
     document["program_schema_version"]                     = PROGRAM_SCHEMA_VERSION_V4;
     document["declared_budget_requirements"][3]["maximum"] = max_concurrency;
-    document["declared_budget_requirements"][4]["maximum"] = max_tasks;
+    document["declared_budget_requirements"][4]["maximum"] = max_tasks + 1;
     document["declared_budget_requirements"][6]["minimum"] = 1;
     document["declared_budget_requirements"][6]["maximum"] = 1;
     document["declared_budget_requirements"][7]["minimum"] = max_depth;

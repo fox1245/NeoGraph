@@ -1,6 +1,7 @@
 #include <neograph/program/migration.h>
 
 #include "canonical_json.h"
+#include "record_v3_typed.h"
 
 #include <algorithm>
 #include <stdexcept>
@@ -252,7 +253,7 @@ struct BundleMigrationFacts {
 
 BundleMigrationFacts bundle_migration_facts(const ProgramBundle& bundle,
                                             const PolicySnapshot& policy) {
-    auto value = detail::parse_json_strict(bundle.serialize_canonical());
+    auto value = neograph::detail::parse_json_strict(bundle.serialize_canonical());
     auto budget =
         json{{"policy_ceiling", budget_json(policy.budget_ceiling())},
              {"declared_requirements", value.at("declared_budget_requirements")}};
@@ -637,8 +638,7 @@ MigrationPlan MigrationPlan::between(const ProgramVersion& source,
     return build_migration_plan(source, target, &source_bundle, &target_bundle);
 }
 
-MigrationPlan MigrationPlan::parse(std::string_view stored_bytes) {
-    const auto value = detail::parse_json_strict(stored_bytes);
+MigrationPlan MigrationPlan::parse_json(const json& value) {
     if (!value.is_object()) throw std::invalid_argument("Stored MigrationPlan must be an object");
     detail::reject_unknown_fields(
         value, "Stored MigrationPlan",
@@ -727,6 +727,14 @@ MigrationPlan MigrationPlan::parse(std::string_view stored_bytes) {
         throw std::invalid_argument("Stored MigrationPlan identity does not match its content");
     }
     return result;
+}
+
+MigrationPlan MigrationPlan::parse(std::string_view stored_bytes) {
+    return parse_json(detail::parse_json_strict(stored_bytes));
+}
+
+MigrationPlan detail::MigrationPlanAccess::parse_json(const json& value) {
+    return MigrationPlan::parse_json(value);
 }
 
 const std::string& MigrationPlan::source_version_id() const noexcept { return impl_->data.source_version_id; }

@@ -22,7 +22,22 @@ namespace neograph::program {
 class NEOGRAPH_PROGRAM_API SQLiteProgramCoreToolGrantStore final
     : public SyncProgramCoreToolGrantStore {
 public:
+    enum class JournalMode {
+        Wal,
+        Rollback,
+    };
+
+    struct Options {
+        using JournalMode = SQLiteProgramCoreToolGrantStore::JournalMode;
+#if defined(__EMSCRIPTEN__) || defined(__wasi__)
+        JournalMode journal_mode = JournalMode::Rollback;
+#else
+        JournalMode journal_mode = JournalMode::Wal;
+#endif
+    };
+
     explicit SQLiteProgramCoreToolGrantStore(std::string database_path);
+    SQLiteProgramCoreToolGrantStore(std::string database_path, Options options);
     ~SQLiteProgramCoreToolGrantStore() override;
 
     SQLiteProgramCoreToolGrantStore(const SQLiteProgramCoreToolGrantStore&) = delete;

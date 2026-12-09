@@ -15,7 +15,10 @@ import { pathToFileURL } from 'node:url';
 const directory = path.resolve(process.argv[2] ?? '.');
 const flags = process.argv.slice(3);
 const { default: createModule } = await import(pathToFileURL(path.join(directory, 'store_conformance.mjs')).href);
-const { installStoreBridge, registerStores, releaseStores, memoryStores } = await import(
+const {
+  installStoreBridge, registerStores, releaseStores, memoryStores, binaryMemoryStores,
+  setBinaryMemoryNextFault, clearBinaryMemoryFault,
+} = await import(
   pathToFileURL(path.join(directory, 'stores.mjs')).href);
 
 const lines = [];
@@ -28,8 +31,24 @@ const module = await createModule({
 });
 installStoreBridge(module);
 // The deployment of a JavaScript-backed case asks for a registered reference store over an in-memory set it made.
+const registeredV3Stores = new Map();
 module.ngTestRegisterStores = (set) => registerStores(module, memoryStores(module, { set }));
-module.ngTestReleaseStores = (handle) => releaseStores(module, handle);
+module.ngTestRegisterV3Stores = (set) => {
+  const stores = binaryMemoryStores(module, { set, hasLegacyData: false });
+  const handle = registerStores(module, stores);
+  registeredV3Stores.set(handle, stores);
+  return handle;
+};
+module.ngTestReleaseStores = (handle) => {
+  registeredV3Stores.delete(handle);
+  releaseStores(module, handle);
+};
+module.ngTestSetV3Fault = (handle, point) => {
+  const stores = registeredV3Stores.get(handle);
+  if (!stores) return;
+  if (point === null) clearBinaryMemoryFault(stores);
+  else setBinaryMemoryNextFault(stores, point);
+};
 
 let returned;
 try {
@@ -54,7 +73,7 @@ let current = null;
 // A parameterized case is `Instantiation/Suite.Test/Backend`; the Backend is a store backend, plus `Awaited` for the
 // form that calls the awaitable operations.
 const backendOf = (name) => {
-  const match = /^[^/\s]+\/[^/\s]+\/([A-Za-z]+)/.exec(name);
+  const match = /^[^/\s]+\/[^/\s]+\/([A-Za-z0-9]+)/.exec(name);
   return match ? match[1] : 'not parameterized by backend';
 };
 const bump = (backend, kind) => {

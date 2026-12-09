@@ -86,6 +86,8 @@
 #include <core/pricing.h>
 #include <descriptor/catalogue.h>
 
+#include "end_room.h"
+
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -148,6 +150,19 @@ public:
     bool exceeded() const;
     std::vector<ProgramMonetaryRecord> records() const;
 
+    /// The room of the run's barest end that each priced call's record takes, `result_copies` times (each copy of the
+    /// result the end carries holds the record): none, the default, takes no room.
+    void set_end_room(std::shared_ptr<detail::EndRoomAccount> room);
+    /// Takes the room of a record of at most `record_bound` (its charge) for a call about to be dispatched: not admitted,
+    /// with nothing taken, when the run's barest end would have no room for it.
+    detail::EndRoomDebit hold_end_room(std::size_t record_bound);
+    /// Whether the run keeps the room of its barest end on this account (set_end_room).
+    bool keeps_end_room() const;
+    /// Gives back the room hold_end_room took for a call that settles no record.
+    void return_end_room(std::size_t record_bound) noexcept;
+    /// settle(), for a call whose room was taken at `record_bound`: the part of it the record does not take comes back.
+    void settle(std::uint64_t held, ProgramMonetaryRecord record, std::size_t record_bound);
+
     void note_refusal(sp::runtime::Result outcome, detail::MonetaryRefusal refusal);
     /// The refusal that produced this exact outcome, if this account refused it.
     std::optional<detail::MonetaryRefusal> refusal_for(const sp::runtime::Result& outcome) const;
@@ -161,6 +176,9 @@ private:
     std::set<std::string>              accounted_;
     std::vector<ProgramMonetaryRecord> records_;
     std::vector<std::pair<sp::runtime::Result, detail::MonetaryRefusal>> refusals_;
+    void count_end_room_locked(const ProgramMonetaryRecord& record, std::optional<std::size_t> record_bound) noexcept;
+    std::size_t end_room_taken_per_call(std::size_t record_bound) const noexcept;
+    std::shared_ptr<detail::EndRoomAccount> end_room_;
 };
 
 namespace detail {
@@ -321,7 +339,33 @@ NEOGRAPH_PROGRAM_API ProgramMonetaryRecord unknown_outcome_record(
     const MonetaryQuote& quote, const MonetaryCallSite& site, std::string reason);
 
 NEOGRAPH_PROGRAM_API json encode_monetary_record(const ProgramMonetaryRecord& record);
+
+/** The most the entry id and the price rows a settle writes into a record's pricing are charged together in a canonical
+ *  text, over every entry of `catalogue` (0 for none). Computed once for each catalogue snapshot a thread prices against
+ *  and kept while the snapshot lives, never per call, also when calls of several sources alternate on one thread. A
+ *  priced call's hold takes it when the hold is made (MonetaryHold), before any money is held or a journal is locked. */
+NEOGRAPH_PROGRAM_API std::size_t catalogue_pricing_charge_bound(const sp::descriptor::CatalogueSnapshot& catalogue);
+/** The most the record of a priced call can be charged in a canonical text, by part: `fixed` is what the record is
+ *  charged with its entry, rows, assumptions, reason and upstream name left empty (what the quote and the site fix, and
+ *  the outcome's other members at their widest); `entry_and_rows` the most its pricing's entry and rows are charged;
+ *  `validation_parts` the most the assumptions, the reason and the upstream name are charged within the record's
+ *  validation bounds. */
+struct RecordRoomBound {
+    std::size_t fixed            = 0;
+    std::size_t entry_and_rows   = 0;
+    std::size_t validation_parts = 0;
+    std::size_t total() const noexcept { return fixed + entry_and_rows + validation_parts; }
+};
+NEOGRAPH_PROGRAM_API RecordRoomBound record_room_bound_parts(const MonetaryQuote& quote, const MonetaryCallSite& site);
+/** The most the record of a priced call with `quote` at `site` can be charged in a canonical text, whatever the call's
+ *  outcome: the room its admission takes for the record beside the run's barest end. */
+NEOGRAPH_PROGRAM_API std::size_t record_room_bound(const MonetaryQuote& quote, const MonetaryCallSite& site);
 #if defined(NEOGRAPH_PROGRAM_TESTING)
+/** Testing only: how often catalogue_pricing_charge_bound computed a catalogue's bound, in this process. */
+NEOGRAPH_PROGRAM_API std::uint64_t catalogue_pricing_bounds_computed_for_testing() noexcept;
+/** Testing only: called first each time the room bound of a priced call's record is computed (record_room_bound_parts),
+ *  so that a seam that throws makes that computation throw. An empty seam removes it. */
+NEOGRAPH_PROGRAM_API void set_record_room_bound_seam_for_testing(std::function<void()> seam);
 /** Testing only: the capability bits the endpoint pricing reads in place of the linked SchemaProvider library's
  *  (sp::runtime::interface_contract()); empty reads the library's again. */
 NEOGRAPH_PROGRAM_API void set_linked_capabilities_for_testing(std::optional<std::uint64_t> capabilities);
@@ -362,6 +406,9 @@ public:
     using DiagnosticSink = std::function<void(ProgramCoreProviderCallDiagnostic)>;
 
     MonetaryHold() = default;
+    /// For an account that keeps the room of its run's barest end, the room the call's record would take is computed
+    /// here, before the call holds any money and before a broker takes its journal's lock: a computation that fails
+    /// throws from here with nothing held.
     MonetaryHold(std::shared_ptr<ProgramMonetaryAccount> account, MonetaryQuote quote,
                  MonetaryCallSite site, DiagnosticSink diagnostic = {});
     MonetaryHold(MonetaryHold&& other) noexcept;
@@ -402,6 +449,8 @@ private:
     MonetaryCallSite                        site_;
     DiagnosticSink                          diagnostic_;
     std::uint64_t                           reserved_   = 0;
+    std::optional<std::size_t>              room_asked_;  // the room the call's record would take, if the run keeps one
+    std::optional<std::size_t>              room_bound_;  // the room taken for the call's record, if any
     bool                                    dispatched_ = false;
     bool                                    done_       = true;
 };

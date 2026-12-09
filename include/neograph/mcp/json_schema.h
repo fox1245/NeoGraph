@@ -9,7 +9,7 @@
  * fragments, `$anchor` names, `$id` resources in the same document); `format`
  * and the content and meta-data keywords are annotations. A schema that names
  * another dialect in `$schema`, uses `$dynamicRef` or `$recursiveRef`,
- * references another document, or has a `pattern` std::regex cannot compile
+ * references another document, or has a `pattern` RE2 cannot compile
  * is refused by validate_json_schema().
  */
 #pragma once

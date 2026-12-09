@@ -25,6 +25,9 @@
 #include <neograph/graph/types.h>
 #include <neograph/json.h>
 
+#include "../src/core/canonical_json.h"
+#include "../tests/fixtures/canonical_json_golden_vectors.h"
+
 #ifdef NEOGRAPH_WASM_CHECKS_PROGRAM
 #include <neograph/program/native.h>
 #include <neograph/program/program.h>
@@ -44,6 +47,13 @@
 #include <neograph/llm/schema_provider.h>
 #include <descriptor/descriptor.h>
 #include <runtime/host.h>
+#endif
+#ifdef NEOGRAPH_WASM_CHECKS_SQLITE
+#include <asio/co_spawn.hpp>
+#include <asio/io_context.hpp>
+#include <core/native_archive.h>
+#include <descriptor/descriptor.h>
+#include <neograph/graph/sqlite_checkpoint.h>
 #endif
 
 #include <algorithm>
@@ -74,6 +84,29 @@ bool lower_hex_64(const std::string& text) {
     return text.size() == 64 && std::all_of(text.begin(), text.end(), [](char c) {
         return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
     });
+}
+
+void check_canonical_json_golden_vectors() {
+    for (const auto& vec : neograph::test_fixtures::kCanonicalJsonGoldenVectors) {
+        try {
+            const json parsed = neograph::detail::parse_json_strict(vec.input_json);
+            const std::string canonical = neograph::detail::canonical_json_bytes(parsed);
+            const std::string roundtrip =
+                neograph::detail::canonical_json_bytes(neograph::detail::parse_json_strict(canonical));
+            neograph::detail::validate_canonical_json_text_limits(canonical);
+            const std::string identity = neograph::detail::sha256_identity(vec.preamble, vec.domain, canonical);
+            if (canonical != vec.expected_canonical || roundtrip != vec.expected_canonical ||
+                identity != vec.expected_identity || !neograph::detail::is_sha256_identity(identity)) {
+                check(false, "canonical_json: golden vectors and sha256_identity", std::string(vec.name).c_str());
+                return;
+            }
+        } catch (const std::exception& error) {
+            const std::string detail = std::string(vec.name) + ": " + error.what();
+            check(false, "canonical_json: golden vectors and sha256_identity", detail.c_str());
+            return;
+        }
+    }
+    check(true, "canonical_json: golden vectors and sha256_identity");
 }
 
 class DoubleNode : public GraphNode {
@@ -609,13 +642,141 @@ void check_program_runtime() {
 }
 #endif
 
+#ifdef NEOGRAPH_WASM_CHECKS_SQLITE
+void check_sqlite_checkpoint_store() {
+    try {
+        auto loaded = sp::descriptor::load(
+            R"({"descriptor_version":1,"revision":1,"id":"wasm-checks","family":"openai.chat","connection":{"base_url":"https://api.example.test","paths":{"buffered":"/v1/chat/completions","streaming":"/v1/chat/completions"}}})");
+        auto provisioned = sp::NativeArchive::provision(
+            "/tmp/wasm-checks-archive", "/tmp/wasm-checks-archive.key", "wasm-checks",
+            std::get<sp::descriptor::ValidatedDescriptor>(std::move(loaded)));
+        const auto* err = std::get_if<sp::Error>(&provisioned);
+        check(err != nullptr && err->kind == sp::ErrorKind::Unsupported,
+              "store: NativeArchive::provision refuses on wasm32 with Unsupported");
+    } catch (const std::exception& error) {
+        check(false, "store: NativeArchive::provision refuses on wasm32 with Unsupported", error.what());
+    }
+
+    try {
+        auto store = std::make_shared<SqliteCheckpointStore>(":memory:");
+        auto engine = make_engine(store);
+        engine->set_portable_provider_history_without_archive(true);
+        engine->run(budgeted_run("sqlite-budget-1"));
+        check(false, "store: SqliteCheckpointStore refuses standalone managed budget without NativeArchive",
+              "the run was accepted");
+    } catch (const std::invalid_argument&) {
+        check(true, "store: SqliteCheckpointStore refuses standalone managed budget without NativeArchive");
+    } catch (const std::exception& error) {
+        check(false, "store: SqliteCheckpointStore refuses standalone managed budget without NativeArchive",
+              error.what());
+    }
+
+    try {
+        auto store  = std::make_shared<SqliteCheckpointStore>(":memory:");
+        auto engine = make_engine(store);
+        engine->set_portable_provider_history_without_archive(true);
+        RunConfig cfg;
+        cfg.thread_id = "sqlite-nonbudget-1";
+        cfg.input     = json{{"seed", 21}};
+        cfg.max_steps = 5;
+        const auto result = engine->run(cfg);
+        check(result.output["channels"]["doubled"]["value"].get<int>() == 42,
+              "store: SqliteCheckpointStore completes a non-budgeted graph on wasm32");
+
+        asio::io_context io;
+        bool async_ok = false;
+        std::exception_ptr async_error;
+        asio::co_spawn(
+            io,
+            [store]() -> asio::awaitable<bool> {
+                Checkpoint cp;
+                cp.id             = "wasm-cp-1";
+                cp.thread_id      = "wasm-async-thread";
+                cp.step           = 1;
+                cp.channel_values = json{{"k", "v"}};
+                co_await store->save_async(cp);
+                const auto latest = co_await store->load_latest_async("wasm-async-thread");
+                PendingWrite pw;
+                pw.task_id   = "task-1";
+                pw.node_name = "d";
+                pw.step      = 1;
+                co_await store->put_writes_async("wasm-async-thread", "wasm-cp-1", pw);
+                const auto writes = co_await store->get_writes_async("wasm-async-thread", "wasm-cp-1");
+                Checkpoint next_cp = cp;
+                next_cp.id         = "wasm-cp-2";
+                next_cp.step       = 2;
+                co_await store->commit_step_async(next_cp, {}, "wasm-cp-1", {});
+                const auto after_commit = co_await store->load_latest_async("wasm-async-thread");
+                const auto cleared      = co_await store->get_writes_async("wasm-async-thread", "wasm-cp-1");
+                co_return latest && latest->id == "wasm-cp-1" && writes.size() == 1 &&
+                          after_commit && after_commit->id == "wasm-cp-2" && cleared.empty();
+            },
+            [&](std::exception_ptr error, bool ok) {
+                async_error = error;
+                async_ok    = !error && ok;
+            });
+        io.run();
+        if (async_error) std::rethrow_exception(async_error);
+        check(async_ok, "store: SqliteCheckpointStore *_async operations run inline without threads");
+    } catch (const std::exception& error) {
+        check(false, "store: SqliteCheckpointStore runs portable graphs and *_async inline", error.what());
+    }
+
+#if !NEOGRAPH_BUILD_THREADS
+    struct DerivedSqliteStore final : SqliteCheckpointStore {
+        using SqliteCheckpointStore::SqliteCheckpointStore;
+    };
+    try {
+        auto derived = std::make_shared<DerivedSqliteStore>(":memory:");
+        asio::io_context io;
+        bool put_refused    = false;
+        bool commit_refused = false;
+        std::exception_ptr derived_error;
+        asio::co_spawn(
+            io,
+            [derived, &put_refused, &commit_refused]() -> asio::awaitable<void> {
+                PendingWrite pw;
+                pw.task_id   = "t1";
+                pw.node_name = "d";
+                try {
+                    co_await derived->put_writes_async("d-thread", "p0", pw);
+                } catch (const SynchronousCheckpointStoreUnavailable& err) {
+                    put_refused = dynamic_cast<const ConfigurationFailure*>(&err) != nullptr;
+                }
+                Checkpoint cp;
+                cp.id        = "d-cp";
+                cp.thread_id = "d-thread";
+                try {
+                    co_await derived->commit_step_async(cp, {}, "", {});
+                } catch (const SynchronousCheckpointStoreUnavailable& err) {
+                    commit_refused = dynamic_cast<const ConfigurationFailure*>(&err) != nullptr;
+                }
+                co_return;
+            },
+            [&](std::exception_ptr error) { derived_error = error; });
+        io.run();
+        if (derived_error) std::rethrow_exception(derived_error);
+        check(put_refused && commit_refused,
+              "store: a derived SqliteCheckpointStore is refused without threads with a typed error");
+    } catch (const std::exception& error) {
+        check(false, "store: a derived SqliteCheckpointStore is refused without threads with a typed error",
+              error.what());
+    }
+#endif
+}
+#endif
+
 }  // namespace
 
 int main() {
+    check_canonical_json_golden_vectors();
     check_nonce();
     check_budget_on_the_in_memory_store();
     check_synchronous_store();
     check_budget_with_deadline();
+#ifdef NEOGRAPH_WASM_CHECKS_SQLITE
+    check_sqlite_checkpoint_store();
+#endif
 #ifdef NEOGRAPH_WASM_CHECKS_PROGRAM
     check_native_plugin();
 #endif
