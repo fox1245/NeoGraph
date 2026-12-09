@@ -162,21 +162,36 @@ bool checked_total(Integer available, Integer reserved, Integer& total) noexcept
     return true;
 }
 
+template <typename Integer>
+bool settle_reserved_field(Integer  available,
+                           Integer  reserved,
+                           Integer  used,
+                           Integer& settled) noexcept {
+    Integer whole = 0;
+    if (!checked_total(available, reserved, whole)) return false;
+    const auto refund = reserved > used ? static_cast<Integer>(reserved - used) : Integer{0};
+    settled           = static_cast<Integer>(available + refund);
+    return true;
+}
+
 bool settled_reservation_budget(const ProgramJournalRecord& previous,
                                 const ProgramUsage&         usage,
                                 RunBudget&                  settled) noexcept {
-    if (!checked_total(previous.remaining_budget.wall_time_ms,
-                       previous.inflight_reservation.wall_time_ms, settled.wall_time_ms) ||
-        !checked_total(previous.remaining_budget.model_tokens,
-                       previous.inflight_reservation.model_tokens, settled.model_tokens) ||
-        !checked_total(previous.remaining_budget.monetary_microunits,
-                       previous.inflight_reservation.monetary_microunits,
-                       settled.monetary_microunits) ||
-        !checked_total(previous.remaining_budget.max_program_operations,
-                       previous.inflight_reservation.max_program_operations,
-                       settled.max_program_operations) ||
-        !checked_total(previous.remaining_budget.max_core_steps,
-                       previous.inflight_reservation.max_core_steps, settled.max_core_steps) ||
+    if (!settle_reserved_field(previous.remaining_budget.wall_time_ms,
+                               previous.inflight_reservation.wall_time_ms, usage.wall_time_ms,
+                               settled.wall_time_ms) ||
+        !settle_reserved_field(previous.remaining_budget.model_tokens,
+                               previous.inflight_reservation.model_tokens, usage.model_tokens,
+                               settled.model_tokens) ||
+        !settle_reserved_field(previous.remaining_budget.monetary_microunits,
+                               previous.inflight_reservation.monetary_microunits,
+                               usage.monetary_microunits, settled.monetary_microunits) ||
+        !settle_reserved_field(previous.remaining_budget.max_program_operations,
+                               previous.inflight_reservation.max_program_operations,
+                               usage.program_operations, settled.max_program_operations) ||
+        !settle_reserved_field(previous.remaining_budget.max_core_steps,
+                               previous.inflight_reservation.max_core_steps, usage.core_steps,
+                               settled.max_core_steps) ||
         !checked_total(previous.remaining_budget.max_concurrency,
                        previous.inflight_reservation.max_concurrency, settled.max_concurrency) ||
         !checked_total(previous.remaining_budget.max_dynamic_compiles,
@@ -189,17 +204,6 @@ bool settled_reservation_budget(const ProgramJournalRecord& previous,
                        settled.max_total_children)) {
         return false;
     }
-    if (usage.wall_time_ms > settled.wall_time_ms || usage.model_tokens > settled.model_tokens ||
-        usage.monetary_microunits > settled.monetary_microunits ||
-        usage.program_operations > settled.max_program_operations ||
-        usage.core_steps > settled.max_core_steps) {
-        return false;
-    }
-    settled.wall_time_ms -= usage.wall_time_ms;
-    settled.model_tokens -= usage.model_tokens;
-    settled.monetary_microunits -= usage.monetary_microunits;
-    settled.max_program_operations -= usage.program_operations;
-    settled.max_core_steps -= usage.core_steps;
     // The retry ceiling is not part of a reservation; it carries over.
     settled.max_node_retries = previous.remaining_budget.max_node_retries;
     return true;

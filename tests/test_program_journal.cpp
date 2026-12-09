@@ -4,6 +4,7 @@
 
 #include <barrier>
 #include <future>
+#include <limits>
 #include <optional>
 #include <string>
 #include <utility>
@@ -217,6 +218,81 @@ TEST(ProgramJournalTest, ReservationSettlementRefundRequiresMeasuredUsage) {
         ProgramContinuation{"root", ContinuationState::Running, 1}, refunded, empty_budget(),
         std::nullopt, 30});
     EXPECT_FALSE(is_valid_program_journal_reservation_settlement(pending, over_refunded, measured));
+}
+TEST(ProgramJournalTest, ReservationSettlementSaturatesOvershootWithoutTouchingAvailable) {
+    const auto start = start_record();
+    const auto settle = [&](const RunBudget& available, const RunBudget& reservation,
+                            const RunBudget& next_budget, const ProgramUsage& measured) {
+        const auto pending = ProgramJournalRecord::create(ProgramJournalRecordData{
+            start.id, start.run_id, start.program_version_id, start.bundle_id, 2,
+            ProgramContinuation{"root", ContinuationState::Running, 1}, available, reservation,
+            std::nullopt, 20});
+        const auto next = ProgramJournalRecord::create(ProgramJournalRecordData{
+            pending.id, pending.run_id, pending.program_version_id, pending.bundle_id, 3,
+            ProgramContinuation{"root", ContinuationState::Running, 1}, next_budget, empty_budget(),
+            std::nullopt, 30});
+        return is_valid_program_journal_reservation_settlement(pending, next, measured);
+    };
+
+    // Model-token overshoot when remaining_budget is zero: refunds 0 instead of failing validation.
+    {
+        auto available           = remaining_budget();
+        available.model_tokens   = 0;
+        RunBudget reservation;
+        reservation.model_tokens = 400;
+        ProgramUsage measured;
+        measured.model_tokens    = 600;
+        EXPECT_TRUE(settle(available, reservation, available, measured));
+
+        auto over_refunded = available;
+        over_refunded.model_tokens = 1;
+        EXPECT_FALSE(settle(available, reservation, over_refunded, measured));
+    }
+
+    // Model-token overshoot with withheld remainder (e.g., held for live children): available stays untouched.
+    {
+        auto available           = remaining_budget();
+        available.model_tokens   = 500;
+        RunBudget reservation;
+        reservation.model_tokens = 400;
+        ProgramUsage measured;
+        measured.model_tokens    = 600;
+        EXPECT_TRUE(settle(available, reservation, available, measured));
+
+        auto touched_available         = available;
+        touched_available.model_tokens = 300;
+        EXPECT_FALSE(settle(available, reservation, touched_available, measured));
+
+        auto over_refunded         = available;
+        over_refunded.model_tokens = 501;
+        EXPECT_FALSE(settle(available, reservation, over_refunded, measured));
+    }
+
+    // Monetary overshoot also saturates to available without failing settlement.
+    {
+        auto available                  = remaining_budget();
+        available.monetary_microunits   = 0;
+        RunBudget reservation;
+        reservation.monetary_microunits = 1000;
+        ProgramUsage measured;
+        measured.monetary_microunits    = 1200;
+        EXPECT_TRUE(settle(available, reservation, available, measured));
+
+        auto over_refunded                = available;
+        over_refunded.monetary_microunits = 1;
+        EXPECT_FALSE(settle(available, reservation, over_refunded, measured));
+    }
+
+    // Overflow of available + reserved is still rejected.
+    {
+        auto available         = remaining_budget();
+        available.model_tokens = std::numeric_limits<std::uint64_t>::max();
+        RunBudget reservation;
+        reservation.model_tokens = 1;
+        ProgramUsage measured;
+        measured.model_tokens    = 10;
+        EXPECT_FALSE(settle(available, reservation, available, measured));
+    }
 }
 TEST(ProgramJournalTest, ReservationSettlementMayAdvanceToAnotherThreadOfSameCore) {
     auto available         = remaining_budget();
