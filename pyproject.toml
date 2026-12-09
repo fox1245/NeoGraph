@@ -11,7 +11,7 @@ readme = "README.md"
 requires-python = ">=3.9"
 license = "MIT"
 license-files = ["LICENSE", "THIRD_PARTY_LICENSES", "THIRD_PARTY_LICENSES.md"]
-authors = [{ name = "fox1245", email = "procoinmac0@gmail.com" }]
+authors = [{ name = "fox1245", email = "93038578+fox1245@users.noreply.github.com" }]
 keywords = ["agent", "graph", "langgraph", "llm", "pybind11", "cpp"]
 classifiers = [
     "Development Status :: 3 - Alpha",
