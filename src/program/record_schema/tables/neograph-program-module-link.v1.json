@@ -1,0 +1,22 @@
+{
+  "format": "neograph-program-module-link",
+  "storage_schema_version": 1,
+  "hash": {"omit": [], "self_id": "empty-string"},
+  "fields": [
+    {"name": "format", "type": "format", "presence": "required"},
+    {"name": "storage_schema_version", "type": "version", "presence": "required"},
+    {"name": "id", "type": "self", "presence": "required"},
+    {"name": "owner_scope", "type": "token", "presence": "required"},
+    {"name": "parent_module_id", "type": "digest", "presence": "required"},
+    {"name": "dependency_merkle_root", "type": "digest", "presence": "required"},
+    {"name": "child_name", "type": "token", "presence": "required"},
+    {"name": "child_program_version_id", "type": "digest", "presence": "required"},
+    {"name": "child_bundle_id", "type": "digest", "presence": "required"},
+    {"name": "child_input_contract_fingerprint", "type": "digest", "presence": "required"},
+    {"name": "child_output_contract_fingerprint", "type": "digest", "presence": "required"},
+    {"name": "granted_capabilities", "type": {"list": "token"}, "presence": "required"},
+    {"name": "granted_effects", "type": {"list": "token"}, "presence": "required"},
+    {"name": "budget", "type": {"struct": "ModuleLinkBudget"}, "presence": "required"},
+    {"name": "minimum_execution_guarantee", "type": "text", "presence": "required"}
+  ]
+}

@@ -1,0 +1,25 @@
+{
+  "format": "neograph-program-result",
+  "storage_schema_version": 2,
+  "hash": {"omit": [], "self_id": "absent"},
+  "fields": [
+    {"name": "format", "type": "format", "presence": "required"},
+    {"name": "storage_schema_version", "type": "version", "presence": "required"},
+    {"name": "id", "type": "self", "presence": "required"},
+    {"name": "status", "type": "text", "presence": "required"},
+    {"name": "run_id", "type": "token", "presence": "required"},
+    {"name": "program_version_id", "type": "digest", "presence": "required"},
+    {"name": "bundle_id", "type": "digest", "presence": "required"},
+    {"name": "operation_id", "type": "token", "presence": "required"},
+    {"name": "attempt", "type": {"uint": 64}, "presence": "required"},
+    {"name": "output", "type": "json", "presence": "required"},
+    {"name": "usage", "type": {"struct": "ResultUsage"}, "presence": "required"},
+    {"name": "remaining_budget", "type": {"struct": "RunBudget"}, "presence": "required"},
+    {"name": "checkpoint", "type": {"struct": "CoreCheckpointIdentity"}, "presence": "nullable"},
+    {"name": "interrupt", "type": "json", "presence": "nullable"},
+    {"name": "failure", "type": {"struct": "ResultFailure"}, "presence": "nullable"},
+    {"name": "execution_trace", "type": {"list": "token"}, "presence": "required"},
+    {"name": "provider_budget_authority", "type": {"struct": "ProviderBudgetAuthority"}, "presence": "nullable"},
+    {"name": "monetary_records", "type": "json", "presence": "absent-unless-set"}
+  ]
+}

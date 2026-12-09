@@ -1,0 +1,27 @@
+{
+  "format": "neograph-program-graph-migration-receipt",
+  "storage_schema_version": 2,
+  "hash": {"omit": [], "self_id": "absent"},
+  "fields": [
+    {"name": "format", "type": "format", "presence": "required"},
+    {"name": "storage_schema_version", "type": "version", "presence": "required"},
+    {"name": "id", "type": "self", "presence": "required"},
+    {"name": "capsule", "type": "json", "presence": "required"},
+    {"name": "source_bundle", "type": "json", "presence": "required"},
+    {"name": "source_version", "type": "json", "presence": "required"},
+    {"name": "target_bundle", "type": "json", "presence": "required"},
+    {"name": "target_version", "type": "json", "presence": "required"},
+    {"name": "migration_plan_id", "type": "digest", "presence": "required"},
+    {"name": "target_generation", "type": {"uint": 64}, "presence": "required"},
+    {"name": "target_run_id", "type": "token", "presence": "required"},
+    {"name": "target_program_version_id", "type": "digest", "presence": "required"},
+    {"name": "target_bundle_id", "type": "digest", "presence": "required"},
+    {"name": "target_invocation_id", "type": "digest", "presence": "required"},
+    {"name": "target_binding_fingerprint", "type": "digest", "presence": "required"},
+    {"name": "target_initial_run_record_id", "type": "digest", "presence": "required"},
+    {"name": "target_initial_journal_head", "type": "digest", "presence": "required"},
+    {"name": "target_core_checkpoint", "type": {"struct": "CoreCheckpointIdentity"}, "presence": "required"},
+    {"name": "target_checkpoint", "type": "json", "presence": "required"},
+    {"name": "semantic_adapter", "type": "json", "presence": "nullable"}
+  ]
+}

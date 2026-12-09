@@ -1,0 +1,11 @@
+{
+  "format": "fixture-beta",
+  "storage_schema_version": 1,
+  "hash": {"omit": [], "self_id": "none"},
+  "fields": [
+    {"name": "record_format", "type": "format", "presence": "required"},
+    {"name": "beta_version", "type": "version", "presence": "required"},
+    {"name": "payload", "type": "json", "presence": "required"},
+    {"name": "ok", "type": "bool", "presence": "nullable"}
+  ]
+}

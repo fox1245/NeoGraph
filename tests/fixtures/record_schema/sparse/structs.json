@@ -1,0 +1,19 @@
+{
+  "structs": [
+    {
+      "name": "FixtureWindow",
+      "fields": [
+        {"name": "first", "type": {"uint": 32}, "presence": "required"},
+        {"name": "last", "type": {"int": 64}, "presence": "absent-unless-set"}
+      ]
+    },
+    {
+      "name": "FixtureEntry",
+      "fields": [
+        {"name": "label", "type": "token", "presence": "required"},
+        {"name": "window", "type": {"struct": "FixtureWindow"}, "presence": "nullable"},
+        {"name": "origin", "type": {"link": ["fixture-gamma", "fixture-alpha"]}, "presence": "empty-means-none"}
+      ]
+    }
+  ]
+}

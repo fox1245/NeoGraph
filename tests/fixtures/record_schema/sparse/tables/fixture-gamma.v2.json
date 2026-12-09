@@ -1,0 +1,12 @@
+{
+  "format": "fixture-gamma",
+  "storage_schema_version": 2,
+  "hash": {"omit": ["note"], "self_id": "absent"},
+  "fields": [
+    {"name": "record_format", "type": "format", "presence": "required"},
+    {"name": "schema_version", "type": "version", "presence": "required"},
+    {"name": "gamma_id", "type": "self", "presence": "required"},
+    {"name": "note", "type": "text", "presence": "required"},
+    {"name": "entries", "type": {"list": {"struct": "FixtureEntry"}}, "presence": "required"}
+  ]
+}

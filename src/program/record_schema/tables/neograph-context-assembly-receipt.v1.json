@@ -1,0 +1,20 @@
+{
+  "format": "neograph-context-assembly-receipt",
+  "storage_schema_version": 1,
+  "hash": {"omit": [], "self_id": "absent", "domain": "context-assembly-receipt/v1"},
+  "fields": [
+    {"name": "format", "type": "format", "presence": "required"},
+    {"name": "storage_schema_version", "type": "version", "presence": "required"},
+    {"name": "id", "type": "self", "presence": "required"},
+    {"name": "context_epoch_id", "type": "digest", "presence": "required"},
+    {"name": "normalized_request_digest", "type": "digest", "presence": "required"},
+    {"name": "message_window_digest", "type": "digest", "presence": "required"},
+    {"name": "artifact_ids", "type": {"list": "digest"}, "presence": "required"},
+    {"name": "required_skill_artifact_ids", "type": {"list": "digest"}, "presence": "required"},
+    {"name": "raw_from_sequence", "type": {"uint": 64}, "presence": "required"},
+    {"name": "raw_through_sequence", "type": {"uint": 64}, "presence": "required"},
+    {"name": "estimated_input_tokens", "type": {"uint": 64}, "presence": "required"},
+    {"name": "mandatory_input_tokens", "type": {"uint": 64}, "presence": "required"}
+  ],
+  "json_schema": "context-assembly-receipt-v1.schema.json"
+}

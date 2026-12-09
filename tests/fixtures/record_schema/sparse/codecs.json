@@ -1,0 +1,9 @@
+{
+  "container_versions": [4, 2],
+  "write_container_version": 2,
+  "codecs": [
+    {"id": 5, "name": "fixture-five", "construction": "streamed-zstd"},
+    {"id": 2, "name": "fixture-two", "construction": "none"},
+    {"id": 0, "name": "fixture-zero", "construction": "none"}
+  ]
+}

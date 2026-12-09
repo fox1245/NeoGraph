@@ -1,0 +1,22 @@
+{
+  "format": "neograph-program-event",
+  "storage_schema_version": 2,
+  "hash": {"omit": [], "self_id": "absent"},
+  "fields": [
+    {"name": "format", "type": "format", "presence": "required"},
+    {"name": "storage_schema_version", "type": "version", "presence": "required"},
+    {"name": "id", "type": "self", "presence": "required"},
+    {"name": "sequence", "type": {"uint": 64}, "presence": "required"},
+    {"name": "timestamp_ms", "type": {"int": 64}, "presence": "required"},
+    {"name": "run_id", "type": "token", "presence": "required"},
+    {"name": "program_version_id", "type": "digest", "presence": "required"},
+    {"name": "bundle_id", "type": "digest", "presence": "required"},
+    {"name": "operation_id", "type": "token", "presence": "required"},
+    {"name": "core_generation_id", "type": "digest", "presence": "required"},
+    {"name": "core_run_id", "type": "token", "presence": "required"},
+    {"name": "trace_id", "type": "text", "presence": "required"},
+    {"name": "attempt", "type": {"uint": 64}, "presence": "required"},
+    {"name": "kind", "type": "text", "presence": "required"},
+    {"name": "payload", "type": "json", "presence": "required"}
+  ]
+}

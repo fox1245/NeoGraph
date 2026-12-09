@@ -1,0 +1,19 @@
+{
+  "settings": [
+    {"name": "compression_level", "default": 3},
+    {"name": "restart_frame_k", "default": 8, "min": 1},
+    {"name": "window_log", "default": 19, "min": 1},
+    {"name": "context_cache_budget_bytes", "default": null, "min": 1},
+    {"name": "group_commit_batch_cap", "default": 32, "min": 1},
+    {"name": "postgres_writer_connections", "default": 1, "min": 1},
+    {"name": "write_format", "default": 3, "allowed": [2, 3]},
+    {"name": "write_codec", "default": 0, "allowed": [0, 1]},
+    {"name": "decoder_max_body_bytes", "default_from": "canonical_json_max_bytes"},
+    {"name": "decoder_max_depth", "default_from": "canonical_json_max_depth"},
+    {"name": "decoder_max_restart_frame_k", "default": 64, "min": 1},
+    {"name": "history_chunk_entries", "default": 32, "min": 1},
+    {"name": "kept_scopes_budget_bytes", "default": 67108864, "min": 0},
+    {"name": "shared_blob_threshold_bytes", "default": 4096, "min": 0},
+    {"name": "shared_blob_cache_budget_bytes", "default": 33554432, "min": 0}
+  ]
+}

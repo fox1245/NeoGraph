@@ -1,0 +1,18 @@
+{
+  "format": "neograph-program-child-relation-head",
+  "storage_schema_version": 1,
+  "hash": {"omit": [], "self_id": "absent"},
+  "fields": [
+    {"name": "format", "type": "format", "presence": "required"},
+    {"name": "storage_schema_version", "type": "version", "presence": "required"},
+    {"name": "id", "type": "self", "presence": "required"},
+    {"name": "owner_scope", "type": "text", "presence": "required"},
+    {"name": "parent_run_id", "type": "token", "presence": "required"},
+    {"name": "epoch", "type": {"uint": 64}, "presence": "required"},
+    {"name": "count", "type": {"uint": 64}, "presence": "required"},
+    {"name": "open_count", "type": {"uint": 64}, "presence": "required"},
+    {"name": "committed_budget", "type": {"struct": "RunBudget"}, "presence": "required"},
+    {"name": "closed", "type": "bool", "presence": "required"},
+    {"name": "closed_by", "type": "text", "presence": "required"}
+  ]
+}

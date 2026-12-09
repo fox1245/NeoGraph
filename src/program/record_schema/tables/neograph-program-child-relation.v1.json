@@ -1,0 +1,15 @@
+{
+  "format": "neograph-program-child-relation",
+  "storage_schema_version": 1,
+  "hash": {"omit": [], "self_id": "absent"},
+  "fields": [
+    {"name": "format", "type": "format", "presence": "required"},
+    {"name": "storage_schema_version", "type": "version", "presence": "required"},
+    {"name": "id", "type": "self", "presence": "required"},
+    {"name": "owner_scope", "type": "text", "presence": "required"},
+    {"name": "parent_run_id", "type": "token", "presence": "required"},
+    {"name": "ordinal", "type": {"uint": 64}, "presence": "required"},
+    {"name": "row_version", "type": {"uint": 64}, "presence": "required"},
+    {"name": "child", "type": {"struct": "ChildRecord"}, "presence": "required"}
+  ]
+}

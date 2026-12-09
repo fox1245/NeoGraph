@@ -1,0 +1,20 @@
+{
+  "format": "neograph-hook-outbox-entry",
+  "storage_schema_version": 1,
+  "hash": {"omit": ["format"], "self_id": "absent"},
+  "fields": [
+    {"name": "format", "type": "format", "presence": "required"},
+    {"name": "schema_version", "type": "version", "presence": "required"},
+    {"name": "id", "type": "self", "presence": "required"},
+    {"name": "invocation", "type": "text", "presence": "required"},
+    {"name": "event", "type": "text", "presence": "required"},
+    {"name": "state", "type": "token", "presence": "required"},
+    {"name": "attempt_count", "type": {"uint": 32}, "presence": "required"},
+    {"name": "max_attempts", "type": {"uint": 32}, "presence": "required"},
+    {"name": "deadline_ms", "type": {"int": 64}, "presence": "required"},
+    {"name": "fencing_token", "type": {"uint": 64}, "presence": "required"},
+    {"name": "lease_expires_at_ms", "type": {"int": 64}, "presence": "required"},
+    {"name": "receipt", "type": {"struct": "HookExecutionReceipt"}, "presence": "nullable"}
+  ],
+  "json_schema": "hook-outbox-entry-v1.schema.json"
+}

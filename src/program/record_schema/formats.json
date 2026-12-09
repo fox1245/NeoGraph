@@ -1,0 +1,37 @@
+{
+  "stream_kinds": [
+    {"code": 1, "name": "run"},
+    {"code": 2, "name": "relation"},
+    {"code": 3, "name": "lineage"},
+    {"code": 4, "name": "core-thread"}
+  ],
+  "formats": [
+    {"code": 1, "format": "neograph-program-event", "preamble": "NeoGraph Program identity v1", "domain": "program-event/v1", "scope": "run", "owning_stream": "run", "reference_only": false, "own_id": true, "transaction_root": false},
+    {"code": 2, "format": "neograph-program-journal-record", "preamble": "NeoGraph Program identity v1", "domain": "program-journal-record/v1", "scope": "run", "owning_stream": "run", "reference_only": false, "own_id": true, "transaction_root": false},
+    {"code": 3, "format": "neograph-program-run-record", "preamble": "NeoGraph Program identity v1", "domain": "program-run-record/v1", "scope": "run", "owning_stream": "run", "reference_only": false, "own_id": true, "transaction_root": false},
+    {"code": 4, "format": "neograph-program-run-invocation", "preamble": "NeoGraph Program identity v1", "domain": "program-run-invocation/v1", "content_domain": "program-run-invocation-content/v1", "scope": "run", "owning_stream": "run", "reference_only": true, "own_id": true, "transaction_root": false},
+    {"code": 5, "format": "neograph-program-result", "preamble": "NeoGraph Program identity v1", "domain": "program-result/v2", "scope": "run", "owning_stream": "run", "reference_only": true, "own_id": true, "transaction_root": false},
+    {"code": 6, "format": "neograph-program-run-generation", "preamble": "NeoGraph Program identity v1", "domain": "program-run-generation/v1", "scope": "run", "owning_stream": "lineage", "reference_only": false, "own_id": true, "transaction_root": false},
+    {"code": 7, "format": "neograph-program-run-lineage", "preamble": "NeoGraph Program identity v1", "domain": "program-run-lineage/v1", "scope": "run", "owning_stream": "lineage", "reference_only": false, "own_id": true, "transaction_root": false},
+    {"code": 8, "format": "neograph-program-child-relation", "preamble": "NeoGraph Program identity v1", "domain": "program-child-relation/v1", "scope": "run", "owning_stream": "relation", "reference_only": false, "own_id": true, "transaction_root": false},
+    {"code": 9, "format": "neograph-program-child-relation-head", "preamble": "NeoGraph Program identity v1", "domain": "program-child-relation-head/v1", "scope": "run", "owning_stream": "relation", "reference_only": false, "own_id": true, "transaction_root": false},
+    {"code": 10, "format": "neograph-program-module-link", "preamble": "NeoGraph Program identity v1", "domain": "program-module-link/v1", "scope": "program", "owning_stream": "run", "reference_only": true, "own_id": true, "transaction_root": false},
+    {"code": 11, "format": "neograph-program-javascript-command-journal-entry", "preamble": "NeoGraph Program identity v1", "domain": "program-javascript-command-journal-entry/v1", "scope": "run", "owning_stream": "run", "reference_only": false, "own_id": true, "transaction_root": false},
+    {"code": 12, "format": "neograph-program-transition-publication", "preamble": null, "domain": null, "scope": "run", "owning_stream": "run", "reference_only": false, "own_id": false, "transaction_root": true},
+    {"code": 13, "format": "neograph-program-effect-outbox-entry", "preamble": "NeoGraph Program identity v1", "domain": "program-effect-outbox-entry/v1", "scope": "run", "owning_stream": "run", "reference_only": false, "own_id": true, "transaction_root": false},
+    {"code": 14, "format": "neograph-program-execution-lease", "preamble": "NeoGraph Program identity v1", "domain": "program-execution-lease/v1", "scope": "run", "owning_stream": "run", "reference_only": true, "own_id": true, "transaction_root": false},
+    {"code": 15, "format": "neograph-program-replacement-receipt", "preamble": "NeoGraph Program identity v1", "domain": "program-replacement-receipt/v1", "scope": "run", "owning_stream": "run", "reference_only": true, "own_id": true, "transaction_root": false},
+    {"code": 16, "format": "neograph-program-runtime-state-transfer-receipt", "preamble": "NeoGraph Program identity v1", "domain": "program-runtime-state-transfer-receipt/v1", "scope": "run", "owning_stream": "run", "reference_only": true, "own_id": true, "transaction_root": false},
+    {"code": 17, "format": "neograph-program-graph-migration-receipt", "preamble": "NeoGraph Program identity v1", "domain": "program-graph-migration-receipt/v1", "scope": "run", "owning_stream": "run", "reference_only": true, "own_id": true, "transaction_root": false},
+    {"code": 18, "format": "neograph-graph-migration-capsule", "preamble": "NeoGraph Program identity v1", "domain": "graph-migration-capsule/v1", "scope": "run", "owning_stream": "run", "reference_only": false, "own_id": true, "transaction_root": false},
+    {"code": 19, "format": "neograph-program-fork-compatibility", "preamble": "NeoGraph Program identity v1", "domain": "program-fork-compatibility", "scope": "run", "owning_stream": "run", "reference_only": true, "own_id": true, "transaction_root": false},
+    {"code": 20, "format": "neograph-program-child-synthesis-record", "preamble": "NeoGraph Program identity v1", "domain": "program-child-synthesis-record/v1", "scope": "run", "owning_stream": "run", "reference_only": false, "own_id": true, "transaction_root": false},
+    {"code": 21, "format": "neograph-program-pending-input", "preamble": null, "domain": null, "scope": "run", "owning_stream": "run", "reference_only": false, "own_id": false, "transaction_root": false},
+    {"code": 22, "format": "neograph-program-pending-effect", "preamble": null, "domain": null, "scope": "run", "owning_stream": "run", "reference_only": false, "own_id": false, "transaction_root": false},
+    {"code": 23, "format": "neograph-program-migration-plan", "preamble": "NeoGraph Program identity v1", "domain": "program-migration-plan/v1", "scope": "run", "owning_stream": "run", "reference_only": true, "own_id": true, "transaction_root": false},
+    {"code": 24, "format": "neograph-hook-outbox-entry", "preamble": "NeoGraph Hook outbox v1", "domain": "outbox-entry/v1", "scope": "run", "owning_stream": "run", "reference_only": false, "own_id": true, "transaction_root": false},
+    {"code": 25, "format": "neograph-context-artifact", "preamble": "NeoGraph Runtime identity v1", "domain": null, "scope": "run", "owning_stream": "run", "reference_only": true, "own_id": true, "transaction_root": false},
+    {"code": 26, "format": "neograph-context-epoch", "preamble": "NeoGraph Runtime identity v1", "domain": null, "scope": "run", "owning_stream": "run", "reference_only": false, "own_id": true, "transaction_root": false},
+    {"code": 27, "format": "neograph-context-assembly-receipt", "preamble": "NeoGraph Runtime identity v1", "domain": null, "scope": "run", "owning_stream": "run", "reference_only": false, "own_id": true, "transaction_root": false}
+  ]
+}

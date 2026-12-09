@@ -1,0 +1,26 @@
+{
+  "format": "neograph-program-transition-publication",
+  "storage_schema_version": 5,
+  "hash": {"omit": [], "self_id": "none"},
+  "fields": [
+    {"name": "format", "type": "format", "presence": "required"},
+    {"name": "storage_schema_version", "type": "version", "presence": "required"},
+    {"name": "run_record", "type": {"embedded": ["neograph-program-run-record"]}, "presence": "required"},
+    {"name": "journal_record", "type": {"embedded": ["neograph-program-journal-record"]}, "presence": "required"},
+    {"name": "events", "type": {"list": {"embedded": ["neograph-program-event"]}}, "presence": "required"},
+    {"name": "effects", "type": {"list": "json"}, "presence": "required"},
+    {
+      "name": "commands",
+      "type": {
+        "list": {"embedded": ["neograph-program-javascript-command-journal-entry"]}
+      },
+      "presence": "required"
+    },
+    {"name": "migration_plan", "type": "json", "presence": "nullable"},
+    {"name": "run_generation", "type": {"embedded": ["neograph-program-run-generation"]}, "presence": "nullable", "requires": "run_lineage"},
+    {"name": "run_lineage", "type": {"embedded": ["neograph-program-run-lineage"]}, "presence": "absent-unless-set"},
+    {"name": "fork_source_lineage", "type": {"embedded": ["neograph-program-run-lineage"]}, "presence": "absent-unless-set"},
+    {"name": "context_publication", "type": "json", "presence": "nullable"},
+    {"name": "hook_outbox_entries", "type": {"list": "json"}, "presence": "required"}
+  ]
+}

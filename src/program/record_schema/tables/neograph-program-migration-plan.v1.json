@@ -1,0 +1,17 @@
+{
+  "format": "neograph-program-migration-plan",
+  "storage_schema_version": 1,
+  "hash": {"omit": [], "self_id": "absent"},
+  "fields": [
+    {"name": "format", "type": "format", "presence": "required"},
+    {"name": "storage_schema_version", "type": "version", "presence": "required"},
+    {"name": "id", "type": "self", "presence": "required"},
+    {"name": "source_version_id", "type": "digest", "presence": "required"},
+    {"name": "target_version_id", "type": "digest", "presence": "required"},
+    {"name": "owner_scope", "type": "token", "presence": "required"},
+    {"name": "compatibility", "type": "text", "presence": "required"},
+    {"name": "blockers", "type": {"list": "token"}, "presence": "required"},
+    {"name": "diagnostics", "type": {"list": {"struct": "MigrationDiagnostic"}}, "presence": "required"},
+    {"name": "mappings", "type": {"list": {"struct": "MigrationMapping"}}, "presence": "required"}
+  ]
+}

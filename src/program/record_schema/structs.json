@@ -1,0 +1,257 @@
+{
+  "structs": [
+    {
+      "name": "RunBudget",
+      "fields": [
+        {"name": "wall_time_ms", "type": {"uint": 64}, "presence": "required"},
+        {"name": "model_tokens", "type": {"uint": 64}, "presence": "required"},
+        {"name": "monetary_microunits", "type": {"uint": 64}, "presence": "required"},
+        {"name": "max_concurrency", "type": {"uint": 32}, "presence": "required"},
+        {"name": "max_program_operations", "type": {"uint": 64}, "presence": "required"},
+        {"name": "max_core_steps", "type": {"uint": 64}, "presence": "required"},
+        {"name": "max_dynamic_compiles", "type": {"uint": 64}, "presence": "required"},
+        {"name": "max_child_depth", "type": {"uint": 32}, "presence": "required"},
+        {"name": "max_total_children", "type": {"uint": 64}, "presence": "required"},
+        {"name": "max_node_retries", "type": {"uint": 64}, "presence": "absent-unless-set"}
+      ]
+    },
+    {
+      "name": "ModuleLinkBudget",
+      "fields": [
+        {"name": "wall_time_ms", "type": {"uint": 64}, "presence": "required"},
+        {"name": "model_tokens", "type": {"uint": 64}, "presence": "required"},
+        {"name": "monetary_microunits", "type": {"uint": 64}, "presence": "required"},
+        {"name": "max_concurrency", "type": {"uint": 32}, "presence": "required"},
+        {"name": "max_program_operations", "type": {"uint": 64}, "presence": "required"},
+        {"name": "max_core_steps", "type": {"uint": 64}, "presence": "required"},
+        {"name": "max_dynamic_compiles", "type": {"uint": 32}, "presence": "required"},
+        {"name": "max_child_depth", "type": {"uint": 32}, "presence": "required"},
+        {"name": "max_total_children", "type": {"uint": 64}, "presence": "required"}
+      ]
+    },
+    {
+      "name": "CoreCheckpointIdentity",
+      "fields": [
+        {"name": "core_name", "type": "token", "presence": "required"},
+        {"name": "core_generation_id", "type": "digest", "presence": "required"},
+        {"name": "core_thread_id", "type": "token", "presence": "required"},
+        {"name": "checkpoint_id", "type": "token", "presence": "required"},
+        {"name": "checkpoint_schema_version", "type": {"uint": 32}, "presence": "required"}
+      ]
+    },
+    {
+      "name": "RunRecordCheckpoint",
+      "fields": [
+        {"name": "core_name", "type": "text", "presence": "required"},
+        {"name": "core_generation_id", "type": "text", "presence": "required"},
+        {"name": "core_thread_id", "type": "text", "presence": "required"},
+        {"name": "checkpoint_id", "type": "text", "presence": "required"},
+        {"name": "checkpoint_schema_version", "type": {"uint": 32}, "presence": "required"}
+      ]
+    },
+    {
+      "name": "ContinuationUnfenced",
+      "fields": [
+        {"name": "operation_id", "type": "token", "presence": "required"},
+        {"name": "state", "type": "text", "presence": "required"},
+        {"name": "attempt", "type": {"uint": 64}, "presence": "required"}
+      ]
+    },
+    {
+      "name": "PersistedInvocation",
+      "fields": [
+        {"name": "input", "type": "json", "presence": "required"},
+        {"name": "granted_budget", "type": {"struct": "RunBudget"}, "presence": "required"},
+        {"name": "trace_id", "type": "text", "presence": "required"},
+        {"name": "parent_run_id", "type": "text", "presence": "absent-unless-set"},
+        {"name": "child_depth", "type": {"uint": 32}, "presence": "absent-unless-set"}
+      ]
+    },
+    {
+      "name": "ChildRecord",
+      "fields": [
+        {"name": "child_run_id", "type": "token", "presence": "required"},
+        {"name": "link_id", "type": {"link": ["neograph-program-module-link"]}, "presence": "required"},
+        {"name": "link_receipt", "type": "text", "presence": "required"},
+        {"name": "invocation", "type": {"struct": "PersistedInvocation"}, "presence": "required"},
+        {"name": "state", "type": "text", "presence": "required"},
+        {"name": "terminal_result", "type": {"embedded": ["neograph-program-result"]}, "presence": "absent-unless-set"},
+        {"name": "terminal_generation", "type": {"uint": 64}, "presence": "absent-unless-set"}
+      ]
+    },
+    {
+      "name": "ResultUsage",
+      "fields": [
+        {"name": "wall_time_ms", "type": {"uint": 64}, "presence": "required"},
+        {"name": "model_tokens", "type": {"uint": 64}, "presence": "required"},
+        {"name": "monetary_microunits", "type": {"uint": 64}, "presence": "required"},
+        {"name": "program_operations", "type": {"uint": 64}, "presence": "required"},
+        {"name": "core_steps", "type": {"uint": 64}, "presence": "required"},
+        {"name": "peak_concurrency", "type": {"uint": 32}, "presence": "required"},
+        {"name": "node_retries", "type": {"uint": 64}, "presence": "absent-unless-set"}
+      ]
+    },
+    {
+      "name": "ResultFailure",
+      "fields": [
+        {"name": "code", "type": "token", "presence": "required"},
+        {"name": "message", "type": "text", "presence": "required"},
+        {"name": "operation_id", "type": "token", "presence": "required"},
+        {"name": "core_node", "type": "text", "presence": "required"},
+        {"name": "attempts", "type": {"uint": 32}, "presence": "required"},
+        {"name": "witness", "type": "json", "presence": "required"}
+      ]
+    },
+    {
+      "name": "ProviderBudgetAuthority",
+      "fields": [
+        {"name": "charged", "type": {"uint": 64}, "presence": "required"},
+        {"name": "reserved", "type": {"uint": 64}, "presence": "required"},
+        {"name": "provider_effects", "type": {"list": "token"}, "presence": "required"},
+        {"name": "reports", "type": "json", "presence": "required"},
+        {"name": "has_report", "type": "bool", "presence": "required"}
+      ]
+    },
+    {
+      "name": "InvocationArtifact",
+      "fields": [
+        {"name": "artifact_identity", "type": "token", "presence": "required"},
+        {"name": "uri", "type": "token", "presence": "required"},
+        {"name": "media_type", "type": "token", "presence": "required"},
+        {"name": "size_bytes", "type": {"uint": 64}, "presence": "required"}
+      ]
+    },
+    {
+      "name": "JavaScriptCommand",
+      "fields": [
+        {"name": "protocol_version", "type": {"uint": 32}, "presence": "required"},
+        {"name": "kind", "type": "text", "presence": "required"},
+        {"name": "import_slot", "type": {"uint": 32}, "presence": "required"},
+        {"name": "source_site", "type": "text", "presence": "required"},
+        {"name": "arguments", "type": "json", "presence": "required"}
+      ]
+    },
+    {
+      "name": "RelationSpawn",
+      "fields": [
+        {"name": "parent_run_id", "type": "text", "presence": "required"},
+        {"name": "parent_fence", "type": {"uint": 64}, "presence": "required"},
+        {"name": "child", "type": {"struct": "ChildRecord"}, "presence": "required"}
+      ]
+    },
+    {
+      "name": "RelationCompletion",
+      "fields": [
+        {"name": "parent_run_id", "type": "text", "presence": "required"},
+        {"name": "child_fence", "type": {"uint": 64}, "presence": "required"},
+        {"name": "child", "type": {"struct": "ChildRecord"}, "presence": "required"},
+        {"name": "expected_row_version", "type": {"uint": 64}, "presence": "absent-unless-set"}
+      ]
+    },
+    {
+      "name": "RelationPart",
+      "fields": [
+        {"name": "expected_epoch", "type": {"uint": 64}, "presence": "absent-unless-set"},
+        {"name": "spawn", "type": {"struct": "RelationSpawn"}, "presence": "absent-unless-set"},
+        {"name": "completion", "type": {"struct": "RelationCompletion"}, "presence": "absent-unless-set"}
+      ]
+    },
+    {
+      "name": "RecordedReplaySource",
+      "fields": [
+        {"name": "run_id", "type": "token", "presence": "required"},
+        {"name": "run_record_id", "type": {"link": ["neograph-program-run-record"]}, "presence": "required"},
+        {"name": "journal_head", "type": {"link": ["neograph-program-journal-record"]}, "presence": "required"},
+        {"name": "lineage_head_id", "type": {"link": ["neograph-program-run-lineage"]}, "presence": "required"}
+      ]
+    },
+    {
+      "name": "ContinuationFenced",
+      "fields": [
+        {"name": "operation_id", "type": "token", "presence": "required"},
+        {"name": "state", "type": "text", "presence": "required"},
+        {"name": "attempt", "type": {"uint": 64}, "presence": "required"},
+        {"name": "fence", "type": {"uint": 64}, "presence": "required"}
+      ]
+    },
+    {
+      "name": "AttemptResume",
+      "fields": [
+        {"name": "checkpoint_id", "type": "text", "presence": "required"},
+        {"name": "value", "type": "json", "presence": "required"}
+      ]
+    },
+    {
+      "name": "RuntimeStateTransferHookReference",
+      "fields": [
+        {"name": "invocation_id", "type": "digest", "presence": "required"},
+        {"name": "head_id", "type": "digest", "presence": "required"},
+        {"name": "event_id", "type": "digest", "presence": "required"}
+      ]
+    },
+    {
+      "name": "ForkCompatibilityWitness",
+      "fields": [
+        {"name": "field", "type": "text", "presence": "required"},
+        {"name": "subject", "type": "token", "presence": "required"},
+        {"name": "source", "type": "json", "presence": "required"},
+        {"name": "target", "type": "json", "presence": "required"}
+      ]
+    },
+    {
+      "name": "ForkInitialResumeBinding",
+      "fields": [
+        {"name": "target_pending_id", "type": "token", "presence": "nullable"},
+        {"name": "resume_value_identity", "type": "digest", "presence": "required"}
+      ]
+    },
+    {
+      "name": "MigrationDiagnostic",
+      "fields": [
+        {"name": "dimension", "type": "text", "presence": "required"},
+        {"name": "code", "type": "token", "presence": "required"},
+        {"name": "message", "type": "text", "presence": "required"},
+        {"name": "source", "type": "json", "presence": "required"},
+        {"name": "target", "type": "json", "presence": "required"}
+      ]
+    },
+    {
+      "name": "MigrationMapping",
+      "fields": [
+        {"name": "dimension", "type": "text", "presence": "required"},
+        {"name": "rule", "type": "token", "presence": "required"},
+        {"name": "source", "type": "json", "presence": "required"},
+        {"name": "target", "type": "json", "presence": "required"}
+      ]
+    },
+    {
+      "name": "HookExternalEffectReceipt",
+      "fields": [
+        {"name": "receipt_id", "type": "text", "presence": "required"},
+        {"name": "outcome_known", "type": "bool", "presence": "required"},
+        {"name": "succeeded", "type": "bool", "presence": "required"},
+        {"name": "detail", "type": "text", "presence": "required"}
+      ]
+    },
+    {
+      "name": "HookExecutionReceipt",
+      "fields": [
+        {"name": "format", "type": "text", "presence": "required"},
+        {"name": "schema_version", "type": {"uint": 32}, "presence": "required"},
+        {"name": "id", "type": "digest", "presence": "required"},
+        {"name": "invocation_id", "type": "digest", "presence": "required"},
+        {"name": "attempt", "type": {"uint": 32}, "presence": "required"},
+        {"name": "state", "type": "token", "presence": "required"},
+        {"name": "external_effect", "type": {"struct": "HookExternalEffectReceipt"}, "presence": "required"},
+        {"name": "error", "type": "text", "presence": "required"}
+      ]
+    },
+    {
+      "name": "ContextPrefixBoundary",
+      "fields": [
+        {"name": "message_index", "type": {"uint": 64}, "presence": "required"},
+        {"name": "part_index", "type": {"uint": 64}, "presence": "required"}
+      ]
+    }
+  ]
+}
