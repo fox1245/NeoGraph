@@ -1,4 +1,4 @@
-<!-- neograph-i18n: source=docs/troubleshooting.md locale=zh-CN source_sha256=e29e21c545a3bf220804746412eb2c2c578a1aff2eaa7128b928af66b38ba78f -->
+<!-- neograph-i18n: source=docs/troubleshooting.md locale=zh-CN source_sha256=69e9a589660b76ec181833ecd8e7097fe8248ef2126bc17500e7d61cc6b997bd -->
 # 故障排查
 
 **Languages:** [English](troubleshooting.md) | [한국어](troubleshooting.ko.md) | [日本語](troubleshooting.ja.md) | [简体中文](troubleshooting.zh-CN.md)
@@ -7,13 +7,13 @@
 
 先记录 `neograph_engine.__version__`、Python 版本、操作系统和架构、安装方式，以及最先出现的那个错误。请到该版本实际提供的 wheel 文件里确认，不要默认源码检出和旧 wheel 暴露的是同一套 API。类型化切换（typed cutover）移除了旧的 provider 名称；用旧 wheel 做 import，测不出新的绑定。
 
-NeoGraph 发布的平台元数据包含 Linux、macOS 和 Windows。仅有兼容的 wheel 标签或编译器，不能证明运行时已经集成好。WASM 上的 provider 运行时支持尚未确立。
+NeoGraph 发布的平台元数据包含 Linux、macOS 和 Windows。仅有兼容的 wheel 标签或编译器，不能证明运行时已经集成好。Emscripten WebAssembly 构建涵盖 `neograph::graph` 与 JS 宿主 `Program` 适配器（`SQLite NODEFS`、`PGlite`、宿主 `fetch` 桥接），而独立的原生 WASM provider 运行时支持尚未确立。
 
 遇到缺少 GLIBC 符号的错误时，把 wheel 的 manylinux 标签与宿主机的 glibc 版本对照。`manylinux_2_34` 的产物要求 glibc 2.34 或更新。Windows 上出现 DLL 错误时，确认用的是 x64 Python，并检查缺失的依赖 DLL；原因不一定只是架构不符。不要单独替换 wheel 中捆绑的某个库。
 
 ## 源码配置与缺失的依赖
 
-即使设置了 `NEOGRAPH_BUILD_LLM=OFF`，Core 仍然需要 `SchemaProvider::runtime`。配置 NeoGraph 需要 CMake 3.20 及以上。依赖的查找顺序是：优先使用显式指定的 `NEOGRAPH_SCHEMAPROVIDER_SOURCE_DIR`，其次是已安装的包，最后是默认的、固定了修订版本的公开归档。离线配置时，先安装匹配的 SDK，通过 `CMAKE_PREFIX_PATH` 设置它的前缀，并设置 `NEOGRAPH_FETCH_SCHEMAPROVIDER=OFF`。从源码构建 SDK 需要 C++20、Python、独立版 Asio、yyjson、libcurl 7.88 及以上版本和 OpenSSL Crypto；NeoGraph 会把仓库中自带的 Asio/yyjson 提供给下载或源码形式的集成。
+即使设置了 `NEOGRAPH_BUILD_LLM=OFF`，Core 仍然需要 `SchemaProvider::runtime` 和 `neojson`（`v0.1.0`）。配置 NeoGraph 需要 CMake 3.20 及以上。SchemaProvider 的查找顺序是：优先使用显式指定的 `NEOGRAPH_SCHEMAPROVIDER_SOURCE_DIR`，其次是已安装的包，最后是默认的、固定了修订版本的公开归档；同样地，`neojson` 会优先使用 `NEOGRAPH_NEOJSON_SOURCE_DIR`，或在 `NEOGRAPH_FETCH_NEOJSON=ON` 时拉取固定提交。离线配置时，先安装匹配的 SDK，通过 `CMAKE_PREFIX_PATH` 设置它的前缀并设置 `NEOGRAPH_FETCH_SCHEMAPROVIDER=OFF`，同时提供 `NEOGRAPH_NEOJSON_SOURCE_DIR` 与 `NEOGRAPH_FETCH_NEOJSON=OFF`。从源码构建 SDK 需要 C++20、Python、独立版 Asio、yyjson、libcurl 7.88 及以上版本和 OpenSSL Crypto；NeoGraph 会把仓库中自带的 Asio/yyjson 提供给下载或源码形式的集成。
 
 SDK 自身没有声明 OpenSSL Crypto 的最低版本。NeoGraph 完整的 HTTPS 配置以及 wheel/sdist 路径，会通过异步/A2A/ACP 的 HTTPS 依赖要求 OpenSSL 3（MCP 目标不要求 OpenSSL 或 `NEOGRAPH_BUILD_ASYNC`）；只安装 Crypto 的头文件，不足以完成这些构建。启用 `NEOGRAPH_BUILD_MCP_CLIENT` 需要 libcurl 8.5.0 及以上版本与固定版本的 `neomcp`（离线构建可设置 `NEOGRAPH_NEOMCP_SOURCE_DIR` 与 `NEOGRAPH_FETCH_NEOMCP=OFF`，或关闭 MCP）。
 

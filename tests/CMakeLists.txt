@@ -1299,6 +1299,11 @@ add_test(NAME older_binary_compat_selftest
 set_tests_properties(older_binary_compat_selftest
     PROPERTIES LABELS "hygiene" TIMEOUT 120)
 
+add_test(NAME ci_relevance_selftest
+    COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/test_ci_relevance.py)
+set_tests_properties(ci_relevance_selftest
+    PROPERTIES LABELS "hygiene" TIMEOUT 120)
+
 if(TARGET neograph_program_tests)
     if(NEOGRAPH_BUILD_POSTGRES)
         # Keep the Program PostgreSQL store integration cases off the shared

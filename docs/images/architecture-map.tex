@@ -1,285 +1,410 @@
-% NeoGraph architecture map (two pages). Build from this directory:
-%   xelatex architecture-map.tex
+% NeoGraph 0.17.0 architecture map (two pages). Build into a scratch directory:
+%   xelatex -interaction=nonstopmode -halt-on-error architecture-map.tex
 %   dvisvgm --pdf --page=1- --no-fonts --output=architecture-map-%p.svg architecture-map.pdf
-% Each box is preceded by the source files it describes.
-\documentclass[multi=tikzpicture,border=10pt]{standalone}
+% Each node is preceded by the verified repository source files it describes.
+\documentclass[multi=tikzpicture,border=6pt]{standalone}
 \usepackage{fontspec}
 \setsansfont{TeX Gyre Heros}
-\setmonofont[Scale=0.92]{DejaVu Sans Mono}
+\setmonofont[Scale=0.90]{DejaVu Sans Mono}
 \renewcommand\familydefault{\sfdefault}
 \usepackage{tikz}
 \hyphenpenalty=10000\relax\exhyphenpenalty=10000\relax
-\usetikzlibrary{arrows.meta,fit,positioning,calc,backgrounds,shapes.misc}
-\newcommand{\cn}[1]{{\ttfamily\fontsize{6.3}{8.6}\selectfont\detokenize{#1}}}
+\usetikzlibrary{arrows.meta,fit,positioning,calc,backgrounds}
+
+\definecolor{ngSlateFill}{RGB}{240,246,255}
+\definecolor{ngSlateEdge}{RGB}{44,98,176}
+\definecolor{ngSurfFill}{RGB}{236,248,255}
+\definecolor{ngSurfEdge}{RGB}{28,118,168}
+\definecolor{ngProgFill}{RGB}{242,243,255}
+\definecolor{ngProgEdge}{RGB}{79,70,185}
+\definecolor{ngStorFill}{RGB}{234,250,246}
+\definecolor{ngStorEdge}{RGB}{15,118,110}
+\definecolor{ngExtFill}{RGB}{244,245,247}
+\definecolor{ngExtEdge}{RGB}{110,118,129}
+\definecolor{ngFrameEdge}{RGB}{148,163,184}
+\definecolor{ngCanvasEdge}{RGB}{209,217,226}
+
+\newcommand{\cn}[1]{{\ttfamily\fontsize{6.1}{8.3}\selectfont\detokenize{#1}}}
+
 \tikzset{
-  base/.style={draw, rounded corners=2.5pt, align=center, inner sep=2.5pt, font=\fontsize{7.2}{8.6}\selectfont\sffamily,
-    text width=3.3cm, minimum height=1.05cm, line width=0.5pt},
-  master/.style={base, fill=blue!9, draw=blue!60!black},
-  branch/.style={base, fill=green!13, draw=green!45!black, line width=0.9pt},
-  wip/.style={base, fill=orange!16, draw=orange!85!black, dashed, line width=1pt},
-  plan/.style={base, fill=violet!5, draw=violet!85, densely dotted, line width=1.1pt, text=violet!55!black},
-  ext/.style={base, fill=gray!14, draw=gray!70, text=black!75},
-  frm/.style={draw=gray!65, rounded corners=5pt, inner sep=7pt, line width=0.7pt, font=\sffamily\small\bfseries, text=black!70},
-  lab/.style={font=\sffamily\fontsize{7.2}{8.6}\selectfont, align=left, text=black!80},
-  ttl/.style={font=\sffamily\Large\bfseries, align=left},
-  fl/.style={-{Stealth[length=4.5pt]}, line width=0.65pt, black!75},
-  flb/.style={-{Stealth[length=4.5pt]}, line width=0.9pt, green!40!black},
-  flw/.style={-{Stealth[length=4.5pt]}, line width=0.9pt, orange!85!black, dashed},
-  flp/.style={-{Stealth[length=4.5pt]}, line width=1pt, violet!85, densely dotted},
-  el/.style={font=\sffamily\fontsize{6}{7}\selectfont, fill=white, inner sep=1pt, text=black!80},
+  base/.style={draw, rounded corners=3pt, align=center, inner sep=3pt,
+    font=\fontsize{7.0}{8.6}\selectfont\sffamily, text=black!90,
+    text width=3.50cm, minimum height=1.12cm, line width=0.6pt},
+  surf/.style={base, fill=ngSurfFill, draw=ngSurfEdge},
+  core/.style={base, fill=ngSlateFill, draw=ngSlateEdge},
+  prog/.style={base, fill=ngProgFill, draw=ngProgEdge, text width=3.30cm},
+  stor/.style={base, fill=ngStorFill, draw=ngStorEdge},
+  ext/.style={base, fill=ngExtFill, draw=ngExtEdge, text=black!80},
+  frm/.style={draw=ngFrameEdge, rounded corners=5pt, inner sep=7pt, line width=0.75pt},
+  frmlab/.style={font=\sffamily\fontsize{7.6}{9.0}\selectfont\bfseries, text=black!78, align=left},
+  lab/.style={font=\sffamily\fontsize{7.2}{8.8}\selectfont, align=left, text=black!85},
+  fl/.style={-{Stealth[length=4.5pt,width=3.2pt]}, line width=0.7pt, black!72},
+  fld/.style={-{Stealth[length=4.5pt,width=3.2pt]}, line width=0.65pt, black!55, dashed},
+  el/.style={font=\sffamily\fontsize{5.8}{7.0}\selectfont, fill=white, inner sep=1.2pt, text=black!82},
 }
+
 \begin{document}
+
+% ============================================================================
+% PAGE 1: Modules, Record Format v3 / RefCAS Storage, and External Stack
+% ============================================================================
 \begin{tikzpicture}[x=1cm,y=1cm]
-\node[lab,anchor=north west,text width=40cm] at (0,37.4) {\textbf{\Large NeoGraph architecture: modules}\\[2pt]{\footnotesize Modules of NeoGraph and how they connect. Blue: NeoGraph. Grey: outside NeoGraph (external SDK, third party).}};
+\node[lab,anchor=north west,text width=38.0cm] (p1ttl) at (0.8,29.1) {%
+  {\Large\bfseries NeoGraph 0.17.0 architecture: modules, storage v3, and external stack}\\[3pt]%
+  {\footnotesize Solid colored groups show NeoGraph subsystems (0.17.0 metadata on master); grey cards show pinned or vendored external dependencies.}%
+};
+
+% ---------------- Tier 1: Entry Surfaces & Protocol Adapters (y=26.2) ----------------
 % source: include/neograph/neograph.h
-\node[master] (g_cpp) at (2.0,34.2) {\textbf{C++ API}\\\cn{neograph/neograph.h}};
+\node[surf] (g_cpp) at (2.8,26.2) {\textbf{C++20 API}\\\cn{neograph/neograph.h}};
 % source: bindings/python/src/bind_graph.cpp
-\node[master] (g_py) at (6.3,34.2) {\textbf{Python}\\\cn{neograph_engine}, \cn{bind_graph.cpp}};
+\node[surf] (g_py) at (6.8,26.2) {\textbf{Python (pybind11)}\\\cn{neograph_engine}, \cn{bind_graph.cpp}};
 % source: wasm/module.cpp; wasm/neograph.mjs
-\node[master] (g_wasm) at (10.6,34.2) {\textbf{WASM JS module}\\\cn{module.cpp}, \cn{neograph.mjs}};
+\node[surf] (g_wasm) at (10.8,26.2) {\textbf{WASM / JS}\\\cn{module.cpp}, \cn{neograph.mjs}};
 % source: src/grpc/graph_service.cpp
-\node[master] (g_grpc) at (14.899999999999999,34.2) {\textbf{gRPC service}\\\cn{GraphService} (optional, off by default)};
+\node[surf] (g_grpc) at (14.8,26.2) {\textbf{gRPC service}\\\cn{GraphService} (opt-in, off by default)};
+
 % source: include/neograph/program/runtime.h
-\node[master] (h_cpp) at (21.6,34.2) {\textbf{C++ API}\\\cn{ProgramRuntime}, \cn{ProgramCatalog}};
+\node[surf,text width=3.30cm] (h_cpp) at (20.4,26.2) {\textbf{Program C++ API}\\\cn{ProgramRuntime}, \cn{ProgramCatalog}};
 % source: bindings/python/src/bind_program.cpp
-\node[master] (h_py) at (26.3,34.2) {\textbf{Python}\\\cn{bind_program.cpp}};
+\node[surf,text width=3.30cm] (h_py) at (24.4,26.2) {\textbf{Program Python}\\\cn{LocalProgramHost}, \cn{bind_program.cpp}};
 % source: wasm/programs.cpp
-\node[master] (h_wasm) at (31.0,34.2) {\textbf{WASM}\\\cn{programs.cpp} (\cn{ng_programs_*})};
-% source: src/a2a/program_adapter.cpp
-\node[master] (h_a2a) at (35.7,34.2) {\textbf{A2A adapter}\\projection over \cn{ProgramRuntime}};
+\node[surf,text width=3.30cm] (h_wasm) at (28.4,26.2) {\textbf{Program WASM / JS}\\\cn{programs.cpp} (\cn{ng_programs_*})};
+% source: src/a2a/program_adapter.cpp; src/acp/server.cpp; src/acp/http_server.cpp
+\node[surf,text width=3.30cm] (h_a2a) at (32.4,26.2) {\textbf{A2A \& ACP}\\\cn{program_adapter}, stdio/HTTP/WS};
 % source: src/mcp/harness.cpp
-\node[master] (h_harn) at (40.4,34.2) {\textbf{Harness service}\\\cn{neograph::harness} (subagents over MCP)};
+\node[surf,text width=3.30cm] (h_harn) at (36.4,26.2) {\textbf{Harness MCP}\\\cn{neograph::harness} (subagents)};
+
+% ---------------- Tier 2 Left: neograph::core ----------------
+\node[frmlab,anchor=west] (core_hdr) at (0.95,23.65) {\cn{neograph::core} (always built)};
+\node[frmlab,anchor=west] (eng_hdr) at (1.15,22.90) {\cn{GraphEngine}: super-step loop, HITL, resume};
+
 % source: src/core/graph_compiler.cpp; src/core/graph_validator.cpp
-\node[master] (c_comp) at (2.0,28.4) {\textbf{GraphCompiler}\\JSON topology $\to$ linked nodes; \cn{GraphValidator}};
+\node[core] (c_comp) at (2.8,21.85) {\textbf{GraphCompiler \& Validator}\\JSON topology $\to$ nodes, soundness};
 % source: src/core/scheduler.cpp
-\node[master] (c_sched) at (6.3,28.4) {\textbf{Scheduler}\\routing, next-step planning};
+\node[core] (c_sched) at (6.8,21.85) {\textbf{Scheduler \& Barriers}\\routing, super-step planning};
 % source: src/core/graph_executor.cpp
-\node[master] (c_exec) at (10.6,28.4) {\textbf{NodeExecutor}\\per-super-step node calls, retries};
+\node[core] (c_exec) at (10.8,21.85) {\textbf{NodeExecutor \& Retries}\\parallel batch dispatch, retries};
 % source: src/core/graph_state.cpp
-\node[master] (c_state) at (14.899999999999999,28.4) {\textbf{GraphState}\\channels + reducers};
+\node[core] (c_state) at (14.8,21.85) {\textbf{GraphState}\\channels, reducers, Send/Command};
+
 % source: src/core/graph_coordinator.cpp
-\node[master] (c_coord) at (2.0,26.2) {\textbf{CheckpointCoordinator}\\saves state after each super-step};
+\node[core] (c_coord) at (2.8,20.25) {\textbf{CheckpointCoordinator}\\\cn{PerStep} / \cn{AtBarriers} step save};
 % source: src/core/cancel.cpp; src/core/graph_safe_point.cpp
-\node[master] (c_safe) at (6.3,26.2) {\textbf{cancel, safe point}\\host-owned capture of a finished step};
+\node[core] (c_safe) at (6.8,20.25) {\textbf{Cancel \& SafePoint}\\host-owned step capture};
 % source: src/core/node_cache.cpp; src/core/failure_routing.cpp
-\node[master] (c_cache) at (10.6,26.2) {\textbf{node cache, failure routing}};
+\node[core] (c_cache) at (10.8,20.25) {\textbf{NodeCache \& Failure}\\bounded cache, error routing};
 % source: src/core/graph_events.cpp
-\node[master] (c_ev) at (14.899999999999999,26.2) {\textbf{graph events}\\streaming of step events};
+\node[core] (c_ev) at (14.8,20.25) {\textbf{GraphEvents}\\typed streaming, interrupts};
+
 % source: src/core/graph_engine.cpp
-\node[frm,fit=(c_comp)(c_sched)(c_exec)(c_state)(c_coord)(c_safe)(c_cache)(c_ev)] (engframe) {};
-\node[font=\sffamily\footnotesize\bfseries,text=black!70,anchor=north east,inner sep=2pt] at (engframe.south east) {\cn{GraphEngine}: super-step loop, HITL, resume};
-% source: src/core/graph_checkpoint.cpp
-\node[master] (c_cp) at (2.0,22.6) {\textbf{CheckpointStore}\\interface + \cn{InMemory}};
-% source: src/core/sqlite_checkpoint.cpp; src/core/postgres_checkpoint.cpp; src/grpc/grpc_checkpoint.cpp
-\node[master,text width=11.3cm] (c_cpi) at (10.6,22.6) {\cn{SqliteCheckpointStore} \quad \cn{PostgresCheckpointStore}\\\cn{GrpcCheckpointStore} \quad (SQLite, PostgreSQL, gRPC)};
-% source: src/core/hook.cpp; src/core/hook_runtime.cpp
-\node[master] (c_hook) at (2.0,20.4) {\textbf{Hooks}\\\cn{HookRuntime}, mandatory runtime hooks};
-% source: src/core/hook_outbox.cpp; src/core/hook_rpc.cpp
-\node[master] (c_hout) at (6.3,20.4) {\textbf{Hook outbox, RPC}\\durable dispatch records};
-% source: src/core/context_store.cpp; src/core/context_transform.cpp; src/core/strict_runtime.cpp; src/core/runtime_turn_assembler.cpp
-\node[master] (c_ctx) at (10.6,20.4) {\textbf{Context stores}\\store, transform, strict runtime, turn assembler};
-% source: src/core/store.cpp
-\node[master] (c_store) at (14.899999999999999,20.4) {\textbf{Store}\\cross-thread shared memory};
-% source: src/core/tool_dispatch.cpp; src/core/tool_execution.cpp; src/core/sqlite_tool_effect_broker.cpp
-\node[master] (c_tool) at (2.0,18.2) {\textbf{Tools}\\dispatch, execution, effect broker};
-% source: src/core/tenant.cpp; src/core/host_admission.cpp
-\node[master] (c_ten) at (6.3,18.2) {\textbf{Tenant, HostAdmission}\\quotas, bounded host resources};
-% source: src/core/provider.cpp; src/core/controlled_provider.cpp
-\node[master] (c_prov) at (10.6,18.2) {\textbf{Provider}\\interface, \cn{ControlledProvider}};
-% source: src/core/react_graph.cpp; src/core/plan_execute_graph.cpp; src/core/deep_research_graph.cpp; src/core/evolution.cpp
-\node[master] (c_pre) at (14.899999999999999,18.2) {\textbf{Prebuilt graphs, evolution}\\ReAct, plan-execute, deep research};
-\node[frm,inner sep=10pt,fit=(engframe)(c_cp)(c_cpi)(c_hook)(c_hout)(c_ctx)(c_store)(c_tool)(c_ten)(c_prov)(c_pre)] (coreframe) {};
-\node[font=\sffamily\footnotesize\bfseries,text=black!70,anchor=north west,inner sep=2pt] at (coreframe.south west) {neograph::core};
-% source: src/program/registry.cpp; src/program/admission.cpp
-\node[master] (p_pol) at (31.0,31.8) {\textbf{Registry, Admission, Policy}\\host-sealed capabilities; profile; policy snapshot};
+\node[frm,inner sep=6pt,fit=(eng_hdr)(c_comp)(c_sched)(c_exec)(c_state)(c_coord)(c_safe)(c_cache)(c_ev)] (engframe) {};
+
+% source: src/core/hook.cpp; src/core/hook_runtime.cpp; src/core/hook_outbox.cpp; src/core/hook_rpc.cpp
+\node[core] (c_hook) at (2.8,17.75) {\textbf{Hooks \& Outbox/RPC}\\\cn{HookRuntime}, mandatory hooks};
+% source: src/core/context_store.cpp; src/core/context_transform.cpp; src/core/strict_runtime.cpp; src/core/prompt_prefix.cpp; src/core/runtime_turn_assembler.cpp
+\node[core] (c_ctx) at (6.8,17.75) {\textbf{Context \& StableFirst}\\v2 receipts, prefix cache assembly};
+% source: src/core/tool_dispatch.cpp; src/core/tool_execution.cpp; src/core/controlled_provider.cpp; src/core/managed_budget_journal.cpp
+\node[core] (c_tool) at (10.8,17.75) {\textbf{Tools \& Provider Broker}\\effect broker, managed budget};
+% source: src/core/store.cpp; src/core/tenant.cpp; src/core/host_admission.cpp; src/core/react_graph.cpp; src/core/deep_research_graph.cpp
+\node[core] (c_ten) at (14.8,17.75) {\textbf{Store, Tenant \& Prebuilts}\\cross-thread store, ReAct, DeepResearch};
+
+\node[frm,inner sep=8pt,fit=(core_hdr)(engframe)(c_hook)(c_ctx)(c_tool)(c_ten)] (coreframe) {};
+
+% ---------------- Tier 2 Right: neograph::program ----------------
+\node[frmlab,anchor=west] (prog_hdr) at (18.65,23.65) {\cn{neograph::program} (optional: \cn{NEOGRAPH_BUILD_PROGRAM})};
+
 % source: src/program/source.cpp; src/program/javascript.cpp; src/program/authoring.cpp
-\node[master] (p_src) at (21.6,29.4) {\textbf{ProgramSource}\\JavaScript (QuickJS) or native builder};
+\node[prog] (p_src) at (20.4,22.55) {\textbf{ProgramSource}\\QuickJS JS or native builder};
 % source: src/program/compiler.cpp; src/program/bundle.cpp
-\node[master] (p_cmp) at (26.3,29.4) {\textbf{ProgramCompiler}\\\cn{compile} $\to$ \cn{ProgramBundle}};
+\node[prog] (p_cmp) at (24.4,22.55) {\textbf{ProgramCompiler}\\\cn{compile} $\to$ \cn{ProgramBundle}};
+% source: src/program/registry.cpp; src/program/admission.cpp
+\node[prog] (p_pol) at (28.4,22.55) {\textbf{Registry, Admission, Policy}\\sealed caps, \cn{max_supported_child_depth}};
 % source: src/program/catalog.cpp; src/program/version.cpp; src/program/activation.cpp
-\node[master] (p_cat) at (31.0,29.4) {\textbf{ProgramCatalog}\\\cn{admit}, \cn{activate} $\to$ \cn{ProgramVersion}};
-% source: src/program/store.cpp; src/program/sqlite_store.cpp; src/program/postgres_store.cpp
-\node[master] (p_ps) at (35.7,29.4) {\textbf{ProgramStore}\\versions: memory, SQLite, PostgreSQL};
+\node[prog] (p_cat) at (32.4,22.55) {\textbf{ProgramCatalog}\\\cn{admit}, \cn{activate} $\to$ \cn{ProgramVersion}};
 % source: src/program/gate.cpp; src/program/contract.cpp
-\node[master] (p_gate) at (40.4,29.4) {\textbf{Gates, contracts}\\hidden test slots, verdict tokens};
+\node[prog] (p_gate) at (36.4,22.55) {\textbf{Deterministic Gates}\\\cn{GateEvaluator}, verdict tokens};
+
+\node[frmlab,anchor=west] (rt_hdr) at (18.85,21.25) {run lifecycle (page 2)};
 % source: src/program/run_attempt.cpp; src/program/run_control.h
-\node[master] (p_att) at (21.6,26.7) {\textbf{Run attempt}\\\cn{execute_run_attempt}, \cn{RunControl}; runs \cn{main()}};
+\node[prog] (p_att) at (20.4,20.25) {\textbf{RunAttempt \& RunControl}\\\cn{execute_run_attempt}, \cn{main()}};
 % source: src/program/command.cpp; src/program/command_journal.cpp
-\node[master] (p_cmd) at (26.3,26.7) {\textbf{Command journal}\\\cn{JavaScriptCommand} entries};
+\node[prog] (p_cmd) at (24.4,20.25) {\textbf{CommandJournal}\\\cn{JavaScriptCommand} entries};
 % source: src/program/runtime.cpp
-\node[master] (p_rt) at (31.0,26.7) {\textbf{ProgramRuntime}\\start, resume, reconnect, recover\_children};
+\node[prog] (p_rt) at (28.4,20.25) {\textbf{ProgramRuntime}\\start, resume, reconnect, children};
 % source: src/program/replacement.cpp; src/program/fork.cpp; src/program/graph_migration.cpp
-\node[master] (p_mig) at (35.7,26.7) {\textbf{replace, fork, migrate\_graph}\\new generation by CAS};
+\node[prog] (p_mig) at (32.4,20.25) {\textbf{Replace, Fork \& Migrate}\\atomic CAS live generation};
 % source: src/program/child_synthesis.cpp; src/program/synthesis.cpp; src/program/task_graph_fragment.cpp
-\node[master] (p_syn) at (40.4,26.7) {\textbf{Child synthesis}\\proposal $\to$ compile $\to$ admit $\to$ publish; task-graph fragments};
-\node[frm,fit=(p_att)(p_cmd)(p_rt)(p_mig)(p_syn)] (rtframe) {};
-\node[font=\sffamily\footnotesize\bfseries,text=black!70,anchor=south east,inner sep=2pt] at (rtframe.north east) {run lifecycle (page 2)};
-% source: include/neograph/program/transition_store.h; src/program/transition_store.cpp
-\node[master,text width=19.6cm] (t_if) at (31.0,23.7) {\textbf{ProgramTransitionStore}: \cn{compare_publish(owner, expected_journal_head, publication)} $\to$ Published | AlreadyPresent | Conflict. One publication = run record, journal record, events, effect outbox, command entries, lineage + generation, context + hook outbox, child synthesis records; committed all or nothing.};
-% source: src/program/memory_transition_store.cpp
-\node[master] (t_mem) at (21.6,21.1) {\textbf{memory}\\\cn{InMemoryProgram}\\\cn{TransitionStore}};
-% source: src/program/sqlite_transition_store.cpp
-\node[master] (t_sq) at (26.3,21.1) {\textbf{SQLite}\\\cn{SQLiteProgram}\\\cn{TransitionStore}};
-% source: src/program/postgres_transition_store.cpp
-\node[master] (t_pg) at (31.0,21.1) {\textbf{PostgreSQL}\\\cn{PostgreSQLProgram}\\\cn{TransitionStore}};
-% source: src/mcp/sqlite_harness_store.cpp
-\node[master] (t_hs) at (35.7,21.1) {\textbf{Harness SQLite store}\\\cn{sqlite_harness_store}};
-% source: wasm/js_stores.cpp
-\node[master] (t_js) at (40.4,21.1) {\textbf{JS-host adapters}\\five store interfaces (WASM)};
-% source: src/program/core_tool_grant_store.cpp; src/program/sqlite_core_tool_grant_store.cpp
-\node[master] (o_grant) at (21.6,18.9) {\textbf{Core tool grants}\\\cn{ProgramCoreTool}\\\cn{GrantStore}};
+\node[prog] (p_syn) at (36.4,20.25) {\textbf{Child Synthesis Gateway}\\proposal $\to$ validate $\to$ admit};
+
+\node[frm,inner sep=5pt,fit=(rt_hdr)(p_att)(p_cmd)(p_rt)(p_mig)(p_syn)] (rtframe) {};
+
+% source: src/program/core_tool_grant_store.cpp
+\node[prog] (o_grant) at (20.4,17.75) {\textbf{Core Tool Grants}\\\cn{ProgramCoreToolGrantStore}};
 % source: src/program/sqlite_provider_call_broker.cpp
-\node[master] (o_pcj) at (26.3,18.9) {\textbf{Provider call journal}\\SQLite broker};
+\node[prog] (o_pcj) at (24.4,17.75) {\textbf{Provider Call Broker}\\monetary holds, settlement tiers};
 % source: src/program/module.cpp; src/program/task_graph_fragment.cpp
-\node[master] (o_mod) at (31.0,18.9) {\textbf{ModuleStore}\\\cn{TaskGraphFragmentStore}};
+\node[prog] (o_mod) at (28.4,17.75) {\textbf{Module \& Fragment Stores}\\\cn{ModuleStore}, \cn{TaskGraphFragment}};
+% source: include/neograph/program/runtime.h; src/program/runtime.cpp
+\node[prog] (o_outbox) at (32.4,17.75) {\textbf{Durable Event Outbox}\\\cn{ProgramEventSink} post-publish};
 % source: src/core/host_loop.cpp; src/program/runtime.cpp
-\node[master] (o_exec) at (35.7,18.9) {\textbf{Executor}\\thread pool or \cn{HostLoop} (WASM)};
-% plan
-% plan
-% plan
-\node[frm,inner sep=10pt,fit=(p_pol)(p_src)(p_gate)(t_if)(t_js)(o_exec)] (pframe) {};
-\node[font=\sffamily\footnotesize\bfseries,text=black!70,anchor=north west,inner sep=2pt] at (pframe.south west) {neograph::program (optional: NEOGRAPH\_BUILD\_PROGRAM)};
+\node[prog] (o_exec) at (36.4,17.75) {\textbf{Executor \& HostLoop}\\thread pool or WASM \cn{HostLoop}};
+
+\node[frm,inner sep=8pt,fit=(prog_hdr)(p_src)(p_gate)(rtframe)(o_grant)(o_exec)] (pframe) {};
+
+% ---------------- Tier 3: Persistence & Record Format v3 ----------------
+% source: src/program/record_v3_codec.cpp; src/program/record_v3_cbor.cpp; src/program/v3_v2_reencode_planner.cpp
+\node[stor,text width=36.0cm,minimum height=1.18cm] (stor_banner) at (19.6,14.2) {%
+  \textbf{Record Format v3, Shared-Blob Engine (RefCAS) \& Transition Stores} \quad (\cn{CheckpointStore}, \cn{ProgramStore}, \cn{ProgramTransitionStore})\\
+  \cn{compare_publish(owner, expected_journal_head, pub) -> Published | AlreadyPresent | Conflict} \;|\; binary v3 schemas (\cn{record_schema/}), fail-closed downgrade guard, resumable v2$\to$v3 re-encode, shared blobs + Zstd 1.6.0 + FK GC%
+};
+
+% source: src/core/graph_checkpoint.cpp; src/program/memory_transition_store.cpp
+\node[stor,text width=6.60cm,minimum height=1.18cm] (st_mem) at (5.0,11.9) {\textbf{In-Memory Backends}\\\cn{InMemoryCheckpointStore}, \cn{memory_v3_*}, \cn{InMemoryProgramTransitionStore}};
+% source: src/core/sqlite_checkpoint.cpp; src/program/sqlite_transition_store.cpp; src/program/sqlite_store.cpp; src/mcp/sqlite_harness_store.cpp; wasm/sqlite_stores.cpp
+\node[stor,text width=6.60cm,minimum height=1.18cm] (st_sq) at (12.3,11.9) {\textbf{SQLite (Native \& WASM NODEFS)}\\\cn{SqliteCheckpointStore} (\cn{PerStep}/\cn{AtBarriers}), \cn{sqlite_v3_*}, \cn{sqlite_harness_store}};
+% source: src/core/postgres_checkpoint.cpp; src/program/postgres_transition_store.cpp; src/program/postgres_store.cpp
+\node[stor,text width=6.60cm,minimum height=1.18cm] (st_pg) at (19.6,11.9) {\textbf{PostgreSQL 16+}\\\cn{PostgresCheckpointStore}, \cn{postgres_v3_*}, \cn{PostgreSQLProgramStore}};
+% source: wasm/pglite_planner.cpp; wasm/pglite_stores.mjs; wasm/js_stores.cpp
+\node[stor,text width=6.60cm,minimum height=1.18cm] (st_wasm) at (26.9,11.9) {\textbf{WASM PGlite \& JS Host Adapters}\\\cn{pglite_planner.cpp}, \cn{pglite_stores.mjs}, \cn{js_stores.cpp} (5 store interfaces)};
+% source: src/grpc/grpc_checkpoint.cpp
+\node[stor,text width=6.60cm,minimum height=1.18cm] (st_grpc) at (34.2,11.9) {\textbf{gRPC Checkpoint Service}\\\cn{GrpcCheckpointStore} (remote Core checkpoint backend)};
+
+\node[frm,inner sep=7pt,fit=(stor_banner)(st_mem)(st_sq)(st_pg)(st_wasm)(st_grpc)] (storframe) {};
+
+% ---------------- Tier 4: Foundation Modules & External Dependencies ----------------
 % source: src/llm/schema_provider.cpp; src/llm/agent.cpp
-\node[master] (i_llm) at (10.6,15.4) {\textbf{neograph::llm}\\\cn{SchemaProvider} adapter, \cn{Agent} loop};
-% source: cmake/NeoGraphSchemaProvider.cmake
-\node[ext] (i_sp) at (14.899999999999999,15.4) {\textbf{SchemaProvider SDK}\\typed provider calls (pinned, 0.4.7)};
-% source: src/async/http_client.cpp; src/async/ws_client.cpp; src/async/sse_parser.cpp
-\node[master] (i_async) at (2.0,15.4) {\textbf{neograph::async}\\HTTP/2 pool, SSE, WebSocket, \cn{HostLoop}};
-% source: src/observability/openinference.cpp
-\node[master] (i_obs) at (6.3,15.4) {\textbf{observability}\\\cn{Tracer}, OpenInference};
-% source: src/mcp/client.cpp; src/mcp/server.cpp; src/a2a/server.cpp; src/acp/server.cpp
-\node[master] (i_proto) at (2.0,13.1) {\textbf{Protocols}\\MCP client/server, A2A, ACP};
+\node[core,text width=6.60cm,minimum height=1.15cm] (i_llm) at (5.0,7.9) {\textbf{neograph::llm}\\typed \cn{SchemaProvider} adapter, \cn{Agent} loop};
+% source: src/async/http_client.cpp; src/async/ws_client.cpp
+\node[core,text width=6.60cm,minimum height=1.15cm] (i_async) at (12.3,7.9) {\textbf{neograph::async}\\HTTP/2 pool, SSE, WebSocket, \cn{HostLoop}};
+% source: src/mcp/client.cpp; src/mcp/server.cpp; src/a2a/server.cpp; src/acp/server.cpp; src/acp/http_server.cpp
+\node[core,text width=6.60cm,minimum height=1.15cm] (i_proto) at (19.6,7.9) {\textbf{Protocols (MCP, A2A, ACP)}\\MCP stdio/HTTP, A2A server/client, ACP stdio/HTTP/WS};
 % source: include/neograph/json.h; src/core/json.cpp
-\node[master] (i_json) at (6.3,13.1) {\textbf{neograph::json}\\yyjson-backed JSON value};
+\node[core,text width=6.60cm,minimum height=1.15cm] (i_json) at (26.9,7.9) {\textbf{neograph::json}\\lazy copy-on-write JSON DOM (backed by \cn{neojson})};
+% source: src/observability/openinference.cpp
+\node[core,text width=6.60cm,minimum height=1.15cm] (i_obs) at (34.2,7.9) {\textbf{Observability}\\\cn{Tracer}, OpenInference span export};
+
+% source: cmake/NeoGraphSchemaProvider.cmake
+\node[ext,text width=6.60cm,minimum height=1.15cm] (e_sp) at (5.0,5.2) {\textbf{SchemaProvider SDK 0.4.7}\\pinned \cn{a27a3deb4} (rev 7 / ABI 7, \cn{spna3}, \cn{js_host})};
 % source: CMakeLists.txt
-\node[ext] (i_qjs) at (10.6,13.1) {\textbf{QuickJS}\\embedded JS engine (object library)};
-% source: CMakeLists.txt
-\node[ext] (i_dep) at (14.899999999999999,13.1) {\textbf{asio, libpq, sqlite3, libcurl}};
-% plan
-% plan
-% plan
-% plan
-% rel: g_cpp builds and runs graphs on the engine
-\draw[fl] (g_cpp.south) -- (g_cpp |- engframe.north) node[el,right,pos=0.5] {compile + run graphs};
-% rel: g_py builds and runs graphs on the engine
-\draw[fl] (g_py.south) -- (g_py |- engframe.north);
-% rel: g_wasm builds and runs graphs on the engine
-\draw[fl] (g_wasm.south) -- (g_wasm |- engframe.north);
-% rel: g_grpc builds and runs graphs on the engine
-\draw[fl] (g_grpc.south) -- (g_grpc |- engframe.north);
-% rel: h_cpp drives ProgramRuntime
-\draw[fl] (h_cpp.south) -- (h_cpp |- pframe.north) node[el,right,pos=0.5] {compile, admit, start};
-% rel: h_py drives ProgramRuntime
-\draw[fl] (h_py.south) -- (h_py |- pframe.north);
-% rel: h_wasm drives ProgramRuntime
-\draw[fl] (h_wasm.south) -- (h_wasm |- pframe.north);
-% rel: h_a2a drives ProgramRuntime
-\draw[fl] (h_a2a.south) -- (h_a2a |- pframe.north);
-% rel: h_harn drives ProgramRuntime
-\draw[fl] (h_harn.south) -- (h_harn |- pframe.north);
-\draw[fl] (p_src.east) -- (p_cmp.west) node[el,above=2pt,pos=0.5] {source};
-\draw[fl] (p_cmp.east) -- (p_cat.west) node[el,above=2pt,pos=0.5] {bundle};
-\draw[fl] (p_pol.south) -- (p_cat.north) node[el,right,pos=0.5] {admit against};
-\draw[fl] (p_cat.east) -- (p_ps.west) node[el,above=2pt,pos=0.5] {keeps};
-\draw[fl] (p_rt.north) -- (p_cat.south) node[el,right,pos=0.5] {resolve version};
-\draw[fl] (p_att.east) -- (p_cmd.west) node[el,above=2pt,pos=0.5] {journals};
-\draw[fl] (p_att.west) -- (engframe.east |- p_att.west) node[el,above=2pt,pos=0.5] {callCore};
-\draw[fl] (rtframe.south) -- (t_if.north |- rtframe.south) -- (t_if.north) node[el,right,pos=0.5] {compare\_publish (CAS)};
-\draw[fl] (t_if.south -| t_mem.north) -- (t_mem.north);
-\draw[fl] (t_if.south -| t_sq.north) -- (t_sq.north);
-\draw[fl] (t_if.south -| t_pg.north) -- (t_pg.north);
-\draw[fl] (t_if.south -| t_hs.north) -- (t_hs.north);
-\draw[fl] (t_if.south -| t_js.north) -- (t_js.north);
-\draw[fl] (c_coord.south) -- (c_cp.north) node[el,right,pos=0.5] {saves to};
-\draw[fl] (c_prov.south) -- (i_llm.north) node[el,right,pos=0.5] {implemented by};
-\draw[fl] (i_llm.east) -- (i_sp.west) node[el,above=2pt,pos=0.5] {calls};
-\draw[fl] (c_cp.east) -- (c_cpi.west) node[el,above=2pt,pos=0.5] {impl.};
-\node[lab,anchor=north west] at (0.2,11.6) {\textbf{Legend}};
-\node[master,text width=1.0cm,minimum height=0.45cm,anchor=north west,inner sep=1pt] (lgmaster) at (0.2,11.05) {};
-\node[lab,anchor=west] at (1.35,10.83) {NeoGraph};
-\node[ext,text width=1.0cm,minimum height=0.45cm,anchor=north west,inner sep=1pt] (lgext) at (0.2,10.45) {};
-\node[lab,anchor=west] at (1.35,10.23) {outside NeoGraph (external SDK, third party)};
-\draw[fl] (0.2,9.65) -- (1.2,9.65);
-\node[lab,anchor=west] at (1.35,9.65) {relation (calls, writes, publishes ...)};
+\node[ext,text width=6.60cm,minimum height=1.15cm] (e_net) at (12.3,5.2) {\textbf{Async \& Transport Stack}\\vendored \cn{Asio 1.38.2}, \cn{cpp-httplib 0.67.0}, \cn{libcurl}, OpenSSL 3};
+% source: cmake/NeoGraphNeomcp.cmake
+\node[ext,text width=6.60cm,minimum height=1.15cm] (e_mcp) at (19.6,5.2) {\textbf{neomcp v0.4.0}\\pinned MCP SDK (\cn{effd26920}, Abseil, RE2 validators)};
+% source: cmake/NeoGraphNeojson.cmake; cmake/verify_vendored_zstd.py
+\node[ext,text width=6.60cm,minimum height=1.15cm] (e_json) at (26.9,5.2) {\textbf{neojson v0.1.0 \& Zstd 1.6.0}\\pinned SIMD JSON (\cn{7dab812d3}), SHA-verified vendored Zstd};
+% source: cmake/NeoGraphSQLite.cmake; CMakeLists.txt
+\node[ext,text width=6.60cm,minimum height=1.15cm] (e_eng) at (34.2,5.2) {\textbf{Embedded Runtime \& DB Stack}\\vendored QuickJS, SQLite \cn{3.54.1} (WASM/wheel), \cn{libpq}, \cn{pybind11}};
+
+% ---------------- Connections Page 1 (zero crossings) ----------------
+\draw[fl] (g_cpp.south) -- (g_cpp.south |- coreframe.north) node[el,right,pos=0.5] {compile + run};
+\draw[fl] (g_py.south) -- (g_py.south |- coreframe.north);
+\draw[fl] (g_wasm.south) -- (g_wasm.south |- coreframe.north);
+\draw[fl] (g_grpc.south) -- (g_grpc.south |- coreframe.north);
+
+\draw[fl] (h_cpp.south) -- (h_cpp.south |- pframe.north) node[el,right,pos=0.5] {admit + start};
+\draw[fl] (h_py.south) -- (h_py.south |- pframe.north);
+\draw[fl] (h_wasm.south) -- (h_wasm.south |- pframe.north);
+\draw[fl] (h_a2a.south) -- (h_a2a.south |- pframe.north);
+\draw[fl] (h_harn.south) -- (h_harn.south |- pframe.north);
+
+% Program internal flow
+\draw[fl] (p_src.east) -- (p_cmp.west);
+\draw[fl] (p_cmp.east) -- (p_pol.west);
+\draw[fl] (p_pol.east) -- (p_cat.west);
+\draw[fl] (p_cat.east) -- (p_gate.west);
+\draw[fl] (p_cat.south) -- (p_cat.south |- rtframe.north);
+
+% Program -> Core callCore cleanly across widened center gutter
+\draw[fl] (p_att.west) -- (p_att.west -| engframe.east) node[el,above=3pt,pos=0.5] {\cn{callCore}};
+
+% Tier 2 -> Tier 3 Storage
+\draw[fl] (coreframe.south -| c_sched.south) -- (stor_banner.north -| c_sched.south) node[el,right,pos=0.5] {step checkpoints};
+\draw[fl] (pframe.south -| p_rt.south) -- (stor_banner.north -| p_rt.south) node[el,right,pos=0.5] {CAS publish / load};
+
+% Tier 3 Banner -> 5 Backends
+\foreach \b in {st_mem,st_sq,st_pg,st_wasm,st_grpc} {
+  \draw[fl] (stor_banner.south -| \b.north) -- (\b.north);
+}
+
+% Clean left-margin dispatch gutter (x=0.35) completely clear of all frames
+\coordinate (core_bus_exit) at (0.35, 16.0);
+\coordinate (t4_bus_left) at (0.35, 9.45);
+\coordinate (t4_bus_right) at (34.2, 9.45);
+\draw[fl] (coreframe.south -| c_hook.south) -- ++(0,-0.45) -| (t4_bus_left) -- (t4_bus_left -| i_llm.north) -- (i_llm.north) node[el,right,pos=0.55] {dispatch};
+\draw (t4_bus_left -| i_llm.north) -- (t4_bus_right);
+\draw[fl] (t4_bus_left -| i_async.north) -- (i_async.north);
+\draw[fl] (t4_bus_left -| i_proto.north) -- (i_proto.north);
+\draw[fl] (t4_bus_left -| i_json.north) -- (i_json.north);
+\draw[fl] (t4_bus_right) -- (i_obs.north);
+
+% Tier 4 Foundation -> External Deps
+\draw[fl] (i_llm.south) -- (e_sp.north) node[el,right,pos=0.5] {typed calls};
+\draw[fl] (i_async.south) -- (e_net.north) node[el,right,pos=0.5] {I/O + HTTP};
+\draw[fl] (i_proto.south) -- (e_mcp.north) node[el,right,pos=0.5] {MCP stack};
+\draw[fl] (i_json.south) -- (e_json.north) node[el,right,pos=0.5] {parse/dump};
+\draw[fl] (i_obs.south) -- (e_eng.north);
+
+% Clean right-side dashed Zstd link through empty corridor between columns 4 & 5 (x=30.55)
+\coordinate (zstd_corridor_top) at (30.55, 10.35);
+\coordinate (zstd_corridor_bot) at (30.55, 6.25);
+\draw[fld] (st_pg.south) -- ++(0,-0.55) -| (zstd_corridor_top) -- (zstd_corridor_bot) node[el,right,pos=0.52] {Zstd 1.6.0} -| ([xshift=1.4cm]e_json.north);
+
+% ---------------- Legend Page 1 (y=3.1) ----------------
+\node[lab,anchor=west] at (0.8,3.1) {\textbf{Legend:}};
+\node[surf,text width=0.95cm,minimum height=0.44cm,anchor=west,inner sep=1pt] (l1) at (2.3,3.1) {};
+\node[lab,anchor=west] at (3.45,3.1) {Entry surfaces / protocols};
+\node[core,text width=0.95cm,minimum height=0.44cm,anchor=west,inner sep=1pt] (l2) at (7.6,3.1) {};
+\node[lab,anchor=west] at (8.75,3.1) {\cn{neograph::core} \& foundation};
+\node[prog,text width=0.95cm,minimum height=0.44cm,anchor=west,inner sep=1pt] (l3) at (13.4,3.1) {};
+\node[lab,anchor=west] at (14.55,3.1) {\cn{neograph::program}};
+\node[stor,text width=0.95cm,minimum height=0.44cm,anchor=west,inner sep=1pt] (l4) at (18.3,3.1) {};
+\node[lab,anchor=west] at (19.45,3.1) {Storage / Format v3 / RefCAS};
+\node[ext,text width=0.95cm,minimum height=0.44cm,anchor=west,inner sep=1pt] (l5) at (24.1,3.1) {};
+\node[lab,anchor=west] at (25.25,3.1) {External SDK / pinned / vendored};
+\draw[fl] (30.8,3.1) -- (31.7,3.1);
+\node[lab,anchor=west] at (31.9,3.1) {calls / publishes / stores};
+\draw[fld] (35.5,3.1) -- (36.4,3.1);
+\node[lab,anchor=west] at (36.55,3.1) {codec link};
+
+\begin{scope}[on background layer]
+  \filldraw[fill=white, draw=ngCanvasEdge, rounded corners=6pt, line width=0.8pt]
+    (-0.2,2.2) rectangle (39.0,29.5);
+\end{scope}
 \end{tikzpicture}
 
+% ============================================================================
+% PAGE 2: Program Run Lifecycle, Atomic CAS Publications, and Recovery
+% ============================================================================
 \begin{tikzpicture}[x=1cm,y=1cm]
-\node[lab,anchor=north west,text width=40cm] at (0,36.2) {\textbf{\Large NeoGraph architecture: Program run lifecycle}\\[2pt]{\footnotesize From a source to a running Program and its children. Arrows into the store are publications. }};
+\node[lab,anchor=north west,text width=37.6cm] (p2ttl) at (0.6,28.1) {%
+  {\Large\bfseries NeoGraph 0.17.0 architecture: Program run lifecycle, atomic CAS publications, and recovery}\\[3pt]%
+  {\footnotesize From QuickJS or native builder source to admitted generation, deterministic child runs, synthesis, and crash recovery against \cn{ProgramTransitionStore}.}%
+};
+
+% ---------------- Left Spine: Steps 1 -> 7 (x=3.5) ----------------
 % source: src/program/source.cpp; src/program/authoring.cpp
-\node[master,text width=5.6cm,minimum height=2.1cm] (s1) at (3.4,33.0) {\textbf{1 author}\\\cn{ProgramSource}: JavaScript module (QuickJS \cn{define()}, \cn{main()}) or native builder};
+\node[prog,text width=5.4cm,minimum height=1.80cm] (s1) at (3.5,24.6) {\textbf{1 author}\\\cn{ProgramSource}: QuickJS module (\cn{define()}, \cn{main()}) or native C++ builder};
 % source: src/program/compiler.cpp; src/program/bundle.cpp
-\node[master,text width=5.6cm,minimum height=2.1cm] (s2) at (3.4,29.9) {\textbf{2 compile}\\\cn{ProgramCompiler::compile} $\to$ \cn{ProgramBundle}: sealed Core graphs, effect closure, budget requirement};
+\node[prog,text width=5.4cm,minimum height=1.80cm] (s2) at (3.5,21.8) {\textbf{2 compile}\\\cn{ProgramCompiler::compile} $\to$ \cn{ProgramBundle}: sealed Core graphs, effect closure, budget};
 % source: src/program/catalog.cpp; src/program/version.cpp
-\node[master,text width=5.6cm,minimum height=2.1cm] (s3) at (3.4,26.8) {\textbf{3 admit}\\\cn{ProgramCatalog::admit(bundle, ProgramAdmission)} $\to$ immutable \cn{ProgramVersion}};
+\node[prog,text width=5.4cm,minimum height=1.80cm] (s3) at (3.5,19.0) {\textbf{3 admit}\\\cn{ProgramCatalog::admit} against host policy \& \cn{max_supported_child_depth} $\to$ immutable \cn{ProgramVersion}};
 % source: src/program/activation.cpp; include/neograph/program/catalog.h
-\node[master,text width=5.6cm,minimum height=2.1cm] (s4) at (3.4,23.7) {\textbf{4 publish}\\\cn{ProgramCatalog::activate} CAS-publishes the active version pointer; \cn{start_active} reads it once};
+\node[prog,text width=5.4cm,minimum height=1.80cm] (s4) at (3.5,16.2) {\textbf{4 publish / activate}\\\cn{ProgramCatalog::activate} CAS-publishes active version pointer; \cn{start_active} reads once};
 % source: src/program/runtime.cpp
-\node[master,text width=5.6cm,minimum height=2.1cm] (s5) at (3.4,20.6) {\textbf{5 start}\\\cn{ProgramRuntime::start}: pins the version, publishes the first record, returns \cn{ProgramHandle}};
+\node[prog,text width=5.4cm,minimum height=1.80cm] (s5) at (3.5,13.4) {\textbf{5 start}\\\cn{ProgramRuntime::start}: pins version, reserves budgets, publishes initial run record};
 % source: src/program/run_attempt.cpp
-\node[master,text width=5.6cm,minimum height=2.1cm] (s6) at (3.4,17.5) {\textbf{6 run attempt}\\\cn{execute_run_attempt}: QuickJS runs \cn{main()}; every \cn{yield} is a command};
-% source: src/program/runtime.cpp; src/program/result.cpp
-\node[master,text width=5.6cm,minimum height=2.1cm] (s7) at (3.4,14.4) {\textbf{7 terminal record}\\\cn{complete_async} $\to$ \cn{publish_terminal_record} $\to$ \cn{ProgramResult}};
+\node[prog,text width=5.4cm,minimum height=1.80cm] (s6) at (3.5,10.0) {\textbf{6 run attempt}\\\cn{execute_run_attempt}: QuickJS runs \cn{main()}; every \cn{yield} emits one command};
+% source: src/program/runtime.cpp; include/neograph/program/result.h
+\node[prog,text width=5.4cm,minimum height=1.80cm] (s7) at (3.5,6.2) {\textbf{7 terminal record}\\\cn{complete_async} $\to$ \cn{publish_terminal_record} $\to$ \cn{ProgramResult} + outbox};
+
 \draw[fl] (s1.south) -- (s2.north);
 \draw[fl] (s2.south) -- (s3.north);
 \draw[fl] (s3.south) -- (s4.north);
 \draw[fl] (s4.south) -- (s5.north);
 \draw[fl] (s5.south) -- (s6.north);
 \draw[fl] (s6.south) -- (s7.north);
+
+% ProgramStore beside Steps 3-4 (x=10.6, y=17.6)
 % source: src/program/store.cpp; src/program/sqlite_store.cpp; src/program/postgres_store.cpp
-\node[master,text width=5.4cm] (ps) at (14.0,25.25) {\textbf{ProgramStore}\\versions and the activation pointer (memory, SQLite, PostgreSQL)};
-\draw[fl] (s3.east) -| (ps.north) node[el,above=2pt,pos=0.25] {stores version};
-\draw[fl] (s4.east) -| (ps.south) node[el,above=2pt,pos=0.25] {CAS activation};
-% source: include/neograph/program/transition_store.h; src/program/transition_store.cpp
-\node[master,text width=4.9cm,minimum height=22.5cm] (bar) at (40.0,22.0) {\textbf{ProgramTransitionStore}\\[3pt]\cn{compare_publish(owner, expected_journal_head, publication)}\\[3pt]Published\\AlreadyPresent (exact retry)\\Conflict (head moved)\\[4pt]one atomic unit: run record, journal record, events, effect outbox, command entries, lineage + generation, context + hook outbox, child synthesis records\\[4pt]reads: \cn{load}, \cn{latest}, \cn{load_events}, \cn{load_javascript_commands}\\[4pt]memory, SQLite, PostgreSQL, Harness SQLite, JS host};
+\node[stor,text width=5.2cm,minimum height=1.80cm] (ps) at (10.6,17.6) {\textbf{ProgramStore}\\versions and CAS activation pointer (memory, SQLite, PostgreSQL, JS host)};
+\draw[fl] (s3.east) -| ([xshift=-0.8cm]ps.north) node[el,above=2pt,pos=0.25] {stores version};
+\draw[fl] (s4.east) -| ([xshift=-0.8cm]ps.south) node[el,below=2pt,pos=0.25] {CAS activation};
+
+% ---------------- Right Spine: Atomic Store (x=34.5) ----------------
+% source: include/neograph/program/transition_store.h; src/program/memory_transition_store.cpp; src/program/sqlite_transition_store.cpp; src/program/postgres_transition_store.cpp
+\node[stor,text width=5.2cm,minimum height=19.8cm] (bar) at (34.6,15.0) {%
+  \textbf{\small ProgramTransitionStore}\\[4pt]
+  \cn{compare_publish(owner, expected_journal_head, pub)}\\[4pt]
+  $\to$ \textbf{Published}\\
+  $\to$ \textbf{AlreadyPresent} (exact retry)\\
+  $\to$ \textbf{Conflict} (journal head moved)\\[8pt]
+  \textbf{All-or-nothing atomic unit:}\\
+  run record, journal record, events + durable \cn{ProgramEventSink} outbox, effect outbox, commands, lineage + generation, context + \cn{StableFirst} v2 receipts, hook outbox, child synthesis records\\[8pt]
+  \textbf{Record Format v3 \& RefCAS:}\\
+  binary v3 codec (\cn{record_v3_*}), content-addressed shared inherited-context blobs + Zstd 1.6.0 compression, FK GC, fail-closed downgrade guard, resumable v2$\to$v3 re-encode\\[8pt]
+  \textbf{Backends:}\\
+  In-Memory, SQLite (Native \& WASM \cn{NODEFS}), PostgreSQL 16+, WASM PGlite / JS Host, Harness SQLite%
+};
+
+% ---------------- Center Upper Evolution & Synthesis (y=23.6 & y=20.4) ----------------
+% source: src/program/child_synthesis.cpp; src/program/synthesis.cpp; src/program/gate.cpp
+\node[prog,text width=12.4cm,minimum height=1.80cm] (y2) at (22.6,23.6) {%
+  \textbf{Dynamic Child Synthesis Gateway \& Deterministic Gates}\\
+  \cn{reserve_synthesis} debits lineage via CAS $\to$ \cn{prepare_child_synthesis}: compile + sync/async semantic validator + \cn{GateEvaluator} verdict token $\to$ publish \cn{ProgramChildSynthesisRecord} $\to$ \cn{start_child}%
+};
+% source: src/program/replacement.cpp; src/program/fork.cpp; src/program/graph_migration.cpp
+\node[prog,text width=12.4cm,minimum height=1.80cm] (y1) at (22.6,20.4) {%
+  \textbf{Live Generation Evolution: Handoff, Replace, Fork \& \cn{migrate_graph}}\\
+  Hold at \cn{ng.checkpoint} handoff $\to$ \cn{replace} / \cn{fork} / \cn{migrate_graph} commits new immutable generation \& lineage head atomically; prior generation stays immutable; non-renewable budgets never reset%
+};
+\draw[fl] (y2.east) -- (y2.east -| bar.west) node[el,above=2pt,pos=0.5] {synthesis CAS};
+\draw[fl] (y1.east) -- (y1.east -| bar.west) node[el,above=2pt,pos=0.5] {generation CAS};
+
+% ---------------- Center Middle: Command Loop (y=10.0) ----------------
 % source: src/program/command.cpp
-\node[master,text width=5.0cm,minimum height=2.1cm] (k1) at (13.0,17.5) {\textbf{yield}\\a \cn{JavaScriptCommand}: callCore, spawn, await, all / race / quorum, emit, checkpoint, cancelScope};
+\node[prog,text width=4.6cm,minimum height=1.80cm] (k1) at (10.5,10.0) {\textbf{yield \cn{JavaScriptCommand}}\\\cn{callCore}, \cn{spawn}, \cn{await}, \cn{all}/\cn{race}/\cn{quorum}, \cn{emit}, \cn{checkpoint}, \cn{cancelScope}};
 % source: src/program/command_journal.cpp; src/program/run_attempt.cpp
-\node[master,text width=5.0cm,minimum height=2.1cm] (k2) at (19.6,17.5) {\textbf{pending command}\\\cn{publish_javascript_command}: journal head CAS, command entry appended};
-% source: src/program/run_attempt.cpp; src/program/catalog.cpp
-\node[master,text width=5.0cm,minimum height=2.1cm] (k3) at (26.2,17.5) {\textbf{execute}\\callCore $\to$ \cn{GraphEngine} (with grants, budget, provider broker); spawn / await / join $\to$ children};
+\node[prog,text width=4.6cm,minimum height=1.80cm] (k2) at (16.1,10.0) {\textbf{pending command}\\\cn{publish_javascript_command}: CAS head update, entry appended};
+% source: src/program/run_attempt.cpp; src/core/controlled_provider.cpp; src/program/sqlite_provider_call_broker.cpp
+\node[core,text width=4.8cm,minimum height=1.80cm] (k3) at (21.8,10.0) {\textbf{execute (\cn{callCore} / dispatch)}\\\cn{GraphEngine} with grants, \cn{StableFirst} ctx, monetary holds \& provider broker};
 % source: src/program/command_journal.cpp
-\node[master,text width=4.2cm,minimum height=2.1cm] (k4) at (32.8,17.5) {\textbf{completion}\\result journaled in the next publication; the command is complete};
-\draw[fl] (s6.east) -- (k1.west) node[el,above=2pt,pos=0.5] {commands};
+\node[prog,text width=4.4cm,minimum height=1.80cm] (k4) at (27.3,10.0) {\textbf{completion}\\result journaled + outbox persisted; next attempt resumes \cn{main()}};
+
+\draw[fl] (s6.east) -- (k1.west) node[el,above=2pt,pos=0.5] {yield};
 \draw[fl] (k1.east) -- (k2.west);
 \draw[fl] (k2.east) -- (k3.west) node[el,above=2pt,pos=0.5] {run};
 \draw[fl] (k3.east) -- (k4.west) node[el,above=2pt,pos=0.5] {result};
-\draw[fl] ([xshift=6pt]k4.south west) -- ++(0,-0.9) -| (k1.south) node[el,above=2pt,pos=0.25] {main() resumes with the result};
-\draw[fl] (k2.north) -- (k2.north |- 0,19.9) -- (bar.west |- 0,19.9) node[el,above=2pt,pos=0.85] {publishes};
-\draw[fl] (k4.north) -- (k4.north |- 0,19.9);
-\draw[fl] (s5.east) -- (bar.west |- s5.east) node[el,above=2pt,pos=0.2] {first publication (compare\_publish)};
-\draw[fl] (s7.east) -- (bar.west |- s7.east) node[el,above=2pt,pos=0.11] {terminal publication};
-% source: src/program/runtime.cpp; include/neograph/program/run_record.h
-\node[master,text width=5.0cm,minimum height=2.3cm] (c1) at (13.0,11.0) {\textbf{spawn}\\\cn{start_child_core}: publishes the parent--child attachment and reserves the child's budget before dispatch};
+
+% Resume feedback ABOVE k1..k4 at y=11.65 (zero collision with spawn below!)
+\draw[fl] ([xshift=-12pt]k4.north) -- ++(0,0.75) -| ([xshift=12pt]k1.north) node[el,above=2pt,pos=0.25] {\cn{main()} resumes with result};
+
+% Publications to ProgramTransitionStore spine (well separated above resume loop)
+\draw[fl] (s5.east) -- (s5.east -| bar.west) node[el,above=2pt,pos=0.72] {initial publication};
+\draw[fl] ([xshift=12pt]k2.north) -- ++(0,1.55) -- (31.8,12.45) -- (bar.west |- 31.8,12.45) node[el,above=2pt,pos=0.3] {publishes};
+\draw[fl] ([xshift=12pt]k4.north) -- ++(0,1.55);
+\draw[fl] (s7.east) -- ++(0.9,0) |- (26.5,4.6) -- (30.7,4.6) node[el,above=2pt,pos=0.5] {terminal publication} |- (bar.west |- 30.7,5.65);
+
+% ---------------- Center Lower: Child Hierarchy (y=6.2) ----------------
 % source: src/program/runtime.cpp
-\node[master,text width=5.0cm,minimum height=2.3cm] (c2) at (19.6,11.0) {\textbf{child run}\\the same steps 5--7 with its own \cn{ProgramVersion}, budget and lineage; may have children};
+\node[prog,text width=4.6cm,minimum height=1.80cm] (c1) at (10.5,6.2) {\textbf{spawn child}\\\cn{start_child_core}: parent-child lineage + budget carved inside ceiling};
+% source: src/program/runtime.cpp; src/program/record_v3_codec.cpp
+\node[prog,text width=4.6cm,minimum height=1.80cm] (c2) at (16.1,6.2) {\textbf{child run (steps 5--7)}\\own \cn{ProgramVersion}, RefCAS shared inherited-context blobs, budget};
 % source: src/program/run_attempt.cpp; src/program/run_control.h
-\node[master,text width=5.0cm,minimum height=2.3cm] (c3) at (26.2,11.0) {\textbf{child terminal}\\child publishes its end; \cn{wake_paused_parent} resumes an awaiting parent};
+\node[prog,text width=4.8cm,minimum height=1.80cm] (c3) at (21.8,6.2) {\textbf{child terminal}\\child commits end record; \cn{wake_paused_parent} wakes waiter};
 % source: src/program/run_attempt.cpp
-\node[master,text width=4.2cm,minimum height=2.3cm] (c4) at (32.8,11.0) {\textbf{join}\\all / race / quorum modes; the parent continues the command};
-\draw[fl] (k3.south) -- ++(0,-1.6) -| (c1.north) node[el,above=2pt,pos=0.3] {spawn};
+\node[prog,text width=4.4cm,minimum height=1.80cm] (c4) at (27.3,6.2) {\textbf{join}\\ \cn{all} / \cn{race} / \cn{quorum} modes complete parent await};
+
+% Clean spawn path in open alley y=8.1 with zero overlapping lines
+\draw[fl] (k3.south) -- ++(0,-1.0) -| (c1.north) node[el,above=2pt,pos=0.25] {spawn};
 \draw[fl] (c1.east) -- (c2.west) node[el,above=2pt,pos=0.5] {starts};
 \draw[fl] (c2.east) -- (c3.west) node[el,above=2pt,pos=0.5] {ends};
 \draw[fl] (c3.east) -- (c4.west) node[el,above=2pt,pos=0.5] {wakes};
-\draw[fl] ([xshift=-6pt]c4.north east) -- ([xshift=-6pt]k4.south east) node[el,left,pos=0.3] {completes};
+\draw[fl] (c4.north) -- (k4.south) node[el,right,pos=0.5] {completes};
+
+% ---------------- Bottom: Recovery & Dispatch Lease (y=3.0) ----------------
 % source: include/neograph/program/runtime.h
-\node[master,text width=5.4cm,minimum height=2.4cm] (r1) at (6.8,5.4) {\textbf{after a crash}\\\cn{reconnect(owner, run_id)} rebuilds a handle from the stored head; \cn{recover_children}, \cn{resume}, \cn{reconcile}};
+\node[core,text width=9.8cm,minimum height=1.65cm] (r1) at (11.8,3.0) {\textbf{Crash Recovery \& Resumable Upgrade}\\\cn{reconnect(owner, run_id)} rebuilds handle from stored head; \cn{recover_children}, \cn{resume}, \cn{reconcile}; resumable v2$\to$v3 re-encode};
 % source: include/neograph/program/transition_store.h
-\node[master,text width=5.0cm,minimum height=2.4cm] (r2) at (13.4,5.4) {\textbf{dispatch lease}\\root Core dispatch owner: \cn{compare_publish_execution}, \cn{load_execution_lease}};
-% plan
-\draw[fl] (r1.north) -- (r1.north |- 0,8.0) node[el,right,pos=0.5] {reads head};
-\draw[fl] (r2.north) -- (r2.north |- 0,8.0);
-\draw[fl] (r1.north |- 0,8.0) -- (bar.south |- 0,8.0) -- (bar.south);
-% source: src/program/replacement.cpp; src/program/fork.cpp; src/program/graph_migration.cpp; src/program/lineage.cpp
-\node[master,text width=5.6cm,minimum height=2.0cm] (y1) at (6.8,1.4) {\textbf{replace, fork, migrate\_graph}\\a new run generation and lineage head are published atomically; the old generation stays immutable};
-% source: include/neograph/program/runtime.h; src/program/child_synthesis.cpp; src/program/synthesis.cpp; include/neograph/program/module.h
-\node[master,text width=12.5cm,minimum height=2.0cm] (y2) at (17.2,1.4) {\textbf{child synthesis}\\\cn{reserve_synthesis} debits the lineage by CAS $\to$ \cn{prepare_child_synthesis}: compile + admit the child $\to$ publish \cn{ProgramChildSynthesisRecord} $\to$ \cn{start_child}};
-% plan
-\node[lab,anchor=north west] at (30.8,3.6) {\textbf{Legend}};
-\node[master,text width=1.0cm,minimum height=0.45cm,anchor=north west,inner sep=1pt] (lgmaster) at (30.8,3.05) {};
-\node[lab,anchor=west] at (31.95,2.83) {NeoGraph};
-\node[ext,text width=1.0cm,minimum height=0.45cm,anchor=north west,inner sep=1pt] (lgext) at (30.8,2.45) {};
-\node[lab,anchor=west] at (31.95,2.23) {outside NeoGraph (external SDK, third party)};
-\draw[fl] (30.8,1.65) -- (31.8,1.65);
-\node[lab,anchor=west] at (31.95,1.65) {relation (calls, writes, publishes ...)};
+\node[stor,text width=9.8cm,minimum height=1.65cm] (r2) at (23.4,3.0) {\textbf{Root Dispatch Execution Lease}\\fenced ownership: \cn{compare_publish_execution}, \cn{load_execution_lease}; single active root driver at a time};
+
+\draw[fl] (r1.east) -- (r2.west);
+\draw[fl] (r2.east) -- (r2.east -| bar.south) -- (bar.south) node[el,right,pos=0.5] {reads head / lease};
+
+% ---------------- Legend Page 2 (y=1.15) ----------------
+\node[lab,anchor=west] at (0.8,1.15) {\textbf{Legend:}};
+\node[prog,text width=0.95cm,minimum height=0.44cm,anchor=west,inner sep=1pt] (p2l1) at (2.3,1.15) {};
+\node[lab,anchor=west] at (3.45,1.15) {\cn{neograph::program} step / command / lifecycle};
+\node[core,text width=0.95cm,minimum height=0.44cm,anchor=west,inner sep=1pt] (p2l2) at (10.5,1.15) {};
+\node[lab,anchor=west] at (11.65,1.15) {Core engine / broker / recovery};
+\node[stor,text width=0.95cm,minimum height=0.44cm,anchor=west,inner sep=1pt] (p2l3) at (17.2,1.15) {};
+\node[lab,anchor=west] at (18.35,1.15) {Store / Format v3 / RefCAS / CAS lease};
+\draw[fl] (25.0,1.15) -- (26.0,1.15);
+\node[lab,anchor=west] at (26.2,1.15) {control / atomic publication flow};
+
+\begin{scope}[on background layer]
+  \filldraw[fill=white, draw=ngCanvasEdge, rounded corners=6pt, line width=0.8pt]
+    (0.0,0.4) rectangle (38.0,28.5);
+\end{scope}
 \end{tikzpicture}
+
 \end{document}

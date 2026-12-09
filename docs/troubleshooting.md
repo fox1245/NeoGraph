@@ -6,13 +6,13 @@
 
 Record `neograph_engine.__version__`, Python version, OS/architecture, installation method and the first error. Check available wheel files for that release rather than assuming a source checkout and an older wheel expose the same APIs. The typed cutover removes legacy provider names; an old-wheel import does not test the new binding.
 
-NeoGraph's published platform metadata includes Linux, macOS and Windows. A compatible wheel tag or compiler alone does not prove runtime integration. WASM provider-runtime support is not established.
+NeoGraph's published platform metadata includes Linux, macOS and Windows. A compatible wheel tag or compiler alone does not prove runtime integration. Emscripten WebAssembly builds cover `neograph::graph` and JS-host `Program` adapters (`SQLite NODEFS`, `PGlite`, host `fetch` bridge), while standalone native WASM provider-runtime support is not established.
 
 For a missing GLIBC symbol, compare the wheel's manylinux tag with the host glibc. A `manylinux_2_34` artifact requires glibc 2.34 or newer. For Windows DLL failures, check x64 Python and inspect missing dependency DLLs; architecture alone is not the only possible cause. Do not swap individual bundled libraries.
 
 ## Source configuration and missing dependencies
 
-Core requires `SchemaProvider::runtime` even with `NEOGRAPH_BUILD_LLM=OFF`. NeoGraph configuration requires CMake 3.20+. Resolution prefers an explicit `NEOGRAPH_SCHEMAPROVIDER_SOURCE_DIR`, then an installed package, then the default revision-pinned public archive fallback. For offline configuration, install the matching SDK, set its prefix through `CMAKE_PREFIX_PATH` and set `NEOGRAPH_FETCH_SCHEMAPROVIDER=OFF`. SDK source builds require C++20, Python, standalone Asio, yyjson, libcurl 7.88+ and OpenSSL Crypto; NeoGraph supplies its checked-in Asio/yyjson to fetched/source integration.
+Core requires `SchemaProvider::runtime` and `neojson` (`v0.1.0`) even with `NEOGRAPH_BUILD_LLM=OFF`. NeoGraph configuration requires CMake 3.20+. SchemaProvider resolution prefers an explicit `NEOGRAPH_SCHEMAPROVIDER_SOURCE_DIR`, then an installed package, then the default revision-pinned public archive fallback; similarly, `neojson` prefers `NEOGRAPH_NEOJSON_SOURCE_DIR` or fetches the pinned commit when `NEOGRAPH_FETCH_NEOJSON=ON`. For offline configuration, install the matching SDK, set its prefix through `CMAKE_PREFIX_PATH` with `NEOGRAPH_FETCH_SCHEMAPROVIDER=OFF`, and supply `NEOGRAPH_NEOJSON_SOURCE_DIR` with `NEOGRAPH_FETCH_NEOJSON=OFF`. SDK source builds require C++20, Python, standalone Asio, yyjson, libcurl 7.88+ and OpenSSL Crypto; NeoGraph supplies its checked-in Asio/yyjson to fetched/source integration.
 
 The SDK alone declares no OpenSSL Crypto minimum version. NeoGraph's full HTTPS configuration and wheel/sdist path require OpenSSL 3 through the async/A2A/ACP HTTPS dependencies (MCP targets require neither OpenSSL nor `NEOGRAPH_BUILD_ASYNC`); installing only Crypto headers is not enough for those builds. Enabling `NEOGRAPH_BUILD_MCP_CLIENT` requires libcurl 8.5.0+ and pinned `neomcp` (set `NEOGRAPH_NEOMCP_SOURCE_DIR` and `NEOGRAPH_FETCH_NEOMCP=OFF` offline, or disable MCP).
 

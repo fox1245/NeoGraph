@@ -1,4 +1,4 @@
-<!-- neograph-i18n: source=docs/troubleshooting.md locale=ko source_sha256=e29e21c545a3bf220804746412eb2c2c578a1aff2eaa7128b928af66b38ba78f -->
+<!-- neograph-i18n: source=docs/troubleshooting.md locale=ko source_sha256=69e9a589660b76ec181833ecd8e7097fe8248ef2126bc17500e7d61cc6b997bd -->
 # 문제 해결
 
 **Languages:** [English](troubleshooting.md) | [한국어](troubleshooting.ko.md) | [日本語](troubleshooting.ja.md) | [简体中文](troubleshooting.zh-CN.md)
@@ -7,13 +7,13 @@
 
 `neograph_engine.__version__`, Python 버전, OS/아키텍처, 설치 방법, 처음 발생한 오류를 기록합니다. 소스 체크아웃과 이전 wheel이 같은 API를 제공한다고 가정하지 말고, 해당 릴리스에서 받을 수 있는 wheel 파일을 확인합니다. 타입 기반 전환(typed cutover)으로 예전 provider 이름이 제거되었으므로, 이전 wheel을 import해 보는 것은 새 바인딩을 테스트하는 것이 아닙니다.
 
-NeoGraph가 공개한 플랫폼 메타데이터에는 Linux, macOS, Windows가 들어 있습니다. wheel 태그나 컴파일러가 호환된다는 사실만으로는 런타임 통합이 입증되지 않습니다. WASM에서 provider 런타임을 지원하는지는 확인되지 않았습니다.
+NeoGraph가 공개한 플랫폼 메타데이터에는 Linux, macOS, Windows가 들어 있습니다. wheel 태그나 컴파일러가 호환된다는 사실만으로는 런타임 통합이 입증되지 않습니다. Emscripten WebAssembly 빌드는 `neograph::graph`와 JS 호스트 `Program` 어댑터(`SQLite NODEFS`, `PGlite`, 호스트 `fetch` 브리지)를 다루며, 단독 네이티브 WASM provider 런타임 지원은 확인되지 않았습니다.
 
 GLIBC 심볼이 없다는 오류가 나면 wheel의 manylinux 태그와 호스트의 glibc를 비교합니다. `manylinux_2_34` 산출물에는 glibc 2.34 이상이 필요합니다. Windows에서 DLL 오류가 나면 x64 Python인지 확인하고 빠진 의존성 DLL을 점검합니다. 아키텍처만이 원인인 것은 아닙니다. 번들된 라이브러리를 하나씩 바꿔 끼우면 안 됩니다.
 
 ## 소스 구성과 누락된 의존성
 
-`NEOGRAPH_BUILD_LLM=OFF`로 설정해도 Core에는 `SchemaProvider::runtime`이 필요합니다. NeoGraph를 구성하려면 CMake 3.20 이상이 필요합니다. SchemaProvider는 명시적으로 지정한 `NEOGRAPH_SCHEMAPROVIDER_SOURCE_DIR`을 먼저 쓰고, 없으면 설치된 패키지를, 그것도 없으면 리비전이 고정된 공개 archive를 기본 대체 경로로 받아 옵니다. 오프라인에서 구성하려면 맞는 SDK를 설치하고 그 prefix를 `CMAKE_PREFIX_PATH`로 지정한 다음 `NEOGRAPH_FETCH_SCHEMAPROVIDER=OFF`로 설정합니다. SDK를 소스에서 빌드하려면 C++20, Python, 독립형 Asio, yyjson, libcurl 7.88 이상, OpenSSL Crypto가 필요합니다. 내려받거나 소스로 통합하는 경우에는 NeoGraph가 저장소에 포함된 Asio/yyjson을 제공합니다.
+`NEOGRAPH_BUILD_LLM=OFF`로 설정해도 Core에는 `SchemaProvider::runtime`과 `neojson` (`v0.1.0`)이 필요합니다. NeoGraph를 구성하려면 CMake 3.20 이상이 필요합니다. SchemaProvider는 명시적으로 지정한 `NEOGRAPH_SCHEMAPROVIDER_SOURCE_DIR`을 먼저 쓰고, 없으면 설치된 패키지를, 그것도 없으면 리비전이 고정된 공개 archive를 기본 대체 경로로 받아 옵니다. 마찬가지로 `neojson`은 `NEOGRAPH_NEOJSON_SOURCE_DIR`을 우선 쓰거나 `NEOGRAPH_FETCH_NEOJSON=ON`일 때 고정 커밋을 받아 옵니다. 오프라인에서 구성하려면 맞는 SDK를 설치하고 그 prefix를 `CMAKE_PREFIX_PATH`로 지정한 다음 `NEOGRAPH_FETCH_SCHEMAPROVIDER=OFF`를 설정하고, `NEOGRAPH_NEOJSON_SOURCE_DIR`과 `NEOGRAPH_FETCH_NEOJSON=OFF`를 함께 지정합니다. SDK를 소스에서 빌드하려면 C++20, Python, 독립형 Asio, yyjson, libcurl 7.88 이상, OpenSSL Crypto가 필요합니다. 내려받거나 소스로 통합하는 경우에는 NeoGraph가 저장소에 포함된 Asio/yyjson을 제공합니다.
 
 SDK 자체는 OpenSSL Crypto의 최소 버전을 선언하지 않습니다. NeoGraph의 전체 HTTPS 구성과 wheel/sdist 경로는 비동기/A2A/ACP HTTPS 의존성 때문에 OpenSSL 3이 필요합니다(MCP 타깃은 OpenSSL과 `NEOGRAPH_BUILD_ASYNC`를 요구하지 않습니다). Crypto 헤더만 설치해서는 이 빌드들에 충분하지 않습니다. `NEOGRAPH_BUILD_MCP_CLIENT`를 켜려면 libcurl 8.5.0 이상과 고정된 `neomcp`가 필요합니다(오프라인에서는 `NEOGRAPH_NEOMCP_SOURCE_DIR`과 `NEOGRAPH_FETCH_NEOMCP=OFF`를 지정하거나 MCP를 끄세요).
 

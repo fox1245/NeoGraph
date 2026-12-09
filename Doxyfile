@@ -7,8 +7,8 @@ PROJECT_NAME           = "NeoGraph"
 # PROJECT_NUMBER is sed-replaced from pyproject.toml at workflow build time
 # (see .github/workflows/docs.yml). Default 0.0.0-dev for local doxygen runs.
 PROJECT_NUMBER         = "0.0.0-dev"
-PROJECT_BRIEF          = "A C++20 Graph Agent Engine Library — LangGraph for C++"
-PROJECT_LOGO           =
+PROJECT_BRIEF          = "A C++20 library for stateful graph workflows and durable agent programs"
+PROJECT_LOGO           = docs/images/logo.svg
 OUTPUT_DIRECTORY       = docs/api
 
 #---------------------------------------------------------------------------
@@ -24,6 +24,7 @@ INPUT                  = include/neograph \
                          docs/troubleshooting.md
 FILE_PATTERNS          = *.h *.hpp *.md
 RECURSIVE              = YES
+IMAGE_PATH             = docs docs/images
 EXCLUDE_PATTERNS       = */deps/*
 
 # C++ examples are referenced via @example blocks (TBD) and as raw
@@ -64,7 +65,7 @@ EXPAND_ONLY_PREDEF     = NO
 #---------------------------------------------------------------------------
 GENERATE_HTML          = YES
 HTML_OUTPUT            = html
-HTML_COLORSTYLE        = LIGHT
+HTML_COLORSTYLE        = AUTO_LIGHT
 GENERATE_TREEVIEW      = YES
 DISABLE_INDEX          = NO
 FULL_SIDEBAR           = NO

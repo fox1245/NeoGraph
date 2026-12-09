@@ -1,9 +1,9 @@
-<!-- neograph-i18n: source=docs/doxygen-mainpage.md locale=ja source_sha256=fbf2e36b162442fc1032fdedd015c9df2c2b319cec7cd241473659a80ad4e919 -->
+<!-- neograph-i18n: source=docs/doxygen-mainpage.md locale=ja source_sha256=d318de191e05615a1ac876440de7d1fcc048276d39c8ca92b54685f925d6887e -->
 # NeoGraph C++ APIリファレンス {#mainpage}
 
 **Languages:** [English](doxygen-mainpage.md) | [한국어](doxygen-mainpage.ko.md) | [日本語](doxygen-mainpage.ja.md) | [简体中文](doxygen-mainpage.zh-CN.md)
 
-C++20のグラフエージェントエンジンライブラリです。C++向けのLangGraphにあたり、オプションでPythonバインディングも使えます。このサイトは、`include/neograph/` にある公開C++ヘッダーの、**自動生成されたリファレンス**です。
+NeoGraph `0.17.0` は、ステートフルなグラフワークフローと永続的なエージェントプログラムランタイムを備えたC++20ライブラリ（「C++向けLangGraph」）であり、オプションでPython（`3.9–3.14`）およびEmscripten WebAssemblyバインディングを利用できます。このサイトは、`include/neograph/` にある公開C++ヘッダーから**自動生成されたリファレンス**です。
 
 ## 最初に読むもの
 
@@ -11,12 +11,23 @@ NeoGraphを初めて使う方は、**先に解説のドキュメントを読ん�
 
 | 知りたいこと | 参照先 |
 |---|---|
-| NeoGraphとは何か、なぜ作ったか、ベンチマーク | [README](https://github.com/fox1245/NeoGraph#readme) |
-| 考え方：チャネル、ノード、エッジ、Send、Command | [コアコンセプト](https://github.com/fox1245/NeoGraph/blob/master/docs/concepts.md) |
-| よくある問題の、症状から引ける対処法 | [トラブルシューティング](https://github.com/fox1245/NeoGraph/blob/master/docs/troubleshooting.md) |
+| NeoGraphの概要、アーキテクチャ、ビルド構成 | [README](https://github.com/fox1245/NeoGraph#readme) |
+| 考え方 — Coreのチャネル、リデューサー、エッジ、`Send`、`Command` | [コアコンセプト](https://github.com/fox1245/NeoGraph/blob/master/docs/concepts.md) |
+| 永続的なQuickJS Program、遷移、リース、fork、リプレイ | [Programガイド](https://github.com/fox1245/NeoGraph/blob/master/docs/program-guide.md) |
+| Pythonバインディング（`SchemaProvider`、`Graph`、`LocalProgramHost`） | [Pythonバインディングガイド](https://github.com/fox1245/NeoGraph/blob/master/docs/python-binding.md) |
+| MCP、A2A、ACPプロトコル連携 | [MCPガイド](https://github.com/fox1245/NeoGraph/blob/master/docs/mcp.md) |
+| 症状別のトラブルシューティングと依存関係の設定 | [トラブルシューティング](https://github.com/fox1245/NeoGraph/blob/master/docs/troubleshooting.md) |
 | C++のサンプル（検証結果は別に報告） | [examples/](https://github.com/fox1245/NeoGraph/tree/master/examples) |
 | Pythonの型付きプロバイダーとグラフのサンプル | [bindings/python/examples/](https://github.com/fox1245/NeoGraph/tree/master/bindings/python/examples) |
 | 非同期／コルーチンの内部 | [ASYNC_GUIDE](https://github.com/fox1245/NeoGraph/blob/master/docs/ASYNC_GUIDE.md) |
+
+## アーキテクチャ
+
+モジュール構成、ストレージバックエンド（Record Format v3 + `RefCAS` + 同梱の `Zstd 1.6.0`）、外部依存（`SchemaProvider` 0.4.7、`neojson` v0.1.0、`neomcp` v0.4.0）、および永続的な `Program` ライフサイクル（[TikZソース](https://github.com/fox1245/NeoGraph/blob/master/docs/images/architecture-map.tex)）：
+
+![NeoGraph 0.17.0 モジュール構成、実行スタック、ストレージ、外部依存](images/architecture-map-1.svg)
+
+![Program実行ライフサイクル：アドミッション、実行、遷移、子合成、リカバリ](images/architecture-map-2.svg)
 
 ## トップレベルのヘッダー
 
@@ -31,12 +42,22 @@ using namespace neograph::graph;
 
 サブ名前空間は次のとおりです。
 
-- `neograph`：基盤となる型（`Provider`、`Tool`、`ChatMessage`）
-- `neograph::graph`：エンジン、ノード、状態、チェックポイント
-- `neograph::llm`：`SchemaProvider`、`Agent`、型付きのSDKランタイム
-- `neograph::mcp`：Model Context Protocolのクライアント
-- `neograph::async`：コルーチンとio_contextの基盤
-- `neograph::util`：並行処理のプリミティブ
+- `neograph`                  — 基盤となる型（`Provider`、`Tool`、`ChatMessage`、フック、strictランタイム、テナントストア）
+- `neograph::graph`           — `GraphEngine`、チャネル/リデューサー（`StableFirst`）、ノード、チェックポイント、`ProviderCallBroker`
+- `neograph::program`         — QuickJS ES2023 `ProgramRuntime`、`ProgramStore`、`ProgramTransitionStore`、`GateEvaluator`、子合成
+- `neograph::llm`             — `SchemaProvider`、`Agent`、型付きSDKランタイム
+- `neograph::mcp`             — Model Context Protocolクライアントおよびサーバー（HTTP/stdio）
+- `neograph::harness`         — Harness契約プリミティブ
+- `neograph::a2a`             — Agent-to-Agent（A2A）クライアント、サーバー、協調アダプター
+- `neograph::acp`             — Agent Client Protocol（ACP）サーバーおよびHTTPトランスポート
+- `neograph::grpc`            — オプションのgRPC `GraphService`、チェックポイントストア、ツールサービス
+- `neograph::async`           — コルーチンおよびスタンドアロンAsio `io_context` HTTP/HTTPS/WS/SSE基盤
+- `neograph::observability`   — トレーシング、メトリクス、ランタイムイベントsink
+- `neograph::tenant`          — テナント単位の分離とリソース会計
+- `neograph::history`         — 実行履歴クエリとタイムライン射影
+- `neograph::research`        — エビデンス台帳およびSQLiteリサーチストア
+- `neograph::util`            — 並行処理プリミティブ（`request_queue`、リクエストバッチング）
+- `neograph::provider_codec`  — 型付き `ProviderOutcome` シリアライズヘルパー
 
 ## 最初のプログラム
 
@@ -64,11 +85,9 @@ sp::runtime::Result first_call(
 
 ワイヤーのエビデンスは、ファミリーが提供する省略可能なものです。`sp::Completion::wire_envelope` はnullになることがあります（Pythonでは `ProviderCompletion.wire_envelope` が `None`）。バッファ型のChatは、現在、レスポンス全体のJSONを `raw_events` に `RawWire` として保持します。`type == "chat.completion"` で、文書は `payload` にあります。`wire_envelope` はnullのままです。エビデンスは、ファミリーが保持している場所から読んでください。代わりのエンベロープが捏造されることはありません。ネイティブな継続とrawバッファは、保護されたエビデンスのままで、トレースのペイロードには含まれません。
 
-これは、ソースとバイナリの両方の互換性を壊す変更です。すべてのC++コンシューマーとカスタムプロバイダーを、新しい対応するヘッダーとライブラリで再コンパイルしてください。`CompletionParams`、`ChatCompletion`、`CompletionProvider`、`OpenAIProvider`、`RateLimitedProvider`、`SchemaPrimitiveRegistry`、ディスクリプターのインタープリター、ResponsesのWebSocket経路は削除されました。エイリアスも互換用のブリッジもありません。リリースの対象は、SDK `0.4.7` alpha、インターフェースリビジョン7／共有ABI 7で、capabilityのチェックはアウトオブラインです。alphaは、安定したAPIの約束ではありません。
+これは0.16以前のAPIからのソースおよびバイナリ互換性を壊す変更です。すべてのC++コンシューマーとカスタムプロバイダーを、対応する新しいヘッダーとライブラリで再コンパイルしてください。`CompletionParams`、`ChatCompletion`、`CompletionProvider`、`OpenAIProvider`、`RateLimitedProvider`、`SchemaPrimitiveRegistry`、ディスクリプターのインタープリター、ResponsesのWebSocket経路は削除されました。エイリアスも互換用のブリッジもありません。固定のSDK対象は `0.4.7` alpha（インターフェースリビジョン7 / 共有ABI 7、`spna3`、アウトオブラインcapabilityチェック）です。alphaは安定したAPIの約束ではありません。
 
-Pythonでは、`SchemaProvider(ValidatedDescriptor, ProviderRuntimeOptions,
-SchemaProviderDefaults)` と `make_provider_request` を、型付きの `ProviderMessage` パートとともに使います。`prepare` は `PreparedProviderRequest` を返し、`dispatch` はそれを1回だけ消費します。`invoke` は、リクエストの準備とディスパッチをまとめて行います。`ProviderOutcome` は、変更できないcompletion／failure／partialのビューを保持し、不明な使用量は `None` になります。グラフの `ChatMessage` は別の便宜的な型で、プロバイダーのメッセージの別名ではありません。ブロックするプロバイダー呼び出しはGILを解放するので、Pythonの非同期の呼び出し側は `asyncio.to_thread` を使えます。コンストラクター、エラー、制約については、[Pythonバインディングガイド](python-binding.md)を参照してください。
-
+Pythonでは、`SchemaProvider(ValidatedDescriptor, ProviderRuntimeOptions, SchemaProviderDefaults)` と `make_provider_request` を、型付きの `ProviderMessage` パートとともに使います。`prepare` は `PreparedProviderRequest` を返し、`dispatch` はそれを1回だけ消費します。`invoke` は、リクエストの準備とディスパッチをまとめて行います。`ProviderOutcome` は、変更できないcompletion／failure／partialのビューを保持し、不明な使用量は `None` になります。グラフの `ChatMessage` は別の便宜的な型で、プロバイダーのメッセージの別名ではありません。ブロックするプロバイダー呼び出しはGILを解放するので、Pythonの非同期の呼び出し側は `asyncio.to_thread` を使えます。コンストラクター、エラー、制約については、[`Pythonバインディングガイド`](https://github.com/fox1245/NeoGraph/blob/master/docs/python-binding.md)を参照してください。
 
 本物の結果が存在するのに、効果の後の会計処理や、最終レシートの永続化が失敗した場合、`ProviderDispatchOutcomePersistenceError` は、元の変更できない結果を `outcome()` に、元の永続化の例外を `cause()` に保持します。配送にも失敗していた場合は、`delivery_error()` が元のオブザーバーの例外を保持します。永続化に成功した後でオブザーバーが失敗した場合は、その元のオブザーバーの例外が、そのまま再送出されます。不明な、または結果のないトランスポートの失敗では、結果が捏造されることはありません。
 
@@ -80,4 +99,4 @@ SchemaProviderDefaults)` と `make_provider_request` を、型付きの `Provide
 
 プロジェクトのホーム：<https://github.com/fox1245/NeoGraph>
 
-ライセンス：MIT
+ライセンス：MIT。
