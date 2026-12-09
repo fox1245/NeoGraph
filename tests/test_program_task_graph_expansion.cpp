@@ -4143,6 +4143,9 @@ public:
 
     std::function<void(const ProgramTransitionPublication&)>               before_publish;
     std::function<void(std::string_view, const ProgramChildRecord&, bool)> after_relation_write;
+    bool                                                                   offload_calls = false;
+
+    bool offloads() const noexcept override { return offload_calls; }
 
     std::optional<ProgramChildRelationHead> load_child_relation_head_sync(
         std::string_view owner, std::string_view parent) const override {
@@ -5450,36 +5453,67 @@ TEST(TaskGraphExpansionPause,
             WakePausedParentWatch wakes;
             AttemptFinishWatch    finished;
             auto                  recovered = second->reconnect("tenant:runtime", root_run_id).wait();
-            if (recovered.status() == ProgramTerminalStatus::Interrupted) {
-                wait_for_pause_wake(wakes, h.fixture, root_run_id);
+            for (int reconcile_round = 0;
+                 reconcile_round < 2 && recovered.status() == ProgramTerminalStatus::Interrupted;
+                 ++reconcile_round) {
                 const auto mid_tasks = h.fixture.task_graph_fragments->load(fragment_id);
                 ASSERT_TRUE(mid_tasks.has_value());
+                std::vector<std::string> paused_children;
                 for (const auto& t : mid_tasks->tasks) {
                     if (t.state == TaskGraphTaskState::Active && t.child_run_id) {
                         const auto cs = raw_handle->load("tenant:runtime", *t.child_run_id);
-                        if (cs && cs->pending_effect()) {
-                            const std::string cid = cs->pending_effect()->call_id();
-                            EXPECT_EQ(
-                                second->reconcile("tenant:runtime", *t.child_run_id,
-                                                  ProgramEffectResolution{
-                                                      cid, ProgramEffectReconciliation::Unknown,
-                                                      std::nullopt, "trace-expand-sib-unknown", {}})
-                                    .wait()
-                                    .status(),
-                                ProgramTerminalStatus::AmbiguousEffect);
-                            EXPECT_EQ(
-                                second->reconcile("tenant:runtime", *t.child_run_id,
-                                                  ProgramEffectResolution{
-                                                      cid, ProgramEffectReconciliation::Completed,
-                                                      json{{"channels", json{{"value", json{{"value", "ok"}}}}}},
-                                                      "trace-expand-sib-done", {}})
-                                    .wait()
-                                    .status(),
-                                ProgramTerminalStatus::Completed);
-                        }
+                        if (cs && cs->pending_effect()) paused_children.push_back(*t.child_run_id);
                     }
                 }
-                recovered = wait_until_continued(h.fixture, *second, wakes, finished, root_run_id);
+                if (!paused_children.empty()) {
+                    wait_for_pause_wake(wakes, h.fixture, root_run_id);
+                    for (const auto& cid_run : paused_children) {
+                        const auto cs = raw_handle->load("tenant:runtime", cid_run);
+                        ASSERT_TRUE(cs.has_value());
+                        ASSERT_TRUE(cs->pending_effect().has_value());
+                        const std::string cid = cs->pending_effect()->call_id();
+                        EXPECT_EQ(
+                            second->reconcile("tenant:runtime", cid_run,
+                                              ProgramEffectResolution{
+                                                  cid, ProgramEffectReconciliation::Unknown,
+                                                  std::nullopt, "trace-expand-sib-unknown", {}})
+                                .wait()
+                                .status(),
+                            ProgramTerminalStatus::AmbiguousEffect);
+                        EXPECT_EQ(
+                            second->reconcile("tenant:runtime", cid_run,
+                                              ProgramEffectResolution{
+                                                  cid, ProgramEffectReconciliation::Completed,
+                                                  json{{"channels", json{{"value", json{{"value", "ok"}}}}}},
+                                                  "trace-expand-sib-done", {}})
+                                .wait()
+                                .status(),
+                            ProgramTerminalStatus::Completed);
+                    }
+                    recovered = wait_until_continued(h.fixture, *second, wakes, finished, root_run_id);
+                } else {
+                    const auto root_stored = raw_handle->load("tenant:runtime", root_run_id);
+                    ASSERT_TRUE(root_stored.has_value());
+                    ASSERT_TRUE(root_stored->pending_effect().has_value())
+                        << recovered.serialize_canonical();
+                    EXPECT_EQ(root_stored->pending_effect()->core_node(), "plan");
+                    const std::string cid = root_stored->pending_effect()->call_id();
+                    EXPECT_EQ(
+                        second->reconcile("tenant:runtime", root_run_id,
+                                          ProgramEffectResolution{
+                                              cid, ProgramEffectReconciliation::Unknown,
+                                              std::nullopt, "trace-expand-root-unknown", {}})
+                            .wait()
+                            .status(),
+                        ProgramTerminalStatus::AmbiguousEffect);
+                    recovered =
+                        second->reconcile("tenant:runtime", root_run_id,
+                                          ProgramEffectResolution{
+                                              cid, ProgramEffectReconciliation::Completed,
+                                              json{{"channels", json{{"value", json{{"value", "completed"}}}}}},
+                                              "trace-expand-root-done", {}})
+                            .wait();
+                }
             }
             EXPECT_EQ(recovered.status(), ProgramTerminalStatus::Completed)
                 << recovered.serialize_canonical();
@@ -5491,6 +5525,147 @@ TEST(TaskGraphExpansionPause,
             }
             gate_target.store(1);
         }
+    }
+}
+
+TEST(TaskGraphExpansionPause, SiblingStoreFailureBeforeChildPublishReconcilesRootPlanEffect) {
+    const auto db = neograph::graph::test_support::unique_temp_path(
+                        "neograph-expand-sibling-prechild-", ".db")
+                        .string();
+    auto raw_checkpoints = make_expansion_checkpoint_backend("Memory", db);
+    auto checkpoints     = std::make_shared<ExpansionFaultCheckpointStore>(raw_checkpoints);
+    auto raw_transitions = make_expansion_transition_backend("Memory", db);
+    const TransitionStoreHandle raw_handle(raw_transitions);
+    auto intercept       = std::make_shared<InterceptingExpandTransitionStore>(raw_transitions);
+    intercept->offload_calls = true;
+
+    std::mutex              sync_mu;
+    std::condition_variable sync_cv;
+    bool                    t1_active     = false;
+    bool                    branch1_threw = false;
+    std::string             fragment_id;
+
+    ExpansionHarness h(checkpoints, intercept);
+    h.reset_observations();
+    auto faulty_fragments =
+        std::make_shared<ThrowingExpansionFragmentStore>(h.fixture.task_graph_fragments);
+    faulty_fragments->after_compare_update =
+        [&](std::string_view id, std::uint64_t, const TaskGraphFragmentRecord& rec) {
+            for (const auto& t : rec.tasks) {
+                if (t.task_id == "t1" && t.state == TaskGraphTaskState::Active) {
+                    {
+                        std::lock_guard lock(sync_mu);
+                        t1_active   = true;
+                        fragment_id = std::string(id);
+                    }
+                    sync_cv.notify_all();
+                }
+            }
+        };
+    checkpoints->before_save = [&](const Checkpoint& cp) {
+        if (cp.interrupt_phase == CheckpointPhase::Completed) {
+            bool should_throw = false;
+            {
+                std::unique_lock lock(sync_mu);
+                if (!branch1_threw) {
+                    sync_cv.wait_for(lock, std::chrono::seconds(10), [&] { return t1_active; });
+                    branch1_threw = true;
+                    should_throw  = true;
+                }
+            }
+            if (should_throw) {
+                sync_cv.notify_all();
+                throw std::runtime_error("simulated sibling branch checkpoint failure");
+            }
+        }
+    };
+    intercept->before_publish = [&](const ProgramTransitionPublication& pub) {
+        if (pub.run_record.child_depth() == 1U) {
+            {
+                std::unique_lock lock(sync_mu);
+                sync_cv.wait_for(lock, std::chrono::seconds(10), [&] { return branch1_threw; });
+            }
+            throw std::runtime_error("simulated child publish abort after sibling fault");
+        }
+    };
+    h.fixture.fragment_store_override = faulty_fragments;
+    h.fixture.runtime                 = h.fixture.make_runtime();
+
+    auto parallel_doc = expand_task_graph_document(
+        proposal_of({task("t1", "ok/v1"), task("t2", "ok/v1", {"t1"})}), 2, 4, 2, 1);
+    auto       expand_op = parallel_doc["root"];
+    const auto def       = expand_op["definition"];
+    expand_op.erase("definition");
+    expand_op.erase("name");
+    parallel_doc["root"] = json{
+        {"op", "parallel"},
+        {"name", "main"},
+        {"definition", def},
+        {"branches", json::array({std::move(expand_op), json{{"op", "call_core"}}})}};
+    parallel_doc["declared_budget_requirements"][3]["maximum"] = 2;
+    parallel_doc["declared_budget_requirements"][4]["minimum"] = 2;
+    parallel_doc["declared_budget_requirements"][4]["maximum"] = 8;
+
+    auto handle = h.start_program(
+        std::move(parallel_doc), json{{"item", "seed"}},
+        RunOptions{.max_tasks = 2, .max_depth = 2, .concurrency = 2,
+                   .failure_policy = "collect", .max_operations = 8});
+    const std::string root_run_id  = handle.run_id();
+    const auto        first_result = handle.wait();
+    {
+        std::lock_guard lock(sync_mu);
+        ASSERT_TRUE(branch1_threw);
+    }
+    expect_expand_end_not_stored(first_result);
+
+    ASSERT_FALSE(fragment_id.empty());
+    const auto mid_frag = h.fixture.task_graph_fragments->load(fragment_id);
+    ASSERT_TRUE(mid_frag.has_value());
+    EXPECT_FALSE(mid_frag->terminal);
+    for (const auto& t : mid_frag->tasks) {
+        if (t.task_id == "t2") EXPECT_EQ(t.state, TaskGraphTaskState::Pending);
+    }
+
+    checkpoints->before_save               = {};
+    faulty_fragments->after_compare_update = {};
+    intercept->before_publish              = {};
+
+    h.fixture.runtime.reset();
+    auto       second    = h.second_runtime(raw_transitions);
+    const auto paused    = second->reconnect("tenant:runtime", root_run_id).wait();
+    ASSERT_EQ(paused.status(), ProgramTerminalStatus::Interrupted) << paused.serialize_canonical();
+
+    const auto mid_tasks = h.fixture.task_graph_fragments->load(fragment_id);
+    ASSERT_TRUE(mid_tasks.has_value());
+    for (const auto& t : mid_tasks->tasks) {
+        EXPECT_EQ(t.state, TaskGraphTaskState::Completed);
+    }
+
+    const auto root_stored = raw_handle->load("tenant:runtime", root_run_id);
+    ASSERT_TRUE(root_stored.has_value());
+    ASSERT_TRUE(root_stored->pending_effect().has_value());
+    EXPECT_EQ(root_stored->pending_effect()->core_node(), "plan");
+    const std::string cid = root_stored->pending_effect()->call_id();
+    EXPECT_EQ(second->reconcile("tenant:runtime", root_run_id,
+                                ProgramEffectResolution{cid, ProgramEffectReconciliation::Unknown,
+                                                        std::nullopt, "trace-prechild-unknown", {}})
+                  .wait()
+                  .status(),
+              ProgramTerminalStatus::AmbiguousEffect);
+    const auto recovered =
+        second->reconcile("tenant:runtime", root_run_id,
+                          ProgramEffectResolution{
+                              cid, ProgramEffectReconciliation::Completed,
+                              json{{"channels", json{{"value", json{{"value", "completed"}}}}}},
+                              "trace-prechild-done", {}})
+            .wait();
+    EXPECT_EQ(recovered.status(), ProgramTerminalStatus::Completed)
+        << recovered.serialize_canonical();
+    const auto final_frag = h.fixture.task_graph_fragments->load(fragment_id);
+    ASSERT_TRUE(final_frag.has_value());
+    EXPECT_TRUE(final_frag->terminal);
+    for (const auto& t : final_frag->tasks) {
+        EXPECT_EQ(t.state, TaskGraphTaskState::Completed);
     }
 }
 

@@ -6173,19 +6173,16 @@ CanonSizes canon_measure_builder_node(const JsonBuilderNode* node, std::size_t d
 }
 
 bool canon_members_in_order_builder(const JsonBuilderNode* obj) {
-    std::string_view previous;
-    bool             first = true;
-    for (const JsonBuilderNode::Member* cur = obj->obj.head; cur; cur = cur->next) {
-        if (!first) {
-            const int order = previous.compare(cur->name);
-            if (order == 0) {
-                throw std::invalid_argument(
-                    "Program canonical JSON rejects duplicate object member names");
-            }
-            if (order > 0) return false;
+    const JsonBuilderNode::Member* prev = obj->obj.head;
+    if (!prev) return true;
+    for (const JsonBuilderNode::Member* cur = prev->next; cur != nullptr;
+         prev = cur, cur = cur->next) {
+        const int order = prev->name.compare(cur->name);
+        if (order == 0) {
+            throw std::invalid_argument(
+                "Program canonical JSON rejects duplicate object member names");
         }
-        previous = cur->name;
-        first    = false;
+        if (order > 0) return false;
     }
     return true;
 }
@@ -6410,6 +6407,16 @@ void append_canonical_builder_node(CanonOut& w, const JsonBuilderNode* node,
     w.put('}');
 }
 
+inline bool canon_builder_names_strictly_increasing(const JsonBuilderNode* obj) noexcept {
+    const JsonBuilderNode::Member* prev = obj->obj.head;
+    if (!prev) return true;
+    for (const JsonBuilderNode::Member* cur = prev->next; cur != nullptr;
+         prev = cur, cur = cur->next) {
+        if (!(prev->name < cur->name)) return false;
+    }
+    return true;
+}
+
 NEOGRAPH_NOINLINE void canon_validate_strict_unique_builder_node_iterative(
     const JsonBuilderNode* root, CanonicalJsonWorkCounts* counts) {
     struct BuilderValFrame {
@@ -6421,18 +6428,9 @@ NEOGRAPH_NOINLINE void canon_validate_strict_unique_builder_node_iterative(
         BuilderValFrame f;
         if (container->kind == JsonBuilderNode::Kind::Object) {
             f.is_object = true;
-            std::string_view previous;
-            bool             first    = true;
-            bool             in_order = true;
-            for (const JsonBuilderNode::Member* cur = container->obj.head; cur; cur = cur->next) {
-                if (!first && !(previous < cur->name)) {
-                    in_order = false;
-                    break;
-                }
-                previous = cur->name;
-                first    = false;
+            if (!canon_builder_names_strictly_increasing(container) && counts) {
+                ++counts->member_name_sets;
             }
-            if (!in_order && counts) ++counts->member_name_sets;
             f.obj_cur = container->obj.head;
         } else {
             f.arr_cur = container->arr.head;
@@ -6500,18 +6498,7 @@ void canon_validate_strict_unique_builder_node(const JsonBuilderNode* node,
         return;
     }
     if (node->kind == JsonBuilderNode::Kind::Object && node->obj.count > 0) {
-        std::string_view previous;
-        bool             first    = true;
-        bool             in_order = true;
-        for (const JsonBuilderNode::Member* cur = node->obj.head; cur; cur = cur->next) {
-            if (!first && !(previous < cur->name)) {
-                in_order = false;
-                break;
-            }
-            previous = cur->name;
-            first    = false;
-        }
-        if (!in_order && counts) ++counts->member_name_sets;
+        if (!canon_builder_names_strictly_increasing(node) && counts) ++counts->member_name_sets;
         for (const JsonBuilderNode::Member* cur = node->obj.head; cur; cur = cur->next) {
             canon_validate_strict_unique_builder_node(cur->value, counts, depth + 1);
         }

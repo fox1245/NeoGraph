@@ -1046,8 +1046,8 @@ class VerifyVendoredZstdArchiveTests(unittest.TestCase):
         other_key_sha = hashlib.sha256(self.other_pub_asc.encode("utf-8")).hexdigest()
         with tempfile.TemporaryDirectory() as tmp:
             vendor_dir, archive_path, sig_path = self._make_signed_fixture(tmp)
-            (vendor_dir / "release-signing-key.asc").write_text(
-                self.other_pub_asc, encoding="utf-8"
+            (vendor_dir / "release-signing-key.asc").write_bytes(
+                self.other_pub_asc.encode("utf-8")
             )
             self._edit_pin(vendor_dir, lambda d: d.__setitem__("signing_key_sha256", other_key_sha))
             caller_env = dict(os.environ)
@@ -1057,8 +1057,8 @@ class VerifyVendoredZstdArchiveTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             vendor_dir, archive_path, sig_path = self._make_signed_fixture(tmp)
-            (vendor_dir / "release-signing-key.asc").write_text(
-                self.other_pub_asc, encoding="utf-8"
+            (vendor_dir / "release-signing-key.asc").write_bytes(
+                self.other_pub_asc.encode("utf-8")
             )
             self._edit_pin(vendor_dir, lambda d: d.__setitem__("signing_key_sha256", other_key_sha))
             _detach_sign_file(GPG_BIN, self._gpg_home, self.other_fpr, archive_path, sig_path)
@@ -1551,12 +1551,13 @@ class VerifyVendoredZstdArchiveTests(unittest.TestCase):
             proc = self._run_archive(vendor_dir, archive_dir, sig_path)
             self._assert_fails_with(proc, f"{archive_dir}: missing archive file")
 
-        with tempfile.TemporaryDirectory() as tmp:
-            vendor_dir, _, sig_path = self._make_signed_fixture(tmp)
-            archive_fifo = Path(tmp) / "archive.fifo"
-            os.mkfifo(archive_fifo)
-            proc = self._run_archive(vendor_dir, archive_fifo, sig_path)
-            self._assert_fails_with(proc, f"{archive_fifo}: missing archive file")
+        if hasattr(os, "mkfifo"):
+            with tempfile.TemporaryDirectory() as tmp:
+                vendor_dir, _, sig_path = self._make_signed_fixture(tmp)
+                archive_fifo = Path(tmp) / "archive.fifo"
+                os.mkfifo(archive_fifo)
+                proc = self._run_archive(vendor_dir, archive_fifo, sig_path)
+                self._assert_fails_with(proc, f"{archive_fifo}: missing archive file")
 
     def test_missing_pinned_vendored_file_in_archive_mode_fails(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
