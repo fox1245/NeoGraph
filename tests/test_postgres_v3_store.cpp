@@ -1549,18 +1549,18 @@ TEST_F(PostgresV3StoreDbTest, AReadsWideningOfASegmentMissedAtTheLargestSequence
         request.runs = {"missed-far"};
         PostgresSeededLayout seed(layout, mv3::kOwner);
         seed.read_snapshot(c.get(), codec, request, PostgresReadForm::Closed, {}, true);
-        const rv3::SegmentKey far{rv3::StreamKind::Run, *run, std::numeric_limits<std::uint64_t>::max()};
+        const rv3::SegmentKey distant_key{rv3::StreamKind::Run, *run, std::numeric_limits<std::uint64_t>::max()};
         try {
-            (void)seed.open_point_read_source(far)->fetch(std::array{far});
+            (void)seed.open_point_read_source(distant_key)->fetch(std::array{distant_key});
             return std::string("the closed read answered a segment its rows do not hold");
         } catch (const PostgresReadMiss&) {
         }
         const PostgresReadWidening widen = seed.widening(codec);
         const std::uint64_t        bound = std::max<std::uint64_t>(1, codec.longest_frame()) + 1;
         const auto held = static_cast<std::uint64_t>(std::count_if(widen.segments.begin(), widen.segments.end(), [&](const auto& k) {
-            return k.kind == far.kind && k.subject == far.subject;
+            return k.kind == distant_key.kind && k.subject == distant_key.subject;
         }));
-        if (!widen.segments.count(far)) return std::string("the missed segment is not asked again");
+        if (!widen.segments.count(distant_key)) return std::string("the missed segment is not asked again");
         return held <= bound ? std::string("bounded") : std::to_string(held) + " keys, above " + std::to_string(bound);
     });
     EXPECT_EQ(outcome, "bounded");

@@ -100,35 +100,66 @@ if(NOT TARGET neomcp::core)
     set(NEOMCP_JWT OFF)
     set(NEOMCP_CLIENT_OAUTH_LOOPBACK OFF)
 
+    if(NOT NEOGRAPH_NEOMCP_SOURCE_DIR AND NOT NEOGRAPH_FETCH_NEOMCP)
+        foreach(_var IN LISTS _neograph_neomcp_saved_vars)
+            if(_neograph_had_${_var})
+                set(${_var} "${_neograph_saved_${_var}}")
+            else()
+                unset(${_var})
+            endif()
+            unset(_neograph_had_${_var})
+            unset(_neograph_saved_${_var})
+        endforeach()
+        unset(_neograph_neomcp_saved_vars)
+        message(FATAL_ERROR
+            "neomcp target not found. Set NEOGRAPH_NEOMCP_SOURCE_DIR or enable NEOGRAPH_FETCH_NEOMCP.")
+    endif()
+
+    include(FetchContent)
+    if(POLICY CMP0135)
+        cmake_policy(SET CMP0135 NEW)
+    endif()
+    set(_neograph_fc_url_opts "")
+    if(CMAKE_VERSION VERSION_GREATER_EQUAL 3.24)
+        set(_neograph_fc_url_opts DOWNLOAD_EXTRACT_TIMESTAMP TRUE)
+    endif()
+
+    # Pre-declare neomcp's transitive FetchContent dependencies as pinned HTTPS
+    # archive URLs matching neomcp v0.4.0 (cmake/NeomcpRe2.cmake: Abseil
+    # 20260817.0, RE2 2025-11-05; cmake/NeomcpHttplib.cmake: cpp-httplib 0.67.0).
+    # CMake's first-declaration-wins rule avoids invoking git-remote-https, which
+    # inherits LD_LIBRARY_PATH in manylinux wheel builds where bundled libcurl
+    # intentionally omits distro CA paths.
+    if(NOT TARGET re2::re2)
+        if(NOT TARGET absl::base)
+            FetchContent_Declare(neomcp_abseil
+                URL "https://github.com/abseil/abseil-cpp/archive/2065f4ded0558c6f89fee67c8e5228feb4eb960e.tar.gz"
+                ${_neograph_fc_url_opts})
+        endif()
+        FetchContent_Declare(neomcp_re2
+            URL "https://github.com/google/re2/archive/927f5d53caf8111721e734cf24724686bb745f55.tar.gz"
+            ${_neograph_fc_url_opts})
+    endif()
+    if(NOT TARGET neomcp_httplib)
+        FetchContent_Declare(neomcp_httplib
+            URL "https://github.com/yhirose/cpp-httplib/archive/7800c3dc5b33285cbb18baa5998de4ff7ef63515.tar.gz"
+            SOURCE_SUBDIR no-cmake-project-here
+            ${_neograph_fc_url_opts})
+    endif()
+
     if(NEOGRAPH_NEOMCP_SOURCE_DIR)
         add_subdirectory("${NEOGRAPH_NEOMCP_SOURCE_DIR}"
             "${CMAKE_CURRENT_BINARY_DIR}/neomcp" EXCLUDE_FROM_ALL)
         set(_neograph_neomcp_dir "${NEOGRAPH_NEOMCP_SOURCE_DIR}")
     else()
-        if(NOT NEOGRAPH_FETCH_NEOMCP)
-            foreach(_var IN LISTS _neograph_neomcp_saved_vars)
-                if(_neograph_had_${_var})
-                    set(${_var} "${_neograph_saved_${_var}}")
-                else()
-                    unset(${_var})
-                endif()
-                unset(_neograph_had_${_var})
-                unset(_neograph_saved_${_var})
-            endforeach()
-            unset(_neograph_neomcp_saved_vars)
-            message(FATAL_ERROR
-                "neomcp target not found. Set NEOGRAPH_NEOMCP_SOURCE_DIR or enable NEOGRAPH_FETCH_NEOMCP.")
-        endif()
-        include(FetchContent)
-        if(POLICY CMP0135)
-            cmake_policy(SET CMP0135 NEW)
-        endif()
         FetchContent_Declare(neograph_neomcp
-            URL "https://github.com/fox1245/neomcp/archive/${NEOGRAPH_NEOMCP_REVISION}.tar.gz")
+            URL "https://github.com/fox1245/neomcp/archive/${NEOGRAPH_NEOMCP_REVISION}.tar.gz"
+            ${_neograph_fc_url_opts})
         FetchContent_MakeAvailable(neograph_neomcp)
         set(_neograph_neomcp_dir "${neograph_neomcp_SOURCE_DIR}")
         set_property(DIRECTORY "${_neograph_neomcp_dir}" PROPERTY EXCLUDE_FROM_ALL TRUE)
     endif()
+    unset(_neograph_fc_url_opts)
 
     foreach(_var IN LISTS _neograph_neomcp_saved_vars)
         if(_neograph_had_${_var})

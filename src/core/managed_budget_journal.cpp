@@ -275,22 +275,23 @@ bool checkpoint_blob_values_equal_nodes(neograph::detail::JsonNode at_left,
             JsonNode::ObjectCursor objects[2];
         };
     };
-    std::array<Frame, kCheckpointBlobCompareInlineFrames> near;
-    std::vector<Frame>                                    far;
+    std::array<Frame, kCheckpointBlobCompareInlineFrames> inline_frames;
+    std::vector<Frame>                                    overflow_frames;
     std::size_t                                           depth = 0;
     // A new innermost frame. Each iterator is assigned whole, which makes the member that holds it the one
     // the union holds.
     const auto open = [&](bool object) -> Frame& {
-        Frame& frame = depth < near.size() ? near[depth] : far.emplace_back();
+        Frame& frame = depth < inline_frames.size() ? inline_frames[depth] : overflow_frames.emplace_back();
         ++depth;
         frame.object = object;
         return frame;
     };
     const auto innermost = [&]() -> Frame& {
-        return depth <= near.size() ? near[depth - 1] : far[depth - 1 - near.size()];
+        return depth <= inline_frames.size() ? inline_frames[depth - 1]
+                                             : overflow_frames[depth - 1 - inline_frames.size()];
     };
     const auto close = [&] {
-        if (depth > near.size()) far.pop_back();
+        if (depth > inline_frames.size()) overflow_frames.pop_back();
         --depth;
     };
     for (;;) {
