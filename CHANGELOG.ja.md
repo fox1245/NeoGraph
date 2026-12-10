@@ -1,4 +1,4 @@
-<!-- neograph-i18n: source=CHANGELOG.md locale=ja source_sha256=2376bc6ec68c440439aa42fc0e59bda74a88d6b29db20f00d50f0867a425f1e8 -->
+<!-- neograph-i18n: source=CHANGELOG.md locale=ja source_sha256=5d628ed1ff9283f16659eafc471759999cf62a376b6b1efacade496040610e64 -->
 # 変更履歴
 
 **Languages:** [English](CHANGELOG.md) | [한국어](CHANGELOG.ko.md) | [日本語](CHANGELOG.ja.md) | [简体中文](CHANGELOG.zh-CN.md)
@@ -12,6 +12,8 @@ NeoGraph に対するすべての重要な変更は、このファイルに記�
 ---
 
 ## [未リリース]
+
+## [0.17.0] - 2026-12-10
 
 ### 追加
 - **`SqliteCheckpointStore` 向けの宣言的 `CheckpointDurability`（既定の `PerStep` とオプトインの `AtBarriers`）。** `CheckpointStore` に `durability()`、`commit_step_interior(...)`、`sync_barrier()` / `sync_barrier_async()` を追加し、`SqliteCheckpointStore::Options`（および Python の `CheckpointDurability` と `SqliteCheckpointStore(..., durability=...)`）に `CheckpointDurability::AtBarriers` を追加しました。既定の `PerStep` はすべての SQLite WAL コミットを `PRAGMA synchronous = FULL` のまま追加の `PRAGMA` 文なしで実行し、`AtBarriers` は内部ステップ境界コミット（`commit_step_interior(..., barrier=false)`）のみを `NORMAL` に遅延させ、すべての永続性バリア（実行終了、ステップ上限、予算枯渇、割り込み、捕捉済みセーフポイント、`HookPhase::CheckpointPublished` フック、managed-budget・ブローカー・直接の外部効果、`BeforeToolExecution`/`BeforeProviderRequest` フック、A2A 呼び出し、`ArtifactProvider` start/poll、および内部以外のストア書き込み）で `FULL` 同期します。`ProgramRuntime` は `CheckpointDurability::PerStep` のみを受け入れ `AtBarriers` に対して `std::invalid_argument` を送出し、`InMemoryCheckpointStore`、`PostgresCheckpointStore`、`GrpcCheckpointStore`、および WebAssembly/JavaScript ホストストアは `PerStep` のままです。

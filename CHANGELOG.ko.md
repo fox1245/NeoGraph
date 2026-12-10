@@ -1,4 +1,4 @@
-<!-- neograph-i18n: source=CHANGELOG.md locale=ko source_sha256=2376bc6ec68c440439aa42fc0e59bda74a88d6b29db20f00d50f0867a425f1e8 -->
+<!-- neograph-i18n: source=CHANGELOG.md locale=ko source_sha256=5d628ed1ff9283f16659eafc471759999cf62a376b6b1efacade496040610e64 -->
 # 변경 로그
 
 **Languages:** [English](CHANGELOG.md) | [한국어](CHANGELOG.ko.md) | [日本語](CHANGELOG.ja.md) | [简体中文](CHANGELOG.zh-CN.md)
@@ -12,6 +12,8 @@ NeoGraph에 대한 모든 주요 변경 사항은 이 파일에 기록됩니다.
 ---
 
 ## [Unreleased]
+
+## [0.17.0] - 2026-12-10
 
 ### 추가됨
 - **`SqliteCheckpointStore`용 선언적 `CheckpointDurability`(`PerStep` 기본값 및 `AtBarriers`).** `CheckpointStore`에 `durability()`, `commit_step_interior(...)`, `sync_barrier()` / `sync_barrier_async()`가 추가되었고 `SqliteCheckpointStore::Options`(및 Python `CheckpointDurability`, `SqliteCheckpointStore(..., durability=...)`)에 옵트인 `CheckpointDurability::AtBarriers`가 추가되었습니다. 기본 `PerStep`은 모든 SQLite WAL 커밋을 `PRAGMA synchronous = FULL`로 유지하고 추가 `PRAGMA` 문을 실행하지 않으며, `AtBarriers`는 내부 스텝 경계 커밋(`commit_step_interior(..., barrier=false)`)에서만 `NORMAL`로 지연하고 모든 영속성 배리어(실행 종료, 스텝 상한, 예산 소진, 인터럽트, 캡처된 safe point, `HookPhase::CheckpointPublished` 훅, managed-budget·broker·직접 외부 효과, `BeforeToolExecution`/`BeforeProviderRequest` 훅, A2A 호출, `ArtifactProvider` start/poll, 비내부 저장소 쓰기)에서 `FULL`로 동기화합니다. `ProgramRuntime`은 `CheckpointDurability::PerStep`만 허용해 `AtBarriers`에서 `std::invalid_argument`를 던지며, `InMemoryCheckpointStore`, `PostgresCheckpointStore`, `GrpcCheckpointStore` 및 WebAssembly/JavaScript 호스트 저장소는 `PerStep`을 유지합니다.
