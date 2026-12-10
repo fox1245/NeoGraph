@@ -100,6 +100,12 @@ if(TARGET neograph::program)
         target_link_libraries(_neograph PRIVATE neograph::program_sqlite neograph::sqlite)
         target_compile_definitions(_neograph PRIVATE NEOGRAPH_PYBIND_HAS_PROGRAM_SQLITE)
     endif()
+    # Durable PostgreSQL Program stores (PostgresProgramStore / PostgresProgramTransitionStore
+    # and LocalProgramHost(postgres_connection_string=...)) when -DNEOGRAPH_BUILD_POSTGRES=ON.
+    if(TARGET neograph::program_postgres AND TARGET neograph::postgres)
+        target_link_libraries(_neograph PRIVATE neograph::program_postgres neograph::postgres)
+        target_compile_definitions(_neograph PRIVATE NEOGRAPH_PYBIND_HAS_PROGRAM_POSTGRES)
+    endif()
 endif()
 
 # MCP client (Model Context Protocol). Bound only when neograph::mcp was

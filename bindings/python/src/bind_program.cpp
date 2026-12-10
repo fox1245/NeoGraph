@@ -13,6 +13,11 @@
 #include <neograph/program/sqlite_store.h>
 #include <neograph/program/sqlite_transition_store.h>
 #endif
+#ifdef NEOGRAPH_PYBIND_HAS_PROGRAM_POSTGRES
+#include <neograph/graph/postgres_checkpoint.h>
+#include <neograph/program/postgres_store.h>
+#include <neograph/program/postgres_transition_store.h>
+#endif
 
 #include "program/provider_binding.h"
 
@@ -302,6 +307,32 @@ public:
         return *this;
     }
 
+    ProgramRegistryBuilderBinding& add_core_endpoint_node(
+        const std::string& type,
+        std::string semantic_version,
+        std::string implementation_digest,
+        std::vector<std::string> capabilities,
+        std::vector<std::string> effects,
+        ExecutionGuarantee guarantee,
+        std::optional<std::string> provider) {
+        require_open();
+        auto manifest = registered_manifest(ExecutableKind::Node, type,
+                                            std::move(semantic_version),
+                                            std::move(implementation_digest),
+                                            std::move(capabilities), std::move(effects),
+                                            guarantee);
+        if (provider) {
+            const auto found = providers_.find(*provider);
+            if (found == providers_.end())
+                throw py::value_error("add_core_endpoint_node: provider '" + *provider +
+                                      "' is not registered; call add_provider(\"" + *provider +
+                                      "\", ...) first");
+            manifest.required_executables = {found->second};
+        }
+        builder_->add_core_endpoint_node(std::move(manifest), {});
+        return *this;
+    }
+
     ProgramRegistryBuilderBinding& add_registered_reducer(
         const std::string& name,
         std::string semantic_version,
@@ -497,11 +528,31 @@ struct HostStores {
 #endif
 };
 
-// In memory by default. With a directory, every store is a SQLite file in it
-// and runs survive the process: program.db, checkpoints.db, provider_calls.db.
+// In memory by default. With sqlite_directory, stores live in SQLite files there:
+// program.db, checkpoints.db, provider_calls.db. With postgres_connection_string,
+// program, transition, and checkpoint stores live in PostgreSQL.
 HostStores host_stores(const std::optional<std::string>& directory,
+                       const std::optional<std::string>& postgres_connection_string,
                        const std::shared_ptr<sp::NativeArchive>& archive) {
+    if (directory && postgres_connection_string) {
+        throw py::value_error(
+            "LocalProgramHost accepts either sqlite_directory or postgres_connection_string, "
+            "not both");
+    }
     HostStores stores;
+    if (postgres_connection_string) {
+#ifdef NEOGRAPH_PYBIND_HAS_PROGRAM_POSTGRES
+        py::gil_scoped_release release;
+        stores.program     = std::make_shared<PostgreSQLProgramStore>(*postgres_connection_string);
+        stores.transitions = std::make_shared<PostgreSQLProgramTransitionStore>(*postgres_connection_string);
+        stores.checkpoints = std::make_shared<graph::PostgresCheckpointStore>(
+            *postgres_connection_string, static_cast<std::size_t>(4));
+        return stores;
+#else
+        throw py::value_error(
+            "postgres_connection_string needs neograph_engine built with NEOGRAPH_BUILD_POSTGRES");
+#endif
+    }
     if (!directory) {
         stores.program     = std::make_shared<InMemoryProgramStore>();
         stores.transitions = std::make_shared<InMemoryProgramTransitionStore>();
@@ -644,7 +695,9 @@ public:
                      std::size_t soundness_state_cap,
                      py::object failure_text_redactor,
                      bool fork_may_resend_provider_calls,
-                     std::uint64_t max_supported_child_depth = MAX_SUPPORTED_CHILD_DEPTH)
+                     std::uint64_t max_supported_child_depth = MAX_SUPPORTED_CHILD_DEPTH,
+                     std::optional<std::string> postgres_connection_string = std::nullopt,
+                     bool price_provider_calls = true)
         : registry_(std::move(registry)),
           owner_scope_(std::move(owner_scope)),
           compiler_build_id_(std::move(compiler_build_id)),
@@ -655,7 +708,7 @@ public:
               registry_, compiler_config(compiler_build_id_, javascript_limits, require_acyclic,
                                          false, soundness_check, soundness_state_cap,
                                          max_supported_child_depth_))),
-          stores_(host_stores(sqlite_directory, native_history_archive)),
+          stores_(host_stores(sqlite_directory, postgres_connection_string, native_history_archive)),
           runtime_bindings_(std::make_shared<HostRuntimeBindings>()) {
         std::optional<NodeContext> node_context;
         if (!node_context_object.is_none()) {
@@ -682,6 +735,9 @@ public:
             throw py::value_error(
                 "a durable host that binds a provider needs native_history_archive=...: its "
                 "provider-call journal keeps every outcome under the archive's native custody");
+        if (!price_provider_calls && (!node_context || !sqlite_directory))
+            throw py::value_error(
+                "price_provider_calls=False requires node_context=... and sqlite_directory=...");
         CatalogConfig catalog{stores_.program, registry_, std::make_shared<EngineGenerationCache>(),
                               compiler_build_id_};
         catalog.worker_count = worker_count;
@@ -799,12 +855,17 @@ public:
                 // The journal keys the deployment by the label, never by the key.
                 const auto deployment = neograph::program::detail::provider_deployment_identity(label);
                 config.core_provider_call_resolver =
-                    [journal = stores_.journal, deployment](const ProgramCoreProviderCallContext& context)
+                    [journal = stores_.journal, deployment, price_provider_calls](
+                        const ProgramCoreProviderCallContext& context)
                     -> std::optional<ProgramCoreProviderCallBinding> {
-                    return journal->bind_priced(context, deployment);
+                    return price_provider_calls
+                        ? journal->bind_priced(context, deployment)
+                        : journal->bind(context, deployment);
                 };
                 config.core_provider_calls_journaled = true;
             }
+#else
+            (void)price_provider_calls;
 #endif
             if (!config.core_provider_call_resolver) {
                 config.core_provider_call_resolver = [](const ProgramCoreProviderCallContext& context)
@@ -927,6 +988,31 @@ public:
         }
     }
 
+    ProgramHandle reconcile(std::string run_id,
+                            ProgramEffectReconciliation resolution,
+                            py::object result,
+                            std::optional<std::string> pending_id,
+                            std::string trace_id) {
+        std::optional<json> owned_result;
+        if (!result.is_none()) owned_result = py_to_json(result);
+        py::gil_scoped_release release;
+        auto exact_id = pending_id ? std::move(*pending_id)
+                                   : reconcilable_pending_effect_id(run_id);
+        try {
+            return runtime_->reconcile(
+                owner_scope_, run_id,
+                ProgramEffectResolution{std::move(exact_id), resolution,
+                                        std::move(owned_result), std::move(trace_id), {}});
+        } catch (const ProgramDiagnosticError& error) {
+            if (error.diagnostic().code != "P_RUN_NOT_FOUND" || durable_) throw;
+            auto diagnostic    = error.diagnostic();
+            diagnostic.message = "run '" + run_id +
+                "' was not found in this LocalProgramHost; runs are kept in memory by the "
+                "host that started them";
+            throw ProgramDiagnosticError(std::move(diagnostic));
+        }
+    }
+
     // Fork a paused run into a new run of `version` that answers its pending
     // call with `value` (#390). Without checkpoint_id, the source run's exact
     // checkpoint is forked; without pending_id, its single awaiting call.
@@ -1013,6 +1099,37 @@ public:
             }(runtime_, owner_scope_, std::move(run_id),
               ProgramResume{std::move(owned_value), std::move(trace_id), {},
                             std::move(exact_id)}));
+    }
+
+    py::object reconcile_async(std::string run_id,
+                               ProgramEffectReconciliation resolution,
+                               py::object result,
+                               std::optional<std::string> pending_id,
+                               std::string trace_id) {
+        std::optional<json> owned_result;
+        if (!result.is_none()) owned_result = py_to_json(result);
+        return spawn_program_async(
+            [](std::shared_ptr<ProgramRuntime> runtime,
+               std::shared_ptr<ProgramTransitionStore> transitions,
+               std::string owner_scope,
+               std::string id,
+               std::optional<std::string> pending_id_opt,
+               ProgramEffectReconciliation res_kind,
+               std::optional<json> res_json,
+               std::string tr_id) -> asio::awaitable<ProgramHandle> {
+                std::string exact_id;
+                if (pending_id_opt) {
+                    exact_id = std::move(*pending_id_opt);
+                } else {
+                    const auto record = co_await transitions->load(owner_scope, id);
+                    exact_id = pick_reconcilable_pending_effect_id(record);
+                }
+                co_return co_await runtime->reconcile_async(
+                    std::move(owner_scope), std::move(id),
+                    ProgramEffectResolution{std::move(exact_id), res_kind,
+                                            std::move(res_json), std::move(tr_id), {}});
+            }(runtime_, stores_.transitions, owner_scope_, std::move(run_id),
+              std::move(pending_id), resolution, std::move(owned_result), std::move(trace_id)));
     }
 
     ModuleLinkReceipt bind_child(const ProgramVersion& parent,
@@ -1434,6 +1551,28 @@ private:
                               "(or result.interrupt.pending_effect.call_id)");
     }
 
+    static std::string pick_reconcilable_pending_effect_id(
+        const std::optional<ProgramRunRecord>& record) {
+        if (!record) return {};
+        const auto state = record->continuation().state;
+        if (state != ContinuationState::Interrupted &&
+            state != ContinuationState::AmbiguousEffect) {
+            return {};
+        }
+        const auto effect = record->pending_effect();
+        if (!effect) return {};
+        if (effect->state() == ProgramPendingState::Awaiting ||
+            effect->state() == ProgramPendingState::Ambiguous) {
+            return effect->call_id();
+        }
+        return {};
+    }
+
+    std::string reconcilable_pending_effect_id(const std::string& run_id) const {
+        const auto record = BlockingProgramTransitionStore(stores_.transitions).load(owner_scope_, run_id);
+        return pick_reconcilable_pending_effect_id(record);
+    }
+
     RegistrySnapshot registry_;
     std::string owner_scope_;
     std::string compiler_build_id_;
@@ -1642,6 +1781,18 @@ void init_program(py::module_& m) {
              py::arg("execution_guarantee") = ExecutionGuarantee::Strict,
              py::arg("provider") = py::none(),
              py::return_value_policy::reference_internal)
+        .def("add_core_endpoint_node", &ProgramRegistryBuilderBinding::add_core_endpoint_node,
+             py::arg("type_name"), py::arg("semantic_version"),
+             py::arg("implementation_digest"),
+             py::arg("required_capabilities") = std::vector<std::string>{},
+             py::arg("declared_effects") = std::vector<std::string>{},
+             py::arg("execution_guarantee") = ExecutionGuarantee::Strict,
+             py::arg("provider") = py::none(),
+             py::return_value_policy::reference_internal,
+             "Register a built-in SchemaProvider endpoint node (embed, image_generate, "
+             "image_edit, audio_speech, audio_transcription, video_generate, job_submit, "
+             "job_collect) with no channel effect contract, so channel analysis skips its "
+             "configured channels while calls route through the Core provider broker.")
         .def("add_registered_reducer", &ProgramRegistryBuilderBinding::add_registered_reducer,
              py::arg("name"), py::arg("semantic_version"),
              py::arg("implementation_digest"),
@@ -1785,6 +1936,14 @@ void init_program(py::module_& m) {
         .value("Awaiting", ProgramPendingState::Awaiting).value("Consumed", ProgramPendingState::Consumed)
         .value("Expired", ProgramPendingState::Expired).value("Cancelled", ProgramPendingState::Cancelled)
         .value("Ambiguous", ProgramPendingState::Ambiguous);
+    py::enum_<ProgramEffectIdempotency>(m, "ProgramEffectIdempotency")
+        .value("Idempotent", ProgramEffectIdempotency::Idempotent)
+        .value("NonIdempotent", ProgramEffectIdempotency::NonIdempotent);
+    py::enum_<ProgramEffectReconciliation>(m, "ProgramEffectReconciliation")
+        .value("None_", ProgramEffectReconciliation::None)
+        .value("Completed", ProgramEffectReconciliation::Completed)
+        .value("Failed", ProgramEffectReconciliation::Failed)
+        .value("Unknown", ProgramEffectReconciliation::Unknown);
     py::class_<ProgramPendingInput>(m, "ProgramPendingInput")
         .def_property_readonly("operation_id", &ProgramPendingInput::operation_id)
         .def_property_readonly("call_id", &ProgramPendingInput::call_id)
@@ -1805,7 +1964,17 @@ void init_program(py::module_& m) {
         .def_property_readonly("operation_id", &ProgramPendingEffect::operation_id)
         .def_property_readonly("call_id", &ProgramPendingEffect::call_id)
         .def_property_readonly("effect_id", &ProgramPendingEffect::effect_id)
+        .def_property_readonly("idempotency", &ProgramPendingEffect::idempotency)
         .def_property_readonly("state", &ProgramPendingEffect::state)
+        .def_property_readonly("reconciliation", &ProgramPendingEffect::reconciliation)
+        .def_property_readonly("reconciled_result", [](const ProgramPendingEffect& value) -> py::object {
+            auto res = value.reconciled_result();
+            return res ? json_to_py(*res) : py::none();
+        })
+        .def_property_readonly("core_node", &ProgramPendingEffect::core_node)
+        .def_property_readonly("core_interrupt_value", [](const ProgramPendingEffect& value) {
+            return json_to_py(value.core_interrupt_value());
+        })
         .def_property_readonly("payload", [](const ProgramPendingEffect& value) { return json_to_py(value.payload()); })
         .def_property_readonly("result_schema", [](const ProgramPendingEffect& value) { return json_to_py(value.result_schema()); })
         .def_property_readonly("expires_at_unix_ms", &ProgramPendingEffect::expires_at_unix_ms)
@@ -2906,32 +3075,159 @@ void init_program(py::module_& m) {
         .def_static("parse", &ProgramActivation::parse)
         .def("serialize_canonical", &ProgramActivation::serialize_canonical);
 
+#ifdef NEOGRAPH_PYBIND_HAS_PROGRAM_POSTGRES
+    py::class_<PostgreSQLProgramStore, std::shared_ptr<PostgreSQLProgramStore>>(
+        m, "PostgresProgramStore",
+        "Transactional PostgreSQL-backed durable ProgramStore (immutable bundles, "
+        "versions, and owner-scoped activations).")
+        .def(py::init([](const std::string& connection_string) {
+                 py::gil_scoped_release release;
+                 return std::make_shared<PostgreSQLProgramStore>(connection_string);
+             }),
+             py::arg("connection_string"),
+             "Libpq connection URI or keyword string.")
+        .def("publish_admitted",
+             [](PostgreSQLProgramStore& self, const ProgramBundle& bundle,
+                const ProgramVersion& version) {
+                 py::gil_scoped_release release;
+                 self.publish_admitted_sync(bundle, version);
+             },
+             py::arg("bundle"), py::arg("version"))
+        .def("get_bundle",
+             [](const PostgreSQLProgramStore& self, const std::string& owner_scope,
+                const std::string& id) {
+                 py::gil_scoped_release release;
+                 return self.get_bundle_sync(owner_scope, id);
+             },
+             py::arg("owner_scope"), py::arg("bundle_id"))
+        .def("get_version",
+             [](const PostgreSQLProgramStore& self, const std::string& owner_scope,
+                const std::string& id) {
+                 py::gil_scoped_release release;
+                 return self.get_version_sync(owner_scope, id);
+             },
+             py::arg("owner_scope"), py::arg("version_id"))
+        .def("get_activation",
+             [](const PostgreSQLProgramStore& self, const std::string& owner_scope) {
+                 py::gil_scoped_release release;
+                 return self.get_activation_sync(owner_scope);
+             },
+             py::arg("owner_scope"))
+        .def("list_versions",
+             [](const PostgreSQLProgramStore& self, const std::string& owner_scope) {
+                 py::gil_scoped_release release;
+                 return self.list_versions_sync(owner_scope);
+             },
+             py::arg("owner_scope"))
+        .def("compare_activate",
+             [](PostgreSQLProgramStore& self, const std::string& owner_scope,
+                std::uint64_t expected_generation, const std::string& version_id,
+                const std::string& policy_snapshot_hash) {
+                 py::gil_scoped_release release;
+                 return self.compare_activate_sync(owner_scope, expected_generation,
+                                                   version_id, policy_snapshot_hash);
+             },
+             py::arg("owner_scope"), py::arg("expected_generation"),
+             py::arg("version_id"), py::arg("policy_snapshot_hash"));
+
+    py::class_<PostgreSQLProgramTransitionStore, std::shared_ptr<PostgreSQLProgramTransitionStore>>(
+        m, "PostgresProgramTransitionStore",
+        "Durable owner-scoped ProgramTransitionStore backed by PostgreSQL transactions "
+        "with CAS head publication, run records, lineages, and generations.")
+        .def(py::init([](const std::string& connection_string,
+                         bool batched_publication,
+                         bool use_pipeline) {
+                 PostgreSQLProgramTransitionStore::Options options;
+                 options.batched_publication = batched_publication;
+                 options.use_pipeline = use_pipeline;
+                 py::gil_scoped_release release;
+                 return std::make_shared<PostgreSQLProgramTransitionStore>(
+                     connection_string, options);
+             }),
+             py::arg("connection_string"),
+             py::arg("batched_publication") = true,
+             py::arg("use_pipeline") = true,
+             "Open or initialize the PostgreSQL transition store schema.")
+        .def("load",
+             [](const PostgreSQLProgramTransitionStore& self, const std::string& owner_scope,
+                const std::string& run_id) {
+                 py::gil_scoped_release release;
+                 return self.load_sync(owner_scope, run_id);
+             },
+             py::arg("owner_scope"), py::arg("run_id"))
+        .def("load_lineage",
+             [](const PostgreSQLProgramTransitionStore& self, const std::string& owner_scope,
+                const std::string& lineage_id) {
+                 py::gil_scoped_release release;
+                 return self.load_lineage_sync(owner_scope, lineage_id);
+             },
+             py::arg("owner_scope"), py::arg("lineage_id"))
+        .def("load_run_lineage",
+             [](const PostgreSQLProgramTransitionStore& self, const std::string& owner_scope,
+                const std::string& run_id) {
+                 py::gil_scoped_release release;
+                 return self.load_run_lineage_sync(owner_scope, run_id);
+             },
+             py::arg("owner_scope"), py::arg("run_id"))
+        .def("load_generation",
+             [](const PostgreSQLProgramTransitionStore& self, const std::string& owner_scope,
+                const std::string& lineage_id, std::uint64_t generation) {
+                 py::gil_scoped_release release;
+                 return self.load_generation_sync(owner_scope, lineage_id, generation);
+             },
+             py::arg("owner_scope"), py::arg("lineage_id"), py::arg("generation"))
+        .def("load_child_syntheses",
+             [](const PostgreSQLProgramTransitionStore& self, const std::string& owner_scope,
+                const std::string& run_id) {
+                 py::gil_scoped_release release;
+                 return self.load_child_syntheses_sync(owner_scope, run_id);
+             },
+             py::arg("owner_scope"), py::arg("run_id"))
+        .def("verify_stored_history",
+             [](const PostgreSQLProgramTransitionStore& self, const std::string& owner_scope,
+                const std::string& run_id) {
+                 py::gil_scoped_release release;
+                 self.verify_stored_history_sync(owner_scope, run_id);
+             },
+             py::arg("owner_scope"), py::arg("run_id"))
+        .def_property_readonly("statements_sent", &PostgreSQLProgramTransitionStore::statements_sent)
+        .def_property_readonly("pipeline_syncs_sent",
+                               &PostgreSQLProgramTransitionStore::pipeline_syncs_sent)
+        .def_property_readonly("late_lock_count", &PostgreSQLProgramTransitionStore::late_lock_count)
+        .def_property_readonly("process_coordination_key",
+                               &PostgreSQLProgramTransitionStore::process_coordination_key);
+#endif
+
     py::class_<LocalProgramHost>(m, "LocalProgramHost",
-        "Owner-scoped in-memory Program compiler, Catalog, and durable runtime. "
-        "It uses the same C++ ProgramRuntime as native callers. Runs live only in "
-        "this host's memory. scheduler_threads sizes the Program scheduler that "
-        "drives concurrent callCore work and deadlines; worker_count sizes each "
-        "Core engine's pool for parallel fan-out inside a graph (1 runs fan-out "
-        "branches on the scheduler thread) and must not exceed an admitted "
-        "Program's max_concurrency. node_context binds a provider to the llm_call "
-        "nodes registered with provider=...; binding_label is its non-secret name in "
-        "Program identities. Bound calls are priced against each run's "
-        "monetary_microunits budget (0 grants nothing). sqlite_directory keeps runs, "
-        "checkpoints and a provider-call journal in SQLite files there, so a run "
-        "survives the process (reconnect, resume). failure_text_redactor is the #364 "
-        "hook for the free text of failure records (see GraphEngine.compile); "
-        "without it no text is written. fork_may_resend_provider_calls (#543): a fork "
-        "repeats the provider calls of its paused invocation, and the provider-call "
-        "journal replays them. When the journal has the source's call at the same "
-        "position but can neither adopt it nor show that the call differs, the fork "
-        "would send a call the provider has probably charged already. False, the default, "
-        "refuses it before it is sent, and the fork fails; True sends it, which the "
-        "provider may charge again, and the handle's notices say so.")
+        "Owner-scoped Program compiler, Catalog, and in-memory or durable runtime. "
+        "It uses the same C++ ProgramRuntime as native callers. By default runs live "
+        "in this host's memory; pass sqlite_directory=... for durable SQLite stores "
+        "and provider-call journal, or postgres_connection_string=... (when built "
+        "with NEOGRAPH_BUILD_POSTGRES=ON, mutually exclusive with sqlite_directory) "
+        "for PostgreSQL Program stores and checkpoints. scheduler_threads sizes the "
+        "Program scheduler that drives concurrent callCore work and deadlines; "
+        "worker_count sizes each Core engine's pool for parallel fan-out inside a "
+        "graph (1 runs fan-out branches on the scheduler thread) and must not exceed "
+        "an admitted Program's max_concurrency. node_context binds a provider to the "
+        "llm_call and SchemaProvider endpoint nodes registered with provider=...; "
+        "binding_label is its non-secret name in Program identities. By default "
+        "(price_provider_calls=True), bound calls are priced against each run's "
+        "monetary_microunits budget (0 grants nothing); pass price_provider_calls=False "
+        "with sqlite_directory=... to bind unpriced endpoint nodes on the SQLite "
+        "provider-call journal. failure_text_redactor is the #364 hook for the free text "
+        "of failure records (see GraphEngine.compile); without it no text is written. "
+        "fork_may_resend_provider_calls (#543): a fork repeats the provider calls of "
+        "its paused invocation, and the provider-call journal replays them. When the "
+        "journal has the source's call at the same position but can neither adopt it "
+        "nor show that the call differs, the fork would send a call the provider has "
+        "probably charged already. False, the default, refuses it before it is sent, "
+        "and the fork fails; True sends it, which the provider may charge again, and "
+        "the handle's notices say so.")
         .def(py::init<RegistrySnapshot, std::string, RunBudget, std::string, std::size_t,
                       std::shared_ptr<sp::NativeArchive>, JavaScriptCompileLimits, bool,
                       std::size_t, py::object, std::optional<std::string>,
                       std::optional<std::string>, bool, std::size_t, py::object, bool,
-                      std::uint64_t>(),
+                      std::uint64_t, std::optional<std::string>, bool>(),
              py::arg("registry"), py::arg("owner_scope"), py::arg("budget_ceiling"),
              py::arg("compiler_build_id") = "neograph-python-program/v1",
              py::arg("scheduler_threads") = 1,
@@ -2946,7 +3242,9 @@ void init_program(py::module_& m) {
              py::arg("soundness_state_cap") = 100000,
              py::arg("failure_text_redactor") = py::none(),
              py::arg("fork_may_resend_provider_calls") = false,
-             py::arg("max_supported_child_depth") = MAX_SUPPORTED_CHILD_DEPTH)
+             py::arg("max_supported_child_depth") = MAX_SUPPORTED_CHILD_DEPTH,
+             py::arg("postgres_connection_string") = py::none(),
+             py::arg("price_provider_calls") = true)
         .def_property_readonly("owner_scope", &LocalProgramHost::owner_scope)
         .def_property_readonly("max_supported_child_depth",
                                &LocalProgramHost::max_supported_child_depth)
@@ -2989,6 +3287,18 @@ void init_program(py::module_& m) {
         .def("resume_async", &LocalProgramHost::resume_async,
              py::arg("run_id"), py::arg("value"), py::arg("pending_id") = py::none(),
              py::arg("trace_id") = "python-program-resume")
+        .def("reconcile", &LocalProgramHost::reconcile,
+             py::arg("run_id"), py::arg("resolution"),
+             py::arg("result") = py::none(), py::arg("pending_id") = py::none(),
+             py::arg("trace_id") = "python-program-reconcile",
+             "Reconcile a pending or ambiguous external effect on an interrupted or "
+             "AmbiguousEffect run. resolution is a ProgramEffectReconciliation value "
+             "(Completed, Failed, or Unknown); pass result for Completed, or None "
+             "for Failed/Unknown. Without pending_id, addresses the run's pending_effect.")
+        .def("reconcile_async", &LocalProgramHost::reconcile_async,
+             py::arg("run_id"), py::arg("resolution"),
+             py::arg("result") = py::none(), py::arg("pending_id") = py::none(),
+             py::arg("trace_id") = "python-program-reconcile")
         .def("fork", &LocalProgramHost::fork,
              py::arg("run_id"), py::arg("value"), py::arg("version"), py::arg("budget"),
              py::arg("input") = py::none(), py::arg("checkpoint_id") = py::none(),

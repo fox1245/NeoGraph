@@ -37,8 +37,8 @@ void init_state(py::module_& m) {
             NodeContext ctx;
             ctx.provider = own_python_provider(std::move(provider));
             // Native Tool values passed directly to the bound constructor
-            // receive the same owned trampoline contract as Python tools.
-            ctx.tools = neograph::ToolSet(wrap_python_tools(py::cast(tools)));
+            // receive the same owned shared contract as Python tools.
+            ctx.tools = neograph::ToolSet(wrap_python_tools_shared(py::cast(tools)));
             ctx.model = model;
             ctx.instructions = instructions;
             ctx.extra_config = py_to_json(extra_config);

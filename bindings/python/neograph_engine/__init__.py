@@ -68,6 +68,14 @@ from ._neograph import (
     HookDefinition,
     HookRuntime,
     HookBoundaryBlocked,
+    HookExecutionState,
+    ExternalEffectReceipt,
+    HookExecutionReceipt,
+    HookOutboxEntry,
+    HookJournal,
+    InMemoryHookJournal,
+    ToolEffectGrantIdentity,
+    ToolEffectBroker,
     create_hook_runtime,
 
     # Long-term memory across conversations (#97)
@@ -521,6 +529,8 @@ try:
         ProgramCoreCheckpointIdentity,
         ProgramPendingInputKind,
         ProgramPendingState,
+        ProgramEffectIdempotency,
+        ProgramEffectReconciliation,
         ProgramPendingInput,
         ProgramPendingEffect,
         ProgramInterrupt,
@@ -586,6 +596,15 @@ try:
 except ImportError:
     _HAVE_POSTGRES = False
 
+try:
+    from ._neograph import (  # noqa: F401
+        PostgresProgramStore,
+        PostgresProgramTransitionStore,
+    )
+    _HAVE_PROGRAM_POSTGRES = True
+except ImportError:
+    _HAVE_PROGRAM_POSTGRES = False
+
 # SqliteCheckpointStore is present when the binding was built with
 # -DNEOGRAPH_BUILD_SQLITE=ON (default ON; libsqlite3 is a tiny,
 # ubiquitous system library). Durable, single-file, cross-process
@@ -595,7 +614,9 @@ try:
     from ._neograph import (  # noqa: F401
         SqliteCheckpointStore,
         SQLiteContextStore,
+        SQLiteHookJournal,
         SQLiteProviderDispatchReceiptStore,
+        SQLiteToolEffectBroker,
     )
     _HAVE_SQLITE = True
 except ImportError:
@@ -1121,6 +1142,14 @@ __all__ = [
     "HookDefinition",
     "HookRuntime",
     "HookBoundaryBlocked",
+    "HookExecutionState",
+    "ExternalEffectReceipt",
+    "HookExecutionReceipt",
+    "HookOutboxEntry",
+    "HookJournal",
+    "InMemoryHookJournal",
+    "ToolEffectGrantIdentity",
+    "ToolEffectBroker",
     "create_hook_runtime",
     "NodeFactory",
     "ReducerRegistry",
@@ -1159,11 +1188,19 @@ if _HAVE_A2A:
 if _HAVE_POSTGRES:
     __all__.append("PostgresCheckpointStore")
 
+if _HAVE_PROGRAM_POSTGRES:
+    __all__.extend([
+        "PostgresProgramStore",
+        "PostgresProgramTransitionStore",
+    ])
+
 if _HAVE_SQLITE:
     __all__.extend([
         "SqliteCheckpointStore",
         "SQLiteContextStore",
+        "SQLiteHookJournal",
         "SQLiteProviderDispatchReceiptStore",
+        "SQLiteToolEffectBroker",
     ])
 
 if _HAVE_PROGRAM:
@@ -1198,6 +1235,8 @@ if _HAVE_PROGRAM:
         "ProgramCoreCheckpointIdentity",
         "ProgramPendingInputKind",
         "ProgramPendingState",
+        "ProgramEffectIdempotency",
+        "ProgramEffectReconciliation",
         "ProgramPendingInput",
         "ProgramPendingEffect",
         "ProgramInterrupt",

@@ -42,13 +42,17 @@ neograph::json py_to_json(py::handle obj);
 /// scalars, ``list`` for arrays, ``dict`` for objects.
 py::object json_to_py(const neograph::json& j);
 
-/// Wrap each item in a Python list as a unique_ptr<Tool> backed by a
-/// PyToolOwner trampoline. Defined in bind_node.cpp where the
-/// PyToolOwner class itself lives (anonymous-namespace local).
-/// GraphEngine.compile() in bind_graph.cpp uses this to materialize
-/// the `_pytools` attribute attached to the Python NodeContext wrapper.
-std::vector<std::unique_ptr<neograph::Tool>>
-wrap_python_tools(py::handle tools_list);
+/// Resolve a Python Tool or native C++ Tool into a shared_ptr<neograph::Tool>.
+/// For Python Tool instances, reuses an existing PyToolOwner when still live
+/// via a weak_ptr capsule stored on the Python object so GraphEngine.compile()
+/// and SQLiteToolEffectBroker share exact Tool* pointer identity without cycles.
+std::shared_ptr<neograph::Tool>
+resolve_python_tool_shared(py::handle tool, bool require_stable_identity = false);
+
+/// Wrap each item in a Python list as a shared_ptr<Tool> (preserving native
+/// C++ tools like MCPTool and reusing cached PyToolOwner instances).
+std::vector<std::shared_ptr<neograph::Tool>>
+wrap_python_tools_shared(py::handle tools_list);
 /// Register a Python node factory owned by one engine registry.
 void register_scoped_python_node(graph::GraphRegistry& registry, const std::string& type,
                                  py::function factory);
