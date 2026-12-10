@@ -3,230 +3,230 @@
  "neograph": "0.17.0",
  "python_module": "0.17.0",
  "schemaprovider": "a27a3deb406589d3fcf0f2cd5a89ba0397661238",
- "commit": "11e4be6682cc63bdeacd4e9c6dfe37aecd2d54fc",
- "tree": "3e3bdf86470106f109708f6f45f6cff77d6efe927dd65a0612356a6e53d0bea3",
+ "commit": "be19f934076bcd4f8fd6a66deaed74af9ab91d4e",
+ "tree": "adc5032c9b9d719e305f4b04a542eda0cfae9f3ec80388537d2673653fe9b96d",
  "dirty": false,
- "finished": "2026-12-10T02:23:48Z",
- "seconds": 432.7,
+ "finished": "2026-12-10T04:41:05Z",
+ "seconds": 361.7,
  "cases": {
   "cpp:LiveCatalogue.RefreshFromEveryListing": {
    "status": "passed",
-   "seconds": 5.04,
+   "seconds": 5.42,
    "message": ""
   },
   "cpp:LiveCatalogue.UnlistedModelIsSent": {
    "status": "passed",
-   "seconds": 0.29,
+   "seconds": 0.3,
    "message": ""
   },
   "cpp:LiveEndpoints.AnthropicBatchLifecycle": {
    "status": "passed",
-   "seconds": 29.47,
+   "seconds": 3.95,
    "message": ""
   },
   "cpp:LiveEndpoints.AnthropicTokenCount": {
    "status": "passed",
-   "seconds": 0.32,
+   "seconds": 0.33,
    "message": ""
   },
   "cpp:LiveEndpoints.EndpointNodesInAGraph": {
    "status": "passed",
-   "seconds": 1.18,
+   "seconds": 0.8,
    "message": ""
   },
   "cpp:LiveEndpoints.GeminiFileInAGenerateRequest": {
    "status": "passed",
-   "seconds": 5.17,
+   "seconds": 4.53,
    "message": ""
   },
   "cpp:LiveEndpoints.OpenAIBatchFromAnUploadedFile": {
    "status": "passed",
-   "seconds": 3.17,
+   "seconds": 2.59,
    "message": ""
   },
   "cpp:LiveEndpoints.OpenAIEmbeddings": {
    "status": "passed",
-   "seconds": 0.89,
+   "seconds": 0.61,
    "message": ""
   },
   "cpp:LiveEndpoints.OpenAIImageGeneration": {
    "status": "passed",
-   "seconds": 7.71,
+   "seconds": 6.11,
    "message": ""
   },
   "cpp:LiveEndpoints.OpenAIModeration": {
    "status": "passed",
-   "seconds": 0.43,
+   "seconds": 0.52,
    "message": ""
   },
   "cpp:LiveEndpoints.OpenAISpeechThenTranscription": {
    "status": "passed",
-   "seconds": 5.12,
+   "seconds": 2.34,
    "message": ""
   },
   "cpp:LiveEndpoints.OpenRouterEmbeddingsAsync": {
    "status": "passed",
-   "seconds": 0.77,
+   "seconds": 0.76,
    "message": ""
   },
   "cpp:LiveRealtime.GoogleTranscriptionSession": {
    "status": "passed",
-   "seconds": 10.41,
+   "seconds": 9.36,
    "message": ""
   },
   "cpp:LiveRealtime.OpenAITranscriptionSession": {
    "status": "passed",
-   "seconds": 13.09,
+   "seconds": 13.7,
    "message": ""
   },
   "cpp:Mode/LiveAdapter.ClaudeWebFetch20260318Completes/Collect": {
    "status": "passed",
-   "seconds": 3.99,
+   "seconds": 3.14,
    "message": ""
   },
   "cpp:Mode/LiveAdapter.ClaudeWebFetch20260318Completes/Stream": {
    "status": "passed",
-   "seconds": 3.65,
+   "seconds": 3.7,
    "message": ""
   },
   "cpp:Mode/LiveAdapter.GeminiGeneratedImage/Collect": {
    "status": "passed",
-   "seconds": 4.83,
+   "seconds": 3.48,
    "message": ""
   },
   "cpp:Mode/LiveAdapter.GeminiGeneratedImage/Stream": {
    "status": "passed",
-   "seconds": 3.8,
+   "seconds": 3.71,
    "message": ""
   },
   "cpp:Mode/LiveAdapter.InteractionsText/Collect": {
    "status": "passed",
-   "seconds": 0.89,
+   "seconds": 0.87,
    "message": ""
   },
   "cpp:Mode/LiveAdapter.InteractionsText/Stream": {
    "status": "passed",
-   "seconds": 1.02,
+   "seconds": 0.73,
    "message": ""
   },
   "cpp:Mode/LiveAdapter.OpenRouterChatKeepsGeneratedImages/Collect": {
    "status": "passed",
-   "seconds": 3.51,
+   "seconds": 3.33,
    "message": ""
   },
   "cpp:Mode/LiveAdapter.OpenRouterChatKeepsGeneratedImages/Stream": {
    "status": "passed",
-   "seconds": 3.84,
+   "seconds": 3.0,
    "message": ""
   },
   "py:test_live_anthropic_agent::test_a_remembered_fact_drives_a_later_tool_call[anthropic]": {
    "status": "passed",
-   "seconds": 3.71,
+   "seconds": 3.65,
    "message": ""
   },
   "py:test_live_anthropic_agent::test_a_tool_error_result_is_read_and_the_call_retried[anthropic]": {
    "status": "passed",
-   "seconds": 3.01,
+   "seconds": 3.12,
    "message": ""
   },
   "py:test_live_anthropic_agent::test_a_tool_that_raises_is_an_error_result_the_model_answers_from[anthropic]": {
    "status": "passed",
-   "seconds": 2.44,
+   "seconds": 2.53,
    "message": ""
   },
   "py:test_live_anthropic_agent::test_async_run_completes_a_tool_loop[async-collect]": {
    "status": "passed",
-   "seconds": 4.91,
+   "seconds": 4.7,
    "message": ""
   },
   "py:test_live_anthropic_agent::test_async_run_completes_a_tool_loop[async-stream]": {
    "status": "passed",
-   "seconds": 4.65,
+   "seconds": 4.99,
    "message": ""
   },
   "py:test_live_anthropic_agent::test_claude_5_5_adaptive_thinking_with_tools[collect]": {
    "status": "passed",
-   "seconds": 3.85,
+   "seconds": 3.93,
    "message": ""
   },
   "py:test_live_anthropic_agent::test_claude_5_5_adaptive_thinking_with_tools[stream]": {
    "status": "passed",
-   "seconds": 4.15,
+   "seconds": 4.34,
    "message": ""
   },
   "py:test_live_anthropic_agent::test_concurrent_conversations_keep_their_own_history[anthropic]": {
    "status": "passed",
-   "seconds": 1.74,
+   "seconds": 1.67,
    "message": ""
   },
   "py:test_live_anthropic_agent::test_conversation_remembers_its_first_turn[anthropic]": {
    "status": "passed",
-   "seconds": 5.14,
+   "seconds": 4.9,
    "message": ""
   },
   "py:test_live_anthropic_agent::test_dependent_tool_calls_feed_each_other[anthropic]": {
    "status": "passed",
-   "seconds": 5.08,
+   "seconds": 5.12,
    "message": ""
   },
   "py:test_live_anthropic_agent::test_every_tool_call_waits_for_a_person_and_the_loop_goes_on[plain]": {
    "status": "passed",
-   "seconds": 4.97,
+   "seconds": 5.01,
    "message": ""
   },
   "py:test_live_anthropic_agent::test_every_tool_call_waits_for_a_person_and_the_loop_goes_on[thinking]": {
    "status": "passed",
-   "seconds": 5.43,
+   "seconds": 5.17,
    "message": ""
   },
   "py:test_live_anthropic_agent::test_gated_tool_call_resumes_with_the_operators_answer[approved]": {
    "status": "passed",
-   "seconds": 3.52,
+   "seconds": 3.54,
    "message": ""
   },
   "py:test_live_anthropic_agent::test_gated_tool_call_resumes_with_the_operators_answer[refused]": {
    "status": "passed",
-   "seconds": 4.33,
+   "seconds": 4.34,
    "message": ""
   },
   "py:test_live_anthropic_agent::test_inventory_tasks_across_turns[anthropic-thinking]": {
    "status": "passed",
-   "seconds": 11.68,
+   "seconds": 11.8,
    "message": ""
   },
   "py:test_live_anthropic_agent::test_inventory_tasks_across_turns[anthropic]": {
    "status": "passed",
-   "seconds": 9.38,
+   "seconds": 9.5,
    "message": ""
   },
   "py:test_live_anthropic_agent::test_inventory_tasks_across_turns[openrouter]": {
    "status": "passed",
-   "seconds": 9.09,
+   "seconds": 10.21,
    "message": ""
   },
   "py:test_live_anthropic_agent::test_long_tool_chain_visits_every_link[collect]": {
    "status": "passed",
-   "seconds": 9.18,
+   "seconds": 9.67,
    "message": ""
   },
   "py:test_live_anthropic_agent::test_long_tool_chain_visits_every_link[stream]": {
    "status": "passed",
-   "seconds": 8.95,
+   "seconds": 9.24,
    "message": ""
   },
   "py:test_live_anthropic_agent::test_manual_thinking_survives_tool_rounds_and_a_later_turn[anthropic-collect]": {
    "status": "passed",
-   "seconds": 6.9,
+   "seconds": 7.21,
    "message": ""
   },
   "py:test_live_anthropic_agent::test_manual_thinking_survives_tool_rounds_and_a_later_turn[anthropic-stream]": {
    "status": "passed",
-   "seconds": 6.89,
+   "seconds": 6.52,
    "message": ""
   },
   "py:test_live_anthropic_agent::test_manual_thinking_survives_tool_rounds_and_a_later_turn[openrouter-collect]": {
    "status": "passed",
-   "seconds": 6.48,
+   "seconds": 5.64,
    "message": ""
   },
   "py:test_live_anthropic_agent::test_manual_thinking_survives_tool_rounds_and_a_later_turn[openrouter-stream]": {
@@ -236,267 +236,267 @@
   },
   "py:test_live_anthropic_agent::test_parallel_tool_calls_in_one_turn[collect]": {
    "status": "passed",
-   "seconds": 2.85,
+   "seconds": 2.82,
    "message": ""
   },
   "py:test_live_anthropic_agent::test_parallel_tool_calls_in_one_turn[stream]": {
    "status": "passed",
-   "seconds": 2.77,
+   "seconds": 2.76,
    "message": ""
   },
   "py:test_live_anthropic_agent::test_prompt_cache_grows_over_a_conversation[claude-haiku-4-5]": {
    "status": "passed",
-   "seconds": 3.27,
+   "seconds": 3.33,
    "message": ""
   },
   "py:test_live_anthropic_agent::test_prompt_cache_grows_over_a_conversation[claude-haiku-5-5]": {
    "status": "passed",
-   "seconds": 3.59,
+   "seconds": 4.9,
    "message": ""
   },
   "py:test_live_anthropic_agent::test_provider_message_list_replays_a_thinking_tool_turn[anthropic]": {
    "status": "passed",
-   "seconds": 2.31,
+   "seconds": 2.43,
    "message": ""
   },
   "py:test_live_anthropic_agent::test_redacted_thinking_survives_tool_rounds[collect]": {
    "status": "passed",
-   "seconds": 5.44,
+   "seconds": 5.66,
    "message": ""
   },
   "py:test_live_anthropic_agent::test_redacted_thinking_survives_tool_rounds[stream]": {
    "status": "passed",
-   "seconds": 5.55,
+   "seconds": 5.23,
    "message": ""
   },
   "py:test_live_endpoints::test_openai_embeddings[text-embedding-3-small]": {
    "status": "passed",
-   "seconds": 2.71,
+   "seconds": 0.82,
    "message": ""
   },
   "py:test_live_endpoints::test_openai_moderation[omni-moderation-latest]": {
    "status": "passed",
-   "seconds": 1.31,
+   "seconds": 1.36,
    "message": ""
   },
   "py:test_live_endpoints::test_openrouter_embeddings_async[openai/text-embedding-3-small]": {
    "status": "passed",
-   "seconds": 0.96,
+   "seconds": 0.98,
    "message": ""
   },
   "py:test_live_matrix::test_claude_5_5_text[claude-haiku-5-5-collect]": {
    "status": "passed",
-   "seconds": 0.91,
+   "seconds": 0.95,
    "message": ""
   },
   "py:test_live_matrix::test_claude_5_5_text[claude-haiku-5-5-stream]": {
    "status": "passed",
-   "seconds": 0.86,
+   "seconds": 0.92,
    "message": ""
   },
   "py:test_live_matrix::test_claude_5_5_text[claude-sonnet-5-5-collect]": {
    "status": "passed",
-   "seconds": 1.28,
+   "seconds": 1.16,
    "message": ""
   },
   "py:test_live_matrix::test_claude_5_5_text[claude-sonnet-5-5-stream]": {
    "status": "passed",
-   "seconds": 1.23,
+   "seconds": 1.19,
    "message": ""
   },
   "py:test_live_matrix::test_gemini_generate_image_output[collect]": {
    "status": "passed",
-   "seconds": 3.65,
+   "seconds": 3.62,
    "message": ""
   },
   "py:test_live_matrix::test_gemini_generate_image_output[stream]": {
    "status": "passed",
-   "seconds": 3.36,
+   "seconds": 3.32,
    "message": ""
   },
   "py:test_live_matrix::test_gemini_tts[collect]": {
    "status": "passed",
-   "seconds": 2.28,
+   "seconds": 2.4,
    "message": ""
   },
   "py:test_live_matrix::test_gemini_tts[stream]": {
    "status": "passed",
-   "seconds": 0.81,
+   "seconds": 1.01,
    "message": ""
   },
   "py:test_live_matrix::test_lyria_clip[lyria-clip]": {
    "status": "passed",
-   "seconds": 49.31,
+   "seconds": 12.39,
    "message": ""
   },
   "py:test_live_matrix::test_responses_hosted_web_search[collect]": {
    "status": "passed",
-   "seconds": 2.95,
+   "seconds": 2.63,
    "message": ""
   },
   "py:test_live_matrix::test_responses_hosted_web_search[stream]": {
    "status": "passed",
-   "seconds": 1.53,
+   "seconds": 3.15,
    "message": ""
   },
   "py:test_live_matrix::test_text[anthropic.messages-collect]": {
    "status": "passed",
-   "seconds": 0.95,
+   "seconds": 0.85,
    "message": ""
   },
   "py:test_live_matrix::test_text[anthropic.messages-stream]": {
    "status": "passed",
-   "seconds": 0.85,
+   "seconds": 0.87,
    "message": ""
   },
   "py:test_live_matrix::test_text[google.generate-collect]": {
    "status": "passed",
-   "seconds": 0.91,
+   "seconds": 1.48,
    "message": ""
   },
   "py:test_live_matrix::test_text[google.generate-stream]": {
    "status": "passed",
-   "seconds": 0.56,
+   "seconds": 0.96,
    "message": ""
   },
   "py:test_live_matrix::test_text[google.interactions-collect]": {
    "status": "passed",
-   "seconds": 0.77,
+   "seconds": 1.5,
    "message": ""
   },
   "py:test_live_matrix::test_text[google.interactions-stream]": {
    "status": "passed",
-   "seconds": 0.82,
+   "seconds": 0.52,
    "message": ""
   },
   "py:test_live_matrix::test_text[openai.chat-collect]": {
    "status": "passed",
-   "seconds": 2.62,
+   "seconds": 1.48,
    "message": ""
   },
   "py:test_live_matrix::test_text[openai.chat-stream]": {
    "status": "passed",
-   "seconds": 1.09,
+   "seconds": 1.17,
    "message": ""
   },
   "py:test_live_matrix::test_text[openai.responses-collect]": {
    "status": "passed",
-   "seconds": 2.33,
+   "seconds": 1.3,
    "message": ""
   },
   "py:test_live_matrix::test_text[openai.responses-stream]": {
    "status": "passed",
-   "seconds": 1.05,
+   "seconds": 0.53,
    "message": ""
   },
   "py:test_live_matrix::test_text[openrouter.chat-collect]": {
    "status": "passed",
-   "seconds": 0.36,
+   "seconds": 0.75,
    "message": ""
   },
   "py:test_live_matrix::test_text[openrouter.chat-stream]": {
    "status": "passed",
-   "seconds": 0.38,
+   "seconds": 0.68,
    "message": ""
   },
   "py:test_live_matrix::test_text[openrouter.messages-collect]": {
    "status": "passed",
-   "seconds": 1.16,
+   "seconds": 0.83,
    "message": ""
   },
   "py:test_live_matrix::test_text[openrouter.messages-stream]": {
    "status": "passed",
-   "seconds": 1.46,
+   "seconds": 1.28,
    "message": ""
   },
   "py:test_live_matrix::test_text[openrouter.responses-collect]": {
    "status": "passed",
-   "seconds": 0.76,
+   "seconds": 0.72,
    "message": ""
   },
   "py:test_live_matrix::test_text[openrouter.responses-stream]": {
    "status": "passed",
-   "seconds": 0.4,
+   "seconds": 0.35,
    "message": ""
   },
   "py:test_live_matrix::test_tool_call[anthropic.messages]": {
    "status": "passed",
-   "seconds": 1.25,
+   "seconds": 1.23,
    "message": ""
   },
   "py:test_live_matrix::test_tool_call[google.generate]": {
    "status": "passed",
-   "seconds": 0.56,
+   "seconds": 1.35,
    "message": ""
   },
   "py:test_live_matrix::test_tool_call[google.interactions]": {
    "status": "passed",
-   "seconds": 0.76,
+   "seconds": 1.37,
    "message": ""
   },
   "py:test_live_matrix::test_tool_call[openai.chat]": {
    "status": "passed",
-   "seconds": 1.33,
+   "seconds": 1.34,
    "message": ""
   },
   "py:test_live_matrix::test_tool_call[openai.responses]": {
    "status": "passed",
-   "seconds": 0.85,
+   "seconds": 1.2,
    "message": ""
   },
   "py:test_live_matrix::test_tool_call[openrouter.chat]": {
    "status": "passed",
-   "seconds": 0.65,
+   "seconds": 0.93,
    "message": ""
   },
   "py:test_live_matrix::test_tool_call[openrouter.messages]": {
    "status": "passed",
-   "seconds": 0.9,
+   "seconds": 1.51,
    "message": ""
   },
   "py:test_live_matrix::test_tool_call[openrouter.responses]": {
    "status": "passed",
-   "seconds": 0.38,
+   "seconds": 0.75,
    "message": ""
   },
   "py:test_live_matrix::test_vision_input[anthropic.messages]": {
    "status": "passed",
-   "seconds": 1.01,
+   "seconds": 0.85,
    "message": ""
   },
   "py:test_live_matrix::test_vision_input[google.generate]": {
    "status": "passed",
-   "seconds": 0.94,
+   "seconds": 1.08,
    "message": ""
   },
   "py:test_live_matrix::test_vision_input[openai.chat]": {
    "status": "passed",
-   "seconds": 2.14,
+   "seconds": 1.04,
    "message": ""
   },
   "py:test_live_messages_controls::test_adaptive_thinking_high_effort[collect]": {
    "status": "passed",
-   "seconds": 1.03,
+   "seconds": 0.9,
    "message": ""
   },
   "py:test_live_messages_controls::test_adaptive_thinking_high_effort[stream]": {
    "status": "passed",
-   "seconds": 0.97,
+   "seconds": 1.05,
    "message": ""
   },
   "py:test_live_messages_controls::test_adaptive_thinking_low_effort[collect]": {
    "status": "passed",
-   "seconds": 0.98,
+   "seconds": 0.94,
    "message": ""
   },
   "py:test_live_messages_controls::test_adaptive_thinking_low_effort[stream]": {
    "status": "passed",
-   "seconds": 0.88,
+   "seconds": 1.11,
    "message": ""
   },
   "py:test_live_messages_controls::test_disabled_thinking_has_no_thinking_part[collect]": {
    "status": "passed",
-   "seconds": 0.85,
+   "seconds": 0.86,
    "message": ""
   },
   "py:test_live_messages_controls::test_disabled_thinking_has_no_thinking_part[stream]": {
@@ -506,37 +506,37 @@
   },
   "py:test_live_messages_controls::test_manual_thinking_budget_returns_signed_thinking[collect]": {
    "status": "passed",
-   "seconds": 1.36,
+   "seconds": 1.23,
    "message": ""
   },
   "py:test_live_messages_controls::test_manual_thinking_budget_returns_signed_thinking[stream]": {
    "status": "passed",
-   "seconds": 1.25,
+   "seconds": 1.88,
    "message": ""
   },
   "py:test_live_messages_controls::test_openrouter_manual_thinking_budget[collect]": {
    "status": "passed",
-   "seconds": 1.5,
+   "seconds": 1.22,
    "message": ""
   },
   "py:test_live_messages_controls::test_openrouter_manual_thinking_budget[stream]": {
    "status": "passed",
-   "seconds": 1.28,
+   "seconds": 1.41,
    "message": ""
   },
   "py:test_live_messages_controls::test_openrouter_tool_choice_named_tool[collect]": {
    "status": "passed",
-   "seconds": 0.94,
+   "seconds": 0.9,
    "message": ""
   },
   "py:test_live_messages_controls::test_openrouter_tool_choice_named_tool[stream]": {
    "status": "passed",
-   "seconds": 1.51,
+   "seconds": 1.0,
    "message": ""
   },
   "py:test_live_messages_controls::test_prompt_cache_is_written_then_read[collect]": {
    "status": "passed",
-   "seconds": 2.13,
+   "seconds": 2.14,
    "message": ""
   },
   "py:test_live_messages_controls::test_temperature_is_refused_before_dispatch_where_the_model_forbids_it[collect]": {
@@ -546,57 +546,57 @@
   },
   "py:test_live_messages_controls::test_temperature_is_sent_where_the_model_allows_it[collect]": {
    "status": "passed",
-   "seconds": 0.87,
+   "seconds": 0.83,
    "message": ""
   },
   "py:test_live_messages_controls::test_tool_choice_any[collect]": {
    "status": "passed",
-   "seconds": 1.01,
+   "seconds": 1.0,
    "message": ""
   },
   "py:test_live_messages_controls::test_tool_choice_any[stream]": {
    "status": "passed",
-   "seconds": 0.98,
+   "seconds": 1.0,
    "message": ""
   },
   "py:test_live_messages_controls::test_tool_choice_named_tool[collect]": {
    "status": "passed",
-   "seconds": 1.33,
+   "seconds": 1.23,
    "message": ""
   },
   "py:test_live_messages_controls::test_tool_choice_named_tool[stream]": {
    "status": "passed",
-   "seconds": 1.24,
+   "seconds": 1.04,
    "message": ""
   },
   "py:test_live_messages_controls::test_tool_choice_none[collect]": {
    "status": "passed",
-   "seconds": 0.86,
+   "seconds": 0.79,
    "message": ""
   },
   "py:test_live_messages_controls::test_tool_choice_none[stream]": {
    "status": "passed",
-   "seconds": 0.81,
+   "seconds": 0.79,
    "message": ""
   },
   "py:test_live_provider::test_live_cancel_in_the_middle_of_a_stream_returns_promptly[anthropic]": {
    "status": "passed",
-   "seconds": 5.63,
+   "seconds": 4.65,
    "message": ""
   },
   "py:test_live_provider::test_live_cancel_in_the_middle_of_a_stream_returns_promptly[gemini]": {
    "status": "passed",
-   "seconds": 10.2,
+   "seconds": 10.21,
    "message": ""
   },
   "py:test_live_provider::test_live_cancel_in_the_middle_of_a_stream_returns_promptly[openai]": {
    "status": "passed",
-   "seconds": 1.79,
+   "seconds": 1.22,
    "message": ""
   },
   "py:test_live_provider::test_live_cancel_in_the_middle_of_a_stream_returns_promptly[openrouter]": {
    "status": "passed",
-   "seconds": 0.96,
+   "seconds": 0.88,
    "message": ""
   },
   "py:test_live_provider::test_live_expired_deadline_is_deadline_exceeded[anthropic]": {
@@ -621,42 +621,42 @@
   },
   "py:test_live_provider::test_live_invalid_key_is_a_typed_authentication_failure_without_key_material[anthropic]": {
    "status": "passed",
-   "seconds": 0.28,
+   "seconds": 0.26,
    "message": ""
   },
   "py:test_live_provider::test_live_invalid_key_is_a_typed_authentication_failure_without_key_material[gemini]": {
    "status": "passed",
-   "seconds": 0.22,
+   "seconds": 0.2,
    "message": ""
   },
   "py:test_live_provider::test_live_invalid_key_is_a_typed_authentication_failure_without_key_material[openai]": {
    "status": "passed",
-   "seconds": 0.71,
+   "seconds": 0.65,
    "message": ""
   },
   "py:test_live_provider::test_live_invalid_key_is_a_typed_authentication_failure_without_key_material[openrouter]": {
    "status": "passed",
-   "seconds": 0.12,
+   "seconds": 0.07,
    "message": ""
   },
   "py:test_live_provider::test_live_plain_completion_reports_usage[anthropic]": {
    "status": "passed",
-   "seconds": 0.97,
+   "seconds": 1.1,
    "message": ""
   },
   "py:test_live_provider::test_live_plain_completion_reports_usage[gemini]": {
    "status": "passed",
-   "seconds": 2.0,
+   "seconds": 1.86,
    "message": ""
   },
   "py:test_live_provider::test_live_plain_completion_reports_usage[openai]": {
    "status": "passed",
-   "seconds": 2.71,
+   "seconds": 1.34,
    "message": ""
   },
   "py:test_live_provider::test_live_plain_completion_reports_usage[openrouter]": {
    "status": "passed",
-   "seconds": 0.61,
+   "seconds": 0.86,
    "message": ""
   },
   "py:test_live_provider::test_live_stream_deltas_equal_the_final_text[anthropic]": {
@@ -666,37 +666,37 @@
   },
   "py:test_live_provider::test_live_stream_deltas_equal_the_final_text[gemini]": {
    "status": "passed",
-   "seconds": 3.04,
+   "seconds": 3.57,
    "message": ""
   },
   "py:test_live_provider::test_live_stream_deltas_equal_the_final_text[openai]": {
    "status": "passed",
-   "seconds": 1.25,
+   "seconds": 1.41,
    "message": ""
   },
   "py:test_live_provider::test_live_stream_deltas_equal_the_final_text[openrouter]": {
    "status": "passed",
-   "seconds": 1.11,
+   "seconds": 1.4,
    "message": ""
   },
   "py:test_live_provider::test_live_tool_round_trip[anthropic]": {
    "status": "passed",
-   "seconds": 2.37,
+   "seconds": 2.0,
    "message": ""
   },
   "py:test_live_provider::test_live_tool_round_trip[gemini]": {
    "status": "passed",
-   "seconds": 4.01,
+   "seconds": 4.22,
    "message": ""
   },
   "py:test_live_provider::test_live_tool_round_trip[openai]": {
    "status": "passed",
-   "seconds": 2.4,
+   "seconds": 2.37,
    "message": ""
   },
   "py:test_live_provider::test_live_tool_round_trip[openrouter]": {
    "status": "passed",
-   "seconds": 1.72,
+   "seconds": 2.48,
    "message": ""
   }
  }
