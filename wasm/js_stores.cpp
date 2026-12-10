@@ -1098,54 +1098,94 @@ public:
     }
     asio::awaitable<void> put_writes_async(const std::string& thread_id, const std::string& parent_checkpoint_id,
                                            const graph::PendingWrite& write) override {
-        if (!member_.has(ck::put_writes)) co_return;
-        co_await member_.call(ck::put_writes, thread_id, parent_checkpoint_id, write);
+        struct Impl {
+            static asio::awaitable<void> run(JsCheckpointStore* self, std::string thread_id,
+                                             std::string parent_checkpoint_id,
+                                             graph::PendingWrite write) {
+                if (!self->member_.has(ck::put_writes)) co_return;
+                co_await self->member_.call(ck::put_writes, thread_id, parent_checkpoint_id, write);
+            }
+        };
+        return Impl::run(this, thread_id, parent_checkpoint_id, write);
     }
     asio::awaitable<void> put_writes_async(const std::string& thread_id, const std::string& parent_checkpoint_id,
                                            const graph::PendingWrite& write,
                                            graph::CheckpointWriteFence fence) override {
-        fence.validate();
-        if (!fence.active()) {
-            co_await put_writes_async(thread_id, parent_checkpoint_id, write);
-            co_return;
-        }
-        if (!supports_write_fence_) {
-            if (fence.fence > graph::kInitialCheckpointWriteFence) {
-                throw graph::CheckpointException("CheckpointStore does not support write fencing");
+        struct Impl {
+            static asio::awaitable<void> run(JsCheckpointStore* self, std::string thread_id,
+                                             std::string parent_checkpoint_id,
+                                             graph::PendingWrite write,
+                                             graph::CheckpointWriteFence fence) {
+                fence.validate();
+                if (!fence.active()) {
+                    co_await self->put_writes_async(thread_id, parent_checkpoint_id, write);
+                    co_return;
+                }
+                if (!self->supports_write_fence_) {
+                    if (fence.fence > graph::kInitialCheckpointWriteFence) {
+                        throw graph::CheckpointException("CheckpointStore does not support write fencing");
+                    }
+                    co_await self->put_writes_async(thread_id, parent_checkpoint_id, write);
+                    co_return;
+                }
+                if (!self->member_.has(ck::put_writes_fenced)) co_return;
+                co_await self->member_.call(
+                    ck::put_writes_fenced, thread_id, parent_checkpoint_id, write, fence);
             }
-            co_await put_writes_async(thread_id, parent_checkpoint_id, write);
-            co_return;
-        }
-        if (!member_.has(ck::put_writes_fenced)) co_return;
-        co_await member_.call(ck::put_writes_fenced, thread_id, parent_checkpoint_id, write, fence);
+        };
+        return Impl::run(this, thread_id, parent_checkpoint_id, write, std::move(fence));
     }
     asio::awaitable<std::vector<graph::PendingWrite>> get_writes_async(
         const std::string& thread_id, const std::string& parent_checkpoint_id) override {
-        if (!member_.has(ck::get_writes)) co_return std::vector<graph::PendingWrite>{};
-        co_return co_await member_.call(ck::get_writes, thread_id, parent_checkpoint_id);
+        struct Impl {
+            static asio::awaitable<std::vector<graph::PendingWrite>> run(
+                JsCheckpointStore* self, std::string thread_id,
+                std::string parent_checkpoint_id) {
+                if (!self->member_.has(ck::get_writes)) {
+                    co_return std::vector<graph::PendingWrite>{};
+                }
+                co_return co_await self->member_.call(
+                    ck::get_writes, thread_id, parent_checkpoint_id);
+            }
+        };
+        return Impl::run(this, thread_id, parent_checkpoint_id);
     }
     asio::awaitable<void> clear_writes_async(const std::string& thread_id,
                                              const std::string& parent_checkpoint_id) override {
-        if (!member_.has(ck::clear_writes)) co_return;
-        co_await member_.call(ck::clear_writes, thread_id, parent_checkpoint_id);
+        struct Impl {
+            static asio::awaitable<void> run(JsCheckpointStore* self, std::string thread_id,
+                                             std::string parent_checkpoint_id) {
+                if (!self->member_.has(ck::clear_writes)) co_return;
+                co_await self->member_.call(ck::clear_writes, thread_id, parent_checkpoint_id);
+            }
+        };
+        return Impl::run(this, thread_id, parent_checkpoint_id);
     }
     asio::awaitable<void> clear_writes_async(const std::string& thread_id,
                                              const std::string& parent_checkpoint_id,
                                              graph::CheckpointWriteFence fence) override {
-        fence.validate();
-        if (!fence.active()) {
-            co_await clear_writes_async(thread_id, parent_checkpoint_id);
-            co_return;
-        }
-        if (!supports_write_fence_) {
-            if (fence.fence > graph::kInitialCheckpointWriteFence) {
-                throw graph::CheckpointException("CheckpointStore does not support write fencing");
+        struct Impl {
+            static asio::awaitable<void> run(JsCheckpointStore* self, std::string thread_id,
+                                             std::string parent_checkpoint_id,
+                                             graph::CheckpointWriteFence fence) {
+                fence.validate();
+                if (!fence.active()) {
+                    co_await self->clear_writes_async(thread_id, parent_checkpoint_id);
+                    co_return;
+                }
+                if (!self->supports_write_fence_) {
+                    if (fence.fence > graph::kInitialCheckpointWriteFence) {
+                        throw graph::CheckpointException("CheckpointStore does not support write fencing");
+                    }
+                    co_await self->clear_writes_async(thread_id, parent_checkpoint_id);
+                    co_return;
+                }
+                if (!self->member_.has(ck::clear_writes_fenced)) co_return;
+                co_await self->member_.call(
+                    ck::clear_writes_fenced, thread_id, parent_checkpoint_id, fence);
             }
-            co_await clear_writes_async(thread_id, parent_checkpoint_id);
-            co_return;
-        }
-        if (!member_.has(ck::clear_writes_fenced)) co_return;
-        co_await member_.call(ck::clear_writes_fenced, thread_id, parent_checkpoint_id, fence);
+        };
+        return Impl::run(this, thread_id, parent_checkpoint_id, std::move(fence));
     }
     asio::awaitable<std::uint64_t> raise_fence_async(std::string owner_scope, std::string run_id,
                                                      std::uint64_t min_fence) override {

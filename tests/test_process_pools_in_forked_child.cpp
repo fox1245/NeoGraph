@@ -54,6 +54,14 @@
 #endif
 #endif
 
+#if defined(__SANITIZE_THREAD__)
+#define NEOGRAPH_POOL_FORK_HAS_TSAN 1
+#elif defined(__has_feature)
+#if __has_feature(thread_sanitizer)
+#define NEOGRAPH_POOL_FORK_HAS_TSAN 1
+#endif
+#endif
+
 #if defined(NEOGRAPH_POOL_FORK_HAS_ASAN)
 // Tests in this binary exercise ProcessOwned pools across fork() (including ForkChildLeaves::Normally),
 // where LeakSanitizer's StopTheWorld and exit leak scans fail on absent parent threads and
@@ -188,14 +196,23 @@ void a_child_works_on_the_pool_and_leaves_normally(Work work) {
 }  // namespace
 
 TEST(ProcessPoolsInForkedChild, TheCheckpointPoolServesTheChildAndTheChildLeavesNormally) {
+#if defined(NEOGRAPH_POOL_FORK_HAS_TSAN)
+    GTEST_SKIP() << "ThreadSanitizer does not support starting threads after a multi-threaded fork";
+#endif
     a_child_works_on_the_pool_and_leaves_normally(work_on_the_checkpoint_pool);
 }
 
 TEST(ProcessPoolsInForkedChild, TheToolPoolServesTheChildAndTheChildLeavesNormally) {
+#if defined(NEOGRAPH_POOL_FORK_HAS_TSAN)
+    GTEST_SKIP() << "ThreadSanitizer does not support starting threads after a multi-threaded fork";
+#endif
     a_child_works_on_the_pool_and_leaves_normally(work_on_the_tool_pool);
 }
 
 TEST(ProcessPoolsInForkedChild, TheAttemptPoolServesTheChildAndTheChildLeavesNormally) {
+#if defined(NEOGRAPH_POOL_FORK_HAS_TSAN)
+    GTEST_SKIP() << "ThreadSanitizer does not support starting threads after a multi-threaded fork";
+#endif
     ASSERT_TRUE(work_on_the_attempt_pool()) << "the parent's work before the fork";
     // Wait for the parent attempt's asynchronous teardown on attempt_pool to release its
     // ProcessAttemptLease before fork(), so fork() does not snapshot an active worker thread
@@ -211,6 +228,9 @@ TEST(ProcessPoolsInForkedChild, TheAttemptPoolServesTheChildAndTheChildLeavesNor
 // An attempt of the parent is running on a worker of the pool when the child is made: the pool is busy in the parent
 // and has no thread in the child.
 TEST(ProcessPoolsInForkedChild, TheAttemptPoolServesTheChildWhileAnAttemptOfTheParentIsRunning) {
+#if defined(NEOGRAPH_POOL_FORK_HAS_TSAN)
+    GTEST_SKIP() << "ThreadSanitizer does not support starting threads after a multi-threaded fork";
+#endif
     gate().close();
     const auto  blocked = timed_engine(true);
     const auto  quick   = timed_engine(false);
@@ -251,6 +271,9 @@ TEST(ProcessOwnedHolder, ACopyInTheChildIsNotTheParentsObject) {
 
 #if defined(__linux__) && defined(PR_SET_SECCOMP) && defined(SECCOMP_MODE_STRICT)
 TEST(ProcessOwnedHolder, ThePathOfAProcessThatHasItsObjectMakesNoSystemCall) {
+#if defined(NEOGRAPH_POOL_FORK_HAS_TSAN)
+    GTEST_SKIP() << "ThreadSanitizer runtime is incompatible with SECCOMP_MODE_STRICT";
+#endif
     constexpr int kNoSeccomp = 77;
     detail::ProcessOwned<int> holder;
     const auto                make = [] { return std::make_unique<int>(7); };
@@ -320,6 +343,9 @@ protected:
 }  // namespace
 
 TEST_F(PostgresConnectionPoolInForkedChild, TheChildStartsItsConnectionsOnAPoolOfItsOwn) {
+#if defined(NEOGRAPH_POOL_FORK_HAS_TSAN)
+    GTEST_SKIP() << "ThreadSanitizer does not support starting threads after a multi-threaded fork";
+#endif
     ASSERT_TRUE(reconnect_through_the_connection_pool(url_)) << "the parent's reconnect before the fork";
     const auto end = run_in_forked_child(
         [this] { return reconnect_through_the_connection_pool(url_) ? 0 : 1; }, ForkChildLeaves::Normally);

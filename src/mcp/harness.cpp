@@ -1572,10 +1572,14 @@ struct HarnessService::Impl : std::enable_shared_from_this<HarnessService::Impl>
         durable_contract->save_contract_run(x.artifact_record, x.handle.snapshot(), contract);
         x.contract_finalized = true;
     }
-    json snapshot(const std::shared_ptr<Run>& x) {
+    json snapshot(const std::shared_ptr<Run>& x, bool* observed_final_terminal = nullptr) {
         auto handle   = retained_handle(x);
         auto record   = handle.snapshot();
         auto terminal = handle.try_result();
+        if (observed_final_terminal) {
+            *observed_final_terminal =
+                terminal.has_value() && is_final_terminal_status(terminal->status());
+        }
         if (terminal && x->contract) {
             std::lock_guard lock(*x->guard);
             finalize_contract(*x, *terminal);
@@ -1626,13 +1630,13 @@ struct HarnessService::Impl : std::enable_shared_from_this<HarnessService::Impl>
     json get(const std::string& id, const std::string& view, std::size_t after, std::size_t limit) {
         auto x = run(id);
         if (!x) throw std::invalid_argument("unknown Harness run: " + id);
-        const auto finish_prune = [&] {
-            if (const auto tr = retained_handle(x).try_result();
-                tr && is_final_terminal_status(tr->status())) {
+        bool       observed_final_terminal = false;
+        auto       s                       = snapshot(x, &observed_final_terminal);
+        const auto finish_prune            = [&] {
+            if (observed_final_terminal) {
                 prune_caches({}, {});
             }
         };
-        auto s = snapshot(x);
         if (view == "status" || view == "details") {
             finish_prune();
             return s;

@@ -5043,6 +5043,38 @@ TEST(ProgramRuntimeTest, JavaScriptRetainedCommandsShareTheQuickJsMemoryCeiling)
     }
 }
 
+TEST(ProgramRuntimeTest, JavaScriptNativeBridgeLimitDenialPreservesAllocatorWitness) {
+    // Repeat one shared 64 KiB JS string across 40 object keys so JS heap usage stays small
+    // while command serialization exceeds the 2 MiB ceiling inside reserve_native_bytes().
+    const auto source = ProgramSource::from_javascript("test:native-bridge-limit-witness.js",
+                                                       R"JS(
+            export function* main() {
+                const chunk = "x".repeat(65536);
+                const input = {};
+                for (let index = 0; index < 40; ++index) {
+                    input["k" + index] = chunk;
+                }
+                yield ng.callCore("main", input, "oversized");
+            }
+        )JS");
+    JavaScriptCompileLimits limits;
+    limits.memory_limit_bytes  = 2u * 1024u * 1024u;
+    limits.max_stack_bytes     = 128u * 1024u;
+    limits.max_interrupt_polls = 100'000'000u;
+    auto generator =
+        neograph::program::detail::JavaScriptGenerator::open(source, json::object(), limits);
+    ASSERT_TRUE(generator.has_value());
+    try {
+        (void)generator->next();
+        FAIL() << "expected reserve_native_bytes memory rejection";
+    } catch (const neograph::program::detail::JavaScriptCompileError& error) {
+        EXPECT_EQ(error.code(), "P_JS_RESOURCE_LIMIT");
+        ASSERT_TRUE(error.witness().contains("allocator_limit_denied_count"));
+        EXPECT_GT(error.witness().at("allocator_limit_denied_count").get<std::size_t>(), 0U);
+        ASSERT_TRUE(error.witness().contains("native_peak_bytes"));
+    }
+}
+
 TEST(ProgramRuntimeTest, JavaScriptCommandFinalizersReleaseNativeMemoryCharges) {
     const auto source = ProgramSource::from_javascript("test:native-command-release.js",
                                                        R"JS(

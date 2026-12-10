@@ -2879,6 +2879,19 @@ std::size_t applied_stack_bytes(JSContext* context, const JavaScriptCompileLimit
     return stack_in_force(JS_GetRuntime(context), limits);
 }
 
+void attach_allocation_witness(json& witness, const AllocationAccounting* accounting) {
+    if (!accounting) return;
+    witness["allocator_current_bytes"]      = accounting->current_bytes;
+    witness["allocator_peak_bytes"]         = accounting->peak_bytes;
+    witness["allocator_denied_count"]       = accounting->denied_count;
+    witness["allocator_limit_denied_count"] = accounting->limit_denied_count;
+    witness["allocator_total_bytes"]        = accounting->total_bytes;
+    witness["allocator_allocations"]        = accounting->allocation_count;
+    witness["native_current_bytes"]         = accounting->native_bytes;
+    witness["native_peak_bytes"]            = accounting->native_peak_bytes;
+    witness["combined_peak_bytes"]          = accounting->combined_peak_bytes;
+}
+
 json resource_witness(JSContext*                     context,
                       const JavaScriptCompileLimits& limits,
                       const InterruptBudget&         budget,
@@ -2891,17 +2904,7 @@ json resource_witness(JSContext*                     context,
                  {"max_wall_time_ms", limits.max_wall_time_ms},
                  {"max_generated_document_bytes", limits.max_generated_document_bytes},
                  {"interrupt_reason", interrupt_reason_name(budget.reason)}};
-    if (accounting) {
-        witness["allocator_current_bytes"]      = accounting->current_bytes;
-        witness["allocator_peak_bytes"]         = accounting->peak_bytes;
-        witness["allocator_denied_count"]       = accounting->denied_count;
-        witness["allocator_limit_denied_count"] = accounting->limit_denied_count;
-        witness["allocator_total_bytes"]        = accounting->total_bytes;
-        witness["allocator_allocations"]        = accounting->allocation_count;
-        witness["native_current_bytes"]         = accounting->native_bytes;
-        witness["native_peak_bytes"]            = accounting->native_peak_bytes;
-        witness["combined_peak_bytes"]          = accounting->combined_peak_bytes;
-    }
+    attach_allocation_witness(witness, accounting);
     return witness;
 }
 
@@ -2912,6 +2915,11 @@ json resource_witness(JSContext*                     context,
     witness["engine"] = "quickjs";
     if (capture.native_builder_bytes != 0)
         witness["native_builder_bytes"] = capture.native_builder_bytes;
+    if (capture.accounting &&
+        (capture.failure_code == "P_JS_RESOURCE_LIMIT" ||
+         capture.accounting->limit_denied_count != 0)) {
+        attach_allocation_witness(witness, capture.accounting);
+    }
     throw JavaScriptCompileError(capture.failure_code, capture.failure_message, std::move(witness),
                                  std::move(source_span));
 }

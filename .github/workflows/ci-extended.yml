@@ -231,12 +231,14 @@ jobs:
           --health-retries 5
     steps:
       - uses: actions/checkout@v4
-      # The ASan tree of every test, example and the Python module is about 76 GB. The hosted
-      # image has 85 GB free; these preinstalled toolchains are not used here and free 22 GB more.
+      # Remove large preinstalled toolchains not used by the Linux ASan build to keep headroom
+      # for static sanitizer artifacts and ccache archival.
       - name: Free disk space
         run: |
           df -h /
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /usr/local/.ghcup /opt/hostedtoolcache/CodeQL \
+            /opt/ghc /usr/share/swift /usr/lib/jvm /usr/local/share/boost /usr/local/share/powershell \
+            /usr/local/share/chromium /usr/share/miniconda
           df -h /
       - uses: actions/setup-python@v5
         with:
@@ -267,6 +269,9 @@ jobs:
       - name: Disk usage
         if: always()
         run: df -h /
+      - name: Remove ASan build tree before cache save
+        if: always()
+        run: rm -rf build-asan
       - name: ccache stats
         if: always()
         run: ccache --show-stats

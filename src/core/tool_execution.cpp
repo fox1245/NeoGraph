@@ -23,11 +23,14 @@
 
 #include <algorithm>
 #include <cctype>
+#include <condition_variable>
 #include <deque>
 #include <exception>
 #include <functional>
 #include <limits>
+#include <memory>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <thread>
 #include <unordered_map>
@@ -261,6 +264,33 @@ asio::thread_pool& blocking_tool_pool() {
     });
 }
 
+template <typename Callback>
+void post_tool_completion(asio::any_io_executor& caller_executor, Callback callback) {
+    struct CompletionBarrier {
+        std::condition_variable cv;
+        std::mutex              mutex;
+        bool                    post_returned = false;
+    };
+    auto barrier = std::make_shared<CompletionBarrier>();
+    asio::post(
+        caller_executor,
+        [callback = std::move(callback), barrier]() mutable {
+            std::unique_lock lock(barrier->mutex);
+            barrier->cv.wait(lock, [&] { return barrier->post_returned; });
+            lock.unlock();
+            callback();
+        });
+    // The resumed coroutine may finish run_sync / io.run() and destroy its io_context.
+    // Release the pool worker's executor (which may wrap a strand bound to that context)
+    // before allowing the resumed handler to run.
+    caller_executor = {};
+    {
+        std::lock_guard lock(barrier->mutex);
+        barrier->post_returned = true;
+    }
+    barrier->cv.notify_one();
+}
+
 } // namespace
 
 std::string_view to_string(const ToolTerminalStatus status) noexcept {
@@ -402,6 +432,8 @@ asio::awaitable<std::string> execute_blocking_tool_async(Tool& tool, json argume
                                    slot->error = std::current_exception();
                                }
                                leases.reset();
+                               arguments = json{};
+                               slot.reset();
                                handoff->finish();
                            });
             },
@@ -411,31 +443,32 @@ asio::awaitable<std::string> execute_blocking_tool_async(Tool& tool, json argume
         co_return std::move(result.value);
     }
 
+    asio::executor_work_guard<asio::any_io_executor> caller_work(caller_executor);
     auto result = co_await asio::async_initiate<decltype(completion_token), void(Result)>(
         [&tool, arguments = std::move(arguments), caller_executor](auto handler) mutable {
-            const auto completion_executor = caller_executor;
-            // The completion can run before the pool thread's post() returns.
-            // Keep the caller alive until that post has stopped touching its
-            // scheduler, even if the resumed coroutine has already finished.
-            auto work = asio::make_work_guard(completion_executor);
+            // Wrap in shared_ptr so moving into post_tool_completion nulls the pool closure's
+            // reference; asio::executor_binder's move constructor copies get_executor() by value
+            // and would otherwise retain a strand reference across pool-thread teardown.
+            using Handler = std::decay_t<decltype(handler)>;
+            auto completion = std::make_shared<Handler>(std::move(handler));
             asio::post(blocking_tool_pool().get_executor(),
                        [&tool, arguments = std::move(arguments),
-                        completion = std::move(handler), completion_executor,
-                        work = std::move(work)]() mutable {
+                        completion = std::move(completion),
+                        completion_executor = caller_executor]() mutable {
                            Result result;
                            try {
                                result.value = tool.execute(arguments);
                            } catch (...) {
                                result.error = std::current_exception();
                            }
-                           // Transfer sole ownership before publishing completion:
-                           // the worker must not release an exception while the
-                           // resumed caller is reading or rethrowing it.
-                           asio::post(completion_executor,
-                                      [completion = std::move(completion),
-                                       result = std::move(result)]() mutable {
-                                          completion(std::move(result));
-                                      });
+                           arguments = json{};
+                           // Transfer sole ownership before publishing completion and release
+                           // completion_executor before the caller resumes and can tear down its context.
+                           post_tool_completion(completion_executor,
+                                                [completion = std::move(completion),
+                                                 result = std::move(result)]() mutable {
+                                                    (*completion)(std::move(result));
+                                                });
                        });
         },
         completion_token);
@@ -734,6 +767,8 @@ asio::awaitable<std::string> execute_process_tool_async(
     };
     auto leases = take_pending_pool_leases(tool);
     const auto caller_executor = co_await asio::this_coro::executor;
+    std::optional<asio::executor_work_guard<asio::any_io_executor>> caller_work;
+    if (!async::is_host_pumped(caller_executor)) caller_work.emplace(caller_executor);
     auto result = std::make_shared<Result>();
     auto completion_token = asio::bind_executor(caller_executor, asio::use_awaitable);
     co_await asio::async_initiate<decltype(completion_token), void()>(
@@ -754,6 +789,8 @@ asio::awaitable<std::string> execute_process_tool_async(
                                    result->error = std::current_exception();
                                }
                                leases.reset();
+                               cancel_token.reset();
+                               result.reset();
                                handoff->finish();
                            });
                 return;
@@ -762,17 +799,20 @@ asio::awaitable<std::string> execute_process_tool_async(
             auto completion = std::make_shared<Handler>(std::move(handler));
             asio::post(blocking_tool_pool().get_executor(),
                        [spec, output_limit_bytes, timeout, cancel_token = std::move(cancel_token),
-                        result, completion = std::move(completion), caller_executor]() mutable {
+                        result, completion = std::move(completion),
+                        completion_executor = caller_executor]() mutable {
                            try {
                                result->value = run_process(spec, output_limit_bytes, timeout,
                                                            cancel_token).output;
                            } catch (...) {
                                result->error = std::current_exception();
                            }
-                           asio::post(caller_executor,
-                                      [completion = std::move(completion)]() mutable {
-                                          (*completion)();
-                                      });
+                           cancel_token.reset();
+                           result.reset();
+                           post_tool_completion(completion_executor,
+                                                [completion = std::move(completion)]() mutable {
+                                                    (*completion)();
+                                                });
                        });
         },
         completion_token);

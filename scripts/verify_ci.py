@@ -328,15 +328,17 @@ def sanitizer(args):
         suppression = ROOT / "tests/lsan_suppressions.txt"
         if re.search(r"^\s*leak:.*(?:neograph::|NeoGraph)", suppression.read_text(), re.MULTILINE):
             raise RuntimeError("LSan suppressions must never match NeoGraph symbols")
-        flags = "-fsanitize=address,undefined -fno-omit-frame-pointer -O1"
-        # Line tables only: sanitizer reports keep their function, file and line. The tree of every
-        # test, example and the Python module is about 76 GB; with -g the build had used 107 GB when it
-        # ran out of disk, still unfinished.
+        flags = "-fsanitize=address,undefined -fno-omit-frame-pointer -O1 -ffunction-sections -fdata-sections"
+        link_flags = "-fsanitize=address,undefined -Wl,--gc-sections -Wl,--compress-debug-sections=zlib"
+        # Line tables (-g1), section GC, and compressed DWARF keep full symbolized function/file/line
+        # reports while keeping static sanitizer binaries comfortably within runner disk limits.
         options += definitions(NEOGRAPH_BUILD_COOKBOOK_JARVIS="ON", NEOGRAPH_JARVIS_FORCE_MOCK="ON",
                                NEOGRAPH_BUILD_PROGRAM="ON", NEOGRAPH_BUILD_QUICKJS_CONTROL="ON",
                                NEOGRAPH_BUILD_PYBIND="ON", CMAKE_C_FLAGS=flags, CMAKE_CXX_FLAGS=flags,
                                CMAKE_C_FLAGS_DEBUG="-g1", CMAKE_CXX_FLAGS_DEBUG="-g1",
-                               CMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined")
+                               CMAKE_EXE_LINKER_FLAGS=link_flags,
+                               CMAKE_SHARED_LINKER_FLAGS=link_flags,
+                               CMAKE_MODULE_LINKER_FLAGS=link_flags)
         env.update(ASAN_OPTIONS="detect_leaks=1:halt_on_error=1:abort_on_error=0:strict_init_order=1",
                    UBSAN_OPTIONS="print_stacktrace=1:halt_on_error=1",
                    LSAN_OPTIONS=f"suppressions={suppression}:exitcode=23")
@@ -418,11 +420,15 @@ def msvc_asan(args):
     version = re.search(r"\b(19\.\d+\.\d+)\b", compiler.stdout)
     if version is None or tuple(map(int, version[1].split("."))) < (19, 50, 0):
         raise RuntimeError("MSVC ASan requires VS 2026 compatible MSVC >=19.50; 19.44 coroutine ASan is unsafe")
+    # MSVC 19.52 <optional> ASan poisoning triggers false-positive use-after-poison under /O2
+    # speculative reads of disengaged storage (Microsoft STL issue #6291). _DISABLE_OPTIONAL_ANNOTATION
+    # disables only <optional> container annotations while preserving all other ASan/STL checks.
     options = minimal_options() + definitions(CMAKE_BUILD_TYPE="Release", NEOGRAPH_BUILD_MCP_CLIENT="OFF",
         NEOGRAPH_BUILD_MCP_SERVER="OFF", NEOGRAPH_BUILD_PROGRAM="ON", NEOGRAPH_BUILD_QUICKJS_CONTROL="ON",
         NEOGRAPH_BUILD_TESTS="ON", NEOGRAPH_BUILD_EXAMPLES="OFF", NEOGRAPH_BUILD_BENCHMARKS="OFF",
-        CMAKE_C_FLAGS="/fsanitize=address /Zi", CMAKE_CXX_FLAGS="/fsanitize=address /Zi",
-        CMAKE_EXE_LINKER_FLAGS="/INCREMENTAL:NO")
+        CMAKE_C_FLAGS="/fsanitize=address /Zi",
+        CMAKE_CXX_FLAGS="/fsanitize=address /Zi /D_DISABLE_OPTIONAL_ANNOTATION",
+        CMAKE_EXE_LINKER_FLAGS="/INCREMENTAL:NO /DEBUG")
     build = args.work_dir / "build"
     configure(build, options, generator="Ninja")
     build_targets(build, args.jobs, "neograph_program_tests", "neograph_quickjs_tests", "neograph_quickjs_c_smoke")

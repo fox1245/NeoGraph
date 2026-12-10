@@ -126,7 +126,7 @@ public:
         state_.wal_raw = state_.main_raw + "-wal";
         state_.main_undo.clear();
         state_.wal_undo.clear();
-        state_.power_loss_frozen = false;
+        state_.power_loss_frozen.store(false, std::memory_order_release);
     }
 
     void set_event_log(EventLog* log) {
@@ -139,12 +139,12 @@ public:
     /// checkpoints from flushing or deleting the WAL).
     void enter_power_loss() {
         std::lock_guard lock(state_.mutex);
-        state_.power_loss_frozen = true;
+        state_.power_loss_frozen.store(true, std::memory_order_release);
     }
 
     void exit_power_loss() {
         std::lock_guard lock(state_.mutex);
-        state_.power_loss_frozen = false;
+        state_.power_loss_frozen.store(false, std::memory_order_release);
     }
 
     void reset_counts() {
@@ -210,7 +210,7 @@ public:
             std::error_code ec;
             std::filesystem::remove(state_.shm_path, ec);
         }
-        state_.power_loss_frozen = false;
+        state_.power_loss_frozen.store(false, std::memory_order_release);
     }
 
     /// Write a crashed copy of (main DB, -wal) to `dst_db_path` by reversing each
@@ -249,7 +249,7 @@ private:
         std::uint64_t wal_syncs = 0;
         std::uint64_t main_writes = 0;
         std::uint64_t wal_writes = 0;
-        bool power_loss_frozen = false;
+        std::atomic<bool> power_loss_frozen{false};
     };
 
     struct File {
@@ -405,7 +405,7 @@ private:
         auto& st = f.owner->state_;
         {
             std::lock_guard lock(st.mutex);
-            if (st.power_loss_frozen) return SQLITE_IOERR_WRITE;
+            if (st.power_loss_frozen.load(std::memory_order_acquire)) return SQLITE_IOERR_WRITE;
             sqlite3_int64 cur_size = 0;
             const int sz_rc = f.inner->pMethods->xFileSize(f.inner, &cur_size);
             if (sz_rc != SQLITE_OK) return sz_rc;
@@ -436,7 +436,7 @@ private:
         auto& st = f.owner->state_;
         {
             std::lock_guard lock(st.mutex);
-            if (st.power_loss_frozen) return SQLITE_IOERR_TRUNCATE;
+            if (st.power_loss_frozen.load(std::memory_order_acquire)) return SQLITE_IOERR_TRUNCATE;
             sqlite3_int64 cur_size = 0;
             const int sz_rc = f.inner->pMethods->xFileSize(f.inner, &cur_size);
             if (sz_rc != SQLITE_OK) return sz_rc;
@@ -467,7 +467,7 @@ private:
 
     static int io_sync(sqlite3_file* raw, int flags) {
         auto& f = file(raw);
-        if (f.owner->state_.power_loss_frozen) return SQLITE_IOERR_FSYNC;
+        if (f.owner->state_.power_loss_frozen.load(std::memory_order_acquire)) return SQLITE_IOERR_FSYNC;
         if (f.role == Role::Wal) {
             if (f.owner->fail_wal_sync_.load(std::memory_order_acquire)) {
                 return SQLITE_IOERR_FSYNC;
@@ -557,7 +557,7 @@ private:
         Role role = Role::Main;
         if (owner.match_role(path, role)) {
             std::lock_guard lock(owner.state_.mutex);
-            if (owner.state_.power_loss_frozen) return SQLITE_IOERR_DELETE;
+            if (owner.state_.power_loss_frozen.load(std::memory_order_acquire)) return SQLITE_IOERR_DELETE;
             if (role == Role::Wal && !owner.state_.wal_undo.empty()) {
                 UndoOp op;
                 op.kind = UndoOp::Kind::Delete;
