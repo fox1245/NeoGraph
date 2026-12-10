@@ -40,6 +40,7 @@ wasm/*.wasm
 wasm/*.js
 wasm/*.html
 !wasm/smoke.html
+!wasm/module_smoke.html
 wasm/*.data
 .omc/
 

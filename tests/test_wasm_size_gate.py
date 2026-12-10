@@ -167,8 +167,8 @@ class WasmSizeGateTest(unittest.TestCase):
         targets = manifest["targets"]
         self.assertEqual(targets["smoke"]["max_wasm_bytes"], 6300000)
         self.assertEqual(targets["smoke"]["max_gzip_bytes"], 1950000)
-        self.assertEqual(targets["module_slim"]["max_wasm_bytes"], 19550000)
-        self.assertEqual(targets["module_slim"]["max_gzip_bytes"], 5750000)
+        self.assertEqual(targets["module_slim"]["max_wasm_bytes"], 21500000)
+        self.assertEqual(targets["module_slim"]["max_gzip_bytes"], 6300000)
         self.assertIn("ng_sqlite_create", targets["module_slim"]["forbidden_symbols"])
         self.assertIn("initialize_sqlite_v3_schema", targets["module_slim"]["forbidden_symbols"])
         self.assertIn("initialize_sqlite_v3_schema", targets["smoke"]["forbidden_symbols"])

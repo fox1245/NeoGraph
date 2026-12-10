@@ -22,16 +22,25 @@
 // the loop of this module instance (async::HostLoop), awaits its stores there, and the SDK sends over fetch on the same
 // executor. A store the host supplies may complete a call in a later turn of that loop.
 #include "module_host.h"
+#include "js_host_callbacks.h"
+#include "memory_stores.h"
 
 #include <neograph/async/host_loop.h>
 #include <neograph/graph/cancel.h>
 #include <neograph/graph/checkpoint.h>
+#include <neograph/graph/loader.h>
+#include <neograph/hook_outbox.h>
 #include <neograph/program/child_synthesis.h>
+#include <neograph/program/core_provider_call.h>
+#include <neograph/program/core_tool_grant.h>
+#include <neograph/program/core_tool_grant_store.h>
 #include <neograph/program/graph_migration.h>
 #include <neograph/program/program.h>
 #include <neograph/program/replacement.h>
 #include <neograph/program/store_call.h>
 #include <neograph/program/synthesis.h>
+#include <neograph/tool_effect_broker.h>
+#include <neograph/tool_execution.h>
 
 #include <asio/async_result.hpp>
 #include <asio/bind_executor.hpp>
@@ -47,9 +56,11 @@
 #endif
 #if NEOGRAPH_BUILD_SQLITE
 #include "sqlite_stores.h"
+#include <neograph/program/sqlite_provider_call_broker.h>
 #endif
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <exception>
 #include <functional>
@@ -59,12 +70,15 @@
 #include <optional>
 #include <set>
 #include <string>
+#include <string_view>
 #include <type_traits>
 #include <utility>
 #include <vector>
 
+#include "canonical_json.h"
 #include "operation_lock.h"
 #include "provider_binding.h"
+#include "sha256.h"
 
 namespace {
 
@@ -90,12 +104,103 @@ ExecutableManifest manifest(ExecutableIdentity identity, std::vector<ExecutableI
 // host described; its key and model are not part of any identity.
 const ExecutableIdentity kProviderIdentity{ExecutableKind::Provider, "js-host-provider", "1.0.0", digest('1')};
 
-RegistrySnapshot make_registry() {
+std::string canonical_identity_digest(std::string_view kind, std::string_view name, std::string_view version,
+                                    const json& extra) {
+    return neograph::detail::sha256_identity(
+        "NeoGraph wasm registry v1", kind,
+        neograph::detail::canonical_json_bytes(json{
+            {"kind", std::string(kind)},
+            {"name", std::string(name)},
+            {"version", std::string(version)},
+            {"extra", extra},
+        }));
+}
+
+std::string executable_digest_from(const json& entry, std::string_view kind, std::string_view name,
+                                   std::string_view version, const json& extra = json::object()) {
+    if (entry.is_object() && entry.contains("digest") && entry["digest"].is_string() &&
+        !entry["digest"].get<std::string>().empty()) {
+        return entry["digest"].get<std::string>();
+    }
+    return canonical_identity_digest(kind, name, version, extra);
+}
+
+class PassThroughToolEffectBroker final : public neograph::ToolEffectBroker {
+public:
+    asio::awaitable<neograph::ToolExecutionResult> execute(
+        neograph::ToolEffectIdentity, neograph::Tool& tool, json arguments,
+        neograph::ToolExecutionContext context) override {
+        co_return co_await context.controller->execute_result_async(tool, std::move(arguments), context);
+    }
+};
+
+ProgramEffectReconciliation parse_reconciliation(std::string_view value) {
+    if (value == "completed") return ProgramEffectReconciliation::Completed;
+    if (value == "failed") return ProgramEffectReconciliation::Failed;
+    if (value == "unknown") return ProgramEffectReconciliation::Unknown;
+    if (value == "none") return ProgramEffectReconciliation::None;
+    throw std::invalid_argument("unknown effect reconciliation resolution: " + std::string(value));
+}
+
+const char* admission_name(ProgramCoreToolGrantAdmission admission) noexcept {
+    switch (admission) {
+        case ProgramCoreToolGrantAdmission::Admitted: return "admitted";
+        case ProgramCoreToolGrantAdmission::AlreadyPresent: return "already_present";
+        case ProgramCoreToolGrantAdmission::Conflict: return "conflict";
+    }
+    return "unknown";
+}
+
+RegistrySnapshot make_registry(const json& config = json::object(), int cb_bundle = 0,
+                               std::shared_ptr<const void> cb_lease = {},
+                               std::map<std::string, std::shared_ptr<neograph::Tool>>* tools_out = nullptr) {
     RegistrySnapshotBuilder builder;
     builder.add_provider(manifest(kProviderIdentity), ProviderMetadata{json::object(), json::object()});
+
+    std::vector<ExecutableIdentity> tool_identities;
+    if (config.contains("tools") && config["tools"].is_array()) {
+        for (const auto& entry : config["tools"]) {
+            const std::string name = entry.at("name").get<std::string>();
+            const std::string ver = entry.value("version", std::string("1.0.0"));
+            const json params = entry.contains("parameters") ? entry.at("parameters") : json{{"type", "object"}};
+            const std::string desc = entry.value("description", std::string{});
+            const std::string dig = executable_digest_from(
+                entry, "tool", name, ver, json{{"description", desc}, {"parameters", params}});
+            ExecutableIdentity tool_id{ExecutableKind::Tool, name, ver, dig};
+            tool_identities.push_back(tool_id);
+            builder.add_tool(manifest(std::move(tool_id)), ToolMetadata{params, json::object()});
+            if (tools_out) {
+                tools_out->emplace(name, neograph::wasm::make_js_tool(cb_bundle, entry, cb_lease));
+            }
+        }
+    }
+
+    auto llm_tool_resolver = [tool_identities](const json& node_config) -> std::vector<ExecutableIdentity> {
+        if (tool_identities.empty()) return {};
+        if (node_config.is_object() && node_config.contains("tools") && node_config["tools"].is_array()) {
+            std::set<std::string> wanted;
+            for (const auto& item : node_config["tools"]) {
+                if (item.is_string()) wanted.insert(item.get<std::string>());
+            }
+            std::vector<ExecutableIdentity> selected;
+            for (const auto& id : tool_identities) {
+                if (wanted.contains(id.name)) selected.push_back(id);
+            }
+            return selected;
+        }
+        return tool_identities;
+    };
+    auto dispatch_tool_resolver = [tool_identities](const json&) -> std::vector<ExecutableIdentity> {
+        return tool_identities;
+    };
+
     builder.add_core_llm_call(manifest({ExecutableKind::Node, "llm_call", "1.0.0", digest('2')}, {kProviderIdentity}),
-                              {});
-    builder.add_core_tool_dispatch(manifest({ExecutableKind::Node, "tool_dispatch", "1.0.0", digest('5')}), {});
+                              std::move(llm_tool_resolver));
+    builder.add_core_tool_dispatch(manifest({ExecutableKind::Node, "tool_dispatch", "1.0.0", digest('5')}),
+                                   std::move(dispatch_tool_resolver));
+    builder.add_condition(manifest({ExecutableKind::Condition, "has_tool_calls", "1.0.0", digest('6')}),
+                          graph::ConditionRegistry::instance().get("has_tool_calls"),
+                          graph::ConditionSpec{{"false", "true"}, false});
     builder.add_reducer(manifest({ExecutableKind::Reducer, "overwrite", "1.0.0", digest('3')}),
                         [](const json&, const json& incoming) { return incoming; });
     builder.add_reducer(manifest({ExecutableKind::Reducer, "append", "1.0.0", digest('4')}),
@@ -107,6 +212,46 @@ RegistrySnapshot make_registry() {
                                 merged.push_back(incoming);
                             return merged;
                         });
+
+    if (config.contains("endpointNodes") && config["endpointNodes"].is_array()) {
+        for (const auto& entry : config["endpointNodes"]) {
+            const std::string type = entry.is_string() ? entry.get<std::string>() : entry.at("type").get<std::string>();
+            const std::string ver = entry.is_object() ? entry.value("version", std::string("1.0.0")) : std::string("1.0.0");
+            const std::string dig = executable_digest_from(entry, "endpoint_node", type, ver);
+            builder.add_core_endpoint_node(manifest({ExecutableKind::Node, type, ver, dig}, {kProviderIdentity}), {});
+        }
+    }
+    if (config.contains("reducers") && config["reducers"].is_array()) {
+        for (const auto& entry : config["reducers"]) {
+            const std::string name = entry.is_string() ? entry.get<std::string>() : entry.at("name").get<std::string>();
+            const std::string ver = entry.is_object() ? entry.value("version", std::string("1.0.0")) : std::string("1.0.0");
+            const std::string dig = executable_digest_from(entry, "reducer", name, ver);
+            builder.add_reducer(manifest({ExecutableKind::Reducer, name, ver, dig}),
+                                neograph::wasm::make_js_reducer(cb_bundle, name, cb_lease));
+        }
+    }
+    if (config.contains("conditions") && config["conditions"].is_array()) {
+        for (const auto& entry : config["conditions"]) {
+            const std::string name = entry.is_string() ? entry.get<std::string>() : entry.at("name").get<std::string>();
+            const std::string ver = entry.is_object() ? entry.value("version", std::string("1.0.0")) : std::string("1.0.0");
+            const std::string dig = executable_digest_from(entry, "condition", name, ver);
+            builder.add_condition(manifest({ExecutableKind::Condition, name, ver, dig}),
+                                  neograph::wasm::make_js_condition(cb_bundle, name, cb_lease),
+                                  std::nullopt);
+        }
+    }
+    if (config.contains("nodes") && config["nodes"].is_array()) {
+        for (const auto& entry : config["nodes"]) {
+            const std::string name = entry.is_string() ? entry.get<std::string>() : entry.at("name").get<std::string>();
+            const std::string ver = entry.is_object() ? entry.value("version", std::string("1.0.0")) : std::string("1.0.0");
+            const json schema = entry.is_object() && entry.contains("configSchema") ? entry.at("configSchema") : json::object();
+            const json effects = entry.is_object() && entry.contains("declaredEffects") ? entry.at("declaredEffects") : json::object();
+            const std::string dig = executable_digest_from(entry, "node", name, ver, json{{"schema", schema}, {"effects", effects}});
+            builder.add_node(manifest({ExecutableKind::Node, name, ver, dig}),
+                             neograph::wasm::make_js_node_factory(cb_bundle, name, cb_lease),
+                             schema, effects, {});
+        }
+    }
     return std::move(builder).build();
 }
 
@@ -298,6 +443,20 @@ json result_json(const ProgramResult& result) {
         } else if (interrupt->pending_effect) {
             detail["kind"]      = "effect";
             detail["pendingId"] = interrupt->pending_effect->call_id();
+            const auto& pe = *interrupt->pending_effect;
+            json meta = json::object();
+            meta["callId"] = pe.call_id();
+            meta["operationId"] = pe.operation_id();
+            meta["effectId"] = pe.effect_id();
+            meta["effectMode"] = pe.effect_mode() == EffectMode::Brokered ? "brokered" : "direct";
+            meta["idempotency"] = std::string(to_string(pe.idempotency()));
+            meta["coreNode"] = pe.core_node();
+            meta["coreInterruptId"] = pe.core_interrupt_id();
+            meta["state"] = std::string(to_string(pe.state()));
+            meta["reconciliation"] = std::string(to_string(pe.reconciliation()));
+            if (const auto rec = pe.reconciled_result()) meta["reconciledResult"] = *rec;
+            else meta["reconciledResult"] = nullptr;
+            detail["pendingEffect"] = std::move(meta);
         }
         out["interrupt"] = std::move(detail);
     }
@@ -346,6 +505,11 @@ json failure_json(const std::exception_ptr& error) {
         detail["message"] = std::string(failure.what());
         detail["code"]    = failure.code();
         detail["witness"] = json{{"code", failure.code()}};
+    } catch (const neograph::HookBoundaryBlocked& failure) {
+        detail["type"]         = "hook_blocked";
+        detail["invocationId"] = failure.invocation_id();
+        detail["state"]        = std::string(neograph::to_string(failure.state()));
+        detail["message"]      = std::string(failure.what());
     } catch (const ProgramBlockingCallRefused& failure) {
         detail["type"]    = "refused";
         detail["message"] = std::string(failure.what());
@@ -395,10 +559,17 @@ std::string_view child_synthesis_state_name(ProgramChildSynthesisState state) {
 struct Host : std::enable_shared_from_this<Host> {
     std::string owner;
     RegistrySnapshot registry = make_registry();
-    AdmissionProfile profile  = make_profile(registry, MAX_SUPPORTED_CHILD_DEPTH);
+    AdmissionProfile profile = make_profile(registry, MAX_SUPPORTED_CHILD_DEPTH);
     std::optional<PolicySnapshot> policy;
     std::shared_ptr<ProgramCompiler> compiler;
     RunBudget default_budget;
+    std::shared_ptr<const void>                   cb_lease;
+    std::map<std::string, std::shared_ptr<neograph::Tool>> js_tools;
+    std::shared_ptr<neograph::ToolExecutionController>    tool_controller;
+    std::shared_ptr<neograph::ToolEffectBroker>           tool_effect_broker;
+#if NEOGRAPH_BUILD_SQLITE
+    std::shared_ptr<SQLiteProgramProviderCallJournal>     provider_call_journal;
+#endif
     std::shared_ptr<ProgramStore>              programs;
     std::shared_ptr<ProgramTransitionStore>    transitions;
     std::shared_ptr<ProgramCoreToolGrantStore> grants;
@@ -465,8 +636,20 @@ struct Host : std::enable_shared_from_this<Host> {
         co_return co_await host->validate_synthesis(proposal, bundle, reservation);
     }
 
-    void init(const json& config, int stores_handle) {
+    void init(const json& config, int stores_handle, int cb_bundle_handle = 0) {
         owner = config.value("owner", "js:programs");
+        const auto has_nonempty_array = [&](const char* key) {
+            return config.contains(key) && config[key].is_array() && !config[key].empty();
+        };
+        const bool needs_cb = has_nonempty_array("nodes") || has_nonempty_array("tools") ||
+                              has_nonempty_array("reducers") || has_nonempty_array("conditions") ||
+                              config.value("hasToolGate", false) || has_nonempty_array("hooks");
+        if (needs_cb && cb_bundle_handle <= 0) {
+            throw std::invalid_argument("JavaScript callbacks require a callback bundle handle");
+        }
+        cb_lease = neograph::wasm::make_callback_bundle_lease(cb_bundle_handle);
+        js_tools.clear();
+        registry = make_registry(config, cb_bundle_handle, cb_lease, &js_tools);
         const auto max_supported_child_depth = child_depth_ceiling_from(config);
         profile = make_profile(registry, max_supported_child_depth);
         const auto default_max_child_depth =
@@ -500,6 +683,8 @@ struct Host : std::enable_shared_from_this<Host> {
             adapt_options.require_v3_contract         = (ver == neograph::wasm::kJsTransitionContractV3);
         }
 #if NEOGRAPH_BUILD_SQLITE
+        bool        sqlite_is_memory = true;
+        std::string sqlite_db_path;
         if (sqlite_handle != 0) {
             if (adapt_options.transition_contract_version == neograph::wasm::kJsTransitionContractV3) {
                 throw std::invalid_argument("contractVersion 3 is not supported with SQLite stores");
@@ -515,6 +700,8 @@ struct Host : std::enable_shared_from_this<Host> {
             fragments            = sqlite_set->fragments;
             modules              = sqlite_set->modules;
             sqlite_stores_handle = sqlite_handle;
+            sqlite_is_memory     = sqlite_set->is_memory;
+            sqlite_db_path       = sqlite_set->db_path;
         }
 #else
         if (sqlite_handle != 0) throw std::invalid_argument("this module was built without SQLite stores");
@@ -543,6 +730,7 @@ struct Host : std::enable_shared_from_this<Host> {
         if (!fragments) fragments = std::make_shared<InMemoryTaskGraphFragmentStore>();
         if (!transitions) transitions = std::make_shared<InMemoryProgramTransitionStore>();
         if (!checkpoints) checkpoints = std::make_shared<graph::InMemoryCheckpointStore>();
+        if (!grants) grants = neograph::wasm::make_memory_grant_store();
 
         auto context = neograph::wasm::node_context_from(config.at("provider"));
         // A control source runs in QuickJS on the one thread of the host's loop, so a source that never ends holds the loop
@@ -556,8 +744,48 @@ struct Host : std::enable_shared_from_this<Host> {
         compiler = std::make_shared<ProgramCompiler>(registry, std::move(compiler_config));
 
         CatalogConfig catalog_config{programs, registry, std::make_shared<EngineGenerationCache>(), "js-module/1"};
-        catalog_config.capability_binder =
-            neograph::program::detail::single_provider_binder(std::move(context), "js-host");
+        auto provider_binder = neograph::program::detail::single_provider_binder(std::move(context), "js-host");
+        if (js_tools.empty()) {
+            catalog_config.capability_binder = std::move(provider_binder);
+        } else {
+            auto held_tools = js_tools;
+            catalog_config.capability_binder =
+                [provider_binder = std::move(provider_binder), held_tools = std::move(held_tools)](
+                    const std::vector<ExecutableIdentity>& closure) -> CatalogCapabilityBinding {
+                std::vector<ExecutableIdentity> provider_closure;
+                std::vector<ExecutableIdentity> tool_closure;
+                for (const auto& exec : closure) {
+                    if (exec.kind == ExecutableKind::Provider) {
+                        provider_closure.push_back(exec);
+                    } else if (exec.kind == ExecutableKind::Tool) {
+                        tool_closure.push_back(exec);
+                    } else {
+                        throw std::invalid_argument(
+                            "This host binds no " + std::string(to_string(exec.kind)) + " '" + exec.name + "'");
+                    }
+                }
+                CatalogCapabilityBinding binding = provider_binder(provider_closure);
+                std::vector<std::shared_ptr<neograph::Tool>> bound_tools;
+                for (const auto& exec : tool_closure) {
+                    const auto found = held_tools.find(exec.name);
+                    if (found == held_tools.end()) {
+                        throw std::invalid_argument("This host binds no tool '" + exec.name + "'");
+                    }
+                    bound_tools.push_back(found->second);
+                    const auto receipt = neograph::detail::sha256_identity(
+                        "NeoGraph wasm tool binding v1", "tool-receipt",
+                        neograph::detail::canonical_json_bytes(json{
+                            {"name", exec.name},
+                            {"semantic_version", exec.semantic_version},
+                            {"implementation_digest", exec.implementation_digest},
+                        }));
+                    binding.receipts.push_back(CapabilityBindingReceipt{exec, receipt});
+                }
+                binding.tools = neograph::ToolSet(std::move(bound_tools));
+                binding.node_context.tools = neograph::ToolSet();
+                return binding;
+            };
+        }
         catalog_config.module_store      = modules;
         catalog                          = std::make_shared<ProgramCatalog>(std::move(catalog_config));
 
@@ -612,6 +840,81 @@ struct Host : std::enable_shared_from_this<Host> {
             wake_waiters(self->handoff_waiters, run_id);
             wake_waiters(self->handoff_waiters, "");
         };
+
+        tool_controller = std::make_shared<neograph::ToolExecutionController>();
+        tool_effect_broker = std::make_shared<PassThroughToolEffectBroker>();
+        neograph::ToolGate core_tool_gate = config.value("hasToolGate", false)
+            ? neograph::wasm::make_js_tool_gate(cb_bundle_handle, cb_lease)
+            : neograph::ToolGate{
+                  [](neograph::ToolCall, neograph::ToolGateContext)
+                      -> asio::awaitable<neograph::ToolDecision> {
+                      co_return neograph::ToolDecision::allow();
+                  }};
+        runtime_config.core_tool_grant_awaitable_resolver = make_durable_core_tool_grant_awaitable_resolver(
+            grants,
+            [controller = tool_controller, broker = tool_effect_broker, gate = std::move(core_tool_gate)](
+                const ProgramCoreToolGrantRecord& record) -> std::optional<ProgramCoreToolGrant> {
+                return ProgramCoreToolGrant{
+                    record.owner_scope,
+                    record.program_version_id,
+                    record.run_id,
+                    record.operation_id,
+                    record.attempt,
+                    record.grant_id,
+                    record.binding_fingerprint,
+                    gate,
+                    controller,
+                    broker,
+                };
+            });
+
+        if (has_nonempty_array("hooks")) {
+            runtime_config.hook_runtime = neograph::wasm::make_js_hook_runtime(cb_bundle_handle, config["hooks"], cb_lease);
+        }
+
+        if (config.contains("priceProviderCalls") && !config["priceProviderCalls"].is_null()) {
+            if (!config["priceProviderCalls"].is_boolean()) {
+                throw std::invalid_argument("priceProviderCalls must be a boolean");
+            }
+            const bool priced = config["priceProviderCalls"].get<bool>();
+            runtime_config.require_core_provider_call_broker = true;
+            if (!priced) {
+#if NEOGRAPH_BUILD_SQLITE
+                if (sqlite_stores_handle == 0 || sqlite_is_memory || sqlite_db_path.empty()) {
+                    throw std::invalid_argument("priceProviderCalls: false requires durable file-backed sqliteStores");
+                }
+                provider_call_journal = std::make_shared<SQLiteProgramProviderCallJournal>(sqlite_db_path);
+                const auto deployment = neograph::program::detail::provider_deployment_identity("js-host");
+                runtime_config.core_provider_calls_journaled = true;
+                runtime_config.core_provider_call_resolver =
+                    [journal = provider_call_journal, deployment](
+                        const ProgramCoreProviderCallContext& ctx) -> std::optional<ProgramCoreProviderCallBinding> {
+                        return journal->bind(ctx, deployment);
+                    };
+#else
+                throw std::invalid_argument("priceProviderCalls: false requires durable file-backed sqliteStores");
+#endif
+            } else {
+#if NEOGRAPH_BUILD_SQLITE
+                if (sqlite_stores_handle != 0 && !sqlite_is_memory && !sqlite_db_path.empty()) {
+                    provider_call_journal = std::make_shared<SQLiteProgramProviderCallJournal>(sqlite_db_path);
+                    const auto deployment = neograph::program::detail::provider_deployment_identity("js-host");
+                    runtime_config.core_provider_calls_journaled = true;
+                    runtime_config.core_provider_call_resolver =
+                        [journal = provider_call_journal, deployment](
+                            const ProgramCoreProviderCallContext& ctx) -> std::optional<ProgramCoreProviderCallBinding> {
+                            return journal->bind_priced(ctx, deployment);
+                        };
+                } else
+#endif
+                {
+                    runtime_config.core_provider_call_resolver =
+                        [](const ProgramCoreProviderCallContext& ctx) -> std::optional<ProgramCoreProviderCallBinding> {
+                        return bind_priced_provider_call(ctx);
+                    };
+                }
+            }
+        }
         runtime = std::make_unique<ProgramRuntime>(std::move(runtime_config));
     }
 
@@ -748,6 +1051,82 @@ struct Host : std::enable_shared_from_this<Host> {
         auto result = co_await handle->wait_async();
         settle(result);
         co_return result_json(result);
+    }
+
+    asio::awaitable<json> reconcile(json options, int call) {
+        const auto run_id = options.at("runId").get<std::string>();
+        std::shared_ptr<ProgramEventSink> sink;
+        if (options.value("stream", false)) sink = std::make_shared<JsEventSink>(call);
+        std::optional<json> reconciled_result;
+        if (options.contains("result") && !options.at("result").is_null()) {
+            reconciled_result = options.at("result");
+        }
+        ProgramEffectResolution resolution{
+            options.at("pendingId").get<std::string>(),
+            parse_reconciliation(options.at("resolution").get<std::string>()),
+            std::move(reconciled_result),
+            options.value("traceId", "js:reconcile:" + run_id),
+            std::move(sink),
+        };
+        begin_run(run_id);
+        std::optional<ProgramHandle> handle;
+        try {
+            handle.emplace(co_await runtime->reconcile_async(owner, run_id, std::move(resolution)));
+        } catch (...) {
+            abandoned(run_id);
+            throw;
+        }
+        co_await arrived(*handle);
+        auto result = co_await handle->wait_async();
+        settle(result);
+        co_return result_json(result);
+    }
+
+    asio::awaitable<json> grant_tool(json options) {
+        const std::string version_id = options.at("versionId").get<std::string>();
+        const std::string run_id = options.at("runId").get<std::string>();
+        const std::string operation_id = options.value("operationId", std::string("root"));
+        const std::uint64_t attempt = options.value("attempt", std::uint64_t(1));
+        const std::string grant_id = options.contains("grantId") && options["grantId"].is_string() &&
+                                         !options["grantId"].get<std::string>().empty()
+            ? options["grantId"].get<std::string>()
+            : ("grant-" + run_id + "-" + operation_id + "-" + std::to_string(attempt));
+        std::string binding_fp = options.value("bindingFingerprint", std::string{});
+        if (binding_fp.empty()) {
+            const auto ver = co_await programs->get_version(owner, version_id);
+            if (!ver) throw std::out_of_range("no admitted ProgramVersion found for id: " + version_id);
+            binding_fp = capability_binding_receipt_root(ver->core_materialization_receipt().capability_bindings);
+        }
+        const auto admission = co_await grants->admit(ProgramCoreToolGrantRecord{
+            owner,
+            version_id,
+            run_id,
+            operation_id,
+            attempt,
+            binding_fp,
+            grant_id,
+        });
+        co_return json{
+            {"admission", admission_name(admission)},
+            {"grantId", grant_id},
+            {"bindingFingerprint", binding_fp},
+        };
+    }
+
+    asio::awaitable<json> revoke_tool_grant(json options) {
+        const std::string version_id = options.at("versionId").get<std::string>();
+        const std::string run_id = options.at("runId").get<std::string>();
+        const std::string operation_id = options.value("operationId", std::string("root"));
+        const std::uint64_t attempt = options.value("attempt", std::uint64_t(1));
+        std::string binding_fp = options.value("bindingFingerprint", std::string{});
+        if (binding_fp.empty()) {
+            const auto ver = co_await programs->get_version(owner, version_id);
+            if (!ver) throw std::out_of_range("no admitted ProgramVersion found for id: " + version_id);
+            binding_fp = capability_binding_receipt_root(ver->core_materialization_receipt().capability_bindings);
+        }
+        const bool revoked = co_await grants->revoke(
+            ProgramCoreToolGrantContext{owner, version_id, run_id, operation_id, attempt, binding_fp});
+        co_return json{{"revoked", revoked}};
     }
 
     asio::awaitable<json> resume(json options, int call) {
@@ -1261,6 +1640,15 @@ asio::awaitable<json> migrate_graph_op(std::shared_ptr<Host> host, json options,
 asio::awaitable<json> synthesize_child_op(std::shared_ptr<Host> host, json options) {
     co_return co_await host->synthesize_child(std::move(options));
 }
+asio::awaitable<json> reconcile_op(std::shared_ptr<Host> host, json options, int call) {
+    co_return co_await host->reconcile(std::move(options), call);
+}
+asio::awaitable<json> grant_tool_op(std::shared_ptr<Host> host, json options) {
+    co_return co_await host->grant_tool(std::move(options));
+}
+asio::awaitable<json> revoke_tool_grant_op(std::shared_ptr<Host> host, json options) {
+    co_return co_await host->revoke_tool_grant(std::move(options));
+}
 asio::awaitable<json> cancel_op(std::shared_ptr<Host> host, std::string run) { co_return co_await host->cancel(std::move(run)); }
 asio::awaitable<json> result_op(std::shared_ptr<Host> host, std::string run) { co_return co_await host->result(std::move(run)); }
 
@@ -1285,10 +1673,11 @@ int begin(int handle, int call, Make make) {
 // `config_json`: {owner?, provider: {descriptor, api_key, model, ...} (as for ng_compile), limits?, budget?, javascript?}. `stores`: the
 // handle of the host's stores object (see wasm/stores.mjs), or 0 for the in-memory stores. Returns a handle, or 0 with
 // ng_error() set.
-extern "C" EMSCRIPTEN_KEEPALIVE int ng_programs_create(const char* config_json, int stores) {
+extern "C" EMSCRIPTEN_KEEPALIVE int ng_programs_create_v2(const char* config_json, int stores,
+                                                          int cb_bundle_handle) {
     try {
         auto host = std::make_shared<Host>();
-        host->init(json::parse(config_json), stores);
+        host->init(json::parse(config_json), stores, cb_bundle_handle);
         const int handle = ++last_host;
         hosts.emplace(handle, host);
 #if NEOGRAPH_BUILD_SQLITE
@@ -1314,6 +1703,10 @@ extern "C" EMSCRIPTEN_KEEPALIVE int ng_programs_create(const char* config_json, 
     return 0;
 }
 
+extern "C" EMSCRIPTEN_KEEPALIVE int ng_programs_create(const char* config_json, int stores) {
+    return ng_programs_create_v2(config_json, stores, 0);
+}
+
 extern "C" EMSCRIPTEN_KEEPALIVE int ng_programs_admit(int handle, int call, const char* source_json) {
     return begin(handle, call, [source = std::string(source_json)](std::shared_ptr<Host> host) {
         return admit_op(std::move(host), json::parse(source));
@@ -1329,6 +1722,24 @@ extern "C" EMSCRIPTEN_KEEPALIVE int ng_programs_start(int handle, int call, cons
 extern "C" EMSCRIPTEN_KEEPALIVE int ng_programs_resume(int handle, int call, const char* options_json) {
     return begin(handle, call, [options = std::string(options_json), call](std::shared_ptr<Host> host) {
         return resume_op(std::move(host), json::parse(options), call);
+    });
+}
+
+extern "C" EMSCRIPTEN_KEEPALIVE int ng_programs_reconcile(int handle, int call, const char* options_json) {
+    return begin(handle, call, [options = std::string(options_json), call](std::shared_ptr<Host> host) {
+        return reconcile_op(std::move(host), json::parse(options), call);
+    });
+}
+
+extern "C" EMSCRIPTEN_KEEPALIVE int ng_programs_grant_tool(int handle, int call, const char* options_json) {
+    return begin(handle, call, [options = std::string(options_json)](std::shared_ptr<Host> host) {
+        return grant_tool_op(std::move(host), json::parse(options));
+    });
+}
+
+extern "C" EMSCRIPTEN_KEEPALIVE int ng_programs_revoke_tool_grant(int handle, int call, const char* options_json) {
+    return begin(handle, call, [options = std::string(options_json)](std::shared_ptr<Host> host) {
+        return revoke_tool_grant_op(std::move(host), json::parse(options));
     });
 }
 

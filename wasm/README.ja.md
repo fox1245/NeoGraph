@@ -1,4 +1,4 @@
-<!-- neograph-i18n: source=wasm/README.md locale=ja source_sha256=8fcfad48b8539380b98f4dad26aaeb16229085020a4f7ec9f276be2eb98f3575 -->
+<!-- neograph-i18n: source=wasm/README.md locale=ja source_sha256=e03f9f2d84d6126dba38a45c170b4d8b1c0cf3c209aa6a6a1335ccbf5a45709e -->
 # WebAssembly 上の NeoGraph
 
 **Languages:** [English](README.md) | [한국어](README.ko.md) | [日本語](README.ja.md) | [简体中文](README.zh-CN.md)
@@ -119,25 +119,35 @@ console.log(result.text);
 - **`load(options)`** はモジュールを 1 回だけインスタンス化します。Node とブラウザーでは、`neograph_module.mjs` の隣にある
   `neograph_module.wasm` を見つけます。Worker は実行時にバイト列をコンパイルできないので、バンドラーが import した
   `WebAssembly.Module` を `wasmModule` として渡します。`wasmBinary` と `locateFile` は Emscripten のオプションです。
-- **`neograph.compile(graph, provider)`** は、`graph.release()` まで何度でも実行できる `Graph`（`graph.run(input, run)`）を
-  返します。**`neograph.run({ graph, provider, input, ...run })`** は、コンパイルして 1 回実行し、解放します。
+- **`neograph.capabilities()`、`neograph.builtinPolicyBundle()`、`neograph.hashPolicyBundle(bundle)`** は、
+  コンパイル済みモジュールの機能フラグ（`{ sqlite, programs, jsStores }`）を取得し、組み込み SchemaProvider ポリシーバンドルと
+  正規 SHA-256 ダイジェストのコピーを返し、`{ families?, resources?, catalogue? }` 上書きのハッシュを計算します。
+- **`neograph.compile(graph, provider?, options?)`**（または LLM プロバイダーなしで JS ノードのみを使うグラフ向けの
+  `neograph.compile(graph, options)`）は、`graph.release()` まで何度でも実行できる `Graph`（`graph.run(input, run)`）を
+  返します。**`neograph.run({ graph, provider?, input, ...options, ...run })`** は、コンパイルして 1 回実行し、解放します。
+  `options`（`GraphCompileOptions`）は `nodes`、`tools`、同期 `reducers`・`conditions`（Promise は拒否）、非同期 `toolGate`、
+  非同期ライフサイクル `hooks`（fail-closed 遮断時は `HookBoundaryBlocked`）、および `checkpoints`（`'memory'`、`sqliteStores`、
+  またはストアオブジェクト）を受け付けます。
 - **`provider`** は、Chat Completions のエンドポイントなら `{ baseUrl, path, apiKey, model }` です。`family` は別のワイヤー
   family を、`paths: { buffered, streaming }` は別のルートを指定し、`descriptor` には完全な SchemaProvider descriptor を
-  渡せます。`instructions`、`maxOutputTokens`、`temperature` は任意です。キーは descriptor の family がキーを送る方法で
-  送られます。
+  渡せます。`policyBundle` / `policyBundleSha256` で組み込みの SchemaProvider ポリシーを上書き・検証できます。`instructions`、
+  `maxOutputTokens`、`temperature` は任意です。キーは descriptor の family がキーを送る方法で送られます。
 - **`run`** のオプション: `onEvent`（実行をストリーミングします。モデルをストリーミングモードで呼び出します）、`signal`
-  （実行とモデル呼び出しをキャンセルする `AbortSignal`）、`timeoutMs`。
-- **結果**は `{ status, text, output, trace, usage }` です。`status` は `completed`、`interrupted`、`step_limit` などで、
-  `text` は最後のアシスタントメッセージ、`output` は最終状態（`output.channels.<name>.value`）、`trace` は実行されたノードの
-  一覧、`usage` はプロバイダーが報告すれば `input_tokens`、`output_tokens`、`total_tokens` を持ちます。
+  （実行とモデル呼び出しをキャンセルする `AbortSignal`）、`timeoutMs`、`threadId`、`resumeIfExists`。`checkpoints` を
+  構成した `Graph` は `resume(...)`、`getState(threadId)`、`getStateHistory(threadId, limit?)`、`fork(sourceThreadId, newThreadId, options?)` も
+  備えており、JS カスタムノードとツールは `GraphInterrupt(value, reason?)` を投げて HITL 再開のために一時停止できます。
+- **結果**は `{ status, threadId, checkpointId?, text, output, trace, usage, interrupt?, interruptId?, pendingInterrupts? }` です。
+  `status` は `completed`、`interrupted`、`step_limit` などで、`text` は最後のアシスタントメッセージ、`output` は最終状態（`output.channels.<name>.value`）、
+  `trace` は実行されたノードの一覧、`usage` はプロバイダーが報告すれば `input_tokens`、`output_tokens`、`total_tokens` を持ちます。
 - **イベント**は `{ type, node, data }` で、`type` は `node_start`、`node_end`、`llm_token`（`data` はデルタのテキスト）、
   `channel_write`、`interrupt`、`error` のいずれかです。エンジンが生成した順に届きます。
 - **エラー**は `NeoGraphError` です。`type` は `provider`（モデル呼び出しが失敗しました。`kind`、`reason`、`httpStatus` が
-  経緯を示します）、`cancelled`、`error`（不正なグラフやプロバイダー、または失敗したノード）のいずれかです。不正なグラフや
+  経緯を示します）、`cancelled`、`error`（不正なグラフやプロバイダー、`HookBoundaryBlocked`、または失敗したノード）のいずれかです。不正なグラフや
   プロバイダーは `compile` が投げます。
 
-グラフでは、ツールを必要としない組み込みのノードタイプ `llm_call`、`intent_classifier`、`subgraph` を使えます。JavaScript で
-書くツールやノードは、このマイルストーンの対象ではありません。Program には専用の表面があり、下で説明します。
+グラフでは組み込みノードタイプ（`llm_call`、`intent_classifier`、`subgraph`）に加えて、JavaScript カスタム `nodes`、
+非同期 `tools`、同期 `reducers`/`conditions`、非同期 `toolGate`、非同期 `hooks`、チェックポイント再開/fork が利用でき、
+`@neograph/wasm`（`wasm/package.json.in`）としてパッケージ化されます。Program は同じ表面の上に予算付き永続性を加えます。
 
 <a id="programs-in-the-module"></a>
 ## モジュールの Program
@@ -182,16 +192,16 @@ console.log(done.output.messages.at(-1).content);
 programs.release();
 ```
 
-- **`neograph.programs({ provider, owner, limits, budget, maxSupportedChildDepth, stores, javascript })`** は、1 つのプロバイダーと 1 組のストアの上の `Programs` オブジェクトを作ります。プロバイダーが不正なとき、
+- **`neograph.programs({ provider, owner, limits, budget, maxSupportedChildDepth, stores, javascript, endpointNodes, priceProviderCalls, nodes, tools, reducers, conditions, toolGate, hooks })`** は、1 つのプロバイダーと 1 組のストアの上の `Programs` オブジェクトを作ります。プロバイダーが不正なとき、
   またはモジュールが Program 対応なしでビルドされているときは `NeoGraphError` を投げます。`provider` は `compile` と同じで、1 つ加わります。`catalogue` は SDK のモデルカタログ
   （`{ version: 1, models: [...] }`）で、組み込みのカタログの上に重ねられます。`owner` はオブジェクトの Program と実行のスコープを決めます。`stores` はホスト自身のストアです
   （[JavaScript の Program ストア](#program-stores-in-javascript)）。省いたストアはメモリ上にあります。`limits` はホストの上限で、承認される Program に与えられる最大値（既定値は実行あたり動的コンパイル 1 回、子の深さ 4、子 4 個（`maxDynamicCompiles: 1`、`maxChildDepth: 4`、`maxTotalChildren: 4`）を許し、子を合成したりより深い階層を作ったりするホストはここで `maxDynamicCompiles`、`maxChildDepth`、`maxTotalChildren` を引き上げます）、`budget` は予算を指定しない実行の予算で、
-  どちらも下のように書きます。`maxSupportedChildDepth` はホストの子階層の深さ上限です（既定値は `8`、`MAX_SUPPORTED_CHILD_DEPTH`。ランタイムが表現できる範囲内の正の整数でなければならず、コンパイル、承認、実行全体で `maxChildDepth` を制限し、`null`、非整数、範囲外の値は `NeoGraphError` を投げます）。`javascript` は `{ stackBytes, defineTimeMs }` で、制御ソースが使えるスタックと `define()` が実行できる時間です。予算のあとで説明します。
+  どちらも下のように書きます。`maxSupportedChildDepth` はホストの子階層の深さ上限です（既定値は `8`、`MAX_SUPPORTED_CHILD_DEPTH`。ランタイムが表現できる範囲内の正の整数でなければならず、コンパイル、承認、実行全体で `maxChildDepth` を制限し、`null`、非整数、範囲外の値は `NeoGraphError` を投げます）。`javascript` は `{ stackBytes, defineTimeMs }` で、制御ソースが使えるスタックと `define()` が実行できる時間です。予算のあとで説明します。Program はさらに `endpointNodes`（`'embed'` などの SchemaProvider エンドポイントノード型を承認）、`priceProviderCalls`（`false` で非課金の永続エンドポイントジャーナリングのために課金ブローカーを無効化し、ファイルベースの `sqliteStores` が必要）、カスタム JS `nodes`/`tools`/`reducers`/`conditions`、非同期 JS `toolGate`、および `hooks` も受け付けます（ホストループ駆動のシングルスレッド WASM では、`RunControl` がフックを同期発行するため `ProgramRuntime` ライフサイクルフックは `ProgramBlockingCallRefused` で fail closed します。非同期 JS ライフサイクルフックには `Graph` を使ってください）。
 - **`programs.admit(source)`** は Program をコンパイルして承認し、`{ id, bundleId, name }` で解決します。`source` は JavaScript 制御ソースのテキスト、`{ javascript, name, budget }` または `{ javascript, name, budgetBounds: { minimum, maximum } }`（両方がある場合は `budgetBounds` が優先されます）、
   またはすでにドキュメント形式の Program のための `{ document, name }` です。`budget` はこのバージョンの実行に付与される正確な予算、`budgetBounds` は付与が取り得る範囲で、置き換えられるバージョンに必要です（置き換えは最初の付与より少ない元の残りの予算を引き継ぐためです）。省いたメンバーはホストの既定の予算（`budget` と `budgetBounds.maximum`）またはなし（`budgetBounds.minimum` では `0` のため、`minimum` には構造上の下限メンバーを指定する必要があります）のままです。最小値は Program の構造上の下限（同時試行、Program 操作、Core ステップがそれぞれ少なくとも 1 つ、また Program が子をディスパッチするときは深さ（段数）と子がそれぞれ少なくとも 1 つ）を満たさなければならず、満たさないものはコンパイラーが拒否します。どちらもない場合はソース自身の宣言が適用されます。コンパイラーや承認ポリシーが拒否したソースは、`compile` または `admission` タイプの `NeoGraphError` で拒否され、
   `diagnostics` に `{ code, message, pointer, witness }` が並びます。同じソースと同じ予算範囲をもう一度承認すると同じバージョンになり、異なる `budget` または `budgetBounds` を指定すると別のバンドルとバージョンにコンパイルされます。
 - **`programs.start(version, { input, budget, runId, onEvent, signal })`** は `ProgramRun` をすぐに返します。**`programs.run(version, options)`** は `start(...).result` です。
-- **`ProgramRun`** には `id`、`versionId`、`result`、`resume(value, options)`、`fork(value, options)`、`handoff()`、`releaseHandoff()`、`replace(version, options)`、`migrateGraph(version, options)`、`synthesizeChild(binding, source, options)`、`cancel()` があります（`programs.handoff(run?)`、`programs.releaseHandoff(run)`、`programs.replace(run, version, options)`、`programs.migrateGraph(run, version, options)`、`programs.synthesizeChild(run, binding, source, options)` または `programs.synthesizeChild(run, options)` は代わりに run id または `{ id }` を受け取り、実行を指定しない `programs.handoff()` はこのオブジェクトのどの実行であれ次のチェックポイント handoff を待ちます）。`result` は実行が終わるか答えを待つときに解決されます。
+- **`ProgramRun`** には `id`、`versionId`、`result`、`resume(value, options)`、`reconcile(resolution, options)`、`fork(value, options)`、`handoff()`、`releaseHandoff()`、`replace(version, options)`、`migrateGraph(version, options)`、`synthesizeChild(binding, source, options)`、`cancel()` があります（`programs.reconcile(run, options)`、`programs.grantTool(options)`、`programs.revokeToolGrant(options)`、`programs.handoff(run?)`、`programs.releaseHandoff(run)`、`programs.replace(run, version, options)`、`programs.migrateGraph(run, version, options)`、`programs.synthesizeChild(run, binding, source, options)` または `programs.synthesizeChild(run, options)` は代わりに run id または `{ id }` を受け取り、実行を指定しない `programs.handoff()` はこのオブジェクトのどの実行であれ次のチェックポイント handoff を待ちます）。Program が `ambiguous_effect`（`interrupt.kind === 'effect'`、`interrupt.pendingEffect` を公開）で一時停止したとき、`reconcile` が永続状態を進め（たとえば `'unknown'` に続けて `'completed'` または `'failed'` の 2 段階）、`grantTool`/`revokeToolGrant` が永続 Core ツール許可を承認または永久取り消しします。`result` は実行が終わるか答えを待つときに解決されます。
   失敗した実行や取り消された実行はその状態で解決され、呼び出し自体ができなかったときだけ拒否されます（不明なバージョン、バージョンが承認する範囲を超える予算、すでに使った run id）。
   `resume` は実行が待っている割り込みに答え、同じ id の `ProgramRun` を返します。`fork` は同じ一時停止を、別の答えとともに新しい実行（`options.runId` で名前を付けます）として続け、
   一時停止中の実行が残した予算の半分（または `options.budget` が求めた分で、一時停止中の実行にウォールクロック時間と Core ステップが少しは残らなければなりません）を受け取り、一時停止中の実行は引き続き再開できます。終わったノードは再実行されません。1 つの一時停止の fork はまとめて作ってもかまいません。fork は順番を守り、各 fork は先の fork が一時停止中の実行に残したものを読んで、その半分を受け取ります。一時停止中の実行に残っているウォールクロック時間または Core ステップをすべて受け取ろうとする fork は拒否され（`P_FORK_SOURCE_BUDGET`）、残りより多くを求める fork も拒否され（`P_FORK_BUDGET`）、どちらも競合ではありません。同じ `runId` で作り直した fork はその fork であり、最初に受け取った量のままです。送った後、順番を待っている間に取り消された fork も、自分の順番に自分の取り分を受け取ってから、取り消しで終わります。
@@ -653,6 +663,10 @@ CI はモジュールをビルドし、Node 22 と 24 で、ネットワーク�
 - `test/sqlite_stores_test.mjs` は Node で `neograph.sqliteStores` をテストします。1 つのモジュールインスタンスで `NODEFS` によりマウントした宿主ディレクトリへ Program の実行を書き込んでインスタンスを閉じ、Node の `fs` で宿主のファイルシステム上にデータベースファイルが存在することを確かめ、新しいモジュールインスタンスで同じディレクトリを開き直して完了または一時停止した実行を読み戻し、再承認なしで承認済みバージョンを実行します。また 1 つのデータベースファイル上の 4 つの SQLite ストアを共有して宿主ループ上で交互に進む 2 つの実行が busy エラーなしに完了すること、`{ memory: true }` で一時停止・fork・再開が動くこと、1 つのモジュールインスタンス内で同じデータベースパス（シンボリックリンク別名を含む）を 2 回開く呼び出しが解放まで拒否されること、Node の外や相対パスでファイルベースのストアを開く呼び出しが拒否されること、さらにクローズ/解放順序（`programs.release()` 前の `stores.close()`、オプション直接指定の自動所有ストア、実行中クローズと `whenClosed()`）を確かめます。
 - `test/pglite_stores_test.mjs` は、呼び出し側が渡した `@electric-sql/pglite` インスタンス（`NEOGRAPH_PGLITE_PATH` で指定）上の `neograph.pgliteStores` を既定ビルド（`build-wasm/wasm`）とスリムビルド（`build-wasm-slim/wasm`）の両方でテストします。永続 `dataDir` を 2 つの WASM・`PGlite` インスタンス間で再オープンし（`PG_VERSION` と SQL 行を確認）、インメモリ `PGlite()` での一時停止・fork・再開、並行交互実行（SSE + JSON）、チェックポイント `handoff`/`replace`/`synthesizeChild` 永続化、6 ストア契約（`NUMERIC(20,0)` `BigInt` fence、`continuation.fence ?? 1` 引き継ぎ、close 後の拒否、`await` なし Promise ガード）、および非同期 `store_checks.mjs` シナリオ 8 を検証します。
 - `test/slim_module_test.mjs`（および CI で `build-wasm-slim/wasm` に対して実行する `llm_host_test.mjs`、`workers_test.mjs`、`program_test.mjs`、`pglite_stores_test.mjs`）は、スリムビルド（`NEOGRAPH_BUILD_SQLITE=OFF`）が `FS`・`NODEFS` ランタイムエクスポートを含まず、`sqliteStores` 呼び出しを `NeoGraphError` で拒否する一方で `pgliteStores` に対応することを確かめます。
+- `test/graph_extensibility_test.mjs`（`build-wasm/wasm` と `build-wasm-slim/wasm` の両方で実行）は、JS カスタムノード、JS 非同期ツール（OpenAI 互換 `tool_calls` ストリーミングを含む）、同期 JS リデューサーと条件（Promise 拒否を含む）、非同期 JS `toolGate` の allow/deny/interrupt 判定、非同期 JS `hooks` と fail-closed の `HookBoundaryBlocked`、`GraphInterrupt` HITL 一時停止、カスタム `policyBundle` / `policyBundleSha256`、`builtinPolicyBundle()`、`hashPolicyBundle()`、および `capabilities()` を検証します。
+- `test/graph_checkpoint_resume_test.mjs`（`build-wasm/wasm` と `build-wasm-slim/wasm` の両方で実行）は、通常 `Graph` チェックポイント（`memory`、`sqliteStores`、カスタム JS ストア）での `resume`、`getState`、`getStateHistory`、`fork`、`resumeIfExists`、および HITL `GraphInterrupt` 状態引き継ぎを検証します。
+- `test/program_parity_test.mjs`（`build-wasm/wasm` と `build-wasm-slim/wasm` の両方で実行）は、Program のカスタム JS ノード/ツール/リデューサー/条件、`grantTool`/`revokeToolGrant` と組み合わせた非同期 `toolGate`、`pendingEffect` に対する 2 段階 `reconcile`、`priceProviderCalls` 付きの `endpointNodes`（`'embed'`）、および `Programs` に `hooks` を渡したときの `ProgramBlockingCallRefused` の fail-closed 拒否を検証します。
+- `test/npm_package_test.mjs`（`build-wasm/wasm` と `build-wasm-slim/wasm` の両方で実行）は、生成された `@neograph/wasm` の `package.json` マニフェスト（`.` / `./stores` / `./pglite` / `./module` / `./wasm` エクスポート、バージョン整合性、Node での直接 ESM パッケージ解決）を検証します。
 
 <a id="measured-sizes"></a>
 ## 測定したサイズ
@@ -675,7 +689,7 @@ Program と QuickJS 付きのスリムモジュールを `-DCMAKE_CXX_FLAGS_RELE
 
 上の `-flto` 行は過去の測定値です。いまはどの NeoGraph ライブラリもプログラムもリンク時最適化でコンパイルしません（どのオブジェクトも
 別のシグネチャでビットコードの関数を参照しないよう、すべてに一つの設定を使います）。同じツールチェーンの非 LTO で、シングルスレッドの smoke は
-5,757,741 B（gzip 1,765,603 B）、Program・QuickJS・Zstd 付きのスリムモジュール（`NEOGRAPH_BUILD_SQLITE=OFF`、`NEOGRAPH_BUILD_ZSTD=ON`）は 17,892,501 B（gzip 5,231,193 B）、既定の SQLite・Zstd 組み込みモジュール（`NEOGRAPH_BUILD_SQLITE=ON`、`NEOGRAPH_BUILD_ZSTD=ON`）は 20,314,402 B（gzip 6,020,780 B）で、`NEOGRAPH_BUILD_ZSTD=OFF` と比べた Zstd による増分は既定モジュールで ~334 KiB（gzip ~100 KiB）、スリムモジュールで ~617 KiB（gzip ~115 KiB）、smoke で 0 B です。これらのビルドの速度は測っていません。
+5,898,422 B（gzip 1,799,042 B）、Program・QuickJS・Zstd 付きのスリムモジュール（`NEOGRAPH_BUILD_SQLITE=OFF`、`NEOGRAPH_BUILD_ZSTD=ON`）は 19,724,304 B（gzip 5,754,884 B）、既定の SQLite・Zstd 組み込みモジュール（`NEOGRAPH_BUILD_SQLITE=ON`、`NEOGRAPH_BUILD_ZSTD=ON`）は 22,391,220 B（gzip 6,606,814 B）で、先に測った `NEOGRAPH_BUILD_ZSTD=OFF` と比べた Zstd による増分は既定モジュールで ~334 KiB（gzip ~100 KiB）、スリムモジュールで ~617 KiB（gzip ~115 KiB）、smoke で 0 B です。これらのビルドの速度は測っていません。
 
 CI のサイズ予算は `wasm/size_budgets.json`（`wasm/size_gate.py` と `.github/workflows/wasm.yml` が読みます）にあり、測定したサイズに約 9% を足す規則で `smoke`、`module`（`NEOGRAPH_BUILD_SQLITE=ON`）、`module_slim`（`NEOGRAPH_BUILD_SQLITE=OFF`）を定義しています。CI は既定のモジュール（`SQLite ON`）とスリムモジュール（`SQLite OFF`）の両方をビルドして検査し、サイズをジョブのサマリーに報告します。Worker のスクリプトにはプランに応じたサイズ制限が
 あるので、モジュールの圧縮後のサイズをご利用のプランの制限と比べてください。このページの以前の版にあった 712 KB は、型付き SDK より
@@ -717,10 +731,9 @@ python3 wasm/serve_smoke.py build-wasm/wasm --port 8765
 `serve_smoke.py` は `Cross-Origin-Opener-Policy: same-origin` と `Cross-Origin-Embedder-Policy: require-corp` を返します。
 `smoke.html` はクロスオリジン分離と `SharedArrayBuffer` を確認してから `/smoke.js` を読み込み、プログラムが
 `doubled = 42` と `trace = d` を出力して標準エラー出力なしに終了コード `0` で終わると、`document.body.dataset.result = "pass"`
-と `document.body.dataset.exitCode = "0"` を設定します。既定のシングルスレッドビルドをヘッドレス Chromium 140.0.7339.186 で
+と `document.body.dataset.exitCode = "0"` を設定します。`module_smoke.html` は `python3 wasm/serve_smoke.py build-wasm/wasm --mode module --port 8765` で配信すると同じブラウザーハーネスで `neograph.mjs` を実行します。C++ smoke は既定のシングルスレッドビルドをヘッドレス Chromium 140.0.7339.186 で
 確認済みです（`doubled = 42`、`trace = d`、終了コード `0`）。pthread ビルドは Node のみで実行し（`-sPROXY_TO_PTHREAD` なしでは
-`main` がメインスレッドを塞ぎます）、CI が実行するのは Node のみで、JavaScript モジュール（`neograph.mjs`）はブラウザーでは
-実行していません。
+`main` がメインスレッドを塞ぎます）、CI が実行するのは Node のみです。
 
 ## マイルストーン
 

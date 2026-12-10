@@ -1,4 +1,4 @@
-<!-- neograph-i18n: source=wasm/README.md locale=zh-CN source_sha256=8fcfad48b8539380b98f4dad26aaeb16229085020a4f7ec9f276be2eb98f3575 -->
+<!-- neograph-i18n: source=wasm/README.md locale=zh-CN source_sha256=e03f9f2d84d6126dba38a45c170b4d8b1c0cf3c209aa6a6a1335ccbf5a45709e -->
 # WebAssembly 上的 NeoGraph
 
 **Languages:** [English](README.md) | [한국어](README.ko.md) | [日本語](README.ja.md) | [简体中文](README.zh-CN.md)
@@ -109,23 +109,32 @@ console.log(result.text);
 - **`load(options)`** 只实例化模块一次。在 Node 和浏览器中，它会在 `neograph_module.mjs` 旁边找到 `neograph_module.wasm`。
   Worker 不能在运行时编译字节码，所以把打包器导入的 `WebAssembly.Module` 作为 `wasmModule` 传入。`wasmBinary` 和
   `locateFile` 是 Emscripten 的选项。
-- **`neograph.compile(graph, provider)`** 返回一个 `Graph`，可以运行任意多次（`graph.run(input, run)`），直到调用
-  `graph.release()`。**`neograph.run({ graph, provider, input, ...run })`** 先编译，运行一次，然后释放。
+- **`neograph.capabilities()`、`neograph.builtinPolicyBundle()`、`neograph.hashPolicyBundle(bundle)`** 用于查看
+  已编译模块的特性标志（`{ sqlite, programs, jsStores }`），返回内置 SchemaProvider 策略包及其规范 SHA-256 摘要的副本，
+  并计算 `{ families?, resources?, catalogue? }` 覆盖配置的哈希值。
+- **`neograph.compile(graph, provider?, options?)`**（或用于无 LLM 提供方的纯 JS 节点图的 `neograph.compile(graph, options)`）
+  返回一个 `Graph`，可以运行任意多次（`graph.run(input, run)`），直到调用 `graph.release()`。**`neograph.run({ graph, provider?, input, ...options, ...run })`**
+  先编译，运行一次，然后释放。`options`（`GraphCompileOptions`）支持 `nodes`、`tools`、同步 `reducers` 与 `conditions`（拒绝 Promise）、
+  异步 `toolGate`、异步生命周期 `hooks`（fail-closed 阻断时抛出 `HookBoundaryBlocked`）以及 `checkpoints`（`'memory'`、`sqliteStores`
+  或存储对象）。
 - **`provider`** 对 Chat Completions 端点是 `{ baseUrl, path, apiKey, model }`。`family` 指定另一种线路协议 family，
-  `paths: { buffered, streaming }` 指定另外的路由，`descriptor` 则接受完整的 SchemaProvider descriptor。`instructions`、
-  `maxOutputTokens` 和 `temperature` 是可选的。密钥按 descriptor 的 family 发送密钥的方式发送。
+  `paths: { buffered, streaming }` 指定另外的路由，`descriptor` 则接受完整的 SchemaProvider descriptor，`policyBundle` /
+  `policyBundleSha256` 用于覆盖并校验内建 SchemaProvider 策略。`instructions`、`maxOutputTokens` 和 `temperature` 是可选的。密钥按 descriptor 的 family 发送密钥的方式发送。
 - **`run`** 的选项：`onEvent`（对运行进行流式传输：以流式模式调用模型）、`signal`（取消运行和模型调用的
-  `AbortSignal`）和 `timeoutMs`。
-- **结果**是 `{ status, text, output, trace, usage }`：`status` 为 `completed`、`interrupted`、`step_limit` 等；`text` 是最后一条
-  助手消息；`output` 是最终状态（`output.channels.<name>.value`）；`trace` 列出运行过的节点；提供方报告时，`usage` 含
-  `input_tokens`、`output_tokens` 和 `total_tokens`。
+  `AbortSignal`）、`timeoutMs`、`threadId` 与 `resumeIfExists`。配置了 `checkpoints` 的 `Graph` 还提供 `resume(...)`、
+  `getState(threadId)`、`getStateHistory(threadId, limit?)` 与 `fork(sourceThreadId, newThreadId, options?)`，而 JS 自定义节点与工具
+  可抛出 `GraphInterrupt(value, reason?)` 暂停以等待 HITL 恢复。
+- **结果**是 `{ status, threadId, checkpointId?, text, output, trace, usage, interrupt?, interruptId?, pendingInterrupts? }`：
+  `status` 为 `completed`、`interrupted`、`step_limit` 等；`text` 是最后一条助手消息；`output` 是最终状态（`output.channels.<name>.value`）；
+  `trace` 列出运行过的节点；提供方报告时，`usage` 含 `input_tokens`、`output_tokens` 和 `total_tokens`。
 - **事件**是 `{ type, node, data }`，`type` 为 `node_start`、`node_end`、`llm_token`（`data` 是增量的文本）、`channel_write`、
   `interrupt` 和 `error` 之一，顺序与引擎产生的顺序相同。
 - **错误**是 `NeoGraphError`：`type` 为 `provider`（模型调用失败：`kind`、`reason` 和 `httpStatus` 说明原因）、`cancelled`
-  或 `error`（无效的图或提供方，或失败的节点）。无效的图或提供方会在 `compile` 中抛出。
+  或 `error`（无效的图或提供方、`HookBoundaryBlocked` 或失败的节点）。无效的图或提供方会在 `compile` 中抛出。
 
-图可以使用不需要工具的内置节点类型：`llm_call`、`intent_classifier` 和 `subgraph`。用 JavaScript 编写的工具和节点
-不属于本里程碑；Program 有自己的接口，见下文。
+图现同时支持内置节点类型（`llm_call`、`intent_classifier`、`subgraph`）与 JavaScript 自定义 `nodes`、异步 `tools`、
+同步 `reducers`/`conditions`、异步 `toolGate`、异步 `hooks` 及检查点恢复/分叉，并通过 `@neograph/wasm`（`wasm/package.json.in`）
+打包发布。Program 在同一表面之上提供带预算的持久化运行能力。
 
 <a id="programs-in-the-module"></a>
 ## 模块中的 Program
@@ -172,11 +181,11 @@ programs.release();
 - **`neograph.programs({ provider, owner, limits, budget, maxSupportedChildDepth, stores, javascript })`** 创建一个基于一个提供方和一套存储的 `Programs` 对象；提供方无效，或模块构建时不带 Program 支持，
   就抛出 `NeoGraphError`。`provider` 与 `compile` 相同，只多一项：`catalogue`，即 SDK 的模型目录（`{ version: 1, models: [...] }`），它叠加在内置目录之上。`owner` 为该对象的
   Program 和运行划定范围。`stores` 是宿主自己的存储（[JavaScript 中的 Program 存储](#program-stores-in-javascript)）；省略的存储放在内存中。`limits` 是宿主的上限，即任何被准入的 Program 可获得的上限（其默认值允许每次运行进行一次动态编译、子深度为四和四个子运行，即 `maxDynamicCompiles: 1`、`maxChildDepth: 4`、`maxTotalChildren: 4`；合成子运行或构建更深层级的宿主在此处调高 `maxDynamicCompiles`、`maxChildDepth` 和 `maxTotalChildren`），
-  `budget` 是没有给出预算的运行所用的预算，二者的写法见下。`maxSupportedChildDepth` 是宿主的子层级深度上限（默认为 `8`，即 `MAX_SUPPORTED_CHILD_DEPTH`；必须是运行时可表示范围内的正整数，并在编译、准入和执行中约束 `maxChildDepth`；`null`、非整数或超出范围的值会抛出 `NeoGraphError`）。`javascript` 是 `{ stackBytes, defineTimeMs }`，即控制源码可以使用的栈，以及 `define()` 可以运行的时间，在预算之后说明。
+  `budget` 是没有给出预算的运行所用的预算，二者的写法见下。`maxSupportedChildDepth` 是宿主的子层级深度上限（默认为 `8`，即 `MAX_SUPPORTED_CHILD_DEPTH`；必须是运行时可表示范围内的正整数，并在编译、准入和执行中约束 `maxChildDepth`；`null`、非整数或超出范围的值会抛出 `NeoGraphError`）。`javascript` 是 `{ stackBytes, defineTimeMs }`，即控制源码可以使用的栈，以及 `define()` 可以运行的时间，在预算之后说明。Program 还支持 `endpointNodes`（准入如 `'embed'` 等 SchemaProvider 端点节点类型）、`priceProviderCalls`（设为 `false` 可关闭计价代理以支持未计价的持久端点日志记录，此时需使用基于文件的 `sqliteStores`）、自定义 JS `nodes`/`tools`/`reducers`/`conditions`、异步 JS `toolGate` 以及 `hooks`（在宿主循环驱动的单线程 WASM 上，因 `RunControl` 同步派发钩子，`ProgramRuntime` 生命周期钩子会以 `ProgramBlockingCallRefused` fail closed；异步 JS 生命周期钩子请使用 `Graph`）。
 - **`programs.admit(source)`** 编译并准入 Program，以 `{ id, bundleId, name }` 完成。`source` 是 JavaScript 控制源码的文本、`{ javascript, name, budget }` 或 `{ javascript, name, budgetBounds: { minimum, maximum } }`（两者都存在时以 `budgetBounds` 为准），或者给已经是文档形式的 Program 用的
   `{ document, name }`。`budget` 是授予该版本运行的精确预算；`budgetBounds` 是授权可取的范围，将被替换的版本需要它，因为替换会结转源运行的剩余预算，低于首次授权。省略的成员保持宿主的默认预算（`budget` 和 `budgetBounds.maximum`）或无（在 `budgetBounds.minimum` 中为 `0`，因此 `minimum` 必须设置结构下限成员）。最小值必须满足 Program 的结构下限（至少一次并发尝试、一个 Program 操作和一个 Core 步骤；当 Program 派发子运行时，至少一层深度和一个子运行），不满足的会被编译器拒绝。两者都未给出时，适用源码自身的声明。被编译器或准入策略拒绝的源码，会以 `compile` 或 `admission` 类型的 `NeoGraphError` 被拒绝，其 `diagnostics` 列出 `{ code, message, pointer, witness }`。再次准入相同的源码与预算范围会得到同一个版本；不同的 `budget` 或 `budgetBounds` 会编译出不同的包和版本。
 - **`programs.start(version, { input, budget, runId, onEvent, signal })`** 立即返回一个 `ProgramRun`。**`programs.run(version, options)`** 就是 `start(...).result`。
-- **`ProgramRun`** 有 `id`、`versionId`、`result`、`resume(value, options)`、`fork(value, options)`、`handoff()`、`releaseHandoff()`、`replace(version, options)`、`migrateGraph(version, options)`、`synthesizeChild(binding, source, options)` 和 `cancel()`（`programs.handoff(run?)`、`programs.releaseHandoff(run)`、`programs.replace(run, version, options)`、`programs.migrateGraph(run, version, options)` 以及 `programs.synthesizeChild(run, binding, source, options)` 或 `programs.synthesizeChild(run, options)` 改为接受 run id 或 `{ id }`，不传运行的 `programs.handoff()` 则等待该对象上任意运行的下一次检查点 handoff）。`result` 在运行结束或等待回答时完成；失败或被取消的运行以该状态完成，
+- **`ProgramRun`** 有 `id`、`versionId`、`result`、`resume(value, options)`、`reconcile(resolution, options)`、`fork(value, options)`、`handoff()`、`releaseHandoff()`、`replace(version, options)`、`migrateGraph(version, options)`、`synthesizeChild(binding, source, options)` 和 `cancel()`（`programs.reconcile(run, options)`、`programs.grantTool(options)`、`programs.revokeToolGrant(options)`、`programs.handoff(run?)`、`programs.releaseHandoff(run)`、`programs.replace(run, version, options)`、`programs.migrateGraph(run, version, options)` 以及 `programs.synthesizeChild(run, binding, source, options)` 或 `programs.synthesizeChild(run, options)` 改为接受 run id 或 `{ id }`，不传运行的 `programs.handoff()` 则等待该对象上任意运行的下一次检查点 handoff）。当 Program 在 `ambiguous_effect`（`interrupt.kind === 'effect'`，公开 `interrupt.pendingEffect`）处暂停时，可通过 `reconcile` 推进持久状态（例如先 `'unknown'` 再 `'completed'` 或 `'failed'` 的两阶段协调），并通过 `grantTool`/`revokeToolGrant` 准入或永久撤销持久 Core 工具授权。`result` 在运行结束或等待回答时完成；失败或被取消的运行以该状态完成，
   只有调用本身无法发出时才被拒绝（未知的版本、超出该版本准入范围的预算、已经用过的 run id）。`resume` 回答运行所等待的中断，并返回 id 相同的 `ProgramRun`。`fork` 把同一次暂停作为新的运行
   （`options.runId` 为它命名）继续下去，带着它自己的回答，拿走暂停的运行所剩预算的一半（或 `options.budget` 所要求的数量，它必须给暂停的运行留下一些墙钟时间和 Core 步骤），并让暂停的运行仍可恢复；已经完成的节点不会再次运行。同一次暂停的多个分叉可以一起创建：它们依次轮流，每个分叉读取前面的分叉给暂停的运行留下的数量，并拿走其中的一半。要拿走暂停的运行所剩的全部墙钟时间或 Core 步骤的分叉会被拒绝（`P_FORK_SOURCE_BUDGET`），要求超过剩余数量的分叉也会被拒绝（`P_FORK_BUDGET`），两者都不是冲突。以同一个 `runId` 再次创建的分叉就是那个分叉，保有它最初得到的数量。已发出、在等待轮到自己时被取消的分叉，仍会在轮到它时拿走自己的份额，然后以取消结束。`cancel()` 以“这次调用是否取消了该运行”完成。
   尚未发出的 resume 或 fork（它在等待所继续的运行的结果）会被 `cancel()` 或已中止的 `signal` 撤回，其 `result` 以 `cancelled` 错误被拒绝；`signal` 一开始就已中止，则不会发出调用。
@@ -601,6 +610,10 @@ CI 构建该模块，并在 Node 22 和 24 下运行以下测试，不需要网�
 - `test/sqlite_stores_test.mjs` 在 Node 下测试 `neograph.sqliteStores`：在一个模块实例中通过 `NODEFS` 挂载的宿主目录写入 Program 运行，关闭该实例后，用 Node 的 `fs` 验证数据库文件存在于宿主文件系统上，再用新的模块实例重新打开同一目录以读回已完成和暂停的运行，并无需重新准入即可运行已准入版本；在共享同一数据库文件的四个 SQLite 存储上交错于宿主循环的两次运行无 busy 错误地全部完成；`{ memory: true }` 完成暂停、分叉与恢复；在同一模块实例中对同一数据库路径（含符号链接别名）的第二次打开在释放前被拒绝；在 Node 之外或以相对路径打开基于文件的存储会被拒绝；并覆盖关闭/释放顺序（`programs.release()` 前调用 `stores.close()`、通过选项直接开启的自动拥有存储，以及在途运行期间关闭和 `whenClosed()`）。
 - `test/pglite_stores_test.mjs` 在默认构建（`build-wasm/wasm`）与精简构建（`build-wasm-slim/wasm`）上同时测试调用方传入 `@electric-sql/pglite` 实例（通过 `NEOGRAPH_PGLITE_PATH` 指定）时的 `neograph.pgliteStores`：覆盖跨两个 WASM 与 `PGlite` 实例的持久化 `dataDir`（`PG_VERSION` 与 SQL 行验证）、内存 `PGlite()` 的暂停/分叉/恢复、并发交错运行（SSE + JSON）、检查点 `handoff`/`replace`/`synthesizeChild` 持久化、六存储契约（`NUMERIC(20,0)` `BigInt` fence、`continuation.fence ?? 1` 接管、关闭后拒绝及未 `await` Promise 守卫）以及异步 `store_checks.mjs` Scenario 8。
 - `test/slim_module_test.mjs`（以及 CI 中针对 `build-wasm-slim/wasm` 运行的 `llm_host_test.mjs`、`workers_test.mjs`、`program_test.mjs`、`pglite_stores_test.mjs`）验证精简构建（`NEOGRAPH_BUILD_SQLITE=OFF`）省略了 `FS` 与 `NODEFS` 运行时导出，以 `NeoGraphError` 拒绝 `sqliteStores` 调用，同时仍支持 `pgliteStores`。
+- `test/graph_extensibility_test.mjs`（同时在 `build-wasm/wasm` 与 `build-wasm-slim/wasm` 上运行）验证 JS 自定义节点、JS 异步工具（含 OpenAI 兼容的 `tool_calls` 流式输出）、同步 JS 归约器与条件（含拒绝 Promise）、异步 JS `toolGate` 的 allow/deny/interrupt 决策、异步 JS `hooks` 与 fail-closed 的 `HookBoundaryBlocked`、`GraphInterrupt` HITL 暂停、自定义 `policyBundle` / `policyBundleSha256`、`builtinPolicyBundle()`、`hashPolicyBundle()` 以及 `capabilities()`。
+- `test/graph_checkpoint_resume_test.mjs`（同时在 `build-wasm/wasm` 与 `build-wasm-slim/wasm` 上运行）验证普通 `Graph` 检查点（`memory`、`sqliteStores`、自定义 JS 存储）上的 `resume`、`getState`、`getStateHistory`、`fork`、`resumeIfExists` 与 HITL `GraphInterrupt` 状态延续。
+- `test/program_parity_test.mjs`（同时在 `build-wasm/wasm` 与 `build-wasm-slim/wasm` 上运行）验证 Program 的自定义 JS 节点/工具/归约器/条件、搭配 `grantTool`/`revokeToolGrant` 的异步 `toolGate`、基于 `pendingEffect` 的两阶段 `reconcile`、配合 `priceProviderCalls` 使用的 `endpointNodes`（`'embed'`），以及向 `Programs` 传入 `hooks` 时以 `ProgramBlockingCallRefused` fail closed 拒绝的行为。
+- `test/npm_package_test.mjs`（同时在 `build-wasm/wasm` 与 `build-wasm-slim/wasm` 上运行）验证生成的 `@neograph/wasm` `package.json` 清单（`.` / `./stores` / `./pglite` / `./module` / `./wasm` 导出、版本一致性及在 Node 中的直接 ESM 包解析）。
 
 <a id="measured-sizes"></a>
 ## 实测大小
@@ -620,7 +633,7 @@ JavaScript 宿主和 C API。其余的大部分是 Program 组件：带 Program 
 带 Program 和 QuickJS 的精简模块用 `-DCMAKE_CXX_FLAGS_RELEASE="-Oz -DNDEBUG"`（C 同样）构建时为 10,378,540 B，gzip 后 3,122,630 B（`-flto`，`NEOGRAPH_BUILD_SQLITE=OFF`）；没有测速度。
 
 上表中的 `-flto` 行为历史实测值。现在任何 NeoGraph 库或程序都不再用链接时优化编译（所有对象使用同一个设置，这样没有对象会以另一种签名引用
-位码函数）。在同一工具链的非 LTO 构建下，单线程 smoke 为 5,757,741 B（gzip 后 1,765,603 B），带 Program、QuickJS 与 Zstd 的精简模块（`NEOGRAPH_BUILD_SQLITE=OFF`、`NEOGRAPH_BUILD_ZSTD=ON`）为 17,892,501 B（gzip 后 5,231,193 B），默认的 SQLite 与 Zstd 启用模块（`NEOGRAPH_BUILD_SQLITE=ON`、`NEOGRAPH_BUILD_ZSTD=ON`）为 20,314,402 B（gzip 后 6,020,780 B）；相对于 `NEOGRAPH_BUILD_ZSTD=OFF`，Zstd 在默认模块增加约 334 KiB（gzip 后约 100 KiB），在精简模块增加约 617 KiB（gzip 后约 115 KiB），smoke 为 0 B；没有测这些构建的速度。
+位码函数）。在同一工具链的非 LTO 构建下，单线程 smoke 为 5,898,422 B（gzip 后 1,799,042 B），带 Program、QuickJS 与 Zstd 的精简模块（`NEOGRAPH_BUILD_SQLITE=OFF`、`NEOGRAPH_BUILD_ZSTD=ON`）为 19,724,304 B（gzip 后 5,754,884 B），默认的 SQLite 与 Zstd 启用模块（`NEOGRAPH_BUILD_SQLITE=ON`、`NEOGRAPH_BUILD_ZSTD=ON`）为 22,391,220 B（gzip 后 6,606,814 B）；此前测得相对于 `NEOGRAPH_BUILD_ZSTD=OFF`，Zstd 在默认模块增加约 334 KiB（gzip 后约 100 KiB），在精简模块增加约 617 KiB（gzip 后约 115 KiB），smoke 为 0 B；没有测这些构建的速度。
 
 CI 的大小预算位于 `wasm/size_budgets.json`（由 `wasm/size_gate.py` 和 `.github/workflows/wasm.yml` 读取），遵循实测大小加约 9% 的规则，包含 `smoke`、`module`（`NEOGRAPH_BUILD_SQLITE=ON`）和 `module_slim`（`NEOGRAPH_BUILD_SQLITE=OFF`）条目。CI 同时构建并检查默认模块（`SQLite ON`）和精简模块（`SQLite OFF`），并在作业摘要中报告大小。Worker 脚本有随套餐而定的大小限制；请把模块压缩后的大小与你所用套餐的限制比较。
 本页旧版本中的 712 KB 是在带类型的 SDK 之前测得的，现已不适用。
@@ -657,8 +670,8 @@ python3 wasm/serve_smoke.py build-wasm/wasm --port 8765
 `serve_smoke.py` 发送 `Cross-Origin-Opener-Policy: same-origin` 和 `Cross-Origin-Embedder-Policy: require-corp`。
 `smoke.html` 会检查跨源隔离和 `SharedArrayBuffer`，加载 `/smoke.js`，并在程序输出 `doubled = 42` 和 `trace = d`、
 退出码为 `0` 且无标准错误输出时，把 `document.body.dataset.result` 设为 `"pass"`、`document.body.dataset.exitCode` 设为 `"0"`。
-已用默认单线程构建在无头 Chromium 140.0.7339.186 中验证（`doubled = 42`、`trace = d`、退出码 `0`）；pthread 构建仅在 Node
-中运行（不带 `-sPROXY_TO_PTHREAD` 时 `main` 会阻塞主线程），CI 仅运行 Node，JavaScript 模块（`neograph.mjs`）尚未在浏览器中运行。
+已用默认单线程构建在无头 Chromium 140.0.7339.186 中验证（`doubled = 42`、`trace = d`、退出码 `0`）；`module_smoke.html` 在通过 `python3 wasm/serve_smoke.py build-wasm/wasm --mode module --port 8765` 提供服务时会在同一浏览器测试套件中运行 `neograph.mjs`；pthread 构建仅在 Node
+中运行（不带 `-sPROXY_TO_PTHREAD` 时 `main` 会阻塞主线程），CI 仅运行 Node。
 
 ## 里程碑
 

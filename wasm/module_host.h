@@ -21,4 +21,7 @@ void set_error(std::string message);
 /// request controls. Throws std::invalid_argument for a description the SDK rejects.
 graph::NodeContext node_context_from(const json& provider);
 
+/// Returns a JSON object describing an exception for WASM error reporting.
+json describe_exception(const std::exception_ptr& error);
+
 }  // namespace neograph::wasm

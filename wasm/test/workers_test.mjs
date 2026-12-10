@@ -15,6 +15,7 @@ import { startFakeOpenAI, replyTo } from './fake_openai_server.mjs';
 const here = path.dirname(new URL(import.meta.url).pathname);
 const modules = path.resolve(process.argv[2] ?? '.');
 const examples = path.resolve(here, '../examples/workers');
+const { load: loadModule } = await import(pathToFileURL(path.join(modules, 'neograph.mjs')).href);
 
 // The Worker's directory as a project has it: the example next to the module it imports.
 const project = fs.mkdtempSync(path.join(os.tmpdir(), 'neograph-worker-'));
@@ -106,6 +107,48 @@ await check('the wrangler.toml template holds no secret', async () => {
   assert.match(toml, /^main = "worker\.mjs"$/m);
   assert.ok(!/API_KEY\s*=/.test(toml), 'the key must be a secret binding');
   assert.ok(!/(sk-|Bearer |token)/i.test(toml.replace(/#.*$/gm, '')));
+});
+
+await check('Worker wasmModule load supports JS custom nodes, reducers, conditions, and builtinPolicyBundle()', async () => {
+  const wasmModule = new WebAssembly.Module(fs.readFileSync(path.join(modules, 'neograph_module.wasm')));
+  const ng = await loadModule({ wasmModule });
+  const bundle = ng.builtinPolicyBundle();
+  assert.equal(bundle.sha256, ng.hashPolicyBundle({
+    families: bundle.families,
+    resources: bundle.resources,
+    catalogue: bundle.catalogue,
+  }));
+  const res = await ng.run({
+    graph: {
+      channels: {
+        score: { reducer: 'sum_custom', initial: 1 },
+        route: { reducer: 'overwrite', initial: '' },
+      },
+      nodes: {
+        worker_node: { type: 'js_worker_step' },
+        done_yes: { type: 'js_done' },
+      },
+      edges: [
+        { from: '__start__', to: 'worker_node' },
+        { from: 'done_yes', to: '__end__' },
+      ],
+      conditional_edges: [{
+        from: 'worker_node',
+        condition: 'is_high',
+        routes: { high: 'done_yes', low: '__end__' },
+      }],
+    },
+    reducers: { sum_custom: (cur, inc) => (cur ?? 0) + (inc ?? 0) },
+    conditions: { is_high: (state) => (state.channels.score.value >= 5 ? 'high' : 'low') },
+    nodes: {
+      js_worker_step: async () => ({ score: 4 }),
+      js_done: async () => ({ route: 'done_yes' }),
+    },
+    input: { score: 0 },
+  });
+  assert.equal(res.status, 'completed');
+  assert.equal(res.output.channels.score.value, 5);
+  assert.equal(res.output.channels.route.value, 'done_yes');
 });
 
 await server.close();

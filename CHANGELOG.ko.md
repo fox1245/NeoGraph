@@ -1,4 +1,4 @@
-<!-- neograph-i18n: source=CHANGELOG.md locale=ko source_sha256=6626f06b264aaabdb9ebcae1c4416f9f49191e8d76c580f2c807028d898a8c20 -->
+<!-- neograph-i18n: source=CHANGELOG.md locale=ko source_sha256=139dbe704054ac1f4c74b15e227d754e261554f85ded6c48357ee13b94cd57f9 -->
 # 변경 로그
 
 **Languages:** [English](CHANGELOG.md) | [한국어](CHANGELOG.ko.md) | [日本語](CHANGELOG.ja.md) | [简体中文](CHANGELOG.zh-CN.md)
@@ -19,6 +19,11 @@ NeoGraph에 대한 모든 주요 변경 사항은 이 파일에 기록됩니다.
   - **PostgreSQL Program 영속성:** `NEOGRAPH_BUILD_POSTGRES=ON`으로 빌드할 때 `PostgresProgramStore`(`PostgreSQLProgramStore`), `PostgresProgramTransitionStore`(`PostgreSQLProgramTransitionStore`), 및 `LocalProgramHost(..., postgres_connection_string=...)`(`sqlite_directory`와 상호 배타적).
   - **SQLite Hook outbox 및 매개된 도구 부작용 브로커:** `create_hook_runtime(..., journal=...)`를 통한 `SQLiteHookJournal` 및 `HookJournal`/`InMemoryHookJournal`/`HookOutboxEntry`/`HookExecutionReceipt`/`HookExecutionState`, 그리고 `GraphEngine`의 `run`, `run_stream`, `resume`, `resume_from`, `run_async`, `run_stream_async`, `resume_async`, `resume_from_async`가 받는 `SQLiteToolEffectBroker`와 `ToolEffectGrantIdentity`(Python `Tool` 서브클래스 및 네이티브 `MCPTool` 전반에서 안정적인 C++ `Tool*` 식별 유지).
   - **Program 내 SchemaProvider 엔드포인트 노드:** `ProgramRegistryBuilder.add_core_endpoint_node(...)` 및 `LocalProgramHost(..., price_provider_calls=...)`(비가격 영속 엔드포인트 저널링용).
+- **Graph 확장성, Graph 체크포인트, Program 거버넌스 및 정책 번들에 대한 WebAssembly / JavaScript 바인딩 동등성 지원.**
+  - **커스텀 JS Graph 확장성:** `neograph.compile(...)` / `neograph.run(...)`이 `GraphCompileOptions`(`nodes`, `tools`, Promise를 거부하는 동기 `reducers`/`conditions`, 비동기 `toolGate`, fail-closed 시 `HookBoundaryBlocked`를 발생시키는 비동기 생명주기 `hooks`, `checkpoints`)를 받으며, JS 노드/도구에서 HITL 일시 정지를 일으키는 `GraphInterrupt`와 OpenAI 호환 `tool_calls` SSE 스트리밍을 추가했습니다.
+  - **일반 그래프 체크포인트 및 재개:** `'memory'`, `sqliteStores`, 또는 JS 체크포인트 저장소 위에서 `GraphRunOptions`의 `threadId` / `resumeIfExists`와 함께 `Graph`의 `resume`, `getState`, `getStateHistory`, `fork`를 제공합니다.
+  - **Program 동등성 및 fail-closed 훅 경계:** `neograph.programs(...)`에 `nodes`, `tools`, `reducers`, `conditions`, `toolGate`, `endpointNodes`(`'embed'`), `priceProviderCalls`(`false` 시 파일 기반 `sqliteStores` 필요), `grantTool`/`revokeToolGrant`, 그리고 `interrupt.pendingEffect` 기반 2단계 `reconcile`(`'unknown'` -> `'completed' | 'failed'`)을 추가했습니다. 호스트 루프 기반 싱글 스레드 WASM에서는 `RunControl`이 훅을 동기로 발행하므로 `Programs`에 `hooks`를 넘기면 `ProgramBlockingCallRefused`로 fail closed합니다.
+  - **정책 번들, 인트로스펙션 및 패키징:** `capabilities()`, `builtinPolicyBundle()`, `hashPolicyBundle()`, 및 `provider.policyBundle`/`policyBundleSha256`를 추가했고, 생성되는 `@neograph/wasm` ESM 매니페스트(`wasm/package.json.in`), `module_smoke.html`(`serve_smoke.py --mode module`), 그리고 기본/슬림 빌드 양쪽의 `graph_extensibility_test.mjs`, `graph_checkpoint_resume_test.mjs`, `program_parity_test.mjs`, `npm_package_test.mjs` CI 커버리지를 추가했습니다.
 
 ## [0.17.0] - 2026-12-10
 

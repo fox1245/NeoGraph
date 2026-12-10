@@ -1,0 +1,30 @@
+{
+  "name": "@neograph/wasm",
+  "version": "@PROJECT_VERSION@",
+  "description": "NeoGraph deterministic AI graph & Program runtime compiled to WebAssembly with zero-copy Asio HostLoop",
+  "main": "./neograph.mjs",
+  "module": "./neograph.mjs",
+  "types": "./neograph.d.ts",
+  "exports": {
+    ".": {
+      "types": "./neograph.d.ts",
+      "default": "./neograph.mjs"
+    },
+    "./stores": "./stores.mjs",
+    "./pglite": "./pglite_stores.mjs",
+    "./module": "./neograph_module.mjs",
+    "./wasm": "./neograph_module.wasm"
+  },
+  "files": [
+    "neograph.mjs",
+    "neograph.d.ts",
+    "neograph_module.mjs",
+    "neograph_module.wasm",
+    "stores.mjs",
+    "pglite_stores.mjs"
+  ],
+  "engines": {
+    "node": ">=22"
+  },
+  "license": "Apache-2.0"
+}

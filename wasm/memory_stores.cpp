@@ -261,6 +261,10 @@ std::string call_memory_store(MemoryStoreSet& set, std::string_view member, std:
                            arguments);
 }
 
+std::shared_ptr<program::SyncProgramCoreToolGrantStore> make_memory_grant_store() {
+    return std::make_shared<MemoryCoreToolGrantStore>();
+}
+
 }  // namespace neograph::wasm
 
 namespace {

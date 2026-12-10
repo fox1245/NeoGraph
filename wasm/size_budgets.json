@@ -3,8 +3,8 @@
   "targets": {
     "smoke": {
       "description": "Graph smoke executable (single-thread, Release)",
-      "measured_wasm_bytes": 5757741,
-      "measured_gzip_bytes": 1765603,
+      "measured_wasm_bytes": 5898422,
+      "measured_gzip_bytes": 1799042,
       "max_wasm_bytes": 6300000,
       "max_gzip_bytes": 1950000,
       "forbidden_symbols": [
@@ -19,17 +19,17 @@
     },
     "module": {
       "description": "Default JavaScript module with SQLite and Zstd enabled (NEOGRAPH_BUILD_SQLITE=ON, NEOGRAPH_BUILD_ZSTD=ON)",
-      "measured_wasm_bytes": 20314402,
-      "measured_gzip_bytes": 6020780,
-      "max_wasm_bytes": 22150000,
-      "max_gzip_bytes": 6600000
+      "measured_wasm_bytes": 22391220,
+      "measured_gzip_bytes": 6606814,
+      "max_wasm_bytes": 24450000,
+      "max_gzip_bytes": 7250000
     },
     "module_slim": {
       "description": "Slim JavaScript module without SQLite, with Zstd enabled (NEOGRAPH_BUILD_SQLITE=OFF, NEOGRAPH_BUILD_ZSTD=ON)",
-      "measured_wasm_bytes": 17892501,
-      "measured_gzip_bytes": 5231193,
-      "max_wasm_bytes": 19550000,
-      "max_gzip_bytes": 5750000,
+      "measured_wasm_bytes": 19724304,
+      "measured_gzip_bytes": 5754884,
+      "max_wasm_bytes": 21500000,
+      "max_gzip_bytes": 6300000,
       "forbidden_symbols": [
         "ng_sqlite_create",
         "ng_sqlite_config",
