@@ -1,4 +1,4 @@
-<!-- neograph-i18n: source=CHANGELOG.md locale=zh-CN source_sha256=5d628ed1ff9283f16659eafc471759999cf62a376b6b1efacade496040610e64 -->
+<!-- neograph-i18n: source=CHANGELOG.md locale=zh-CN source_sha256=6626f06b264aaabdb9ebcae1c4416f9f49191e8d76c580f2c807028d898a8c20 -->
 # 变更日志
 
 **Languages:** [English](CHANGELOG.md) | [한국어](CHANGELOG.ko.md) | [日本語](CHANGELOG.ja.md) | [简体中文](CHANGELOG.zh-CN.md)
@@ -12,6 +12,13 @@ NeoGraph 的所有显著变更均记录在本文件中。
 ---
 
 ## [未发布]
+
+### 已添加
+- **四个引擎不变量接口的 Python 绑定对齐支持。**
+  - **Program 副作用协调（Reconciliation）：** `LocalProgramHost.reconcile(...)` 与 `reconcile_async(...)`、`ProgramEffectIdempotency`、`ProgramEffectReconciliation`（`None_`、`Completed`、`Failed`、`Unknown`），以及 `ProgramPendingEffect` 属性（`idempotency`、`reconciliation`、`reconciled_result`、`core_node`、`core_interrupt_value`）。
+  - **PostgreSQL 的 Program 持久化：** 在使用 `NEOGRAPH_BUILD_POSTGRES=ON` 构建时提供 `PostgresProgramStore`（`PostgreSQLProgramStore`）、`PostgresProgramTransitionStore`（`PostgreSQLProgramTransitionStore`）以及 `LocalProgramHost(..., postgres_connection_string=...)`（与 `sqlite_directory` 互斥）。
+  - **SQLite Hook outbox 与受中介的工具副作用代理：** 通过 `create_hook_runtime(..., journal=...)` 提供 `SQLiteHookJournal` 与 `HookJournal`/`InMemoryHookJournal`/`HookOutboxEntry`/`HookExecutionReceipt`/`HookExecutionState`，以及 `GraphEngine` 的 `run`、`run_stream`、`resume`、`resume_from`、`run_async`、`run_stream_async`、`resume_async`、`resume_from_async` 所支持的 `SQLiteToolEffectBroker` 与 `ToolEffectGrantIdentity`（在 Python `Tool` 子类和原生 `MCPTool` 之间保持稳定的 C++ `Tool*` 身份）。
+  - **Program 中的 SchemaProvider 端点节点：** `ProgramRegistryBuilder.add_core_endpoint_node(...)` 与 `LocalProgramHost(..., price_provider_calls=...)`（用于未计价的持久端点日志记录）。
 
 ## [0.17.0] - 2026-12-10
 

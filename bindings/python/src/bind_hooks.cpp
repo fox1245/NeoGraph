@@ -4,6 +4,12 @@
 #include <neograph/hook.h>
 #include <neograph/hook_outbox.h>
 #include <neograph/hook_runtime.h>
+#include <neograph/tool_effect_broker.h>
+#include <neograph/tool_execution.h>
+
+#ifdef NEOGRAPH_PYBIND_HAS_SQLITE
+#include <neograph/sqlite_runtime_stores.h>
+#endif
 
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
@@ -47,8 +53,10 @@ struct PythonHookRuntimeOwner {
 std::shared_ptr<HookRuntime> make_python_hook_runtime(
     std::vector<HookDefinition> definitions,
     py::dict callbacks,
-    std::uint64_t timeout_ms) {
+    std::uint64_t timeout_ms,
+    std::shared_ptr<HookJournal> journal) {
     if (!timeout_ms) throw std::invalid_argument("Hook timeout_ms must be positive");
+    if (!journal) journal = std::make_shared<InMemoryHookJournal>();
     auto owner = std::make_shared<PythonHookRuntimeOwner>();
     auto contracts = std::make_shared<std::map<std::string, HookTargetContract, std::less<>>>();
 
@@ -111,12 +119,62 @@ std::shared_ptr<HookRuntime> make_python_hook_runtime(
         co_return HookExecutionAttempt{std::move(receipt), {}};
     };
     auto runner = std::make_shared<MandatoryHookRunner>(
-        std::make_shared<InMemoryHookJournal>(), std::move(registry),
-        std::move(backend));
+        std::move(journal), std::move(registry), std::move(backend));
     owner->runtime = std::make_shared<HookRuntime>(
         std::move(runner), std::chrono::milliseconds(timeout_ms));
     return std::shared_ptr<HookRuntime>(owner, owner->runtime.get());
 }
+
+#ifdef NEOGRAPH_PYBIND_HAS_SQLITE
+// Owns the resolved shared_ptr<Tool> handles alongside the SQLiteToolEffectBroker.
+// Declaration order guarantees ~broker() finishes before ~tools(), keeping every
+// bound Tool* valid until the last broker reference drops with zero reference cycles.
+struct SQLiteToolEffectBrokerBundle {
+    std::vector<std::shared_ptr<neograph::Tool>> tools;
+    SQLiteToolEffectBroker broker;
+
+    SQLiteToolEffectBrokerBundle(std::string database_path,
+                                 std::vector<std::shared_ptr<neograph::Tool>> held_tools,
+                                 std::vector<SQLiteToolExecutableBinding> bindings)
+        : tools(std::move(held_tools)),
+          broker(std::move(database_path), std::move(bindings)) {}
+};
+
+std::shared_ptr<SQLiteToolEffectBroker> make_sqlite_tool_effect_broker(
+    std::string database_path,
+    py::handle bindings_obj) {
+    std::vector<std::shared_ptr<neograph::Tool>> held_tools;
+    std::vector<SQLiteToolExecutableBinding> bindings;
+
+    auto add_binding = [&](py::handle tool_obj, py::handle exec_obj) {
+        auto shared = resolve_python_tool_shared(tool_obj, /*require_stable_identity=*/true);
+        std::string exec_id = exec_obj.cast<std::string>();
+        bindings.push_back(SQLiteToolExecutableBinding{shared.get(), std::move(exec_id)});
+        held_tools.push_back(std::move(shared));
+    };
+
+    if (py::isinstance<py::dict>(bindings_obj)) {
+        for (const auto& item : py::reinterpret_borrow<py::dict>(bindings_obj)) {
+            add_binding(item.first, item.second);
+        }
+    } else {
+        for (const auto& entry : bindings_obj) {
+            py::sequence pair = py::reinterpret_borrow<py::sequence>(entry);
+            if (py::len(pair) != 2) {
+                throw py::value_error(
+                    "Each tool binding must be a (tool, executable_id) 2-tuple");
+            }
+            add_binding(pair[0], pair[1]);
+        }
+    }
+
+    // Keep the GIL held during construction: SQLiteToolEffectBroker calls
+    // tool->get_name(), which invokes Python on PyToolOwner instances.
+    auto bundle = std::make_shared<SQLiteToolEffectBrokerBundle>(
+        std::move(database_path), std::move(held_tools), std::move(bindings));
+    return std::shared_ptr<SQLiteToolEffectBroker>(bundle, &bundle->broker);
+}
+#endif
 
 }  // namespace
 
@@ -228,7 +286,141 @@ void init_hooks(py::module_& m) {
     m.def("create_hook_runtime", &make_python_hook_runtime,
           py::arg("definitions"), py::arg("callbacks"),
           py::arg("timeout_ms") = 30'000,
-          "Create a mandatory lifecycle Hook runtime backed by Python callbacks.");
+          py::arg("journal") = nullptr,
+          "Create a mandatory lifecycle Hook runtime backed by Python callbacks "
+          "and an optional HookJournal (defaults to InMemoryHookJournal; pass "
+          "SQLiteHookJournal for durable write-ahead outbox persistence).");
+
+    py::enum_<HookExecutionState>(m, "HookExecutionState")
+        .value("Triggered", HookExecutionState::Triggered)
+        .value("Pending", HookExecutionState::Pending)
+        .value("Dispatched", HookExecutionState::Dispatched)
+        .value("Succeeded", HookExecutionState::Succeeded)
+        .value("Failed", HookExecutionState::Failed)
+        .value("TimedOut", HookExecutionState::TimedOut)
+        .value("ReconciliationRequired", HookExecutionState::ReconciliationRequired)
+        .value("Cancelled", HookExecutionState::Cancelled);
+
+    py::class_<ExternalEffectReceipt>(m, "ExternalEffectReceipt")
+        .def(py::init<>())
+        .def_readwrite("receipt_id", &ExternalEffectReceipt::receipt_id)
+        .def_readwrite("outcome_known", &ExternalEffectReceipt::outcome_known)
+        .def_readwrite("succeeded", &ExternalEffectReceipt::succeeded)
+        .def_readwrite("detail", &ExternalEffectReceipt::detail);
+
+    py::class_<HookExecutionReceipt>(m, "HookExecutionReceipt")
+        .def_property_readonly("id", &HookExecutionReceipt::id)
+        .def_property_readonly("invocation_id",
+            [](const HookExecutionReceipt& r) { return r.data().invocation_id; })
+        .def_property_readonly("attempt",
+            [](const HookExecutionReceipt& r) { return r.data().attempt; })
+        .def_property_readonly("state",
+            [](const HookExecutionReceipt& r) { return r.data().state; })
+        .def_property_readonly("external_effect",
+            [](const HookExecutionReceipt& r) { return r.data().external_effect; })
+        .def_property_readonly("error",
+            [](const HookExecutionReceipt& r) { return r.data().error; })
+        .def("serialize_canonical", &HookExecutionReceipt::serialize_canonical);
+
+    py::class_<HookOutboxEntry>(m, "HookOutboxEntry")
+        .def_property_readonly("id", &HookOutboxEntry::id)
+        .def_property_readonly("invocation_id",
+            [](const HookOutboxEntry& e) { return e.data().invocation.id(); })
+        .def_property_readonly("target_id",
+            [](const HookOutboxEntry& e) { return e.data().invocation.data().target_id; })
+        .def_property_readonly("event_id",
+            [](const HookOutboxEntry& e) { return e.data().event.id(); })
+        .def_property_readonly("event_type",
+            [](const HookOutboxEntry& e) { return e.data().event.type(); })
+        .def_property_readonly("state",
+            [](const HookOutboxEntry& e) { return e.data().state; })
+        .def_property_readonly("attempt_count",
+            [](const HookOutboxEntry& e) { return e.data().attempt_count; })
+        .def_property_readonly("max_attempts",
+            [](const HookOutboxEntry& e) { return e.data().max_attempts; })
+        .def_property_readonly("fencing_token",
+            [](const HookOutboxEntry& e) { return e.data().fencing_token; })
+        .def_property_readonly("receipt",
+            [](const HookOutboxEntry& e) { return e.data().receipt; })
+        .def("serialize_canonical", &HookOutboxEntry::serialize_canonical);
+
+    py::class_<HookJournal, std::shared_ptr<HookJournal>>(m, "HookJournal",
+        "Durable write-ahead journal base for MandatoryHookRunner.")
+        .def("pending",
+             [](const HookJournal& self) {
+                 py::gil_scoped_release release;
+                 return self.pending();
+             })
+        .def("reconciliation_required",
+             [](const HookJournal& self) {
+                 py::gil_scoped_release release;
+                 return self.reconciliation_required();
+             })
+        .def("get",
+             [](const HookJournal& self, const std::string& invocation_id) {
+                 py::gil_scoped_release release;
+                 return self.get(invocation_id);
+             },
+             py::arg("invocation_id"));
+
+    py::class_<InMemoryHookJournal, HookJournal, std::shared_ptr<InMemoryHookJournal>>(
+        m, "InMemoryHookJournal",
+        "In-process ephemeral HookJournal.")
+        .def(py::init<>());
+
+#ifdef NEOGRAPH_PYBIND_HAS_SQLITE
+    py::class_<SQLiteHookJournal, HookJournal, std::shared_ptr<SQLiteHookJournal>>(
+        m, "SQLiteHookJournal",
+        "Durable SQLite write-ahead outbox journal for create_hook_runtime(..., journal=...).")
+        .def(py::init([](const std::string& database_path) {
+                 py::gil_scoped_release release;
+                 return std::make_shared<SQLiteHookJournal>(database_path);
+             }),
+             py::arg("database_path"));
+#endif
+
+    py::class_<ToolEffectGrantIdentity>(m, "ToolEffectGrantIdentity",
+        "Host grant identity attached to mediated tool dispatches when using "
+        "SQLiteToolEffectBroker.")
+        .def(py::init([](std::string program_version_id,
+                         std::string operation_id,
+                         std::string grant_id,
+                         std::uint64_t attempt,
+                         std::string binding_fingerprint) {
+                 ToolEffectGrantIdentity identity;
+                 identity.program_version_id = std::move(program_version_id);
+                 identity.operation_id = std::move(operation_id);
+                 identity.grant_id = std::move(grant_id);
+                 identity.attempt = attempt;
+                 identity.binding_fingerprint = std::move(binding_fingerprint);
+                 return identity;
+             }),
+             py::arg("program_version_id") = "",
+             py::arg("operation_id") = "",
+             py::arg("grant_id") = "",
+             py::arg("attempt") = 0,
+             py::arg("binding_fingerprint") = "")
+        .def_readwrite("program_version_id", &ToolEffectGrantIdentity::program_version_id)
+        .def_readwrite("operation_id", &ToolEffectGrantIdentity::operation_id)
+        .def_readwrite("grant_id", &ToolEffectGrantIdentity::grant_id)
+        .def_readwrite("attempt", &ToolEffectGrantIdentity::attempt)
+        .def_readwrite("binding_fingerprint", &ToolEffectGrantIdentity::binding_fingerprint);
+
+    py::class_<ToolEffectBroker, std::shared_ptr<ToolEffectBroker>>(
+        m, "ToolEffectBroker",
+        "Host-owned write-ahead broker base for mediated tool effects.");
+
+#ifdef NEOGRAPH_PYBIND_HAS_SQLITE
+    py::class_<SQLiteToolEffectBroker, ToolEffectBroker, std::shared_ptr<SQLiteToolEffectBroker>>(
+        m, "SQLiteToolEffectBroker",
+        "Durable write-ahead SQLite ToolEffectBroker preserving exact Tool* "
+        "bindings for Python Tool/AsyncTool instances and native MCPTools.")
+        .def(py::init(&make_sqlite_tool_effect_broker),
+             py::arg("database_path"),
+             py::arg("bindings"),
+             "Create a durable SQLite ToolEffectBroker. `bindings` is a dict "
+             "{tool: executable_id} or iterable of (tool, executable_id) pairs.");
+#endif
 }
 
 }  // namespace neograph::pybind

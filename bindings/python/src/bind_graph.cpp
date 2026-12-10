@@ -46,6 +46,7 @@
 #include "opaque_types.h"
 #include "provider_bridge.h"
 
+#include <neograph/async/run_sync.h>
 #include <neograph/graph/cancel.h>
 #include <neograph/graph/checkpoint.h>
 #include <neograph/graph/engine.h>
@@ -55,6 +56,7 @@
 #include <neograph/graph/types.h>
 #include <neograph/runtime_interposition_controller.h>
 #include <neograph/tool_dispatch.h>
+#include <neograph/tool_effect_broker.h>
 #include <neograph/tool_execution.h>
 
 #ifdef NEOGRAPH_PYBIND_HAS_POSTGRES
@@ -927,10 +929,10 @@ void init_graph(py::module_& m) {
                 NodeContext ctx = ctx_obj.cast<NodeContext>();
 
                 // Wrap Python, native MCP, and C++ Tool objects into the same
-                // owned ToolSet before factories can retain their pointers.
+                // shared ToolSet before factories can retain their pointers.
                 if (py::hasattr(ctx_obj, "_pytools")) {
                     ctx.tools = neograph::ToolSet(
-                        wrap_python_tools(ctx_obj.attr("_pytools")));
+                        wrap_python_tools_shared(ctx_obj.attr("_pytools")));
                 }
 
                 auto store = store_obj.is_none()
@@ -998,8 +1000,24 @@ void init_graph(py::module_& m) {
             "Raises ``RuntimeError`` on bad shape.")
 
         .def("run",
-            [](GraphEngine& self, const RunConfig& cfg, std::optional<RunMetadata> metadata) {
+            [](GraphEngine& self,
+               const RunConfig& cfg,
+               std::optional<RunMetadata> metadata,
+               std::shared_ptr<neograph::ToolEffectBroker> tool_effect_broker,
+               std::optional<neograph::ToolEffectGrantIdentity> tool_effect_grant) {
                 const RunMetadata run_metadata = metadata_or_default(std::move(metadata));
+                if (tool_effect_broker || tool_effect_grant) {
+                    RunResources resources;
+                    resources.tool_effect_broker = std::move(tool_effect_broker);
+                    if (tool_effect_grant) {
+                        resources.tool_effect_grant = std::move(*tool_effect_grant);
+                    }
+                    auto* cancel = cfg.cancel_token.get();
+                    py::gil_scoped_release release;
+                    return neograph::async::run_sync(
+                        self.run_async(cfg, run_metadata, std::move(resources)),
+                        cancel);
+                }
                 // Release the GIL for the entire run. Built-in node
                 // types do no Python callbacks; concurrent runs from
                 // other Python threads stay live.
@@ -1008,10 +1026,14 @@ void init_graph(py::module_& m) {
             },
             py::arg("config"),
             py::arg("metadata") = py::none(),
+            py::kw_only(),
+            py::arg("tool_effect_broker") = nullptr,
+            py::arg("tool_effect_grant") = py::none(),
             "Run the graph synchronously to completion (or interrupt).\n\n"
             "``metadata`` is an optional ``RunMetadata`` (deadline, trace and run "
             "identity, owner scope). Every run, stream and resume entry point takes "
-            "it.")
+            "it, plus optional keyword-only ``tool_effect_broker`` and "
+            "``tool_effect_grant`` for write-ahead mediated tool effects.")
 
         .def("set_store",
             [](py::object self, py::object store_obj) {
@@ -1090,7 +1112,9 @@ void init_graph(py::module_& m) {
                py::object resume_value,
                std::optional<std::string> interrupt_id,
                std::optional<py::function> callback,
-               std::optional<RunMetadata> metadata) {
+               std::optional<RunMetadata> metadata,
+               std::shared_ptr<neograph::ToolEffectBroker> tool_effect_broker,
+               std::optional<neograph::ToolEffectGrantIdentity> tool_effect_grant) {
                 // Convert while we still hold the GIL, then drop it for the
                 // run — same shape as the resume_async binding below.
                 json rv = resume_value.is_none() ? json()
@@ -1100,6 +1124,19 @@ void init_graph(py::module_& m) {
                 if (interrupt_id) run_metadata.resume_interrupt_id = std::move(*interrupt_id);
                 RunConfig config;
                 config.thread_id = thread_id;
+                if (tool_effect_broker || tool_effect_grant) {
+                    RunResources resources;
+                    resources.tool_effect_broker = std::move(tool_effect_broker);
+                    if (tool_effect_grant) {
+                        resources.tool_effect_grant = std::move(*tool_effect_grant);
+                    }
+                    auto* cancel = config.cancel_token.get();
+                    py::gil_scoped_release release;
+                    return neograph::async::run_sync(
+                        self.resume_async(std::move(config), std::move(rv), stream,
+                                          std::move(run_metadata), std::move(resources)),
+                        cancel);
+                }
                 py::gil_scoped_release release;
                 return self.resume(config, rv, stream, run_metadata);
             },
@@ -1109,6 +1146,8 @@ void init_graph(py::module_& m) {
             py::kw_only(),
             py::arg("callback") = py::none(),
             py::arg("metadata") = py::none(),
+            py::arg("tool_effect_broker") = nullptr,
+            py::arg("tool_effect_grant") = py::none(),
             "Continue an interrupted run, synchronously.\n\n"
             "``resume_value`` is the human's answer. The node that asked reads "
             "it from ``input.ctx.resume_value``, in the step the resume "
@@ -1136,14 +1175,22 @@ void init_graph(py::module_& m) {
                py::object resume_value,
                std::optional<RunMetadata> metadata,
                std::optional<std::string> interrupt_id,
-               std::optional<py::function> callback) {
+               std::optional<py::function> callback,
+               std::shared_ptr<neograph::ToolEffectBroker> tool_effect_broker,
+               std::optional<neograph::ToolEffectGrantIdentity> tool_effect_grant) {
                 json value = resume_value.is_none() ? json() : py_to_json(resume_value);
                 const auto stream = sync_stream_callback(std::move(callback));
                 RunMetadata run_metadata = metadata_or_default(std::move(metadata));
                 if (interrupt_id) run_metadata.resume_interrupt_id = std::move(*interrupt_id);
+                RunResources resources;
+                resources.tool_effect_broker = std::move(tool_effect_broker);
+                if (tool_effect_grant) {
+                    resources.tool_effect_grant = std::move(*tool_effect_grant);
+                }
                 py::gil_scoped_release release;
                 return self.resume_from(std::move(config), std::move(checkpoint_id),
-                                        std::move(value), stream, std::move(run_metadata), {});
+                                        std::move(value), stream, std::move(run_metadata),
+                                        std::move(resources));
             },
             py::arg("config"),
             py::arg("checkpoint_id"),
@@ -1152,6 +1199,8 @@ void init_graph(py::module_& m) {
             py::arg("interrupt_id") = py::none(),
             py::kw_only(),
             py::arg("callback") = py::none(),
+            py::arg("tool_effect_broker") = nullptr,
+            py::arg("tool_effect_grant") = py::none(),
             "Resume from exactly checkpoint_id. Never substitutes a newer checkpoint. "
             "interrupt_id names the interrupt this answers (#388). "
             "``callback(GraphEvent)`` receives the events of the resumed turn "
@@ -1161,15 +1210,32 @@ void init_graph(py::module_& m) {
             [](GraphEngine& self,
                const RunConfig& cfg,
                py::function py_cb,
-               std::optional<RunMetadata> metadata) {
+               std::optional<RunMetadata> metadata,
+               std::shared_ptr<neograph::ToolEffectBroker> tool_effect_broker,
+               std::optional<neograph::ToolEffectGrantIdentity> tool_effect_grant) {
                 const auto stream = sync_stream_callback(std::move(py_cb));
                 const RunMetadata run_metadata = metadata_or_default(std::move(metadata));
+                if (tool_effect_broker || tool_effect_grant) {
+                    RunResources resources;
+                    resources.tool_effect_broker = std::move(tool_effect_broker);
+                    if (tool_effect_grant) {
+                        resources.tool_effect_grant = std::move(*tool_effect_grant);
+                    }
+                    auto* cancel = cfg.cancel_token.get();
+                    py::gil_scoped_release release;
+                    return neograph::async::run_sync(
+                        self.run_stream_async(cfg, stream, run_metadata, std::move(resources)),
+                        cancel);
+                }
                 py::gil_scoped_release release;
                 return self.run_stream(cfg, stream, run_metadata);
             },
             py::arg("config"),
             py::arg("callback"),
             py::arg("metadata") = py::none(),
+            py::kw_only(),
+            py::arg("tool_effect_broker") = nullptr,
+            py::arg("tool_effect_grant") = py::none(),
             "Run the graph and invoke `callback(GraphEvent)` for every "
             "event admitted by config.stream_mode. An exception raised "
             "from the Python callback is reported through "
@@ -1401,17 +1467,30 @@ void init_graph(py::module_& m) {
         // coroutine (EngineLease), and cancelling the Future cancels the run
         // (begin_async_call).
         .def("run_async",
-            [](py::object self_obj, RunConfig cfg, std::optional<RunMetadata> metadata) {
+            [](py::object self_obj,
+               RunConfig cfg,
+               std::optional<RunMetadata> metadata,
+               std::shared_ptr<neograph::ToolEffectBroker> tool_effect_broker,
+               std::optional<neograph::ToolEffectGrantIdentity> tool_effect_grant) {
                 auto lease = lease_engine(std::move(self_obj));
                 RunMetadata run_metadata = metadata_or_default(std::move(metadata));
+                RunResources resources;
+                resources.tool_effect_broker = std::move(tool_effect_broker);
+                if (tool_effect_grant) {
+                    resources.tool_effect_grant = std::move(*tool_effect_grant);
+                }
                 auto call = begin_async_call(cfg);
                 auto future = call.future;
                 spawn_on_runtime(std::move(call), lease,
-                    lease->engine->run_async(std::move(cfg), std::move(run_metadata)));
+                    lease->engine->run_async(std::move(cfg), std::move(run_metadata),
+                                             std::move(resources)));
                 return *future;
             },
             py::arg("config"),
             py::arg("metadata") = py::none(),
+            py::kw_only(),
+            py::arg("tool_effect_broker") = nullptr,
+            py::arg("tool_effect_grant") = py::none(),
             "Awaitable peer of run(). Use under an asyncio loop:\n\n"
             "    import asyncio\n"
             "    async def go():\n"
@@ -1434,20 +1513,31 @@ void init_graph(py::module_& m) {
             [](py::object self_obj,
                RunConfig cfg,
                py::function py_cb,
-               std::optional<RunMetadata> metadata) {
+               std::optional<RunMetadata> metadata,
+               std::shared_ptr<neograph::ToolEffectBroker> tool_effect_broker,
+               std::optional<neograph::ToolEffectGrantIdentity> tool_effect_grant) {
                 auto lease = lease_engine(std::move(self_obj));
                 RunMetadata run_metadata = metadata_or_default(std::move(metadata));
+                RunResources resources;
+                resources.tool_effect_broker = std::move(tool_effect_broker);
+                if (tool_effect_grant) {
+                    resources.tool_effect_grant = std::move(*tool_effect_grant);
+                }
                 auto call = begin_async_call(cfg);
                 auto future = call.future;
                 auto stream = async_stream_callback(call.loop, std::move(py_cb));
                 spawn_on_runtime(std::move(call), lease,
                     lease->engine->run_stream_async(
-                        std::move(cfg), std::move(stream), std::move(run_metadata)));
+                        std::move(cfg), std::move(stream), std::move(run_metadata),
+                        std::move(resources)));
                 return *future;
             },
             py::arg("config"),
             py::arg("callback"),
             py::arg("metadata") = py::none(),
+            py::kw_only(),
+            py::arg("tool_effect_broker") = nullptr,
+            py::arg("tool_effect_grant") = py::none(),
             "Awaitable peer of run_stream(). The callback is invoked "
             "for each GraphEvent — events are hopped onto the asyncio "
             "loop, so the callback runs on the user's Python thread, "
@@ -1463,11 +1553,18 @@ void init_graph(py::module_& m) {
                py::object resume_value,
                std::optional<std::string> interrupt_id,
                std::optional<py::function> callback,
-               std::optional<RunMetadata> metadata) {
+               std::optional<RunMetadata> metadata,
+               std::shared_ptr<neograph::ToolEffectBroker> tool_effect_broker,
+               std::optional<neograph::ToolEffectGrantIdentity> tool_effect_grant) {
                 auto lease = lease_engine(std::move(self_obj));
                 json value = resume_value.is_none() ? json() : py_to_json(resume_value);
                 RunMetadata run_metadata = metadata_or_default(std::move(metadata));
                 if (interrupt_id) run_metadata.resume_interrupt_id = std::move(*interrupt_id);
+                RunResources resources;
+                resources.tool_effect_broker = std::move(tool_effect_broker);
+                if (tool_effect_grant) {
+                    resources.tool_effect_grant = std::move(*tool_effect_grant);
+                }
                 RunConfig config;
                 config.thread_id = std::move(thread_id);
                 auto call = begin_async_call(config);
@@ -1476,7 +1573,7 @@ void init_graph(py::module_& m) {
                 spawn_on_runtime(std::move(call), lease,
                     lease->engine->resume_async(
                         std::move(config), std::move(value), std::move(stream),
-                        std::move(run_metadata)));
+                        std::move(run_metadata), std::move(resources)));
                 return *future;
             },
             py::arg("thread_id"),
@@ -1485,6 +1582,8 @@ void init_graph(py::module_& m) {
             py::kw_only(),
             py::arg("callback") = py::none(),
             py::arg("metadata") = py::none(),
+            py::arg("tool_effect_broker") = nullptr,
+            py::arg("tool_effect_grant") = py::none(),
             "Awaitable peer of resume(). Restart an interrupted run "
             "from the most recent checkpoint, optionally injecting a "
             "value (typically the human's response in HITL flows).\n\n"
@@ -1501,18 +1600,25 @@ void init_graph(py::module_& m) {
                py::object resume_value,
                std::optional<RunMetadata> metadata,
                std::optional<std::string> interrupt_id,
-               std::optional<py::function> callback) {
+               std::optional<py::function> callback,
+               std::shared_ptr<neograph::ToolEffectBroker> tool_effect_broker,
+               std::optional<neograph::ToolEffectGrantIdentity> tool_effect_grant) {
                 auto lease = lease_engine(std::move(self_obj));
                 json value = resume_value.is_none() ? json() : py_to_json(resume_value);
                 RunMetadata run_metadata = metadata_or_default(std::move(metadata));
                 if (interrupt_id) run_metadata.resume_interrupt_id = std::move(*interrupt_id);
+                RunResources resources;
+                resources.tool_effect_broker = std::move(tool_effect_broker);
+                if (tool_effect_grant) {
+                    resources.tool_effect_grant = std::move(*tool_effect_grant);
+                }
                 auto call = begin_async_call(config);
                 auto future = call.future;
                 auto stream = async_stream_callback(call.loop, std::move(callback));
                 spawn_on_runtime(std::move(call), lease,
                     lease->engine->resume_from_async(
                         std::move(config), std::move(checkpoint_id), std::move(value),
-                        std::move(stream), std::move(run_metadata)));
+                        std::move(stream), std::move(run_metadata), std::move(resources)));
                 return *future;
             },
             py::arg("config"),
@@ -1522,6 +1628,8 @@ void init_graph(py::module_& m) {
             py::arg("interrupt_id") = py::none(),
             py::kw_only(),
             py::arg("callback") = py::none(),
+            py::arg("tool_effect_broker") = nullptr,
+            py::arg("tool_effect_grant") = py::none(),
             "Awaitable peer of resume_from(): resume from exactly "
             "checkpoint_id, never from a newer checkpoint. Arguments are "
             "those of ``resume_from``; ``callback`` delivers events on the "

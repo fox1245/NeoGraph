@@ -370,52 +370,6 @@ asio::thread_pool& python_node_pool() {
     });
 }
 
-// Lets a Python-owned C++ tool (an MCPTool, say) satisfy the engine's
-// `unique_ptr<Tool>` ownership while Python keeps its shared_ptr. Forwards
-// everything, and — the point — forwards `execute_async` to the real tool, so a
-// tool that genuinely suspends still does (issue #95).
-class SharedToolRef final : public neograph::Tool,
-                            public neograph::ContextualAsyncTool {
-public:
-    explicit SharedToolRef(std::shared_ptr<neograph::Tool> tool)
-        : tool_(std::move(tool)) {}
-
-    neograph::ChatTool get_definition() const override {
-        return tool_->get_definition();
-    }
-
-    std::string execute(const json& arguments) override {
-        return tool_->execute(arguments);
-    }
-
-    // Plain forwarding, NOT a coroutine: `co_await tool_->execute_async(args)`
-    // here would build a second frame for no reason, and `arguments` is a
-    // reference the caller keeps alive across the await either way.
-    asio::awaitable<std::string> execute_async(const json& arguments) override {
-        return tool_->execute_async(arguments);
-    }
-
-    asio::awaitable<std::string> execute_async(
-        const json& arguments, neograph::ToolExecutionContext execution) override {
-        if (auto* contextual = dynamic_cast<neograph::ContextualAsyncTool*>(tool_.get())) {
-            co_return co_await contextual->execute_async(arguments, std::move(execution));
-        }
-        if (execution.cancel_token) {
-            execution.cancel_token->throw_if_cancelled("before tool execution");
-        }
-        auto result = co_await tool_->execute_async(arguments);
-        if (execution.cancel_token) {
-            execution.cancel_token->throw_if_cancelled("after tool execution");
-        }
-        co_return result;
-    }
-
-    std::string get_name() const override { return tool_->get_name(); }
-
-private:
-    std::shared_ptr<neograph::Tool> tool_;
-};
-
 // The logger that receives the traceback of a failed Python tool call (#545).
 constexpr const char* kPythonToolLogger = "neograph_engine.tools";
 
@@ -661,27 +615,60 @@ void register_scoped_python_node(graph::GraphRegistry& registry, const std::stri
         });
 }
 
+std::shared_ptr<neograph::Tool>
+resolve_python_tool_shared(py::handle t, bool require_stable_identity) {
+    if (t.is_none()) {
+        throw py::value_error("tool must not be None");
+    }
+    if (py::isinstance<neograph::Tool>(t)) {
+        return t.cast<std::shared_ptr<neograph::Tool>>();
+    }
+    constexpr const char* kCapsuleName = "neograph._cpp_tool_weak";
+    if (py::hasattr(t, "_cpp_tool_weak")) {
+        py::object cap = t.attr("_cpp_tool_weak");
+        if (PyCapsule_IsValid(cap.ptr(), kCapsuleName)) {
+            auto* wp = static_cast<std::weak_ptr<neograph::Tool>*>(
+                PyCapsule_GetPointer(cap.ptr(), kCapsuleName));
+            if (wp) {
+                if (auto existing = wp->lock()) {
+                    return existing;
+                }
+            }
+        }
+    }
+    auto owner = std::make_shared<PyToolOwner>(py::reinterpret_borrow<py::object>(t));
+    py::capsule capsule(
+        new std::weak_ptr<neograph::Tool>(owner),
+        kCapsuleName,
+        [](void* ptr) {
+            delete static_cast<std::weak_ptr<neograph::Tool>*>(ptr);
+        });
+    try {
+        py::setattr(t, "_cpp_tool_weak", std::move(capsule));
+    } catch (py::error_already_set& err) {
+        if (!err.matches(PyExc_AttributeError) || require_stable_identity) {
+            if (err.matches(PyExc_AttributeError)) {
+                PyErr_Clear();
+                throw py::type_error(
+                    "Tool bound to SQLiteToolEffectBroker must support attribute assignment "
+                    "(do not use __slots__ without __dict__)");
+            }
+            throw;
+        }
+        PyErr_Clear();
+    }
+    return owner;
+}
+
 // Wrap Python and native tools into a single owning ToolSet before compilation.
-// The compiled graph and its engine independently retain the exact collection.
-std::vector<std::unique_ptr<neograph::Tool>>
-wrap_python_tools(py::handle tools_list) {
-    std::vector<std::unique_ptr<neograph::Tool>> out;
+// The compiled graph, engine, and SQLiteToolEffectBroker share exact Tool*
+// identity without introducing reference cycles.
+std::vector<std::shared_ptr<neograph::Tool>>
+wrap_python_tools_shared(py::handle tools_list) {
+    std::vector<std::shared_ptr<neograph::Tool>> out;
     if (tools_list.is_none()) return out;
     for (auto t : tools_list) {
-        // A tool that is ALREADY a C++ Tool — an MCPTool from
-        // MCPClient.get_tools(), say (issue #95) — must pass through as what it
-        // is. Wrapping it in a PyToolOwner would compile, run, and pass a
-        // functional test, while losing its native async execution path: a
-        // PyToolOwner only forwards real async work when it holds a Python
-        // ng.AsyncTool. A host may then explicitly widen the preserved C++
-        // tool's named policy after verifying the remote server is re-entrant.
-        if (py::isinstance<neograph::Tool>(t)) {
-            auto shared = t.cast<std::shared_ptr<neograph::Tool>>();
-            out.push_back(std::make_unique<SharedToolRef>(std::move(shared)));
-            continue;
-        }
-        out.push_back(std::make_unique<PyToolOwner>(
-            py::reinterpret_borrow<py::object>(t)));
+        out.push_back(resolve_python_tool_shared(t, false));
     }
     return out;
 }
