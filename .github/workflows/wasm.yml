@@ -146,6 +146,14 @@ jobs:
           [ -d /tmp/pglite-deps/node_modules/@electric-sql/pglite ] || npm install --prefix /tmp/pglite-deps --no-save --no-audit --no-fund @electric-sql/pglite@0.6.0
           NEOGRAPH_PGLITE_PATH=/tmp/pglite-deps node wasm/test/pglite_stores_test.mjs build-wasm/wasm | tee pglite.out
           tail -n 1 pglite.out | grep -q '^all checks passed$'
+          node wasm/test/graph_extensibility_test.mjs build-wasm/wasm | tee ext.out
+          tail -n 1 ext.out | grep -q '^all checks passed$'
+          node wasm/test/graph_checkpoint_resume_test.mjs build-wasm/wasm | tee cp-resume.out
+          tail -n 1 cp-resume.out | grep -q '^all checks passed$'
+          node wasm/test/program_parity_test.mjs build-wasm/wasm | tee parity.out
+          tail -n 1 parity.out | grep -q '^all checks passed$'
+          node wasm/test/npm_package_test.mjs build-wasm/wasm | tee pkg.out
+          tail -n 1 pkg.out | grep -q '^all checks passed$'
           node wasm/test/llm_host_test.mjs build-wasm-slim/wasm | tee slim-module.out
           tail -n 1 slim-module.out | grep -q '^all checks passed$'
           node wasm/test/workers_test.mjs build-wasm-slim/wasm | tee slim-workers.out
@@ -156,6 +164,14 @@ jobs:
           tail -n 1 slim-checks.out | grep -q '^all checks passed$'
           NEOGRAPH_PGLITE_PATH=/tmp/pglite-deps node wasm/test/pglite_stores_test.mjs build-wasm-slim/wasm | tee slim-pglite.out
           tail -n 1 slim-pglite.out | grep -q '^all checks passed$'
+          node wasm/test/graph_extensibility_test.mjs build-wasm-slim/wasm | tee slim-ext.out
+          tail -n 1 slim-ext.out | grep -q '^all checks passed$'
+          node wasm/test/graph_checkpoint_resume_test.mjs build-wasm-slim/wasm | tee slim-cp-resume.out
+          tail -n 1 slim-cp-resume.out | grep -q '^all checks passed$'
+          node wasm/test/program_parity_test.mjs build-wasm-slim/wasm | tee slim-parity.out
+          tail -n 1 slim-parity.out | grep -q '^all checks passed$'
+          node wasm/test/npm_package_test.mjs build-wasm-slim/wasm | tee slim-pkg.out
+          tail -n 1 slim-pkg.out | grep -q '^all checks passed$'
       - uses: actions/setup-node@v4
         with:
           node-version: '24'
@@ -190,6 +206,14 @@ jobs:
           [ -d /tmp/pglite-deps/node_modules/@electric-sql/pglite ] || npm install --prefix /tmp/pglite-deps --no-save --no-audit --no-fund @electric-sql/pglite@0.6.0
           NEOGRAPH_PGLITE_PATH=/tmp/pglite-deps node wasm/test/pglite_stores_test.mjs build-wasm/wasm | tee pglite.out
           tail -n 1 pglite.out | grep -q '^all checks passed$'
+          node wasm/test/graph_extensibility_test.mjs build-wasm/wasm | tee ext.out
+          tail -n 1 ext.out | grep -q '^all checks passed$'
+          node wasm/test/graph_checkpoint_resume_test.mjs build-wasm/wasm | tee cp-resume.out
+          tail -n 1 cp-resume.out | grep -q '^all checks passed$'
+          node wasm/test/program_parity_test.mjs build-wasm/wasm | tee parity.out
+          tail -n 1 parity.out | grep -q '^all checks passed$'
+          node wasm/test/npm_package_test.mjs build-wasm/wasm | tee pkg.out
+          tail -n 1 pkg.out | grep -q '^all checks passed$'
           node wasm/test/llm_host_test.mjs build-wasm-slim/wasm | tee slim-module.out
           tail -n 1 slim-module.out | grep -q '^all checks passed$'
           node wasm/test/workers_test.mjs build-wasm-slim/wasm | tee slim-workers.out
@@ -200,6 +224,14 @@ jobs:
           tail -n 1 slim-checks.out | grep -q '^all checks passed$'
           NEOGRAPH_PGLITE_PATH=/tmp/pglite-deps node wasm/test/pglite_stores_test.mjs build-wasm-slim/wasm | tee slim-pglite.out
           tail -n 1 slim-pglite.out | grep -q '^all checks passed$'
+          node wasm/test/graph_extensibility_test.mjs build-wasm-slim/wasm | tee slim-ext.out
+          tail -n 1 slim-ext.out | grep -q '^all checks passed$'
+          node wasm/test/graph_checkpoint_resume_test.mjs build-wasm-slim/wasm | tee slim-cp-resume.out
+          tail -n 1 slim-cp-resume.out | grep -q '^all checks passed$'
+          node wasm/test/program_parity_test.mjs build-wasm-slim/wasm | tee slim-parity.out
+          tail -n 1 slim-parity.out | grep -q '^all checks passed$'
+          node wasm/test/npm_package_test.mjs build-wasm-slim/wasm | tee slim-pkg.out
+          tail -n 1 slim-pkg.out | grep -q '^all checks passed$'
       - name: Size gate
         run: |
           python3 -m unittest tests/test_wasm_size_gate.py -v

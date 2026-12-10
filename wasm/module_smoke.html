@@ -1,0 +1,94 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>NeoGraph JS Module Browser Smoke</title>
+</head>
+<body>
+  <h1>NeoGraph JS/WASM Browser Module Smoke</h1>
+  <pre id="out">Running...</pre>
+  <script type="module">
+    import { load, GraphInterrupt } from './neograph.mjs';
+
+    const out = document.getElementById('out');
+    const lines = [];
+    const log = (line) => {
+      lines.push(line);
+      out.textContent = lines.join('\n');
+    };
+
+    try {
+      const ng = await load();
+      const caps = ng.capabilities();
+      log(`capabilities: ${JSON.stringify(caps)}`);
+
+      const bundle = ng.builtinPolicyBundle();
+      const digest = ng.hashPolicyBundle({ families: bundle.families, resources: bundle.resources, catalogue: bundle.catalogue });
+      if (digest !== bundle.sha256) throw new Error('policyBundle digest mismatch');
+      log(`policyBundle sha256 verified: ${digest}`);
+
+      const graph = ng.compile(
+        {
+          channels: {
+            count: { reducer: 'sum_custom', initial: 0 },
+            note: { reducer: 'overwrite', initial: '' },
+          },
+          nodes: {
+            gate: { type: 'approval_node' },
+          },
+          edges: [
+            { from: '__start__', to: 'gate' },
+            { from: 'gate', to: '__end__' },
+          ],
+        },
+        null,
+        {
+          checkpoints: 'memory',
+          reducers: {
+            sum_custom: (current, incoming) => (current ?? 0) + (incoming ?? 0),
+          },
+          nodes: {
+            approval_node: async ({ ctx }) => {
+              if (ctx.resumeValue == null) {
+                throw new GraphInterrupt({ ask: 'confirm step' }, 'approval needed');
+              }
+              return { count: ctx.resumeValue.delta, note: `approved:${ctx.threadId}` };
+            },
+          },
+        },
+      );
+
+      try {
+        const paused = await graph.run({ count: 2 }, { threadId: 'browser-thread' });
+        if (paused.status !== 'interrupted') throw new Error(`expected interrupted, got ${paused.status}`);
+        log(`paused at checkpoint=${paused.checkpointId}`);
+
+        const state = await graph.getState('browser-thread');
+        if (!state || state.threadId !== 'browser-thread') throw new Error('getState failed');
+
+        const forked = await graph.fork('browser-thread', 'browser-fork');
+        log(`forked to ${forked.threadId} (${forked.checkpointId})`);
+
+        const done = await graph.resume('browser-thread', { delta: 5 });
+        if (done.status !== 'completed' || done.output.channels.count.value !== 7) {
+          throw new Error(`unexpected resume result: ${JSON.stringify(done)}`);
+        }
+        const branch = await graph.resume('browser-fork', { delta: 10 });
+        if (branch.output.channels.count.value !== 12) {
+          throw new Error(`unexpected fork resume result: ${JSON.stringify(branch)}`);
+        }
+        log('PASS: offline browser JS node + reducer + interrupt/resume/fork + policyBundle succeeded');
+        document.body.dataset.result = 'pass';
+        document.body.dataset.exitCode = '0';
+      } finally {
+        graph.release();
+      }
+    } catch (error) {
+      log(`FAIL: ${error?.stack ?? error}`);
+      document.body.dataset.result = 'fail';
+      document.body.dataset.exitCode = '1';
+      throw error;
+    }
+  </script>
+</body>
+</html>

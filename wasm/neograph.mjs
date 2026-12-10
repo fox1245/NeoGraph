@@ -35,6 +35,20 @@ import {
 } from './stores.mjs';
 import { createPgliteStores } from './pglite_stores.mjs';
 
+/** Raised inside a JS custom node or JS async tool to pause execution cleanly at a HITL interrupt. */
+export class GraphInterrupt extends Error {
+  /**
+   * @param {unknown} value structured payload surfaced on `result.interrupt.value`
+   * @param {string} [reason] human-readable interrupt reason
+   */
+  constructor(value, reason = 'interrupted') {
+    super(reason);
+    this.name = 'GraphInterrupt';
+    this.reason = reason;
+    this.value = value ?? null;
+  }
+}
+
 /** A failed run or an invalid graph or provider. */
 export class NeoGraphError extends Error {
   /**
@@ -55,6 +69,9 @@ export class NeoGraphError extends Error {
     if (detail.code) this.code = detail.code;
     if (detail.diagnostics) this.diagnostics = detail.diagnostics;
     if (detail.witness !== undefined) this.witness = detail.witness;
+    if (detail.invocationId !== undefined) this.invocationId = detail.invocationId;
+    if (detail.state !== undefined) this.state = detail.state;
+    if (detail.node !== undefined) this.node = detail.node;
   }
 }
 
@@ -76,16 +93,286 @@ function descriptorOf(provider) {
 }
 
 function providerJson(provider) {
-  const { apiKey, model, instructions, maxOutputTokens, temperature, catalogue } = provider;
+  if (!provider) return '';
+  const { apiKey, model, instructions, maxOutputTokens, temperature, catalogue, policyBundle, policyBundleSha256 } = provider;
   return JSON.stringify({
     descriptor: descriptorOf(provider),
     api_key: apiKey ?? '',
     model: model ?? '',
     ...(catalogue !== undefined && { catalogue }),
+    ...(policyBundle !== undefined && { policy_bundle: policyBundle }),
+    ...(policyBundleSha256 !== undefined && { policy_bundle_sha256: policyBundleSha256 }),
     ...(instructions !== undefined && { instructions }),
     ...(maxOutputTokens !== undefined && { max_output_tokens: maxOutputTokens }),
     ...(temperature !== undefined && { temperature }),
   });
+}
+
+function isThenable(value) {
+  return value !== null && (typeof value === 'object' || typeof value === 'function') && typeof value.then === 'function';
+}
+
+function describeCbError(error) {
+  if (error instanceof GraphInterrupt) {
+    return {
+      kind: 'interrupt',
+      message: error.reason || error.message || 'interrupted',
+      detail: error.value === undefined ? null : error.value,
+    };
+  }
+  const message = error instanceof Error ? error.message : String(error ?? 'callback failed');
+  if (error?.name === 'AbortError' || error?.kind === 'cancelled') {
+    return { kind: 'cancelled', message };
+  }
+  if (error?.kind === 'rejected') {
+    return { kind: 'rejected', message };
+  }
+  if (error?.kind === 'node_failure' && typeof error?.code === 'string') {
+    return {
+      kind: 'node_failure',
+      message,
+      detail: { code: error.code, ...(error.retryable !== undefined && { retryable: !!error.retryable }) },
+    };
+  }
+  return { kind: 'error', message };
+}
+
+function safeDetailJson(detail) {
+  if (detail === undefined) return '';
+  try {
+    return JSON.stringify(detail) ?? '';
+  } catch {
+    return JSON.stringify({ nonSerializable: true, summary: String(detail) });
+  }
+}
+
+function encodeCbJson(value) {
+  const normalized = value === undefined ? null : value;
+  const text = JSON.stringify(normalized);
+  if (text === undefined) throw new TypeError('callback result is not JSON serializable');
+  return text;
+}
+
+function withCbCString(module, text, use) {
+  const size = module.lengthBytesUTF8(text) + 1;
+  const ptr = module._ng_cb_alloc(size);
+  module.stringToUTF8(text, ptr, size);
+  try {
+    return use(ptr);
+  } finally {
+    module._ng_free(ptr);
+  }
+}
+
+function installCallbackBridge(module) {
+  if (module.ngCbState) return module.ngCbState;
+  const state = { bundles: new Map(), last: 0 };
+  module.ngCbState = state;
+  module.ngCbReply = '';
+
+  module.ngCbInvoke = (bundleHandle, kind, name, payloadJson, callId) => {
+    const bundle = state.bundles.get(bundleHandle);
+    if (!bundle) {
+      module.ngCbReply = JSON.stringify({ kind: 'error', message: `no callback bundle under id ${bundleHandle}` });
+      return 1;
+    }
+    let fn;
+    if (kind === 'reducer') fn = bundle.reducers.get(name);
+    else if (kind === 'condition') fn = bundle.conditions.get(name);
+    else if (kind === 'node') fn = bundle.nodes.get(name);
+    else if (kind === 'tool') fn = bundle.tools.get(name);
+    else if (kind === 'tool_gate') fn = bundle.toolGate;
+    else if (kind === 'hook') fn = bundle.hooks.get(name);
+    if (typeof fn !== 'function') {
+      module.ngCbReply = JSON.stringify({ kind: 'error', message: `missing JS ${kind} callback: ${name}` });
+      return 1;
+    }
+    try {
+      const payload = payloadJson ? JSON.parse(payloadJson) : null;
+      let out;
+      if (kind === 'reducer') out = fn(payload.current, payload.incoming);
+      else if (kind === 'condition') out = fn(payload.state);
+      else if (kind === 'node') {
+        out = fn({
+          state: payload.state,
+          config: payload.config,
+          ctx: payload.context,
+          nodeName: payload.nodeName,
+          nodeType: payload.nodeType,
+        });
+      } else if (kind === 'tool') out = fn(payload.args, payload.context);
+      else if (kind === 'tool_gate') out = fn(payload.call, payload.context);
+      else out = fn(payload);
+
+      if (isThenable(out)) {
+        if (callId === 0) return 2;
+        Promise.resolve(out).then(
+          (res) => {
+            try {
+              const encoded = encodeCbJson(res);
+              withCbCString(module, encoded, (ptr) => module._ng_cb_resolve(callId, ptr));
+            } catch (encErr) {
+              const d = describeCbError(encErr);
+              withCbCString(module, d.kind, (kPtr) =>
+                withCbCString(module, d.message, (mPtr) =>
+                  withCbCString(module, '', (dPtr) => module._ng_cb_reject(callId, kPtr, mPtr, dPtr))));
+            }
+          },
+          (err) => {
+            const d = describeCbError(err);
+            const detailStr = safeDetailJson(d.detail);
+            withCbCString(module, d.kind, (kPtr) =>
+              withCbCString(module, d.message, (mPtr) =>
+                withCbCString(module, detailStr, (dPtr) => module._ng_cb_reject(callId, kPtr, mPtr, dPtr))));
+          },
+        );
+        return 2;
+      }
+      module.ngCbReply = encodeCbJson(out);
+      return 0;
+    } catch (error) {
+      const d = describeCbError(error);
+      const reply = { kind: d.kind, message: d.message };
+      if (d.detail !== undefined) {
+        try {
+          reply.detail = JSON.parse(safeDetailJson(d.detail));
+        } catch {
+          reply.detail = { nonSerializable: true, summary: String(d.detail) };
+        }
+      }
+      module.ngCbReply = JSON.stringify(reply);
+      return 1;
+    }
+  };
+
+  module.ngCbRelease = (bundleHandle) => {
+    state.bundles.delete(bundleHandle);
+  };
+  return state;
+}
+
+function registerCallbackBundle(module, spec = {}) {
+  const { nodes, tools, reducers, conditions, toolGate, hooks } = spec;
+  const nodesMap = new Map();
+  const nodeMeta = [];
+  if (nodes) {
+    const entries = nodes instanceof Map ? nodes.entries() : Object.entries(nodes);
+    for (const [name, item] of entries) {
+      const fn = typeof item === 'function' ? item : item?.run;
+      if (typeof fn !== 'function') {
+        throw new NeoGraphError({ message: `nodes.${name} must be a function or { run: function }` });
+      }
+      nodesMap.set(name, fn);
+      nodeMeta.push({
+        name,
+        ...(typeof item === 'object' && item !== null && item.configSchema !== undefined && { configSchema: item.configSchema }),
+        ...(typeof item === 'object' && item !== null && item.declaredEffects !== undefined && { declaredEffects: item.declaredEffects }),
+        ...(typeof item === 'object' && item !== null && item.version !== undefined && { version: item.version }),
+        ...(typeof item === 'object' && item !== null && item.digest !== undefined && { digest: item.digest }),
+      });
+    }
+  }
+
+  const toolsMap = new Map();
+  const toolMeta = [];
+  if (tools) {
+    const list = Array.isArray(tools)
+      ? tools
+      : (tools instanceof Map ? Array.from(tools.entries()) : Object.entries(tools)).map(([name, val]) =>
+          typeof val === 'function' ? { name, execute: val } : { name, ...val });
+    for (const item of list) {
+      if (!item || typeof item.name !== 'string' || typeof item.execute !== 'function') {
+        throw new NeoGraphError({ message: 'each tool must provide { name: string, execute: function }' });
+      }
+      toolsMap.set(item.name, item.execute);
+      toolMeta.push({
+        name: item.name,
+        description: item.description ?? '',
+        parameters: item.parameters ?? { type: 'object' },
+        ...(item.strict !== undefined && { strict: item.strict }),
+        ...(item.version !== undefined && { version: item.version }),
+        ...(item.digest !== undefined && { digest: item.digest }),
+      });
+    }
+  }
+
+  const reducersMap = new Map();
+  const reducerNames = [];
+  if (reducers) {
+    const entries = reducers instanceof Map ? reducers.entries() : Object.entries(reducers);
+    for (const [name, fn] of entries) {
+      if (typeof fn !== 'function') throw new NeoGraphError({ message: `reducers.${name} must be a function` });
+      reducersMap.set(name, fn);
+      reducerNames.push(name);
+    }
+  }
+
+  const conditionsMap = new Map();
+  const conditionNames = [];
+  if (conditions) {
+    const entries = conditions instanceof Map ? conditions.entries() : Object.entries(conditions);
+    for (const [name, fn] of entries) {
+      if (typeof fn !== 'function') throw new NeoGraphError({ message: `conditions.${name} must be a function` });
+      conditionsMap.set(name, fn);
+      conditionNames.push(name);
+    }
+  }
+
+  if (toolGate !== undefined && toolGate !== null && typeof toolGate !== 'function') {
+    throw new NeoGraphError({ message: 'toolGate must be a function' });
+  }
+
+  const hooksMap = new Map();
+  const hookMeta = [];
+  if (Array.isArray(hooks)) {
+    hooks.forEach((item, index) => {
+      if (!item || typeof item.run !== 'function' || typeof item.phase !== 'string') {
+        throw new NeoGraphError({ message: 'each hook must provide { phase: string, run: function }' });
+      }
+      const target = item.target ?? item.id ?? `hook_${index}`;
+      if (hooksMap.has(target)) {
+        throw new NeoGraphError({ message: `duplicate hook target: ${target}` });
+      }
+      hooksMap.set(target, item.run);
+      hookMeta.push({
+        target,
+        phase: item.phase,
+        ...(item.priority !== undefined && { priority: item.priority }),
+        ...(item.blocking !== undefined && { blocking: item.blocking }),
+        ...(item.failureMode !== undefined && { failureMode: item.failureMode }),
+        ...(item.effect !== undefined && { effect: item.effect }),
+        ...(item.timeoutMs !== undefined && { timeoutMs: item.timeoutMs }),
+      });
+    });
+  }
+
+  const hasAny =
+    nodeMeta.length > 0 || toolMeta.length > 0 || reducerNames.length > 0 ||
+    conditionNames.length > 0 || typeof toolGate === 'function' || hookMeta.length > 0;
+  let bundleHandle = 0;
+  if (hasAny) {
+    const state = installCallbackBridge(module);
+    bundleHandle = ++state.last;
+    state.bundles.set(bundleHandle, {
+      nodes: nodesMap,
+      tools: toolsMap,
+      reducers: reducersMap,
+      conditions: conditionsMap,
+      toolGate: toolGate ?? null,
+      hooks: hooksMap,
+    });
+  }
+  return {
+    bundleHandle,
+    metadata: {
+      ...(nodeMeta.length > 0 && { nodes: nodeMeta }),
+      ...(toolMeta.length > 0 && { tools: toolMeta }),
+      ...(reducerNames.length > 0 && { reducers: reducerNames }),
+      ...(conditionNames.length > 0 && { conditions: conditionNames }),
+      ...(typeof toolGate === 'function' && { hasToolGate: true }),
+      ...(hookMeta.length > 0 && { hooks: hookMeta }),
+    },
+  };
 }
 
 /**
@@ -157,6 +444,9 @@ export async function load(options = {}) {
     installStoreBridge(module);
     module.ngProgramsStoresFree = (handle) => releaseStores(module, handle);
   }
+  if (typeof module._ng_cb_alloc === 'function') {
+    installCallbackBridge(module);
+  }
 
   // The module reads a string from memory it owns; the string is freed once the call returns.
   const withString = (text, call) => {
@@ -191,19 +481,117 @@ export async function load(options = {}) {
      */
     run(input, run = {}) {
       if (this.#handle === 0) return Promise.reject(new NeoGraphError({ message: 'the graph is released' }));
-      const { onEvent, signal, timeoutMs = 0 } = run;
+      const { onEvent, signal, timeoutMs = 0, threadId, resumeIfExists } = run;
       if (signal?.aborted) return Promise.reject(new NeoGraphError({ type: 'cancelled', message: 'the run was aborted' }));
       const id = ++lastRun;
+      const useV2 = typeof module._ng_run_v2 === 'function' && (threadId !== undefined || resumeIfExists !== undefined);
       return new Promise((resolve, reject) => {
         pending.set(id, { resolve, reject, onEvent });
-        const started = withString(JSON.stringify(input ?? {}), (text) =>
-          module._ng_run(this.#handle, id, text, onEvent ? 1 : 0, timeoutMs));
+        const started = withString(JSON.stringify(input ?? {}), (text) => {
+          if (!useV2) return module._ng_run(this.#handle, id, text, onEvent ? 1 : 0, timeoutMs);
+          const optsText = JSON.stringify({
+            ...(threadId !== undefined && { threadId }),
+            ...(resumeIfExists !== undefined && { resumeIfExists: !!resumeIfExists }),
+          });
+          return withString(optsText, (optsPtr) =>
+            module._ng_run_v2(this.#handle, id, text, optsPtr, onEvent ? 1 : 0, timeoutMs));
+        });
         if (started !== 0) {
           pending.delete(id);
           reject(new NeoGraphError({ message: lastError() }));
           return;
         }
         signal?.addEventListener('abort', () => module._ng_cancel(id), { once: true });
+      });
+    }
+
+    /**
+     * Resumes an interrupted graph thread from its latest checkpoint (or `options.checkpointId`).
+     * @param {string | {threadId: string, value?: unknown, checkpointId?: string, interruptId?: string, onEvent?: Function, signal?: AbortSignal, timeoutMs?: number}} threadOrOptions
+     * @param {unknown} [resumeValue]
+     * @param {{checkpointId?: string, interruptId?: string, onEvent?: Function, signal?: AbortSignal, timeoutMs?: number}} [maybeOptions]
+     */
+    resume(threadOrOptions, resumeValue, maybeOptions = {}) {
+      if (this.#handle === 0) return Promise.reject(new NeoGraphError({ message: 'the graph is released' }));
+      const opts = typeof threadOrOptions === 'string'
+        ? { ...maybeOptions, threadId: threadOrOptions, value: resumeValue }
+        : (threadOrOptions ?? {});
+      const { threadId, value, checkpointId, interruptId, onEvent, signal, timeoutMs = 0 } = opts;
+      if (typeof threadId !== 'string' || threadId === '') {
+        return Promise.reject(new NeoGraphError({ message: 'resume() needs a non-empty threadId' }));
+      }
+      if (signal?.aborted) return Promise.reject(new NeoGraphError({ type: 'cancelled', message: 'the run was aborted' }));
+      const id = ++lastRun;
+      return new Promise((resolve, reject) => {
+        pending.set(id, { resolve, reject, onEvent });
+        const payload = JSON.stringify({
+          threadId,
+          value: value === undefined ? null : value,
+          ...(checkpointId !== undefined && { checkpointId }),
+          ...(interruptId !== undefined && { interruptId }),
+        });
+        const started = withString(payload, (optsPtr) =>
+          module._ng_resume(this.#handle, id, optsPtr, onEvent ? 1 : 0, timeoutMs));
+        if (started !== 0) {
+          pending.delete(id);
+          reject(new NeoGraphError({ message: lastError() }));
+          return;
+        }
+        signal?.addEventListener('abort', () => module._ng_cancel(id), { once: true });
+      });
+    }
+
+    /** Reads the latest checkpoint summary for `threadId`, or `null` if none exists. */
+    getState(threadId) {
+      if (this.#handle === 0) return Promise.reject(new NeoGraphError({ message: 'the graph is released' }));
+      if (typeof threadId !== 'string' || threadId === '') {
+        return Promise.reject(new NeoGraphError({ message: 'getState() needs a non-empty threadId' }));
+      }
+      const id = ++lastRun;
+      return new Promise((resolve, reject) => {
+        pending.set(id, { resolve, reject });
+        const started = withString(threadId, (tidPtr) => module._ng_graph_get_state(this.#handle, id, tidPtr));
+        if (started !== 0) {
+          pending.delete(id);
+          reject(new NeoGraphError({ message: lastError() }));
+        }
+      });
+    }
+
+    /** Lists checkpoint history for `threadId`, newest first. */
+    getStateHistory(threadId, limit = 100) {
+      if (this.#handle === 0) return Promise.reject(new NeoGraphError({ message: 'the graph is released' }));
+      if (typeof threadId !== 'string' || threadId === '') {
+        return Promise.reject(new NeoGraphError({ message: 'getStateHistory() needs a non-empty threadId' }));
+      }
+      const id = ++lastRun;
+      return new Promise((resolve, reject) => {
+        pending.set(id, { resolve, reject });
+        const started = withString(threadId, (tidPtr) =>
+          module._ng_graph_get_state_history(this.#handle, id, tidPtr, limit));
+        if (started !== 0) {
+          pending.delete(id);
+          reject(new NeoGraphError({ message: lastError() }));
+        }
+      });
+    }
+
+    /** Forks `sourceThreadId` (latest or `options.checkpointId`) into `newThreadId`. */
+    fork(sourceThreadId, newThreadId, options = {}) {
+      if (this.#handle === 0) return Promise.reject(new NeoGraphError({ message: 'the graph is released' }));
+      const id = ++lastRun;
+      return new Promise((resolve, reject) => {
+        pending.set(id, { resolve, reject });
+        const payload = JSON.stringify({
+          sourceThreadId,
+          newThreadId,
+          ...(options.checkpointId !== undefined && { checkpointId: options.checkpointId }),
+        });
+        const started = withString(payload, (optsPtr) => module._ng_graph_fork(this.#handle, id, optsPtr));
+        if (started !== 0) {
+          pending.delete(id);
+          reject(new NeoGraphError({ message: lastError() }));
+        }
       });
     }
 
@@ -331,6 +719,29 @@ export async function load(options = {}) {
         const waiting = this.#interrupted(paused);
         return send(module._ng_programs_resume, { runId: id, pendingId: waiting.interrupt.pendingId, value: value ?? null });
       }), { onEvent: options.onEvent, signal: options.signal, what: 'resume' });
+    }
+
+    /**
+     * Reconciles a pending external effect (`paused.interrupt.kind === 'effect'`) and resumes the run.
+     * @param {'completed' | 'failed' | 'unknown' | 'none'} resolution
+     * @param {{result?: unknown, traceId?: string, onEvent?: (event: object) => void, signal?: AbortSignal}} [options]
+     */
+    reconcile(resolution, options = {}) {
+      const previous = this.#result;
+      const id = this.#id;
+      return new ProgramRun(this.#host, id, this.#versionId, (send) => previous.then((paused) => {
+        if ((paused.status !== 'interrupted' && paused.status !== 'ambiguous_effect') ||
+            paused.interrupt?.kind !== 'effect' || !paused.interrupt?.pendingId) {
+          throw new NeoGraphError({ message: `the run ${id} is not waiting on a pending effect reconciliation` });
+        }
+        return send(module._ng_programs_reconcile, {
+          runId: id,
+          pendingId: paused.interrupt.pendingId,
+          resolution,
+          ...(options.result !== undefined && { result: options.result }),
+          ...(options.traceId !== undefined && { traceId: options.traceId }),
+        });
+      }), { onEvent: options.onEvent, signal: options.signal, what: 'reconcile' });
     }
 
     /**
@@ -498,6 +909,60 @@ export async function load(options = {}) {
       return this.start(version, options).result;
     }
 
+    /** Reconciles an interrupted run's pending effect directly by run id / handle and `pendingId`. */
+    reconcile(run, options = {}) {
+      const runId = typeof run === 'string' ? run : run?.id;
+      const versionId = typeof run === 'object' && run?.versionId ? run.versionId : (options.versionId ?? 'reconcile');
+      if (typeof runId !== 'string' || runId === '') {
+        throw new NeoGraphError({ message: 'reconcile() needs a run or runId' });
+      }
+      if (typeof options.pendingId !== 'string' || options.pendingId === '') {
+        throw new NeoGraphError({ message: 'reconcile() needs options.pendingId' });
+      }
+      return new ProgramRun(this.#host, runId, versionId, (send) => send(module._ng_programs_reconcile, {
+        runId,
+        pendingId: options.pendingId,
+        resolution: options.resolution,
+        ...(options.result !== undefined && { result: options.result }),
+        ...(options.traceId !== undefined && { traceId: options.traceId }),
+      }), { onEvent: options.onEvent, signal: options.signal, what: 'reconcile' });
+    }
+
+    /** Admits a durable Core tool grant for a Program run before dispatching granted tools. */
+    grantTool(options) {
+      const versionId = typeof options?.version === 'string'
+        ? options.version
+        : (options?.version?.id ?? options?.versionId);
+      const runId = typeof options?.run === 'string'
+        ? options.run
+        : (options?.run?.id ?? options?.runId);
+      return sendJson(this.#host, module._ng_programs_grant_tool, {
+        versionId,
+        runId,
+        ...(options?.operationId !== undefined && { operationId: options.operationId }),
+        ...(options?.attempt !== undefined && { attempt: options.attempt }),
+        ...(options?.grantId !== undefined && { grantId: options.grantId }),
+        ...(options?.bindingFingerprint !== undefined && { bindingFingerprint: options.bindingFingerprint }),
+      });
+    }
+
+    /** Permanently revokes an admitted Core tool grant. */
+    revokeToolGrant(options) {
+      const versionId = typeof options?.version === 'string'
+        ? options.version
+        : (options?.version?.id ?? options?.versionId);
+      const runId = typeof options?.run === 'string'
+        ? options.run
+        : (options?.run?.id ?? options?.runId);
+      return sendJson(this.#host, module._ng_programs_revoke_tool_grant, {
+        versionId,
+        runId,
+        ...(options?.operationId !== undefined && { operationId: options.operationId }),
+        ...(options?.attempt !== undefined && { attempt: options.attempt }),
+        ...(options?.bindingFingerprint !== undefined && { bindingFingerprint: options.bindingFingerprint }),
+      });
+    }
+
     /** Waits for `run` to reach a held checkpoint handoff and resolves with `{ runId, journalHead, coordinateId, entryId, value }`. */
     handoff(run) {
       const runId = typeof run === 'string' ? run : run?.id;
@@ -641,8 +1106,10 @@ export async function load(options = {}) {
       if (typeof module._ng_programs_create !== 'function') {
         throw new NeoGraphError({ message: 'this build of the module has no Program support' });
       }
-      const { provider, stores, owner, limits, budget, javascript, maxSupportedChildDepth, contractVersion } =
-        config ?? {};
+      const {
+        provider, stores, owner, limits, budget, javascript, maxSupportedChildDepth, contractVersion,
+        endpointNodes, priceProviderCalls, nodes, tools, reducers, conditions, toolGate, hooks,
+      } = config ?? {};
       if (!provider) throw new NeoGraphError({ message: 'programs() needs a provider' });
       if (contractVersion !== undefined && contractVersion !== 2 && contractVersion !== 3) {
         throw new NeoGraphError({ message: 'contractVersion must be 2 or 3' });
@@ -700,6 +1167,14 @@ export async function load(options = {}) {
         if (ownedSqliteStores) ownedSqliteStores.close();
         throw new NeoGraphError({ message: 'contractVersion 3 is not supported with SQLite stores' });
       }
+      let cb = { bundleHandle: 0, metadata: {} };
+      try {
+        cb = registerCallbackBundle(module, { nodes, tools, reducers, conditions, toolGate, hooks });
+      } catch (error) {
+        if (ownedSqliteStores) ownedSqliteStores.close();
+        if (storesHandle !== 0) releaseStores(module, storesHandle);
+        throw error instanceof NeoGraphError ? error : new NeoGraphError({ message: String(error?.message ?? error) });
+      }
       let text;
       try {
         text = JSON.stringify({
@@ -708,21 +1183,27 @@ export async function load(options = {}) {
           ...(budget !== undefined && { budget }), ...(javascript !== undefined && { javascript }),
           ...(maxSupportedChildDepth !== undefined && { maxSupportedChildDepth }),
           ...(contractVersion !== undefined && { contractVersion }),
+          ...(endpointNodes !== undefined && { endpointNodes }),
+          ...(priceProviderCalls !== undefined && { priceProviderCalls }),
+          ...cb.metadata,
           ...(sqliteSetHandle !== 0 && { sqlite_stores: sqliteSetHandle }),
         });
       } catch (error) {
+        if (cb.bundleHandle !== 0) module.ngCbRelease?.(cb.bundleHandle);
         if (ownedSqliteStores) ownedSqliteStores.close();
         if (storesHandle !== 0) releaseStores(module, storesHandle);
         throw error instanceof NeoGraphError ? error : new NeoGraphError({ message: String(error?.message ?? error) });
       }
+      const createFn = typeof module._ng_programs_create_v2 === 'function'
+        ? (pointer) => module._ng_programs_create_v2(pointer, storesHandle, cb.bundleHandle)
+        : (pointer) => module._ng_programs_create(pointer, storesHandle);
       const host = {
-        handle: withString(text, (pointer) => module._ng_programs_create(pointer, storesHandle)),
+        handle: withString(text, createFn),
         released: false,
         releaseOwnedStores: ownedSqliteStores ? () => ownedSqliteStores.close() : null,
       };
       if (host.handle === 0) {
-        // The stores were registered for this object alone. When the module got as far as making stores from them it has
-        // already ended the registration, and ending it again does nothing.
+        if (cb.bundleHandle !== 0) module.ngCbRelease?.(cb.bundleHandle);
         if (storesHandle !== 0) releaseStores(module, storesHandle);
         if (ownedSqliteStores) ownedSqliteStores.close();
         throw new NeoGraphError({ message: lastError() });
@@ -789,23 +1270,117 @@ export async function load(options = {}) {
       }
     },
 
+    /** Returns compile-time build capabilities (`{ sqlite, programs, jsStores }`). */
+    capabilities() {
+      if (typeof module._ng_capabilities === 'function') {
+        return JSON.parse(module.UTF8ToString(module._ng_capabilities()));
+      }
+      return {
+        sqlite: typeof module._ng_sqlite_create === 'function',
+        programs: typeof module._ng_programs_create === 'function',
+        jsStores: hasStores,
+      };
+    },
+
+    /** Returns a fresh copy of the embedded SchemaProvider policy bundle `{ families, resources, catalogue, sha256 }`. */
+    builtinPolicyBundle() {
+      return JSON.parse(module.UTF8ToString(module._ng_builtin_policy_bundle()));
+    },
+
+    /** Computes the canonical SHA-256 hex digest of a `{ families?, resources?, catalogue? }` policy bundle. */
+    hashPolicyBundle(bundle) {
+      const digest = withString(JSON.stringify(bundle ?? {}), (ptr) =>
+        module.UTF8ToString(module._ng_policy_bundle_sha256(ptr)));
+      if (!digest) throw new NeoGraphError({ message: lastError() });
+      return digest;
+    },
+
     /**
-     * Compiles a graph definition (JSON text or an object) for a provider. Throws a NeoGraphError.
+     * Compiles a graph definition (JSON text or an object) with optional provider, JS callbacks, and checkpoints.
      *
      * @param {object | string} graph
-     * @param {{baseUrl?: string, path?: string, family?: string, descriptor?: object, apiKey?: string, model: string, instructions?: string, maxOutputTokens?: number, temperature?: number}} provider
+     * @param {object | null} [providerOrOptions]
+     * @param {object} [maybeOptions]
      */
-    compile(graph, provider) {
+    compile(graph, providerOrOptions = null, maybeOptions = undefined) {
+      let provider = providerOrOptions;
+      let compileOptions = maybeOptions;
+      if (compileOptions === undefined && providerOrOptions && typeof providerOrOptions === 'object') {
+        const looksLikeOptions =
+          providerOrOptions.descriptor === undefined &&
+          providerOrOptions.baseUrl === undefined &&
+          providerOrOptions.path === undefined &&
+          providerOrOptions.model === undefined &&
+          (providerOrOptions.nodes !== undefined ||
+            providerOrOptions.tools !== undefined ||
+            providerOrOptions.reducers !== undefined ||
+            providerOrOptions.conditions !== undefined ||
+            providerOrOptions.toolGate !== undefined ||
+            providerOrOptions.hooks !== undefined ||
+            providerOrOptions.checkpoints !== undefined ||
+            providerOrOptions.provider !== undefined);
+        if (looksLikeOptions) {
+          compileOptions = providerOrOptions;
+          provider = providerOrOptions.provider ?? null;
+        }
+      }
       const text = typeof graph === 'string' ? graph : JSON.stringify(graph);
-      const handle = withString(text, (graphText) => withString(providerJson(provider), (providerText) =>
-        module._ng_compile(graphText, providerText)));
-      if (handle === 0) throw new NeoGraphError({ message: lastError() });
-      return new Graph(handle);
+      if (!compileOptions && provider) {
+        const handle = withString(text, (graphText) => withString(providerJson(provider), (providerText) =>
+          module._ng_compile(graphText, providerText)));
+        if (handle === 0) throw new NeoGraphError({ message: lastError() });
+        return new Graph(handle);
+      }
+      const opts = compileOptions ?? {};
+      const { checkpoints, nodes, tools, reducers, conditions, toolGate, hooks } = opts;
+      let jsStoresHandle = 0;
+      let sqliteSetHandle = 0;
+      let checkpointStoreMode;
+      if (checkpoints === 'memory' || checkpoints === true) {
+        checkpointStoreMode = 'memory';
+      } else if (checkpoints !== undefined && checkpoints !== null && checkpoints !== false) {
+        if (typeof checkpoints !== 'object' || Array.isArray(checkpoints)) {
+          throw new NeoGraphError({ message: "checkpoints must be 'memory', true, or a store object" });
+        }
+        if (typeof checkpoints.sqliteSet === 'number' && checkpoints.sqliteSet > 0) {
+          sqliteSetHandle = checkpoints.sqliteSet;
+        } else {
+          if (!hasStores) {
+            throw new NeoGraphError({ message: 'this build of the module has no support for JS checkpoint stores' });
+          }
+          const storeObj = checkpoints.checkpoints !== undefined
+            ? { checkpoints: checkpoints.checkpoints }
+            : { checkpoints };
+          jsStoresHandle = registerStores(module, storeObj);
+        }
+      }
+      let cb = { bundleHandle: 0, metadata: {} };
+      try {
+        cb = registerCallbackBundle(module, { nodes, tools, reducers, conditions, toolGate, hooks });
+        const optsJson = JSON.stringify({
+          ...cb.metadata,
+          ...(checkpointStoreMode !== undefined && { checkpointStore: checkpointStoreMode }),
+        });
+        const provText = provider ? providerJson(provider) : '';
+        const handle = withString(text, (graphText) =>
+          withString(provText, (providerText) =>
+            withString(optsJson, (optionsText) =>
+              module._ng_compile_v2(
+                graphText, providerText, optionsText, cb.bundleHandle, jsStoresHandle, sqliteSetHandle))));
+        if (handle === 0) {
+          throw new NeoGraphError({ message: lastError() });
+        }
+        return new Graph(handle);
+      } catch (error) {
+        if (cb.bundleHandle !== 0) module.ngCbRelease?.(cb.bundleHandle);
+        if (jsStoresHandle !== 0) releaseStores(module, jsStoresHandle);
+        throw error instanceof NeoGraphError ? error : new NeoGraphError({ message: String(error?.message ?? error) });
+      }
     },
 
     /** Compiles, runs once and releases. `{ graph, provider, input, ...run }`; see `compile` and `Graph.run`. */
-    async run({ graph, provider, input, ...run }) {
-      const compiled = this.compile(graph, provider);
+    async run({ graph, provider = null, input, nodes, tools, reducers, conditions, toolGate, hooks, checkpoints, ...run }) {
+      const compiled = this.compile(graph, provider, { nodes, tools, reducers, conditions, toolGate, hooks, checkpoints });
       try {
         return await compiled.run(input, run);
       } finally {

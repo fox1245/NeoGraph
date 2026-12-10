@@ -123,25 +123,37 @@ console.log(result.text);
 - **`load(options)`** instantiates the module once. In Node and a browser it finds `neograph_module.wasm` beside
   `neograph_module.mjs`. A Worker cannot compile bytes at run time, so it passes the `WebAssembly.Module` that its
   bundler imports as `wasmModule`. `wasmBinary` and `locateFile` are the Emscripten options.
-- **`neograph.compile(graph, provider)`** returns a `Graph` that runs any number of times (`graph.run(input, run)`) until
-  `graph.release()`. **`neograph.run({ graph, provider, input, ...run })`** compiles, runs once and releases.
+- **`neograph.capabilities()`, `neograph.builtinPolicyBundle()`, `neograph.hashPolicyBundle(bundle)`** inspect
+  compiled module features (`{ sqlite, programs, jsStores }`), return a copy of the built-in SchemaProvider policy
+  bundle plus its canonical SHA-256 digest, and hash `{ families?, resources?, catalogue? }` overrides.
+- **`neograph.compile(graph, provider?, options?)`** (or `neograph.compile(graph, options)` for node-only JS graphs
+  without an LLM provider) returns a `Graph` that runs any number of times (`graph.run(input, run)`) until
+  `graph.release()`. **`neograph.run({ graph, provider?, input, ...options, ...run })`** compiles, runs once and
+  releases. `options` (`GraphCompileOptions`) accepts `nodes`, `tools`, sync `reducers` and `conditions` (Promises
+  rejected), async `toolGate`, async lifecycle `hooks` (emitting `HookBoundaryBlocked` on fail-closed blocks), and
+  `checkpoints` (`'memory'`, `sqliteStores`, or a store object).
 - **`provider`** is `{ baseUrl, path, apiKey, model }` for a Chat Completions endpoint. `family` names another wire
-  family and `paths: { buffered, streaming }` another route, and `descriptor` takes a complete SchemaProvider
-  descriptor. `instructions`, `maxOutputTokens` and `temperature` are optional. The key is sent as the descriptor's
-  family sends a key.
+  family, `paths: { buffered, streaming }` another route, `descriptor` takes a complete SchemaProvider descriptor, and
+  `policyBundle` / `policyBundleSha256` override and verify the bundled SchemaProvider policy. `instructions`,
+  `maxOutputTokens` and `temperature` are optional. The key is sent as the descriptor's family sends a key.
 - **`run`** options: `onEvent` (streams the run: the model is called in streaming mode), `signal` (an `AbortSignal`
-  that cancels the run and the model call) and `timeoutMs`.
-- **The result** is `{ status, text, output, trace, usage }`: `status` is `completed`, `interrupted`, `step_limit` and so
-  on; `text` is the last assistant message; `output` is the final state (`output.channels.<name>.value`); `trace` lists
-  the nodes that ran; `usage` has `input_tokens`, `output_tokens` and `total_tokens` when the provider reports them.
+  that cancels the run and the model call), `timeoutMs`, `threadId`, and `resumeIfExists`. When `checkpoints` are
+  configured, `Graph` also exposes `resume(...)`, `getState(threadId)`, `getStateHistory(threadId, limit?)`, and
+  `fork(sourceThreadId, newThreadId, options?)`, while JS custom nodes and tools can raise `GraphInterrupt(value,
+  reason?)` to pause for HITL resume.
+- **The result** is `{ status, threadId, checkpointId?, text, output, trace, usage, interrupt?, interruptId?,
+  pendingInterrupts? }`: `status` is `completed`, `interrupted`, `step_limit` and so on; `text` is the last assistant
+  message; `output` is the final state (`output.channels.<name>.value`); `trace` lists the nodes that ran; `usage` has
+  `input_tokens`, `output_tokens` and `total_tokens` when the provider reports them.
 - **Events** are `{ type, node, data }` with `type` one of `node_start`, `node_end`, `llm_token` (`data` is the text
   of the delta), `channel_write`, `interrupt` and `error`, in the order the engine produced them.
 - **Errors** are a `NeoGraphError`: `type` is `provider` (the model call failed: `kind`, `reason` and `httpStatus` say
-  how), `cancelled` or `error` (an invalid graph or provider, or a failing node). A graph or provider that is invalid
-  throws from `compile`.
+  how), `cancelled` or `error` (an invalid graph or provider, `HookBoundaryBlocked`, or a failing node). A graph or
+  provider that is invalid throws from `compile`.
 
-Graphs use the built-in node types that need no tool: `llm_call`, `intent_classifier` and `subgraph`. Tools and nodes
-written in JavaScript are not part of this milestone; a Program has its own surface, below.
+Graphs support built-in node types (`llm_call`, `intent_classifier`, `subgraph`) alongside JavaScript custom `nodes`,
+async `tools`, sync `reducers`/`conditions`, async `toolGate`, async `hooks`, and checkpoint resume/fork, packaged
+with `@neograph/wasm` (`wasm/package.json.in`). A Program builds on the same surface with budgeted durability below.
 
 ## Programs in the module
 
@@ -186,7 +198,7 @@ console.log(done.output.messages.at(-1).content);
 programs.release();
 ```
 
-- **`neograph.programs({ provider, owner, limits, budget, maxSupportedChildDepth, stores, javascript })`** makes a `Programs` object over one provider and
+- **`neograph.programs({ provider, owner, limits, budget, maxSupportedChildDepth, stores, javascript, endpointNodes, priceProviderCalls, nodes, tools, reducers, conditions, toolGate, hooks })`** makes a `Programs` object over one provider and
   one set of stores, and throws a `NeoGraphError` when the provider is invalid or the module was built without Program
   support. `provider` is as for `compile`, with one addition: `catalogue`, the SDK's model catalogue (`{ version: 1,
   models: [...] }`), which is laid over the embedded one. `owner` scopes the Programs and runs of the object.
@@ -196,7 +208,11 @@ programs.release();
   `maxTotalChildren: 4`; a host that synthesizes children or builds deeper hierarchies raises `maxDynamicCompiles`,
   `maxChildDepth` and `maxTotalChildren` there), and `budget` is the budget of a run that gives none, both written as
   below. `maxSupportedChildDepth` is the host's child-hierarchy depth ceiling (default `8`, `MAX_SUPPORTED_CHILD_DEPTH`; must be a positive integer within the runtime's representable range, and bounds `maxChildDepth` across compilation, admission and execution; `null`, non-integers or out-of-range values throw `NeoGraphError`). `javascript` is `{ stackBytes, defineTimeMs }`, the stack that a control source may use and the time that
-  `define()` may run, described after the budgets.
+  `define()` may run, described after the budgets. Programs also accept `endpointNodes` (admitting SchemaProvider
+  endpoint node types such as `'embed'`), `priceProviderCalls` (`false` disables the pricing broker for unpriced durable
+  endpoint journaling and requires file-backed `sqliteStores`), custom JS `nodes`/`tools`/`reducers`/`conditions`, async
+  JS `toolGate`, and `hooks` (on host-pumped single-thread WASM, `ProgramRuntime` lifecycle hooks fail closed with
+  `ProgramBlockingCallRefused` because `RunControl` emits hooks synchronously; use `Graph` for async JS lifecycle hooks).
 - **`programs.admit(source)`** compiles a Program and admits it, and resolves with `{ id, bundleId, name }`. `source` is
   the text of a JavaScript control source, `{ javascript, name, budget }` or `{ javascript, name, budgetBounds: {
   minimum, maximum } }` (`budgetBounds` takes precedence if both are present), or `{ document, name }` for a Program
@@ -212,11 +228,15 @@ programs.release();
   `budgetBounds` compiles a distinct bundle and version.
 - **`programs.start(version, { input, budget, runId, onEvent, signal })`** returns a `ProgramRun` at once.
   **`programs.run(version, options)`** is `start(...).result`.
-- **`ProgramRun`** has `id`, `versionId`, `result`, `resume(value, options)`, `fork(value, options)`, `handoff()`,
+- **`ProgramRun`** has `id`, `versionId`, `result`, `resume(value, options)`, `reconcile(resolution, options)`, `fork(value, options)`, `handoff()`,
   `releaseHandoff()`, `replace(version, options)`, `migrateGraph(version, options)`, `synthesizeChild(binding, source, options)` and
-  `cancel()` (`programs.handoff(run?)`, `programs.releaseHandoff(run)`, `programs.replace(run, version, options)`,
+  `cancel()` (`programs.reconcile(run, options)`, `programs.grantTool(options)`, `programs.revokeToolGrant(options)`,
+  `programs.handoff(run?)`, `programs.releaseHandoff(run)`, `programs.replace(run, version, options)`,
   `programs.migrateGraph(run, version, options)` and `programs.synthesizeChild(run, binding, source, options)` or `programs.synthesizeChild(run, options)` take a run id or
   `{ id }` instead, and `programs.handoff()` with no run waits for the next checkpoint handoff of any run on the object).
+  When a Program pauses at an `ambiguous_effect` (`interrupt.kind === 'effect'`, exposing `interrupt.pendingEffect`),
+  `reconcile` advances the durable state (for example two-step `'unknown'` followed by `'completed'` or `'failed'`),
+  and `grantTool`/`revokeToolGrant` admit or permanently revoke durable Core tool grants.
   `result` resolves when the run ends or waits for an answer; a run that fails or is cancelled resolves with that
   status, and it rejects only when the call itself could not be made (an unknown version, a budget outside what the
   version admits, a run id that was used before). `resume` answers the interrupt the run waits at and returns a `ProgramRun` with
@@ -886,6 +906,21 @@ CI builds the module and runs, under Node 22 and 24, with no network and no key:
 - `test/slim_module_test.mjs` (plus `llm_host_test.mjs`, `workers_test.mjs`, `program_test.mjs`, and `pglite_stores_test.mjs`
   against `build-wasm-slim/wasm` in CI) verifies that the slim build (`NEOGRAPH_BUILD_SQLITE=OFF`) omits `FS` and `NODEFS`
   runtime exports and refuses `sqliteStores` calls with `NeoGraphError` while still supporting `pgliteStores`.
+- `test/graph_extensibility_test.mjs` (run against both `build-wasm/wasm` and `build-wasm-slim/wasm`) verifies JS custom
+  nodes, JS async tools (including OpenAI-compatible `tool_calls` streaming), sync JS reducers and conditions (including
+  Promise rejection refusals), async JS `toolGate` allow/deny/interrupt decisions, async JS `hooks` and fail-closed
+  `HookBoundaryBlocked`, `GraphInterrupt` HITL pauses, custom `policyBundle` / `policyBundleSha256`,
+  `builtinPolicyBundle()`, `hashPolicyBundle()`, and `capabilities()`.
+- `test/graph_checkpoint_resume_test.mjs` (run against both `build-wasm/wasm` and `build-wasm-slim/wasm`) verifies plain
+  `Graph` checkpoints (`memory`, `sqliteStores`, custom JS store): `resume`, `getState`, `getStateHistory`, `fork`,
+  `resumeIfExists`, and HITL `GraphInterrupt` state carry-over.
+- `test/program_parity_test.mjs` (run against both `build-wasm/wasm` and `build-wasm-slim/wasm`) verifies Program custom JS
+  nodes/tools/reducers/conditions, async `toolGate` with `grantTool`/`revokeToolGrant`, two-step `reconcile` over
+  `pendingEffect`, `endpointNodes` (`'embed'`) with `priceProviderCalls`, and fail-closed `ProgramBlockingCallRefused`
+  when `hooks` are passed to `Programs`.
+- `test/npm_package_test.mjs` (run against both `build-wasm/wasm` and `build-wasm-slim/wasm`) verifies the generated
+  `@neograph/wasm` `package.json` manifest (`.` / `./stores` / `./pglite` / `./module` / `./wasm` exports, version sync,
+  and direct ESM package resolution in Node).
 
 ## Measured sizes
 
@@ -908,10 +943,10 @@ The slim module with Programs and QuickJS built with `-DCMAKE_CXX_FLAGS_RELEASE=
 
 The `-flto` rows above are historical measurements. No NeoGraph library or program is compiled for link-time optimisation
 now (one setting for all of them, so that no object refers to a bitcode function with another signature). With the same
-toolchain without `-flto`, the single-thread smoke is 5,757,741 B (1,765,603 B gzipped), the slim module with Programs,
-QuickJS, and Zstd (`NEOGRAPH_BUILD_SQLITE=OFF`, `NEOGRAPH_BUILD_ZSTD=ON`) is 17,892,501 B (5,231,193 B gzipped), and the
-default SQLite- and Zstd-backed module (`NEOGRAPH_BUILD_SQLITE=ON`, `NEOGRAPH_BUILD_ZSTD=ON`) is 20,314,402 B
-(6,020,780 B gzipped); relative to `NEOGRAPH_BUILD_ZSTD=OFF`, Zstd adds ~334 KiB (~100 KiB gzipped) to the default
+toolchain without `-flto`, the single-thread smoke is 5,898,422 B (1,799,042 B gzipped), the slim module with Programs,
+QuickJS, and Zstd (`NEOGRAPH_BUILD_SQLITE=OFF`, `NEOGRAPH_BUILD_ZSTD=ON`) is 19,724,304 B (5,754,884 B gzipped), and the
+default SQLite- and Zstd-backed module (`NEOGRAPH_BUILD_SQLITE=ON`, `NEOGRAPH_BUILD_ZSTD=ON`) is 22,391,220 B
+(6,606,814 B gzipped); relative to `NEOGRAPH_BUILD_ZSTD=OFF`, Zstd earlier added ~334 KiB (~100 KiB gzipped) to the default
 module, ~617 KiB (~115 KiB gzipped) to the slim module, and 0 B to smoke; the speed of those builds was not measured.
 
 CI size budgets live in `wasm/size_budgets.json` (read by `wasm/size_gate.py` and `.github/workflows/wasm.yml`), following
@@ -972,10 +1007,11 @@ python3 wasm/serve_smoke.py build-wasm/wasm --port 8765
 `serve_smoke.py` sends `Cross-Origin-Opener-Policy: same-origin` and `Cross-Origin-Embedder-Policy: require-corp`.
 `smoke.html` checks for cross-origin isolation and `SharedArrayBuffer`, loads `/smoke.js`, and sets
 `document.body.dataset.result = "pass"` and `document.body.dataset.exitCode = "0"` when the program prints
-`doubled = 42` and `trace = d` and exits with `0` and no stderr output. Verified with the default single-thread build
-in headless Chromium 140.0.7339.186 (`doubled = 42`, `trace = d`, exit code `0`); the pthread build runs in Node only
-(its `main` blocks the main thread without `-sPROXY_TO_PTHREAD`), CI runs Node only, and the JavaScript module
-(`neograph.mjs`) has not been run in a browser.
+`doubled = 42` and `trace = d` and exits with `0` and no stderr output. `module_smoke.html` exercises `neograph.mjs` in the
+same browser harness when served via `python3 wasm/serve_smoke.py build-wasm/wasm --mode module --port 8765`. The C++
+smoke is verified with the default single-thread build in headless Chromium 140.0.7339.186 (`doubled = 42`, `trace = d`,
+exit code `0`); the pthread build runs in Node only (its `main` blocks the main thread without `-sPROXY_TO_PTHREAD`), and
+CI runs Node only.
 
 ## Milestones
 

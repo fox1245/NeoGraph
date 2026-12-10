@@ -1,4 +1,4 @@
-<!-- neograph-i18n: source=wasm/README.md locale=ko source_sha256=8fcfad48b8539380b98f4dad26aaeb16229085020a4f7ec9f276be2eb98f3575 -->
+<!-- neograph-i18n: source=wasm/README.md locale=ko source_sha256=e03f9f2d84d6126dba38a45c170b4d8b1c0cf3c209aa6a6a1335ccbf5a45709e -->
 # WebAssembly에서의 NeoGraph
 
 **Languages:** [English](README.md) | [한국어](README.ko.md) | [日本語](README.ja.md) | [简体中文](README.zh-CN.md)
@@ -120,26 +120,34 @@ console.log(result.text);
 - **`load(options)`**는 모듈을 한 번 인스턴스화합니다. Node와 브라우저에서는 `neograph_module.mjs` 옆의
   `neograph_module.wasm`을 찾습니다. Worker는 실행 중에 바이트를 컴파일할 수 없으므로, 번들러가 import한
   `WebAssembly.Module`을 `wasmModule`로 넘깁니다. `wasmBinary`와 `locateFile`은 Emscripten의 옵션입니다.
-- **`neograph.compile(graph, provider)`**는 `graph.release()`까지 여러 번 실행할 수 있는 `Graph`
-  (`graph.run(input, run)`)를 돌려줍니다. **`neograph.run({ graph, provider, input, ...run })`**은 컴파일하고, 한 번
-  실행하고, 해제합니다.
+- **`neograph.capabilities()`, `neograph.builtinPolicyBundle()`, `neograph.hashPolicyBundle(bundle)`**는
+  컴파일된 모듈 기능(`{ sqlite, programs, jsStores }`)을 조회하고, 내장 SchemaProvider 정책 번들과 정규 SHA-256 다이제스트의
+  사본을 반환하며, `{ families?, resources?, catalogue? }` 오버라이드의 해시를 계산합니다.
+- **`neograph.compile(graph, provider?, options?)`**(또는 LLM 공급자 없이 JS 노드만 쓰는 그래프를 위한 `neograph.compile(graph, options)`)는
+  `graph.release()`까지 여러 번 실행할 수 있는 `Graph`(`graph.run(input, run)`)를 돌려줍니다. **`neograph.run({ graph, provider?, input, ...options, ...run })`**은
+  컴파일하고, 한 번 실행하고, 해제합니다. `options`(`GraphCompileOptions`)는 `nodes`, `tools`, 동기 `reducers`·`conditions`(Promise는 거부),
+  비동기 `toolGate`, 비동기 생명주기 `hooks`(fail-closed 차단 시 `HookBoundaryBlocked`), 그리고 `checkpoints`(`'memory'`, `sqliteStores`,
+  또는 저장소 객체)를 받습니다.
 - **`provider`**는 Chat Completions 엔드포인트라면 `{ baseUrl, path, apiKey, model }`입니다. `family`는 다른 와이어
   family를, `paths: { buffered, streaming }`은 다른 경로를 지정하고, `descriptor`에는 완전한 SchemaProvider
-  descriptor를 넘길 수 있습니다. `instructions`, `maxOutputTokens`, `temperature`는 선택입니다. 키는 descriptor의
-  family가 키를 보내는 방식대로 전송됩니다.
+  descriptor를 넘길 수 있으며, `policyBundle` / `policyBundleSha256`으로 내장 SchemaProvider 정책을 재정의·검증할 수 있습니다.
+  `instructions`, `maxOutputTokens`, `temperature`는 선택입니다. 키는 descriptor의 family가 키를 보내는 방식대로 전송됩니다.
 - **`run`** 옵션: `onEvent`(실행을 스트리밍합니다. 모델을 스트리밍 모드로 호출합니다), `signal`(실행과 모델 호출을
-  취소하는 `AbortSignal`), `timeoutMs`.
-- **결과**는 `{ status, text, output, trace, usage }`입니다. `status`는 `completed`, `interrupted`, `step_limit` 등이고,
-  `text`는 마지막 어시스턴트 메시지, `output`은 최종 상태(`output.channels.<name>.value`), `trace`는 실행된 노드 목록,
-  `usage`는 공급자가 보고하면 `input_tokens`, `output_tokens`, `total_tokens`를 가집니다.
+  취소하는 `AbortSignal`), `timeoutMs`, `threadId`, `resumeIfExists`. `checkpoints`가 설정된 `Graph`는 `resume(...)`,
+  `getState(threadId)`, `getStateHistory(threadId, limit?)`, `fork(sourceThreadId, newThreadId, options?)`도 제공하며,
+  JS 커스텀 노드와 도구는 `GraphInterrupt(value, reason?)`를 던져 HITL 재개를 위해 일시 정지할 수 있습니다.
+- **결과**는 `{ status, threadId, checkpointId?, text, output, trace, usage, interrupt?, interruptId?, pendingInterrupts? }`입니다.
+  `status`는 `completed`, `interrupted`, `step_limit` 등이고, `text`는 마지막 어시스턴트 메시지, `output`은 최종 상태(`output.channels.<name>.value`),
+  `trace`는 실행된 노드 목록, `usage`는 공급자가 보고하면 `input_tokens`, `output_tokens`, `total_tokens`를 가집니다.
 - **이벤트**는 `{ type, node, data }`이며 `type`은 `node_start`, `node_end`, `llm_token`(`data`는 델타의 텍스트),
   `channel_write`, `interrupt`, `error` 중 하나로, 엔진이 만든 순서대로 옵니다.
 - **오류**는 `NeoGraphError`입니다. `type`은 `provider`(모델 호출이 실패했습니다. `kind`, `reason`, `httpStatus`가
-  경위를 알려 줍니다), `cancelled`, `error`(잘못된 그래프나 공급자, 또는 실패한 노드) 중 하나입니다. 잘못된 그래프나
+  경위를 알려 줍니다), `cancelled`, `error`(잘못된 그래프나 공급자, `HookBoundaryBlocked`, 또는 실패한 노드) 중 하나입니다. 잘못된 그래프나
   공급자는 `compile`에서 던집니다.
 
-그래프에는 도구가 필요 없는 내장 노드 타입인 `llm_call`, `intent_classifier`, `subgraph`를 쓸 수 있습니다. JavaScript로
-작성한 도구와 노드는 이번 마일스톤에 포함되지 않습니다. Program에는 별도의 표면이 있으며, 아래에서 설명합니다.
+그래프는 내장 노드 타입(`llm_call`, `intent_classifier`, `subgraph`)과 함께 JavaScript 커스텀 `nodes`, 비동기 `tools`,
+동기 `reducers`/`conditions`, 비동기 `toolGate`, 비동기 `hooks`, 체크포인트 재개/포크를 지원하며 `@neograph/wasm`(`wasm/package.json.in`)으로
+패키징됩니다. Program은 예산 기반 영속성을 더해 같은 표면 위에서 동작합니다.
 
 <a id="programs-in-the-module"></a>
 ## 모듈의 Program
@@ -184,19 +192,19 @@ console.log(done.output.messages.at(-1).content);
 programs.release();
 ```
 
-- **`neograph.programs({ provider, owner, limits, budget, maxSupportedChildDepth, stores, javascript })`**는 공급자 하나와 저장소 한 벌 위의 `Programs` 객체를 만들며,
+- **`neograph.programs({ provider, owner, limits, budget, maxSupportedChildDepth, stores, javascript, endpointNodes, priceProviderCalls, nodes, tools, reducers, conditions, toolGate, hooks })`**는 공급자 하나와 저장소 한 벌 위의 `Programs` 객체를 만들며,
   공급자가 잘못되었거나 모듈이 Program 지원 없이 빌드되었으면 `NeoGraphError`를 던집니다. `provider`는 `compile`과 같고 하나가
   더해집니다. `catalogue`는 SDK의 모델 카탈로그(`{ version: 1, models: [...] }`)이며, 내장 카탈로그 위에 덧씌워집니다.
   `owner`는 객체의 Program과 실행의 범위를 정합니다. `stores`는 호스트 자신의 저장소입니다([JavaScript의 Program 저장소](#program-stores-in-javascript)).
   생략한 저장소는 메모리에 있습니다. `limits`는 호스트의 상한선으로 승인되는 Program에 줄 수 있는 최대치이고(기본값은 실행당 동적 컴파일 1회, 자식 깊이 4, 자식 4개를 허용합니다: `maxDynamicCompiles: 1`, `maxChildDepth: 4`, `maxTotalChildren: 4`. 자식을 합성하거나 더 깊은 계층을 만드는 호스트는 여기서 `maxDynamicCompiles`, `maxChildDepth`, `maxTotalChildren`을 높입니다), `budget`은 예산을 주지 않은 실행의 예산이며,
-  둘 다 아래처럼 씁니다. `maxSupportedChildDepth`는 호스트의 자식 계층 깊이 상한입니다(기본값 `8`, `MAX_SUPPORTED_CHILD_DEPTH`; 런타임이 표현할 수 있는 범위 안의 양의 정수여야 하며 컴파일, 승인, 실행 전반에서 `maxChildDepth`를 제한하고, `null`이나 정수가 아닌 값 또는 범위를 벗어난 값은 `NeoGraphError`를 던집니다). `javascript`는 `{ stackBytes, defineTimeMs }`로, 제어 소스가 쓸 수 있는 스택과 `define()`이 실행될 수 있는 시간이며 예산 뒤에서 설명합니다.
+  둘 다 아래처럼 씁니다. `maxSupportedChildDepth`는 호스트의 자식 계층 깊이 상한입니다(기본값 `8`, `MAX_SUPPORTED_CHILD_DEPTH`; 런타임이 표현할 수 있는 범위 안의 양의 정수여야 하며 컴파일, 승인, 실행 전반에서 `maxChildDepth`를 제한하고, `null`이나 정수가 아닌 값 또는 범위를 벗어난 값은 `NeoGraphError`를 던집니다). `javascript`는 `{ stackBytes, defineTimeMs }`로, 제어 소스가 쓸 수 있는 스택과 `define()`이 실행될 수 있는 시간이며 예산 뒤에서 설명합니다. Program은 `endpointNodes`(`'embed'` 같은 SchemaProvider 엔드포인트 노드 타입 승인), `priceProviderCalls`(`false`는 비가격 영속 엔드포인트 저널링을 위해 가격 책정 브로커를 비활성화하며 파일 기반 `sqliteStores` 필요), 커스텀 JS `nodes`/`tools`/`reducers`/`conditions`, 비동기 JS `toolGate`, 그리고 `hooks`도 받습니다(호스트 루프 기반 싱글 스레드 WASM에서는 `RunControl`이 훅을 동기로 발행하므로 `ProgramRuntime` 생명주기 훅이 `ProgramBlockingCallRefused`로 fail closed하며, 비동기 JS 생명주기 훅은 `Graph`에서 사용하세요).
 - **`programs.admit(source)`**는 Program을 컴파일하고 승인한 뒤 `{ id, bundleId, name }`으로 결정됩니다. `source`는 JavaScript 제어
   소스의 텍스트, `{ javascript, name, budget }` 또는 `{ javascript, name, budgetBounds: { minimum, maximum } }`(둘 다 있으면 `budgetBounds`가 우선합니다), 또는 이미 문서 형태인 Program을 위한 `{ document, name }`입니다. `budget`은 이 버전의 실행에 부여되는 정확한 예산이고, `budgetBounds`는 부여할 수 있는 예산의 범위로, 교체될 버전이 필요로 합니다(교체는 첫 부여량보다 적은 원본의 남은 예산을 이어받기 때문입니다). 생략한 멤버는 호스트의 기본 예산(`budget`과 `budgetBounds.maximum`) 또는 없음(`budgetBounds.minimum`에서는 `0`이므로 `minimum`은 구조적 하한 멤버들을 지정해야 합니다)을 유지합니다. 최솟값은 Program의 구조적 하한(동시 시도, Program 연산, Core 스텝 각 최소 1개, 그리고 Program이 자식을 디스패치할 때는 깊이와 자식 각 최소 1개)을 충족해야 하며, 그렇지 않으면 컴파일러가 거부합니다. 둘 다 없으면 소스 자체의 선언이 적용됩니다. 컴파일러나 승인 정책이
   거부한 소스는 `compile` 또는 `admission` 타입의 `NeoGraphError`로 거부되며, `diagnostics`에 `{ code, message, pointer, witness }`가
   나열됩니다. 같은 소스와 예산 범위를 다시 승인하면 같은 버전이 나오며, 다른 `budget`이나 `budgetBounds`는 별도의 번들과 버전으로 컴파일됩니다.
 - **`programs.start(version, { input, budget, runId, onEvent, signal })`**는 `ProgramRun`을 즉시 돌려줍니다.
   **`programs.run(version, options)`**은 `start(...).result`입니다.
-- **`ProgramRun`**에는 `id`, `versionId`, `result`, `resume(value, options)`, `fork(value, options)`, `handoff()`, `releaseHandoff()`, `replace(version, options)`, `migrateGraph(version, options)`, `synthesizeChild(binding, source, options)`, `cancel()`이 있습니다(`programs.handoff(run?)`, `programs.releaseHandoff(run)`, `programs.replace(run, version, options)`, `programs.migrateGraph(run, version, options)`, 그리고 `programs.synthesizeChild(run, binding, source, options)` 또는 `programs.synthesizeChild(run, options)`는 대신 run id나 `{ id }`를 받으며, 실행을 주지 않은 `programs.handoff()`는 이 객체의 어떤 실행이든 다음 체크포인트 handoff를 기다립니다).
+- **`ProgramRun`**에는 `id`, `versionId`, `result`, `resume(value, options)`, `reconcile(resolution, options)`, `fork(value, options)`, `handoff()`, `releaseHandoff()`, `replace(version, options)`, `migrateGraph(version, options)`, `synthesizeChild(binding, source, options)`, `cancel()`이 있습니다(`programs.reconcile(run, options)`, `programs.grantTool(options)`, `programs.revokeToolGrant(options)`, `programs.handoff(run?)`, `programs.releaseHandoff(run)`, `programs.replace(run, version, options)`, `programs.migrateGraph(run, version, options)`, 그리고 `programs.synthesizeChild(run, binding, source, options)` 또는 `programs.synthesizeChild(run, options)`는 대신 run id나 `{ id }`를 받으며, 실행을 주지 않은 `programs.handoff()`는 이 객체의 어떤 실행이든 다음 체크포인트 handoff를 기다립니다). Program이 `ambiguous_effect`(`interrupt.kind === 'effect'`, `interrupt.pendingEffect` 노출)에서 일시 정지하면 `reconcile`로 영속 상태를 전진시키며(예: `'unknown'` 다음 `'completed'` 또는 `'failed'` 2단계), `grantTool`/`revokeToolGrant`로 영속 Core 도구 권한을 승인하거나 영구 철회합니다.
   `result`는 실행이 끝나거나 답을 기다릴 때 결정됩니다. 실패하거나 취소된 실행은 그 상태로 결정되고, 호출 자체를 할 수 없을 때만
   거부됩니다(알 수 없는 버전, 버전이 승인하는 범위를 벗어난 예산, 이미 쓴 run id). `resume`은 실행이 기다리는 인터럽트에 답하고
   같은 id의 `ProgramRun`을 돌려줍니다. `fork`는 같은 일시 정지를 새 실행(`options.runId`가 이름을 정합니다)으로, 자기만의 답과
@@ -671,6 +679,10 @@ CI는 모듈을 빌드해 Node 22와 24에서, 네트워크도 키도 없이 다
 - `test/sqlite_stores_test.mjs`는 Node에서 `neograph.sqliteStores`를 시험합니다. 한 모듈 인스턴스에서 `NODEFS`로 마운트한 호스트 디렉터리에 Program 실행을 쓰고 인스턴스를 닫은 뒤, Node의 `fs`로 호스트 파일 시스템에 데이터베이스 파일이 존재하는지 확인하고, 새 모듈 인스턴스에서 같은 디렉터리를 다시 열어 완료되거나 일시 정지한 실행을 읽고 재승인 없이 실행합니다. 또한 데이터베이스 파일 하나 위의 네 SQLite 저장소를 공유하며 호스트 루프에서 교차 실행되는 두 실행이 busy 오류 없이 끝나는지, `{ memory: true }`의 일시 정지·포크·재개가 동작하는지, 한 모듈 인스턴스에서 같은 데이터베이스 경로(심볼릭 링크 별칭 포함)를 두 번 여는 호출이 해제 전까지 거부되는지, Node 밖이나 상대 경로로 파일 기반 저장소를 여는 호출이 거부되는지, 그리고 닫기/해제 순서(`programs.release()` 전 `stores.close()`, 옵션으로 직접 연 자동 소유 저장소, 진행 중인 실행 도중 닫기 및 `whenClosed()`)를 확인합니다.
 - `test/pglite_stores_test.mjs`는 호출자가 전달한 `@electric-sql/pglite` 인스턴스(`NEOGRAPH_PGLITE_PATH`로 지정) 위의 `neograph.pgliteStores`를 기본 빌드(`build-wasm/wasm`)와 슬림 빌드(`build-wasm-slim/wasm`) 모두에서 시험합니다. 영속 `dataDir`를 두 WASM·`PGlite` 인스턴스에 걸쳐 재오픈(`PG_VERSION` 및 SQL 행 확인), 인메모리 `PGlite()`의 일시 정지·포크·재개, 동시 교차 실행(SSE + JSON), 체크포인트 `handoff`/`replace`/`synthesizeChild` 영속성, 6-저장소 계약(`NUMERIC(20,0)` `BigInt` fence, `continuation.fence ?? 1` 승계, close 이후 호출 거부, `await` 없는 Promise 가드), 그리고 비동기 `store_checks.mjs` 시나리오 8을 검증합니다.
 - `test/slim_module_test.mjs`(및 CI에서 `build-wasm-slim/wasm`을 대상으로 실행하는 `llm_host_test.mjs`, `workers_test.mjs`, `program_test.mjs`, `pglite_stores_test.mjs`)는 슬림 빌드(`NEOGRAPH_BUILD_SQLITE=OFF`)가 `FS`·`NODEFS` 런타임 내보내기를 제외하고 `sqliteStores` 호출을 `NeoGraphError`로 거부하면서도 `pgliteStores`를 지원함을 확인합니다.
+- `test/graph_extensibility_test.mjs`(`build-wasm/wasm`과 `build-wasm-slim/wasm` 모두에서 실행)는 JS 커스텀 노드, JS 비동기 도구(OpenAI 호환 `tool_calls` 스트리밍 포함), 동기 JS 리듀서와 조건(Promise 거부 포함), 비동기 JS `toolGate` allow/deny/interrupt 판정, 비동기 JS `hooks`와 fail-closed `HookBoundaryBlocked`, `GraphInterrupt` HITL 일시 정지, 커스텀 `policyBundle` / `policyBundleSha256`, `builtinPolicyBundle()`, `hashPolicyBundle()`, 그리고 `capabilities()`를 검증합니다.
+- `test/graph_checkpoint_resume_test.mjs`(`build-wasm/wasm`과 `build-wasm-slim/wasm` 모두에서 실행)는 일반 `Graph` 체크포인트(`memory`, `sqliteStores`, 커스텀 JS 저장소)의 `resume`, `getState`, `getStateHistory`, `fork`, `resumeIfExists`, 및 HITL `GraphInterrupt` 상태 승계를 검증합니다.
+- `test/program_parity_test.mjs`(`build-wasm/wasm`과 `build-wasm-slim/wasm` 모두에서 실행)는 Program 커스텀 JS 노드/도구/리듀서/조건, `grantTool`/`revokeToolGrant`와 연동한 비동기 `toolGate`, `pendingEffect` 기반 2단계 `reconcile`, `priceProviderCalls`와 함께 쓰는 `endpointNodes`(`'embed'`), 그리고 `Programs`에 `hooks`를 넘길 때의 `ProgramBlockingCallRefused` fail-closed 거부를 검증합니다.
+- `test/npm_package_test.mjs`(`build-wasm/wasm`과 `build-wasm-slim/wasm` 모두에서 실행)는 생성된 `@neograph/wasm` `package.json` 매니페스트(`.` / `./stores` / `./pglite` / `./module` / `./wasm` 내보내기, 버전 일치, Node에서의 직접 ESM 패키지 해석)를 검증합니다.
 
 <a id="measured-sizes"></a>
 ## 측정한 크기
@@ -692,8 +704,8 @@ Program과 QuickJS가 있는 슬림 모듈을 `-DCMAKE_CXX_FLAGS_RELEASE="-Oz -D
 속도는 재지 않았습니다.
 
 위 `-flto` 행들은 과거 측정값입니다. 지금은 어떤 NeoGraph 라이브러리나 프로그램도 링크 타임 최적화로 컴파일하지 않습니다(어떤 객체도
-다른 시그니처로 비트코드 함수를 참조하지 않도록 모두에 하나의 설정을 씁니다). 같은 툴체인에서 LTO 없이 싱글 스레드 smoke는 5,757,741 B(gzip
-1,765,603 B), Program·QuickJS·Zstd가 있는 슬림 모듈(`NEOGRAPH_BUILD_SQLITE=OFF`, `NEOGRAPH_BUILD_ZSTD=ON`)은 17,892,501 B(gzip 5,231,193 B), 기본 SQLite·Zstd 내장 모듈(`NEOGRAPH_BUILD_SQLITE=ON`, `NEOGRAPH_BUILD_ZSTD=ON`)은 20,314,402 B(gzip 6,020,780 B)였으며, `NEOGRAPH_BUILD_ZSTD=OFF` 대비 Zstd로 인한 증분은 기본 모듈 ~334 KiB(gzip ~100 KiB), 슬림 모듈 ~617 KiB(gzip ~115 KiB), smoke 0 B이고, 이 빌드들의 속도는 재지 않았습니다.
+다른 시그니처로 비트코드 함수를 참조하지 않도록 모두에 하나의 설정을 씁니다). 같은 툴체인에서 LTO 없이 싱글 스레드 smoke는 5,898,422 B(gzip
+1,799,042 B), Program·QuickJS·Zstd가 있는 슬림 모듈(`NEOGRAPH_BUILD_SQLITE=OFF`, `NEOGRAPH_BUILD_ZSTD=ON`)은 19,724,304 B(gzip 5,754,884 B), 기본 SQLite·Zstd 내장 모듈(`NEOGRAPH_BUILD_SQLITE=ON`, `NEOGRAPH_BUILD_ZSTD=ON`)은 22,391,220 B(gzip 6,606,814 B)였으며, 앞서 `NEOGRAPH_BUILD_ZSTD=OFF` 대비 Zstd로 인한 증분은 기본 모듈 ~334 KiB(gzip ~100 KiB), 슬림 모듈 ~617 KiB(gzip ~115 KiB), smoke 0 B였고, 이 빌드들의 속도는 재지 않았습니다.
 
 CI 크기 예산은 `wasm/size_budgets.json`(`wasm/size_gate.py`와 `.github/workflows/wasm.yml`이 읽습니다)에 정의되어 있으며, 측정한 크기에 약 9%를 더하는 규칙에 따라 `smoke`, `module`(`NEOGRAPH_BUILD_SQLITE=ON`), `module_slim`(`NEOGRAPH_BUILD_SQLITE=OFF`) 항목을 둡니다. CI는 기본 모듈(`SQLite ON`)과 슬림 모듈(`SQLite OFF`)을 모두 빌드해 검사하고 크기를 잡 요약에 보고합니다. Worker 스크립트에는 요금제에 따른 크기 제한이 있으니,
 모듈의 압축 크기를 사용하는 요금제의 제한과 비교하세요. 이전 버전의 이 문서에 있던 712 KB는 타입이 있는 SDK 이전에 잰 값이어서
@@ -736,9 +748,9 @@ python3 wasm/serve_smoke.py build-wasm/wasm --port 8765
 `serve_smoke.py`는 `Cross-Origin-Opener-Policy: same-origin`과 `Cross-Origin-Embedder-Policy: require-corp`를 보냅니다.
 `smoke.html`은 교차 출처 격리와 `SharedArrayBuffer`를 확인한 뒤 `/smoke.js`를 로드하며, 프로그램이 `doubled = 42`와
 `trace = d`를 출력하고 표준 오류 출력 없이 종료 코드 `0`으로 끝나면 `document.body.dataset.result = "pass"`와
-`document.body.dataset.exitCode = "0"`을 설정합니다. 기본 싱글 스레드 빌드로 헤드리스 Chromium 140.0.7339.186에서
+`document.body.dataset.exitCode = "0"`을 설정합니다. `module_smoke.html`은 `python3 wasm/serve_smoke.py build-wasm/wasm --mode module --port 8765`로 서빙할 때 같은 브라우저 하네스에서 `neograph.mjs`를 실행합니다. C++ smoke는 기본 싱글 스레드 빌드로 헤드리스 Chromium 140.0.7339.186에서
 검증했습니다(`doubled = 42`, `trace = d`, 종료 코드 `0`). pthread 빌드는 Node에서만 실행하며(`-sPROXY_TO_PTHREAD` 없이는
-`main`이 메인 스레드를 막습니다), CI는 Node만 실행하고, JavaScript 모듈(`neograph.mjs`)은 브라우저에서 실행하지 않았습니다.
+`main`이 메인 스레드를 막습니다), CI는 Node만 실행합니다.
 
 ## 마일스톤
 

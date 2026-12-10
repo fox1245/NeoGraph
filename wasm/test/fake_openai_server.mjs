@@ -57,15 +57,74 @@ export async function startFakeOpenAI({ slowMs = 150 } = {}) {
       return;
     }
 
+    if (req.url && req.url.startsWith('/v1/embeddings')) {
+      const inputs = Array.isArray(body.input) ? body.input : [body.input ?? ''];
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({
+        object: 'list',
+        data: inputs.map((_, index) => ({
+          object: 'embedding',
+          index,
+          embedding: [0.1, 0.2, 0.3],
+        })),
+        model,
+        usage: { prompt_tokens: 4, total_tokens: 4 },
+      }));
+      return;
+    }
+
     const messages = body.messages ?? [];
+    const lastTool = [...messages].reverse().find((m) => m.role === 'tool');
     const last = [...messages].reverse().find((m) => m.role === 'user');
-    // A message's content is a string, or a list of typed parts (the SDK sends the list).
     const content = last?.content;
     const prompt = typeof content === 'string' ? content
       : Array.isArray(content) ? content.filter((part) => part.type === 'text').map((part) => part.text).join('')
       : JSON.stringify(content);
-    const reply = replyTo(prompt);
     const usage = { prompt_tokens: 3, completion_tokens: 5, total_tokens: 8 };
+
+    if (Array.isArray(body.tools) && body.tools.length > 0 && !lastTool) {
+      const toolName = body.tools[0]?.function?.name ?? body.tools[0]?.name ?? 'tool';
+      if (body.stream) {
+        res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' });
+        res.write(chunk(model, {
+          role: 'assistant',
+          tool_calls: [{
+            index: 0,
+            id: 'call_fixture_1',
+            type: 'function',
+            function: { name: toolName, arguments: JSON.stringify({ query: prompt }) },
+          }],
+        }));
+        res.write(chunk(model, {}, 'tool_calls', usage));
+        res.write('data: [DONE]\n\n');
+        res.end();
+        return;
+      }
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({
+        id: 'chatcmpl-fake-tool',
+        object: 'chat.completion',
+        created: 1,
+        model,
+        choices: [{
+          index: 0,
+          message: {
+            role: 'assistant',
+            content: null,
+            tool_calls: [{
+              id: 'call_fixture_1',
+              type: 'function',
+              function: { name: toolName, arguments: JSON.stringify({ query: prompt }) },
+            }],
+          },
+          finish_reason: 'tool_calls',
+        }],
+        usage,
+      }));
+      return;
+    }
+
+    const reply = lastTool ? `Tool output: ${lastTool.content}` : replyTo(prompt);
 
     if (!body.stream) {
       res.writeHead(200, { 'content-type': 'application/json' });
@@ -78,11 +137,10 @@ export async function startFakeOpenAI({ slowMs = 150 } = {}) {
     }
 
     res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' });
-    const pieces = [`You said: `, `${prompt} (`, `${KOREAN})`];
+    const pieces = lastTool ? [reply] : [`You said: `, `${prompt} (`, `${KOREAN})`];
     const events = [
       chunk(model, { role: 'assistant', content: pieces[0] }),
-      chunk(model, { content: pieces[1] }),
-      chunk(model, { content: pieces[2] }),
+      ...pieces.slice(1).map((piece) => chunk(model, { content: piece })),
       chunk(model, {}, 'stop', usage),
       'data: [DONE]\n\n',
     ];

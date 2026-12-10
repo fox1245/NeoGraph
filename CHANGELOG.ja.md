@@ -1,4 +1,4 @@
-<!-- neograph-i18n: source=CHANGELOG.md locale=ja source_sha256=6626f06b264aaabdb9ebcae1c4416f9f49191e8d76c580f2c807028d898a8c20 -->
+<!-- neograph-i18n: source=CHANGELOG.md locale=ja source_sha256=139dbe704054ac1f4c74b15e227d754e261554f85ded6c48357ee13b94cd57f9 -->
 # 変更履歴
 
 **Languages:** [English](CHANGELOG.md) | [한국어](CHANGELOG.ko.md) | [日本語](CHANGELOG.ja.md) | [简体中文](CHANGELOG.zh-CN.md)
@@ -19,6 +19,11 @@ NeoGraph に対するすべての重要な変更は、このファイルに記�
   - **PostgreSQL による Program 永続化:** `NEOGRAPH_BUILD_POSTGRES=ON` でビルドした際の `PostgresProgramStore`（`PostgreSQLProgramStore`）、`PostgresProgramTransitionStore`（`PostgreSQLProgramTransitionStore`）、および `LocalProgramHost(..., postgres_connection_string=...)`（`sqlite_directory` とは相互排他）。
   - **SQLite Hook outbox と仲介付きツール副作用ブローカー:** `create_hook_runtime(..., journal=...)` を通じた `SQLiteHookJournal` および `HookJournal`/`InMemoryHookJournal`/`HookOutboxEntry`/`HookExecutionReceipt`/`HookExecutionState`、ならびに `GraphEngine` の `run`、`run_stream`、`resume`、`resume_from`、`run_async`、`run_stream_async`、`resume_async`、`resume_from_async` で受け付ける `SQLiteToolEffectBroker` と `ToolEffectGrantIdentity`（Python `Tool` サブクラスおよびネイティブ `MCPTool` 全体で安定した C++ `Tool*` 同一性を維持）。
   - **Program 上の SchemaProvider エンドポイントノード:** `ProgramRegistryBuilder.add_core_endpoint_node(...)` および `LocalProgramHost(..., price_provider_calls=...)`（非課金の永続エンドポイントジャーナリング向け）。
+- **Graph 拡張性、Graph チェックポイント、Program ガバナンス、ポリシーバンドルに対する WebAssembly / JavaScript バインディングのパリティ対応。**
+  - **カスタム JS Graph 拡張性:** `neograph.compile(...)` / `neograph.run(...)` が `GraphCompileOptions`（`nodes`、`tools`、Promise を拒否する同期 `reducers`/`conditions`、非同期 `toolGate`、fail-closed 時に `HookBoundaryBlocked` を送出する非同期ライフサイクル `hooks`、`checkpoints`）を受け付けるようになり、JS ノード/ツールから HITL 一時停止を起こす `GraphInterrupt` と OpenAI 互換の `tool_calls` SSE ストリーミングを追加しました。
+  - **通常グラフのチェックポイントと再開:** `'memory'`、`sqliteStores`、または JS チェックポイントストア上で、`GraphRunOptions` の `threadId` / `resumeIfExists` とともに `Graph` の `resume`、`getState`、`getStateHistory`、`fork` を公開しました。
+  - **Program パリティと fail-closed フック境界:** `neograph.programs(...)` に `nodes`、`tools`、`reducers`、`conditions`、`toolGate`、`endpointNodes`（`'embed'`）、`priceProviderCalls`（`false` ではファイルベースの `sqliteStores` が必要）、`grantTool`/`revokeToolGrant`、および `interrupt.pendingEffect` に対する 2 段階 `reconcile`（`'unknown'` -> `'completed' | 'failed'`）を追加しました。ホストループ駆動のシングルスレッド WASM では `RunControl` がフックを同期発行するため、`Programs` への `hooks` 指定は `ProgramBlockingCallRefused` で fail closed します。
+  - **ポリシーバンドル、イントロスペクション、パッケージ化:** `capabilities()`、`builtinPolicyBundle()`、`hashPolicyBundle()`、および `provider.policyBundle`/`policyBundleSha256` を追加し、生成される `@neograph/wasm` ESM マニフェスト（`wasm/package.json.in`）、`module_smoke.html`（`serve_smoke.py --mode module`）、および既定/スリム両ビルド向けの `graph_extensibility_test.mjs`、`graph_checkpoint_resume_test.mjs`、`program_parity_test.mjs`、`npm_package_test.mjs` の CI カバレッジを追加しました。
 
 ## [0.17.0] - 2026-12-10
 

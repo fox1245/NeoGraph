@@ -1,5 +1,24 @@
 // Types of wasm/neograph.mjs, the JavaScript API of the NeoGraph WebAssembly module.
 
+export interface PolicyBundleInput {
+  families?: object | string;
+  resources?: object | string;
+  catalogue?: object | string;
+}
+
+export interface BuiltinPolicyBundle {
+  families: object;
+  resources: object;
+  catalogue: object;
+  sha256: string;
+}
+
+export interface BuildCapabilities {
+  sqlite: boolean;
+  programs: boolean;
+  jsStores: boolean;
+}
+
 /** A provider the module calls through the host's `fetch`. `baseUrl` and `path`, or a `descriptor`, name the endpoint. */
 export interface ProviderConfig {
   baseUrl?: string;
@@ -14,12 +33,23 @@ export interface ProviderConfig {
    * calls a model only when the catalogue gives its input and output limits.
    */
   catalogue?: object;
+  /** Custom SDK policy bundle (`{ families?, resources?, catalogue? }`) overriding the built-in SchemaProvider policy. */
+  policyBundle?: PolicyBundleInput;
+  /** Optional expected lowercase hex SHA-256 of canonical `{ families, resources, catalogue }`. */
+  policyBundleSha256?: string;
   id?: string;
   apiKey?: string;
   model: string;
   instructions?: string;
   maxOutputTokens?: number;
   temperature?: number;
+}
+
+/** Raised inside a JS custom node or JS async tool to trigger a checkpointed HITL interrupt. */
+export declare class GraphInterrupt extends Error {
+  constructor(value: unknown, reason?: string);
+  reason: string;
+  value: unknown;
 }
 
 export interface NeoGraphErrorDetail {
@@ -31,6 +61,9 @@ export interface NeoGraphErrorDetail {
   code?: string;
   diagnostics?: ProgramDiagnostic[];
   witness?: unknown;
+  invocationId?: string;
+  state?: string;
+  node?: string;
 }
 
 /**
@@ -47,6 +80,9 @@ export class NeoGraphError extends Error {
   code?: string;
   diagnostics?: ProgramDiagnostic[];
   witness?: unknown;
+  invocationId?: string;
+  state?: string;
+  node?: string;
 }
 
 export interface ProgramDiagnostic {
@@ -64,21 +100,134 @@ export interface GraphEvent {
 }
 
 export interface GraphRunOptions {
+  threadId?: string;
+  resumeIfExists?: boolean;
   onEvent?: (event: GraphEvent) => void;
   signal?: AbortSignal;
   timeoutMs?: number;
 }
 
+export interface GraphResumeOptions extends GraphRunOptions {
+  threadId: string;
+  value?: unknown;
+  checkpointId?: string;
+  interruptId?: string;
+}
+
+export interface GraphForkOptions {
+  checkpointId?: string;
+}
+
+export interface GraphForkResult {
+  threadId: string;
+  checkpointId: string;
+  sourceThreadId: string;
+  sourceCheckpointId: string;
+}
+
+export interface GraphCheckpointSummary {
+  checkpointId: string;
+  parentId: string;
+  threadId: string;
+  step: number;
+  phase: string;
+  currentNode: string;
+  nextNodes: string[];
+  values: any;
+  metadata: any;
+  timestamp: number;
+}
+
+export interface GraphPendingInterrupt {
+  id: string;
+  node: string;
+  value: unknown;
+}
+
 export interface GraphResult {
   status: string;
+  threadId: string;
+  checkpointId?: string;
   text: string;
   output: any;
   trace: unknown;
   usage: unknown;
+  interrupt?: { node: string; value: unknown };
+  interruptId?: string;
+  pendingInterrupts?: GraphPendingInterrupt[];
+}
+
+export interface JsNodeInput {
+  state: any;
+  config: any;
+  ctx: {
+    threadId: string;
+    step: number;
+    resumeValue?: unknown;
+  };
+  nodeName: string;
+  nodeType: string;
+}
+
+export type JsNodeFn = (input: JsNodeInput) => unknown | Promise<unknown>;
+
+export interface JsNodeSpec {
+  run: JsNodeFn;
+  configSchema?: object;
+  declaredEffects?: Record<string, unknown>;
+  version?: string;
+  digest?: string;
+}
+
+export interface JsToolSpec {
+  name: string;
+  description?: string;
+  parameters?: object;
+  strict?: boolean;
+  version?: string;
+  digest?: string;
+  execute: (args: any, context: any) => unknown | Promise<unknown>;
+}
+
+export type JsToolGateDecision =
+  | boolean
+  | { decision: 'allow'; rewrittenArguments?: unknown; args?: unknown }
+  | { decision: 'deny'; reason?: string }
+  | { decision: 'interrupt'; reason?: string; payload?: unknown; value?: unknown };
+
+export type JsToolGate = (call: { id: string; name: string; arguments: string; parsedArguments: unknown }, context: any) =>
+  JsToolGateDecision | Promise<JsToolGateDecision>;
+
+export interface JsHookSpec {
+  id?: string;
+  target?: string;
+  phase: string;
+  priority?: number;
+  blocking?: boolean;
+  failureMode?: 'fail_closed' | 'continue';
+  effect?: 'read_only' | 'external_read' | 'workspace_write' | 'external_write';
+  timeoutMs?: number;
+  run: (event: any) => void | Promise<void>;
+}
+
+export interface GraphCompileOptions {
+  provider?: ProviderConfig | null;
+  checkpoints?: 'memory' | boolean | SqliteStores | { checkpoints: object } | object;
+  nodes?: Record<string, JsNodeFn | JsNodeSpec>;
+  tools?: JsToolSpec[] | Record<string, JsToolSpec['execute'] | Omit<JsToolSpec, 'name'>>;
+  reducers?: Record<string, (current: any, incoming: any) => any>;
+  conditions?: Record<string, (state: any) => string>;
+  toolGate?: JsToolGate;
+  hooks?: JsHookSpec[];
 }
 
 export interface Graph {
   run(input?: object, options?: GraphRunOptions): Promise<GraphResult>;
+  resume(threadId: string, value?: unknown, options?: Omit<GraphResumeOptions, 'threadId' | 'value'>): Promise<GraphResult>;
+  resume(options: GraphResumeOptions): Promise<GraphResult>;
+  getState(threadId: string): Promise<GraphCheckpointSummary | null>;
+  getStateHistory(threadId: string, limit?: number): Promise<GraphCheckpointSummary[]>;
+  fork(sourceThreadId: string, newThreadId: string, options?: GraphForkOptions): Promise<GraphForkResult>;
   release(): void;
 }
 
@@ -126,14 +275,31 @@ export interface ProgramUsage {
   coreSteps: number;
 }
 
+export type EffectReconciliationResolution = 'completed' | 'failed' | 'unknown' | 'none';
+
+export interface ProgramPendingEffectMetadata {
+  callId: string;
+  operationId: string;
+  effectId: string;
+  effectMode: 'brokered' | 'direct';
+  idempotency: string;
+  coreNode: string;
+  coreInterruptId: string;
+  state: string;
+  reconciliation: string;
+  reconciledResult: unknown;
+}
+
 export interface ProgramInterrupt {
   /** The graph node that raised the interrupt. */
   node: string;
   /** What the node asks. */
   value: unknown;
   kind?: 'input' | 'effect';
-  /** Names the pending question. `ProgramRun.resume` and `fork` answer it. */
+  /** Names the pending question. `ProgramRun.resume`, `fork`, or `reconcile` answers it. */
   pendingId?: string;
+  /** Durable effect reconciliation metadata when `kind === 'effect'`. */
+  pendingEffect?: ProgramPendingEffectMetadata;
 }
 
 export interface ProgramFailure {
@@ -144,7 +310,16 @@ export interface ProgramFailure {
   witness: unknown;
 }
 
-export type ProgramStatus = 'completed' | 'failed' | 'cancelled' | 'interrupted' | (string & {});
+export type ProgramStatus =
+  | 'completed'
+  | 'failed'
+  | 'cancelled'
+  | 'interrupted'
+  | 'ambiguous_effect'
+  | 'budget_exhausted'
+  | 'timed_out'
+  | 'checkpoint_incompatible'
+  | (string & {});
 
 /** How a run ended or where it waits. */
 export interface ProgramResult {
@@ -278,6 +453,40 @@ export interface SynthesizedChild {
   grantId: string;
 }
 
+export interface ProgramReconcileOptions extends ProgramRunOptions {
+  result?: unknown;
+  traceId?: string;
+}
+
+export interface ProgramsReconcileOptions extends ProgramReconcileOptions {
+  pendingId: string;
+  resolution: EffectReconciliationResolution;
+  versionId?: string;
+}
+
+export interface GrantToolOptions {
+  version: string | { id: string };
+  run: string | { id: string };
+  operationId?: string;
+  attempt?: number;
+  grantId?: string;
+  bindingFingerprint?: string;
+}
+
+export interface GrantToolResult {
+  admission: 'admitted' | 'already_present' | 'conflict' | string;
+  grantId: string;
+  bindingFingerprint: string;
+}
+
+export interface RevokeToolGrantOptions {
+  version: string | { id: string };
+  run: string | { id: string };
+  operationId?: string;
+  attempt?: number;
+  bindingFingerprint?: string;
+}
+
 export interface ProgramRun {
   /** The run's identity. A resumed run keeps it; a fork has its own. */
   readonly id: string;
@@ -286,6 +495,8 @@ export interface ProgramRun {
   readonly result: Promise<ProgramResult>;
   /** Answers the interrupt the run waits at and continues it. */
   resume(value?: unknown, options?: ProgramRunOptions): ProgramRun;
+  /** Reconciles an interrupted pending effect (`interrupt.kind === 'effect'`) and continues the run. */
+  reconcile(resolution: EffectReconciliationResolution, options?: ProgramReconcileOptions): ProgramRun;
   /**
    * Forks the run at the checkpoint it waits at, answering the interrupt in the fork. The paused run stays resumable. The forks
    * of one pause may be made together; each takes half of what the paused run has left after the forks before it.
@@ -446,6 +657,22 @@ export interface ProgramsConfig {
   javascript?: JavaScriptOptions;
   /** Transition store bridge contract version (2 by default; 3 enables Format v3 read routing). */
   contractVersion?: 2 | 3;
+  /** SchemaProvider endpoint node types to admit (e.g. `'embed'`). */
+  endpointNodes?: Array<string | { type: string; version?: string; digest?: string }>;
+  /** Enable/disable built-in provider call pricing broker (`false` requires durable file-backed sqliteStores). */
+  priceProviderCalls?: boolean;
+  /** Custom JS node types admitted in Programs compiled under this host. */
+  nodes?: Record<string, JsNodeFn | JsNodeSpec>;
+  /** Custom JS async tools admitted in Programs compiled under this host. */
+  tools?: JsToolSpec[] | Record<string, JsToolSpec['execute'] | Omit<JsToolSpec, 'name'>>;
+  /** Custom sync JS reducers admitted in Programs compiled under this host. */
+  reducers?: Record<string, (current: any, incoming: any) => any>;
+  /** Custom sync JS conditions admitted in Programs compiled under this host. */
+  conditions?: Record<string, (state: any) => string>;
+  /** Optional async JS toolGate governing Core tool dispatch in admitted runs. */
+  toolGate?: JsToolGate;
+  /** Optional lifecycle hooks attached to `ProgramRuntime`. */
+  hooks?: JsHookSpec[];
 }
 
 export interface Programs {
@@ -455,6 +682,12 @@ export interface Programs {
   start(version: string | { id: string }, options?: StartOptions): ProgramRun;
   /** Starts a run and resolves with its result. */
   run(version: string | { id: string }, options?: StartOptions): Promise<ProgramResult>;
+  /** Reconciles an interrupted run's pending effect directly by run handle/id and `pendingId`. */
+  reconcile(run: string | { id: string; versionId?: string }, options: ProgramsReconcileOptions): ProgramRun;
+  /** Admits a durable Core tool grant for a Program run before dispatching granted tools. */
+  grantTool(options: GrantToolOptions): Promise<GrantToolResult>;
+  /** Permanently revokes an admitted Core tool grant. */
+  revokeToolGrant(options: RevokeToolGrantOptions): Promise<{ revoked: boolean }>;
   /** Waits for `run` (or the next run with a held checkpoint when omitted) to reach a held `ng.checkpoint(value)` handoff. */
   handoff(run?: string | { id: string }): Promise<ProgramHandoff>;
   /** Releases a held checkpoint handoff on `run` so that execution continues. */
@@ -488,6 +721,12 @@ export interface LoadOptions {
 }
 
 export interface NeoGraph {
+  /** Compile-time module feature flags (`{ sqlite, programs, jsStores }`). */
+  capabilities(): BuildCapabilities;
+  /** Returns a copy of the built-in SchemaProvider policy bundle and its canonical SHA-256 digest. */
+  builtinPolicyBundle(): BuiltinPolicyBundle;
+  /** Computes the canonical lowercase hex SHA-256 digest of `{ families?, resources?, catalogue? }`. */
+  hashPolicyBundle(bundle: PolicyBundleInput): string;
   /** Programs over a provider and a set of stores. Throws when the module was built without Program support. */
   programs(config: ProgramsConfig): Programs;
   /** The reference store: the module's in-memory stores through the contract of `programs({ stores })`. */
@@ -498,8 +737,8 @@ export interface NeoGraph {
   sqliteStores(options: SqliteStoresOptions | string): SqliteStores;
   /** Optional PostgreSQL-backed stores over an initialized PGlite instance (works with SQLITE=ON and slim builds). */
   pgliteStores(db: PGliteLike, options?: PGliteStoresOptions): Promise<PGliteStores>;
-  compile(graph: object | string, provider: ProviderConfig): Graph;
-  run(options: { graph: object | string; provider: ProviderConfig; input?: object } & GraphRunOptions): Promise<GraphResult>;
+  compile(graph: object | string, provider?: ProviderConfig | GraphCompileOptions | null, options?: GraphCompileOptions): Graph;
+  run(options: { graph: object | string; provider?: ProviderConfig | null; input?: object } & GraphCompileOptions & GraphRunOptions): Promise<GraphResult>;
 }
 
 export function load(options?: LoadOptions): Promise<NeoGraph>;

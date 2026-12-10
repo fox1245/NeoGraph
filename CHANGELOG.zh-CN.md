@@ -1,4 +1,4 @@
-<!-- neograph-i18n: source=CHANGELOG.md locale=zh-CN source_sha256=6626f06b264aaabdb9ebcae1c4416f9f49191e8d76c580f2c807028d898a8c20 -->
+<!-- neograph-i18n: source=CHANGELOG.md locale=zh-CN source_sha256=139dbe704054ac1f4c74b15e227d754e261554f85ded6c48357ee13b94cd57f9 -->
 # 变更日志
 
 **Languages:** [English](CHANGELOG.md) | [한국어](CHANGELOG.ko.md) | [日本語](CHANGELOG.ja.md) | [简体中文](CHANGELOG.zh-CN.md)
@@ -19,6 +19,11 @@ NeoGraph 的所有显著变更均记录在本文件中。
   - **PostgreSQL 的 Program 持久化：** 在使用 `NEOGRAPH_BUILD_POSTGRES=ON` 构建时提供 `PostgresProgramStore`（`PostgreSQLProgramStore`）、`PostgresProgramTransitionStore`（`PostgreSQLProgramTransitionStore`）以及 `LocalProgramHost(..., postgres_connection_string=...)`（与 `sqlite_directory` 互斥）。
   - **SQLite Hook outbox 与受中介的工具副作用代理：** 通过 `create_hook_runtime(..., journal=...)` 提供 `SQLiteHookJournal` 与 `HookJournal`/`InMemoryHookJournal`/`HookOutboxEntry`/`HookExecutionReceipt`/`HookExecutionState`，以及 `GraphEngine` 的 `run`、`run_stream`、`resume`、`resume_from`、`run_async`、`run_stream_async`、`resume_async`、`resume_from_async` 所支持的 `SQLiteToolEffectBroker` 与 `ToolEffectGrantIdentity`（在 Python `Tool` 子类和原生 `MCPTool` 之间保持稳定的 C++ `Tool*` 身份）。
   - **Program 中的 SchemaProvider 端点节点：** `ProgramRegistryBuilder.add_core_endpoint_node(...)` 与 `LocalProgramHost(..., price_provider_calls=...)`（用于未计价的持久端点日志记录）。
+- **面向 Graph 可扩展性、Graph 检查点、Program 治理与策略包的 WebAssembly / JavaScript 绑定对齐支持。**
+  - **自定义 JS Graph 可扩展性：** `neograph.compile(...)` / `neograph.run(...)` 支持 `GraphCompileOptions`（`nodes`、`tools`、拒绝 Promise 的同步 `reducers`/`conditions`、异步 `toolGate`、fail-closed 时触发 `HookBoundaryBlocked` 的异步生命周期 `hooks` 以及 `checkpoints`），并新增供 JS 节点/工具触发 HITL 暂停的 `GraphInterrupt` 与兼容 OpenAI 的 `tool_calls` SSE 流式传输。
+  - **普通图检查点与恢复：** 在 `'memory'`、`sqliteStores` 或 JS 检查点存储上，配合 `GraphRunOptions` 中的 `threadId` / `resumeIfExists`，在 `Graph` 上公开了 `resume`、`getState`、`getStateHistory` 和 `fork`。
+  - **Program 对齐与 fail-closed 钩子边界：** `neograph.programs(...)` 新增 `nodes`、`tools`、`reducers`、`conditions`、`toolGate`、`endpointNodes`（`'embed'`）、`priceProviderCalls`（设为 `false` 需要基于文件的 `sqliteStores`）、`grantTool`/`revokeToolGrant` 以及针对 `interrupt.pendingEffect` 的两阶段 `reconcile`（`'unknown'` -> `'completed' | 'failed'`）；在宿主循环驱动的单线程 WASM 上，由于 `RunControl` 同步派发钩子，向 `Programs` 传入 `hooks` 会以 `ProgramBlockingCallRefused` fail closed。
+  - **策略包、自省与打包：** 新增 `capabilities()`、`builtinPolicyBundle()`、`hashPolicyBundle()` 与 `provider.policyBundle`/`policyBundleSha256`；新增生成的 `@neograph/wasm` ESM 清单（`wasm/package.json.in`）、`module_smoke.html`（`serve_smoke.py --mode module`）以及面向默认构建和精简构建的 `graph_extensibility_test.mjs`、`graph_checkpoint_resume_test.mjs`、`program_parity_test.mjs` 和 `npm_package_test.mjs` CI 测试覆盖。
 
 ## [0.17.0] - 2026-12-10
 

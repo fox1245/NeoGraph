@@ -36,6 +36,8 @@ struct SyncStoreView {
 
 /// A new set of empty stores; the returned id names it.
 int create_memory_stores();
+/// Standalone in-memory Core Tool grant store implementing the SQLite grant store contract.
+std::shared_ptr<program::SyncProgramCoreToolGrantStore> make_memory_grant_store();
 /// Drops a set. Does nothing for an id that names none.
 void release_memory_stores(int set);
 /// The set, or null.

@@ -1004,6 +1004,7 @@ if(NEOGRAPH_BUILD_PROGRAM)
         endif()
         configure_file("${PROJECT_SOURCE_DIR}/wasm/stores.mjs" "${CMAKE_BINARY_DIR}/wasm/stores.mjs" COPYONLY)
         configure_file("${PROJECT_SOURCE_DIR}/wasm/pglite_stores.mjs" "${CMAKE_BINARY_DIR}/wasm/pglite_stores.mjs" COPYONLY)
+        configure_file("${PROJECT_SOURCE_DIR}/wasm/package.json.in" "${CMAKE_BINARY_DIR}/wasm/package.json" @ONLY)
     endif()
 
     # Persistent Program lifecycle adapter. Kept separate from the core
@@ -1473,8 +1474,9 @@ if(NEOGRAPH_BUILD_LLM)
     # The JavaScript module (wasm/module.cpp, wasm/neograph.mjs): a graph engine whose model calls go through the
     # host's fetch. Its glue and its .wasm are written to the build directory's wasm/.
     if(NEOGRAPH_BUILD_WASM_JS)
-        add_executable(neograph_js wasm/module.cpp)
+        add_executable(neograph_js wasm/module.cpp wasm/js_host_callbacks.cpp)
         target_link_libraries(neograph_js PRIVATE neograph_llm neograph_core SchemaProvider::js_host)
+        target_include_directories(neograph_js PRIVATE ${PROJECT_SOURCE_DIR}/src/core)
         set(_neograph_js_with_sqlite OFF)
         # The Program API of the module (wasm/programs.cpp): compile and admit a Program from its source, start a run,
         # observe its events, resume, fork, cancel. It needs the Program component; a JavaScript source needs the
@@ -1482,6 +1484,7 @@ if(NEOGRAPH_BUILD_LLM)
         # (NEOGRAPH_WASM_JS_PROGRAMS=OFF) runs graphs only, and neograph.mjs says so from programs().
         if(NEOGRAPH_WASM_JS_PROGRAMS AND TARGET neograph_program)
             target_sources(neograph_js PRIVATE wasm/programs.cpp)
+            target_compile_definitions(neograph_js PRIVATE NEOGRAPH_WASM_JS_PROGRAMS=1)
             target_link_libraries(neograph_js PRIVATE neograph_program)
             target_include_directories(neograph_js PRIVATE ${PROJECT_SOURCE_DIR}/src/program)
             if(TARGET neograph_wasm_js_stores)
@@ -1523,6 +1526,7 @@ if(NEOGRAPH_BUILD_LLM)
         # does not use.
         configure_file("${PROJECT_SOURCE_DIR}/wasm/stores.mjs" "${CMAKE_BINARY_DIR}/wasm/stores.mjs" COPYONLY)
         configure_file("${PROJECT_SOURCE_DIR}/wasm/pglite_stores.mjs" "${CMAKE_BINARY_DIR}/wasm/pglite_stores.mjs" COPYONLY)
+        configure_file("${PROJECT_SOURCE_DIR}/wasm/package.json.in" "${CMAKE_BINARY_DIR}/wasm/package.json" @ONLY)
     endif()
 endif()
 
