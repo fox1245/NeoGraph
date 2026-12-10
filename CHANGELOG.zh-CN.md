@@ -1,4 +1,4 @@
-<!-- neograph-i18n: source=CHANGELOG.md locale=zh-CN source_sha256=2376bc6ec68c440439aa42fc0e59bda74a88d6b29db20f00d50f0867a425f1e8 -->
+<!-- neograph-i18n: source=CHANGELOG.md locale=zh-CN source_sha256=5d628ed1ff9283f16659eafc471759999cf62a376b6b1efacade496040610e64 -->
 # 变更日志
 
 **Languages:** [English](CHANGELOG.md) | [한국어](CHANGELOG.ko.md) | [日本語](CHANGELOG.ja.md) | [简体中文](CHANGELOG.zh-CN.md)
@@ -12,6 +12,8 @@ NeoGraph 的所有显著变更均记录在本文件中。
 ---
 
 ## [未发布]
+
+## [0.17.0] - 2026-12-10
 
 ### 已添加
 - **为 `SqliteCheckpointStore` 新增声明式 `CheckpointDurability`（默认 `PerStep` 与可选 `AtBarriers`）。** `CheckpointStore` 新增 `durability()`、`commit_step_interior(...)` 与 `sync_barrier()` / `sync_barrier_async()`，`SqliteCheckpointStore::Options`（以及 Python 的 `CheckpointDurability` 与 `SqliteCheckpointStore(..., durability=...)`）支持显式开启 `CheckpointDurability::AtBarriers`。默认的 `PerStep` 让所有 SQLite WAL 提交保持 `PRAGMA synchronous = FULL` 且不发送额外 `PRAGMA` 语句；`AtBarriers` 仅在无屏障的内部步骤边界提交（`commit_step_interior(..., barrier=false)`）中将 `synchronous` 放宽至 `NORMAL`，并在每个持久性屏障（运行完成、步数上限、预算耗尽、中断、已捕获的安全点、`HookPhase::CheckpointPublished` 钩子、managed-budget/代理/直接外部副作用、`BeforeToolExecution`/`BeforeProviderRequest` 钩子、A2A 调用、`ArtifactProvider` start/poll 以及非内部存储写入）上按 `FULL` 同步。`ProgramRuntime` 强制要求 `CheckpointDurability::PerStep` 并对 `AtBarriers` 抛出 `std::invalid_argument`；`InMemoryCheckpointStore`、`PostgresCheckpointStore`、`GrpcCheckpointStore` 与 WebAssembly/JavaScript 宿主存储保持 `PerStep`。
