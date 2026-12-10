@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import sys
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -177,6 +178,11 @@ def test_core_endpoint_node_compiles_without_channel_diagnostics():
     assert "P_CORE_E6" not in codes
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="NativeArchive custody needs an owner-only protected DACL on the parent directory; "
+           "Path.mkdir(mode=0o700) only sets POSIX permission bits",
+)
 def test_core_endpoint_node_executes_unpriced_with_durable_journal(tmp_path):
     from neograph_engine.llm import SchemaProvider
 
@@ -230,6 +236,11 @@ def test_price_provider_calls_false_requires_sqlite_and_node_context(tmp_path):
         )
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="NativeArchive custody needs an owner-only protected DACL on the parent directory; "
+           "Path.mkdir(mode=0o700) only sets POSIX permission bits",
+)
 def test_core_endpoint_node_priced_default_refuses_unpriced_model(tmp_path):
     from neograph_engine.llm import SchemaProvider
 
