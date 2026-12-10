@@ -1,4 +1,4 @@
-<!-- neograph-i18n: source=docs/python-binding.md locale=zh-CN source_sha256=bc7e9ed71e37e6aa38bcdc083065913c96e3e21e074d962953909e5e1d7e4b0c -->
+<!-- neograph-i18n: source=docs/python-binding.md locale=zh-CN source_sha256=9159bf051fe83a8536d0976c000f5c6fced1f0ddf37b63b1ea2d7f8ea6239af6 -->
 # Python 绑定
 
 **Languages:** [English](python-binding.md) | [한국어](python-binding.ko.md) | [日本語](python-binding.ja.md) | [简体中文](python-binding.zh-CN.md)
@@ -374,12 +374,12 @@ Python 暴露的是 C++ 的执行能力，而不是另外一套 Python 调度器
 | 重试与节点缓存策略 | `RetryPolicy`、`CacheScope` | 图/节点的 setter 和缓存作用域 | 运行时策略相同 |
 | 检查点、HITL 与时间旅行 | 检查点存储和 resume API | resume、精确的 `resume_from`、fork、状态历史/更新 | 检查点契约相同 |
 | 通过 A2A 或 ACP 提供智能体 | `A2AServer`、`ACPServer` | `ProtocolHostAdapter` 背后的官方 SDK 服务器 | 会话、取消、token 流式输出和图中断（`input-required`、权限请求）；没有协作信封、基于 Program 的任务和租户隔离 |
-| Program 的编写与本地执行 | 编译器、Catalog 和 `ProgramRuntime` | `ProgramCompiler`、`LocalProgramHost`（`admit`、`start`/`resume`/`fork`、`replace`、`migrate_graph`、`register_synthesis_validator`、`prepare_child_synthesis`）、句柄/结果 | 原生的、按 owner 划分作用域的便捷宿主 |
-| 强制的生命周期 Hook | 注册表、runner 和 `HookRuntime` | 定义，加上 `create_hook_runtime` 回调 | 生命周期边界相同，均为失败时关闭 |
-| 运行时上下文与严格分发 | 上下文存储、回执（receipt）和拦截 | 对应的不可变值、存储和 `StrictRuntimeProfile` | 同一个原生控制器 |
-| wheel 默认的持久化 | SQLite 的 Core/上下文/分发存储 | `_HAVE_SQLITE` 导出项 | PyPI wheel 中已启用 |
+| Program 的编写与本地执行 | 编译器、Catalog 和 `ProgramRuntime` | `ProgramCompiler`、`LocalProgramHost`（`admit`、`start`/`resume`/`reconcile`/`fork`、`replace`、`migrate_graph`、`register_synthesis_validator`、`prepare_child_synthesis`）、句柄/结果 | 原生的、按 owner 划分作用域的便捷宿主 |
+| 强制的生命周期 Hook | 注册表、runner 和 `HookRuntime` | 定义、`create_hook_runtime(..., journal=...)` 回调以及 `SQLiteHookJournal` | 生命周期边界相同，均为失败时关闭 |
+| 运行时上下文与严格分发 | 上下文存储、回执（receipt）、工具代理和拦截 | 对应的不可变值、存储、`SQLiteToolEffectBroker`、`ToolEffectGrantIdentity` 与 `StrictRuntimeProfile` | 同一个原生控制器 |
+| wheel 默认的持久化 | SQLite 的 Core/上下文/Hook/工具/分发存储 | `_HAVE_SQLITE` 导出项 | PyPI wheel 中已启用 |
 
-原始的 `ProgramCatalog`、转换存储（transition store）、Hook journal 和 RPC 执行器，仍然是供宿主自行组合的 API。`LocalProgramHost` 在按 owner 划分作用域的运行时上公开 `register_synthesis_validator` 与 `proposal -> compile -> admit -> publish` 子程序合成网关、绑定交接的 `replace` / `replace_async` 以及 `migrate_graph` / `migrate_graph_async`，绑定本身不额外添加任何策略；`_HAVE_PROGRAM` 并不声称与原始多租户控制面的管理能力对等。
+原始的 `ProgramCatalog`、RPC 执行器和原始存储组合守护进程，仍然是供宿主自行组合的 API。`LocalProgramHost` 在按 owner 划分作用域的运行时上公开 `register_synthesis_validator` 与 `proposal -> compile -> admit -> publish` 子程序合成网关、绑定交接的 `replace` / `replace_async`、`reconcile` / `reconcile_async`、`migrate_graph` / `migrate_graph_async` 以及可选的 `postgres_connection_string=` 持久化（配合 `PostgresProgramStore` 与 `PostgresProgramTransitionStore`），绑定本身不额外添加任何策略；`_HAVE_PROGRAM` 并不声称与原始多租户控制面的管理能力对等。
 
 `GraphEngine::run_until_safe_point_async` 和 `resume_from_until_safe_point_async` 没有对应的 Python 方法。安全点请求指向唯一一个 `GraphGenerationIdentity`，引擎只有在已链接到该代（generation）时才接受请求，Program 目录会为它所实例化的引擎做这件事。`GraphEngine.compile` 构建的引擎没有代，因此会拒绝每一个请求。捕获安全点属于上面列出的替换与迁移控制器。
 
@@ -490,7 +490,9 @@ result = host.run(version, {}, run_budget)
 print(result.status, result.output["value"])  # ProgramTerminalStatus.Completed 1
 ```
 
-`ProgramRegistryBuilder.add_registered_node`、`add_registered_reducer` 和 `add_registered_condition`，会复制一个已经在本进程中注册过的可执行对象，注册方式是 `@ng.node` 或 `ng.NodeFactory.register_type`、`ng.ReducerRegistry.register_reducer`、`ng.ConditionRegistry.register_condition`。传入未注册的名称时，它们都会抛出 `ng.ProgramRegistryError`，错误信息里会指明应该调用哪个注册函数。该错误的 `kind` 是 `"node"`、`"reducer"` 或 `"condition"`，`name` 是缺失的名称。它同时继承 `ValueError` 和 `RuntimeError`，所以针对其中任一个编写的处理代码，仍然能捕获它。如果 Program 用到的节点类型、reducer 或条件不在注册表快照里，则改为在编译时失败：`ProgramCompiler.compile` 和 `LocalProgramHost.compile_admit` 都是如此，抛出 `ng.ProgramCompileError`，诊断码为 `P_CORE_GC_REGISTRY_MISS`。
+`ProgramRegistryBuilder.add_registered_node`、`add_core_endpoint_node`、`add_registered_reducer` 和 `add_registered_condition`，会复制一个已经在本进程中注册过的可执行对象，注册方式是 `@ng.node` 或 `ng.NodeFactory.register_type`、`ng.ReducerRegistry.register_reducer`、`ng.ConditionRegistry.register_condition`（对于 `"embed"`、`"image_generate"`、`"image_edit"`、`"audio_speech"`、`"audio_transcription"`、`"video_generate"`、`"job_submit"` 和 `"job_collect"` 等内置 SchemaProvider 端点，则注册为不执行通道副作用分析的代理端点节点）。传入未注册的名称时，它们都会抛出 `ng.ProgramRegistryError`，错误信息里会指明应该调用哪个注册函数。该错误的 `kind` 是 `"node"`、`"reducer"` 或 `"condition"`，`name` 是缺失的名称。它同时继承 `ValueError` 和 `RuntimeError`，所以针对其中任一个编写的处理代码，仍然能捕获它。如果 Program 用到的节点类型、reducer 或条件不在注册表快照里，则改为在编译时失败：`ProgramCompiler.compile` 和 `LocalProgramHost.compile_admit` 都是如此，抛出 `ng.ProgramCompileError`，诊断码为 `P_CORE_GC_REGISTRY_MISS`。
+
+在尚未为相应端点设定模型目录定价边界之前，如果要在启用 SQLite 持久化的 `LocalProgramHost(..., node_context=..., binding_label=..., sqlite_directory=..., native_history_archive=...)` 下绑定内置端点节点（`embed`、`job_submit`、`job_collect` 等），请传入 `price_provider_calls=False`（默认 `True`），以便将调用按未定价方式记录到持久 journal，而不在准入或计价阶段被拒绝。
 
 每个诊断字典都有一个 `help` 条目：对于编译返回的诊断，它是一个字典，包含 `doc`（它在[诊断指南](diagnostics.md)中的条目）、`related`、`suggestions` 和 `candidates`；对于已封存的 `bundle.diagnostics`，它是 `None`。异常则始终带有它。`ProgramCompiler(..., echo_routes=True)` 还会返回一条 `P_CORE_ROUTES` 提示，附带路由后继表。在 `ProgramCompiler` 或 `LocalProgramHost` 上设置 `soundness_check=True`，会运行[健全性检查](program-graphs.md#soundness-check)：产生 `P_CORE_S1` 到 `P_CORE_S5` 的警告（带有 witness trace），以及一条 `P_CORE_SOUNDNESS` 汇总。这些内容都不会被封存。
 
@@ -679,9 +681,9 @@ Program 的引擎不会向 stderr 输出 lint 信息，也不会输出 fan-out �
 
 ### 内存状态与恢复
 
-默认情况下，`LocalProgramHost` 把 bundle、版本、激活记录、运行记录和检查点都保存在宿主对象的内存里，不向磁盘写任何东西。要恢复一个运行，必须通过启动它的那个宿主实例，且该对象还活着。进程重启之后，或者换另一个 `LocalProgramHost`，`resume()` 会抛出带 `P_RUN_NOT_FOUND` 的 `ng.ProgramDiagnosticError`：`run '<id>' was not found in this LocalProgramHost; runs are kept in memory by the host that started them`。PostgreSQL 的 Program 存储是 C++ 宿主的 API。
+默认情况下，`LocalProgramHost` 把 bundle、版本、激活记录、运行记录和检查点都保存在宿主对象的内存里，不向磁盘写任何东西。要恢复一个运行，必须通过启动它的那个宿主实例，且该对象还活着。进程重启之后，或者换另一个 `LocalProgramHost`，`resume()` 会抛出带 `P_RUN_NOT_FOUND` 的 `ng.ProgramDiagnosticError`：`run '<id>' was not found in this LocalProgramHost; runs are kept in memory by the host that started them`。使用 `-DNEOGRAPH_BUILD_POSTGRES=ON` 构建时，`LocalProgramHost(..., postgres_connection_string=...)` 会将 Program 元数据、转换记录与检查点保存在 PostgreSQL 中（与 `sqlite_directory` 互斥），同时也会公开独立的 `PostgresProgramStore` 与 `PostgresProgramTransitionStore`。
 
-设置 `sqlite_directory=path` 后，宿主会把 bundle、版本、运行记录和检查点保存在该目录下的 SQLite 文件里（`program.db`、`checkpoints.db`），把 provider 调用保存在 provider 调用 journal 里（`provider_calls.db`），这样运行就能在进程结束后继续存在：用同一个目录和同一个注册表打开的宿主，可以接着运行。`resume()` 继续被中断的运行，`reconnect(run_id)` 继续一个在进程停止时仍处于运行状态的运行。恢复过程从不重新发送 journal 中记录过的请求：journal 会重放当时的回复，这次调用只计一次费。绑定了 provider 的宿主还需要 `native_history_archive=`（第一次用 `ng.NativeArchive.provision`，之后用 `ng.NativeArchive.open`），因为 journal 把每条回复都放在这个 archive 的托管之下。`reconnect()` 通过所有权围栏接管运行，并立即从最近一个检查点继续；仍在执行该运行的进程不会再发布任何内容，并在下一次保存 Core 检查点时带着 `P_RUN_TAKEN_OVER` 停止：它最多只运行当前所在的超步，且仍有可能写出一次过期的检查点。只含 `define()`、且没有子预算（`max_child_depth` 和 `max_total_children` 都是 0）的 Program 运行在运行期间持有一个执行租约；接管会删除该租约，继续运行的运行保留该运行启动时设定的绝对挂钟时间截止时间。一旦超过该截止时间，`reconnect()` 会让运行以 `TimedOut` 和 `P_RUN_LEASE_EXPIRED` 结束，并为已记入 journal 的调用计费。崩溃恢复从运行最近一个持久的检查点继续，例如中断时留下的那个。每个 Core 调用都从它停下的地方继续（#402）：保存过 Core 检查点的 `callCore`（typed plan 中是 `call_core`）从它最近的检查点继续，所以已完成的调用重放其结果，已暂停的调用再次提问。在第一个检查点之前停止的调用，可能已经开始却没有留下痕迹。因此 `reconnect()` 会把运行以 `Interrupted` 交回，并带上指明该调用（`root.javascript.<n>`，或 plan 的操作）的 `result.interrupt.pending_effect`，JavaScript 和 typed plan 都一样（#404）。C++ 宿主用 `ProgramRuntime::reconcile()` 回应：`Unknown` 让运行保持 `AmbiguousEffect`；带着调用结果的 `Completed` 让运行继续，该调用预留的挂钟时间和 Core 步数会还给运行（#403）。它预留的 token 和金额仍视为已花费，因为无法知道它用了多少。
+设置 `sqlite_directory=path` 后，宿主会把 bundle、版本、运行记录和检查点保存在该目录下的 SQLite 文件里（`program.db`、`checkpoints.db`），把 provider 调用保存在 provider 调用 journal 里（`provider_calls.db`），这样运行就能在进程结束后继续存在：用同一个目录和同一个注册表打开的宿主，可以接着运行。`resume()` 继续被中断的运行，`reconnect(run_id)` 继续一个在进程停止时仍处于运行状态的运行。恢复过程从不重新发送 journal 中记录过的请求：journal 会重放当时的回复，这次调用只计一次费。绑定了 provider 的宿主还需要 `native_history_archive=`（第一次用 `ng.NativeArchive.provision`，之后用 `ng.NativeArchive.open`），因为 journal 把每条回复都放在这个 archive 的托管之下。`reconnect()` 通过所有权围栏接管运行，并立即从最近一个检查点继续；仍在执行该运行的进程不会再发布任何内容，并在下一次保存 Core 检查点时带着 `P_RUN_TAKEN_OVER` 停止：它最多只运行当前所在的超步，且仍有可能写出一次过期的检查点。只含 `define()`、且没有子预算（`max_child_depth` 和 `max_total_children` 都是 0）的 Program 运行在运行期间持有一个执行租约；接管会删除该租约，继续运行的运行保留该运行启动时设定的绝对挂钟时间截止时间。一旦超过该截止时间，`reconnect()` 会让运行以 `TimedOut` 和 `P_RUN_LEASE_EXPIRED` 结束，并为已记入 journal 的调用计费。崩溃恢复从运行最近一个持久的检查点继续，例如中断时留下的那个。每个 Core 调用都从它停下的地方继续（#402）：保存过 Core 检查点的 `callCore`（typed plan 中是 `call_core`）从它最近的检查点继续，所以已完成的调用重放其结果，已暂停的调用再次提问。在第一个检查点之前停止的调用，可能已经开始却没有留下痕迹。因此 `reconnect()` 会把运行以 `Interrupted` 交回，并带上指明该调用（`root.javascript.<n>`，或 plan 的操作）的 `result.interrupt.pending_effect`，JavaScript 和 typed plan 都一样（#404）。宿主通过调用 `host.reconcile(run_id, resolution, result=None, pending_id=None)` / `reconcile_async(...)` 并传入 `ProgramEffectReconciliation`（`Completed`、`Failed` 或 `Unknown`）来响应：`Unknown` 让运行保持 `AmbiguousEffect`；带着调用结果的 `Completed` 让运行继续，该调用预留的挂钟时间和 Core 步数会还给运行（#403）。它预留的 token 和金额仍视为已花费，因为无法知道它用了多少。`ProgramPendingEffect` 还暴露只读的 `idempotency`（`ProgramEffectIdempotency`）、`reconciliation`、`reconciled_result`、`core_node` 和 `core_interrupt_value`。
 
 `resume(run_id, value)` 返回一个句柄，调用 `.wait()` 取得结果。不带 `pending_id` 时，它恢复该运行中唯一在等待的调用。没有等待中的调用，或者有多个时，它抛出 `ValueError`；这时把 `result.interrupt.pending_input.call_id` 作为 `pending_id` 传入，即可精确指定要恢复的调用。`fork(run_id, value, version, budget)` 从该运行确切的检查点（或 `checkpoint_id=` 指定的检查点）出发，启动 `version` 的一个新运行，并用 `value` 回应它待处理的调用；`budget` 是分叉从源运行的 `remaining_budget` 中分得的一份：`wall_time_ms`、`model_tokens`、`monetary_microunits`、`max_program_operations`、`max_core_steps` 和 `max_dynamic_compiles` 是量，由分叉从源运行剩下的量中取走，其余留给源运行；`max_concurrency` 是上限，分叉带着自己的上限（不超过源运行的），源运行保留自己的。比源运行剩余量更大的分叉会抛出 `P_FORK_BUDGET`，会让源运行的 `wall_time_ms` 或 `max_core_steps` 变成 0 的分叉会抛出 `P_FORK_SOURCE_BUDGET`，两种情况都不会改变源运行。`pending_id=` 与 `resume()` 一样用来指定调用。fork 会像 `resume()` 一样重放暂停的运行已经完成的内容：暂停那一步中已完成的节点或 Send，既不会再运行，也不会再计费，它们的 provider 调用也不会再次发送（#390）。在 fork 中再次运行的节点或 Send（例如暂停的那个）会从源运行的 journal 重放它在提问之前发出的 provider 调用，并把这些调用重新绑定到 fork：它们既不会再次发送，也不会再次计费（#405）。这种重放需要持久的 provider 调用 journal，设置了 `sqlite_directory` 的宿主有这样的 journal。内存宿主没有，所以在内存宿主上，fork 中再次运行的节点会把它在提问之前发出的 provider 调用再发送一次、再计一次费，fork 会把这一点告诉你：`fork()` 返回的句柄有 `notices`，是由 `ng.ProgramNotice` 对象（`code`、`message`、`witness`）组成的列表。如果暂停的那次尝试在暂停的操作里记录了 provider 调用，`notices` 中就有一条代码为 `P_FORK_PROVIDER_CALLS_NOT_JOURNALED` 的通知。它的 `witness` 包含 `source_run_id`、`source_attempt`、`operation_id`、`calls`（每项有 `call_id`、`node`、`model` 和 `microunits`）以及这些调用的总 `microunits`。通知不是错误，也不改变 fork 发送什么、计费多少。通知无法说明列出的调用中哪些会在 fork 中再次运行，因为在暂停那一步中已完成的节点所发出的调用，会从该步保存的写入重放，不会再次发送（#390）。在有 journal 的宿主上做的 fork，以及暂停的那次尝试没有在暂停的操作里记录调用的 fork，`notices` 都是空列表。这个列表属于 `fork()` 返回的句柄，不随运行一起保存，所以其他所有句柄（包括 `reconnect()` 返回的）的列表都是空的。如果某个 Core 步骤在多个中断上暂停，`result.interrupt.pending_input.core_interrupt_id`（或 `pending_effect.core_interrupt_id`）会指明这个待处理调用所回应的是哪个 Core 中断，`resume()` 就恰好回应那一个；该步的其他中断会再次提问，每次处理一个待处理调用。只有一个 Core 中断时，它是 `""`（#388）。`fork()` 同样恰好回应那个中断，fork 出来的运行会重新提出该步的其他问题（#394）。fork 一个 JavaScript `main()`，会像 `resume()` 一样，从源运行暂停时所在的命令继续：`main()` 用源运行的输入重新运行（fork 自己的 `input` 不使用），已完成的命令从源运行的命令 journal 重放，不再运行、发送或计费，暂停的 `callCore` 则带着 `value` 从它的检查点恢复（#395）。fork 重放的、已记录的失败会保留它的 provider 证据：fork 会把这份证据从源运行的托管重新绑定到自己的托管，因此 `result.failure.provider_outcome` 在 fork 中与在源运行中一样得以恢复（#398）。
 
@@ -707,14 +709,18 @@ mapper.value_template = {"kind": "checkpoint"}
 data.input_mapper = mapper
 
 definition = ng.HookDefinition.create(data)
+journal = ng.SQLiteHookJournal("hooks.sqlite3")
 runtime = ng.create_hook_runtime(
     [definition],
     {"audit": lambda arguments, event_type, event_data: persist(arguments)},
+    journal=journal,
 )
 engine.set_hook_runtime(runtime)
 ```
 
-在 `FailClosed` 下，回调失败会阻塞受保护的运行时边界。只有在可以接受观测数据丢失的情况下，才能使用 `Continue`。
+传入 `journal=ng.SQLiteHookJournal(path)` 可将 outbox 持久化到 SQLite（默认值为 `InMemoryHookJournal`）；重启后可通过 `journal.pending()`、`journal.reconciliation_required()` 和 `journal.get(invocation_id)` 检查 `HookOutboxEntry` 状态。在 `FailClosed` 下，回调失败会阻塞受保护的运行时边界。只有在可以接受观测数据丢失的情况下，才能使用 `Continue`。
+
+若要在 Core 的运行与恢复之间持久化受中介的工具副作用，请使用 `SQLiteToolEffectBroker(db_path, {tool: "exec/id"})`（支持字典或 `(tool, executable_id)` 序列；支持属性赋值的 Python `Tool` 子类与原生 `MCPTool` 实例无论先编译还是先创建代理都会共享完全一致的 C++ `Tool*` 指针）绑定每个工具到精确的可执行身份，并将仅限关键字参数 `tool_effect_broker=` 与 `tool_effect_grant=ng.ToolEffectGrantIdentity(...)` 传给 `GraphEngine` 的 `run`、`run_stream`、`resume`、`resume_from`、`run_async`、`run_stream_async`、`resume_async` 或 `resume_from_async`。
 
 `HookBoundaryBlocked` 带有被阻塞的 Hook 的 `invocation_id` 和它的 `state`（`"failed"`、`"timed_out"` 等）。Python 工具遵循[工具失败契约](reference-en.md#tool-failure-contract)：在工具内部抛出的 `HookBoundaryBlocked`（例如由嵌套的引擎运行抛出）会终止运行，`NodeInterrupt` 会让运行暂停，其他任何异常都会变成模型能读到的工具结果。该结果带有异常的类型和消息（例如 `ValueError: bad input`），按 `ToolExecutionPolicy.error_limit_bytes`（默认 2048 字节）截断；回溯不会发送给 Provider，而是以 WARNING 级别记录到 `neograph_engine.tools` 日志记录器。
 

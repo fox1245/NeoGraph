@@ -1,4 +1,4 @@
-<!-- neograph-i18n: source=CHANGELOG.md locale=ja source_sha256=5d628ed1ff9283f16659eafc471759999cf62a376b6b1efacade496040610e64 -->
+<!-- neograph-i18n: source=CHANGELOG.md locale=ja source_sha256=6626f06b264aaabdb9ebcae1c4416f9f49191e8d76c580f2c807028d898a8c20 -->
 # 変更履歴
 
 **Languages:** [English](CHANGELOG.md) | [한국어](CHANGELOG.ko.md) | [日本語](CHANGELOG.ja.md) | [简体中文](CHANGELOG.zh-CN.md)
@@ -12,6 +12,13 @@ NeoGraph に対するすべての重要な変更は、このファイルに記�
 ---
 
 ## [未リリース]
+
+### 追加
+- **4つのエンジン不変量サーフェスに対する Python バインディングのパリティ対応。**
+  - **Program の副作用調整（Reconciliation）:** `LocalProgramHost.reconcile(...)` および `reconcile_async(...)`、`ProgramEffectIdempotency`、`ProgramEffectReconciliation`（`None_`、`Completed`、`Failed`、`Unknown`）、および `ProgramPendingEffect` プロパティ（`idempotency`、`reconciliation`、`reconciled_result`、`core_node`、`core_interrupt_value`）。
+  - **PostgreSQL による Program 永続化:** `NEOGRAPH_BUILD_POSTGRES=ON` でビルドした際の `PostgresProgramStore`（`PostgreSQLProgramStore`）、`PostgresProgramTransitionStore`（`PostgreSQLProgramTransitionStore`）、および `LocalProgramHost(..., postgres_connection_string=...)`（`sqlite_directory` とは相互排他）。
+  - **SQLite Hook outbox と仲介付きツール副作用ブローカー:** `create_hook_runtime(..., journal=...)` を通じた `SQLiteHookJournal` および `HookJournal`/`InMemoryHookJournal`/`HookOutboxEntry`/`HookExecutionReceipt`/`HookExecutionState`、ならびに `GraphEngine` の `run`、`run_stream`、`resume`、`resume_from`、`run_async`、`run_stream_async`、`resume_async`、`resume_from_async` で受け付ける `SQLiteToolEffectBroker` と `ToolEffectGrantIdentity`（Python `Tool` サブクラスおよびネイティブ `MCPTool` 全体で安定した C++ `Tool*` 同一性を維持）。
+  - **Program 上の SchemaProvider エンドポイントノード:** `ProgramRegistryBuilder.add_core_endpoint_node(...)` および `LocalProgramHost(..., price_provider_calls=...)`（非課金の永続エンドポイントジャーナリング向け）。
 
 ## [0.17.0] - 2026-12-10
 

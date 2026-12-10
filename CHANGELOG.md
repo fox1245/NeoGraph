@@ -13,6 +13,13 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+- **Python binding parity for four engine-invariant surfaces.**
+  - **Program effect reconciliation:** `LocalProgramHost.reconcile(...)` and `reconcile_async(...)`, `ProgramEffectIdempotency`, `ProgramEffectReconciliation` (`None_`, `Completed`, `Failed`, `Unknown`), and `ProgramPendingEffect` properties (`idempotency`, `reconciliation`, `reconciled_result`, `core_node`, `core_interrupt_value`).
+  - **PostgreSQL Program persistence:** `PostgresProgramStore` (`PostgreSQLProgramStore`), `PostgresProgramTransitionStore` (`PostgreSQLProgramTransitionStore`), and `LocalProgramHost(..., postgres_connection_string=...)` when built with `NEOGRAPH_BUILD_POSTGRES=ON` (mutually exclusive with `sqlite_directory`).
+  - **SQLite Hook outbox & mediated tool effect broker:** `SQLiteHookJournal` and `HookJournal`/`InMemoryHookJournal`/`HookOutboxEntry`/`HookExecutionReceipt`/`HookExecutionState` via `create_hook_runtime(..., journal=...)`, plus `SQLiteToolEffectBroker` and `ToolEffectGrantIdentity` accepted by `GraphEngine` `run`, `run_stream`, `resume`, `resume_from`, `run_async`, `run_stream_async`, `resume_async`, and `resume_from_async` with stable C++ `Tool*` identity across Python `Tool` subclasses and native `MCPTool`.
+  - **SchemaProvider endpoint nodes in Program:** `ProgramRegistryBuilder.add_core_endpoint_node(...)` and `LocalProgramHost(..., price_provider_calls=...)` (for unpriced durable endpoint journaling).
+
 ## [0.17.0] - 2026-12-10
 
 ### Added
