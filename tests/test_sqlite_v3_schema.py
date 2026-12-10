@@ -452,6 +452,11 @@ class SqliteV3SchemaTest(unittest.TestCase):
              "SELECT EXISTS(SELECT 1 FROM main.run_ref) OR EXISTS(SELECT 1 FROM lineage_ref);"),
             ("kUnqualifiedLegacyHeadSql",
              "SELECT 1 FROM program_transition_run_heads_v2 WHERE owner_scope = ?1 AND run_id = ?2;"),
+            ("kUnqualifiedDeleteSharedBlobSql",
+             "DELETE FROM shared_blob WHERE owner_ordinal = ?1 AND digest = ?2;"),
+            ("kUnqualifiedDeleteSubquerySql",
+             "DELETE FROM main.shared_blob WHERE owner_ordinal = ?1 AND digest = ?2 "
+             "AND NOT EXISTS (SELECT 1 FROM segment_blob_edge e WHERE e.owner_ordinal = ?1 AND e.blob_digest = ?2);"),
         ]
         for const_name, sql in unqualified:
             with self.subTest(const_name=const_name):
@@ -470,6 +475,58 @@ class SqliteV3SchemaTest(unittest.TestCase):
             rendered,
         )
         self.assertIn("kCreateOlderBinaryGuardTriggerStatements = {", rendered)
+
+    def test_temp_shadow_check_isolates_fk_trigger_compilation(self) -> None:
+        mod = _load_generator()
+        data = _load_schema_data()
+        statements = mod.build_generated_statements(data)
+        delete_sql = dict(statements)["kDeleteSharedBlobIfUnreferencedSql"]
+
+        explained_opcodes: List[Tuple[bool, List[str]]] = []
+        real_connect = sqlite3.connect
+
+        class SpyCursor:
+            def __init__(self, inner: sqlite3.Cursor, sql: str, fk_enabled: bool) -> None:
+                self._inner = inner
+                self._sql = sql
+                self._fk_enabled = fk_enabled
+
+            @property
+            def description(self) -> Any:
+                return self._inner.description
+
+            def fetchall(self) -> List[Any]:
+                rows = self._inner.fetchall()
+                if self._sql.strip() == f"EXPLAIN\n{delete_sql}":
+                    explained_opcodes.append((self._fk_enabled, [row[1] for row in rows]))
+                return rows
+
+        class SpyConnection(sqlite3.Connection):
+            def execute(self, sql: str, parameters: Any = ()) -> Any:
+                fk_enabled = super().execute("PRAGMA foreign_keys;").fetchone() == (1,)
+                cur = super().execute(sql, parameters)
+                if sql.startswith("EXPLAIN\n"):
+                    return SpyCursor(cur, sql, fk_enabled)
+                return cur
+
+        def tracked_connect(database: Any, *args: Any, **kwargs: Any) -> sqlite3.Connection:
+            if database == ":memory:":
+                kwargs.setdefault("factory", SpyConnection)
+            return real_connect(database, *args, **kwargs)
+
+        with mock.patch.object(mod.sqlite3, "connect", side_effect=tracked_connect):
+            mod.prepare_generated_statements(data, statements)
+
+        self.assertEqual(len(explained_opcodes), 2)
+        pass1_fk, pass1_ops = explained_opcodes[0]
+        pass2_fk, pass2_ops = explained_opcodes[1]
+        self.assertTrue(pass1_fk, "Pass 1 must prepare ON DELETE RESTRICT statements with foreign_keys=ON")
+        self.assertIn("Program", pass1_ops, "Pass 1 must compile the ON DELETE RESTRICT FK trigger program")
+        self.assertFalse(
+            pass2_fk,
+            "Pass 2 must disable foreign_keys before each EXPLAIN even when PRAGMA foreign_keys=ON precedes it",
+        )
+        self.assertNotIn("Program", pass2_ops, "Pass 2 must not compile internal FK triggers against TEMP shadows")
 
     def test_older_binary_guard_triggers_and_validation(self):
         import copy

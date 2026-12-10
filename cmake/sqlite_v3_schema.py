@@ -1062,11 +1062,22 @@ def prepare_generated_statements(
         fk_violations = conn.execute("PRAGMA foreign_key_check;").fetchall()
         if fk_violations:
             raise ValueError(f"Schema failed PRAGMA foreign_key_check: {fk_violations!r}")
+        for const_name, sql in statements:
+            try:
+                conn.execute(f"EXPLAIN\n{sql}", null_binds).fetchall()
+            except sqlite3.Error as exc:
+                raise ValueError(
+                    f"Generated SQL {const_name} failed SQLite prepare against declared schema: {exc}"
+                ) from exc
         # An empty table in the temporary schema for every declared table: a statement that leaves the schema of a table
         # to name resolution reads or writes it. Two signals of SQLite name the schema a statement uses: the authorizer
         # reports each column read and each write with its schema (it is not consulted for a table no column of which is
         # read, as in EXISTS(SELECT 1 FROM t)), and the statement's program opens a cursor on each table it reads or
         # writes, whose third operand is the index in PRAGMA database_list of the schema that holds the table.
+        # Pass 1 above already prepared every statement under PRAGMA foreign_keys = ON (checking FK triggers against main).
+        # Pass 2 checks statement-level schema qualification with foreign_keys disabled per statement (because EXPLAIN of
+        # PRAGMA foreign_keys = ON mutates the connection setting) so older SQLite internal ON DELETE RESTRICT
+        # fkActionTrigger compilation does not resolve main child tables against TEMP shadow tables.
         for tbl in data["tables"]:
             ptbl = _prefixed(tbl["name"], validated_prefix)
             conn.execute(f"CREATE TEMP TABLE {ptbl} AS SELECT * FROM main.{ptbl} WHERE 0;")
@@ -1083,6 +1094,12 @@ def prepare_generated_statements(
 
         conn.set_authorizer(record_temp_access)
         for const_name, sql in statements:
+            conn.execute("PRAGMA foreign_keys = OFF;")
+            fk_disabled_row = conn.execute(data["connection_pragmas"]["query_foreign_keys"]).fetchone()
+            if fk_disabled_row != (0,):
+                raise ValueError(
+                    f"Failed to disable SQLite foreign_keys during temp-shadow check: {fk_disabled_row!r}"
+                )
             temp_accesses.clear()
             try:
                 cursor = conn.execute(f"EXPLAIN\n{sql}", null_binds)
