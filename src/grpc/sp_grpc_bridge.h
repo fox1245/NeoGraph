@@ -19,6 +19,14 @@
 #include <asio/this_coro.hpp>
 #include <asio/use_awaitable.hpp>
 
+#if defined(_WIN32)
+// <asio/...> pulls <windows.h>/<winuser.h>, which defines MessageBox ->
+// MessageBoxA/W and renames sp::grpc::MessageBox on MSVC.
+#ifdef MessageBox
+#undef MessageBox
+#endif
+#endif
+
 #include <grpc/client.h>
 #include <grpc/descriptor.h>
 #include <grpc/status.h>
