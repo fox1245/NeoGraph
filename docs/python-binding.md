@@ -2,9 +2,9 @@
 
 **Languages:** [English](python-binding.md) | [한국어](python-binding.ko.md) | [日本語](python-binding.ja.md) | [简体中文](python-binding.zh-CN.md)
 
-`neograph-engine` is the pybind11 surface of the same C++ runtime. The wheel enables Core, LLM, Program/QuickJS, MCP and SQLite runtime durability; optional source builds expose only the components they compile.
+`neograph-engine` is the pybind11 surface of the same C++ runtime. The wheel enables Core, LLM, Program/QuickJS, MCP, dependency-free `sp_grpc` client (`neograph_engine.grpc`), verified dynamic native plugins (`load_native_plugin`), and SQLite runtime durability; optional source builds expose only the components they compile.
 
-This guide requires a wheel built against SchemaProvider SDK `0.4.7`, interface revision `7` and shared-library ABI revision `7`; install its bundled components together. Older wheels that expose `complete` use a different provider interface; they cannot run the typed examples below.
+This guide requires a wheel built against SchemaProvider SDK `0.4.8`, interface revision `7` and shared-library ABI revision `7`; install its bundled components together. Older wheels that expose `complete` use a different provider interface; they cannot run the typed examples below.
 
 ```bash
 pip install neograph-engine
@@ -939,9 +939,9 @@ Native replay, reasoning parts, raw envelopes and raw events do not enter these 
 
 The public package marks optional C++ components honestly:
 
-- `_HAVE_PROGRAM`, `_HAVE_SQLITE`, `_HAVE_POSTGRES`, `_HAVE_MCP`, `_HAVE_A2A`;
+- `_HAVE_PROGRAM`, `_HAVE_SQLITE`, `_HAVE_POSTGRES`, `_HAVE_MCP`, `_HAVE_A2A`, `_HAVE_GRPC`;
 - missing components are absent rather than emulated in Python;
-- the PyPI wheel enables Program/QuickJS, LLM, MCP and SQLite; source builds follow their CMake options.
+- the PyPI wheel enables Program/QuickJS, LLM, MCP, SQLite, the dependency-free gRPC client (`neograph_engine.grpc`), and dynamic native plugins (`load_native_plugin`); source builds follow their CMake options.
 
 ## Tests and examples
 

@@ -1,8 +1,8 @@
-<!-- neograph-i18n: source=README.md locale=zh-CN source_sha256=0f8c37fe8769283f227b104597d05522f0e912416deefdbb0e54626f8ebb4c95 -->
+<!-- neograph-i18n: source=README.md locale=zh-CN source_sha256=bef94f96d3bbb7c97adc1c41a10aac677ac33c7d68e01126cb1da260dbb2627d -->
 # NeoGraph
 
 [![CI](https://github.com/fox1245/NeoGraph/actions/workflows/ci.yml/badge.svg)](https://github.com/fox1245/NeoGraph/actions/workflows/ci.yml)
-[![Docs](https://img.shields.io/badge/docs-Doxygen%200.17.0-blue)](https://fox1245.github.io/NeoGraph/)
+[![Docs](https://img.shields.io/badge/docs-Doxygen%200.18.0-blue)](https://fox1245.github.io/NeoGraph/)
 [![PyPI](https://img.shields.io/pypi/v/neograph-engine)](https://pypi.org/project/neograph-engine/)
 [![Python](https://img.shields.io/badge/python-3.9%E2%80%933.14-blue)](pyproject.toml)
 [![C++20](https://img.shields.io/badge/C%2B%2B-20-blue)](CMakeLists.txt)
@@ -10,16 +10,16 @@
 
 **Languages:** [English](README.md) | [한국어](README.ko.md) | [日本語](README.ja.md) | [简体中文](README.zh-CN.md)
 
-NeoGraph `0.17.0` 是一个 C++20 有状态图工作流引擎与持久化智能体程序运行时（“C++ 版 LangGraph”），并附带可选的 Python（`3.9–3.14`）与 Emscripten WebAssembly 绑定。完整的 C++ 头文件参考请参阅自动生成的 [API 参考](https://fox1245.github.io/NeoGraph/)。
+NeoGraph `0.18.0` 是一个 C++20 有状态图工作流引擎与持久化智能体程序运行时（“C++ 版 LangGraph”），并附带可选的 Python（`3.9–3.14`）与 Emscripten WebAssembly 绑定。完整的 C++ 头文件参考请参阅自动生成的 [API 参考](https://fox1245.github.io/NeoGraph/)。
 
 ## 概述
 
-NeoGraph 将确定性的超步图执行（`neograph::graph`）、持久化 JavaScript/原生控制程序（`neograph::program`）与带类型的外部 LLM provider 契约（`SchemaProvider` `0.4.7`）清晰解耦：
+NeoGraph 将确定性的超步图执行（`neograph::graph`）、持久化 JavaScript/原生控制程序（`neograph::program`）与带类型的外部 LLM provider 契约（`SchemaProvider` `0.4.8`）清晰解耦：
 
-- **有状态图执行 (`neograph::graph`)**：基于带类型通道和归约器（含 `StableFirst`）的 Pregel 风格并行超步、动态 `Send` 扇出、`Command` 路由、中断与人工介入恢复、`CheckpointDurability`（`PerStep` 与 `AtBarriers`）以及时间旅行重放。
+- **有状态图执行 (`neograph::graph`)**：基于带类型通道和归约器（含 `StableFirst`）的 Pregel 风格并行超步、动态 `Send` 扇出、`Command` 路由、中断与人工介入恢复、`CheckpointDurability`（`PerStep` 与 `AtBarriers`）、时间旅行重放，以及经校验的 `NEOGRAPH_PLUGIN_ABI_V1` 动态原生插件（`NativePlugin` / `load_native_plugin`）。
 - **持久化 Storage v3 与 RefCAS**：在内存、SQLite（宿主机 `3.35+` / Linux wheel 内置 `3.54.1`）、PostgreSQL `16+` 及 Emscripten WebAssembly 存储（`SQLite NODEFS`、`PGlite`）上，支持由内置 `Zstd 1.6.0` 压缩的 Record Format v3 封装与内容寻址共享对象（`RefCAS`）。
-- **持久化 ProgramRuntime (`neograph::program`)**：由 `ProgramStore` 与 `ProgramTransitionStore` 原子比较并发布（CAS）、租约围栏与 `reconnect()`、`fork()`、`GateEvaluator`、子合成网关（`proposal -> compile -> admit -> publish`）、`ProviderCallBroker` 货币微单位预留/层级计价以及 `ProgramEventSink` 发件箱支撑的沙箱化 QuickJS ES2023 `define()` + `main()` 执行。
-- **带类型的 Provider 与智能体协议**：集成 `SchemaProvider` SDK `0.4.7`（接口修订版 7 / 共享 ABI 7、`spna3`）、`neojson v0.1.0`、`neomcp v0.4.0`（MCP `2025-11-25`..`2024-11-05` HTTP/stdio）、A2A 客户端/服务端、ACP 服务端、可选 gRPC，以及独立版 Asio `1.38.2` + `cpp-httplib 0.67.0` 异步协程。
+- **持久化 ProgramRuntime (`neograph::program`)**：由 `ProgramStore` 与 `ProgramTransitionStore` 原子比较并发布（CAS）、租约围栏与 `reconnect()`、`fork()`、`GateEvaluator`、子合成网关（`proposal -> compile -> admit -> publish`）、`ProviderCallBroker` 货币微单位预留/层级计价以及 `ProgramEventSink` 发件箱支撑的沙箱化 QuickJS ES2023 `define()` + `main()` 执行（以及 `TrustedNative` C ABI 插件绑定）。
+- **带类型的 Provider 与智能体协议**：集成 `SchemaProvider` SDK `0.4.8`（接口修订版 7 / 共享 ABI 7、`spna3`、`sp_grpc`）、`neojson v0.1.0`、`neomcp v0.4.0`（MCP `2025-11-25`..`2024-11-05` HTTP/stdio）、A2A 客户端/服务端、ACP 服务端、无依赖 schema 驱动的 gRPC 客户端（`neograph::grpc_client` / `neograph_engine.grpc`）及可选 `libgrpc++` 入站服务端，以及独立版 Asio `1.38.2` + `cpp-httplib 0.67.0` 异步协程。
 - **智能 CI 门控**：`scripts/check_ci_relevance.py` 会在仅修改文档或打包元数据的 Pull Request 上自动跳过繁重的原生、wheel 与协议互操作套件，并在涉及构建、依赖或版本改动时采用 fail-closed 策略触发完整验证。
 
 <a id="core-and-programruntime"></a>
@@ -29,16 +29,16 @@ NeoGraph 将图状态执行与持久化程序编排拆分，使每一层承担�
 
 | 层级 | 命名空间 / 模块 | 核心职责 |
 |---|---|---|
-| **Core** | `neograph::graph` (`GraphEngine`) | 已编译图拓扑校验、带类型通道与归约器（`StableFirst`）、确定性超步、`Send` / `Command`、中断/恢复、单步检查点（`PerStep` / `AtBarriers`）、`ProviderCallBroker` |
+| **Core** | `neograph::graph` (`GraphEngine`) | 已编译图拓扑校验、带类型通道与归约器（`StableFirst`）、确定性超步、`Send` / `Command`、中断/恢复、单步检查点（`PerStep` / `AtBarriers`）、`ProviderCallBroker`、`NativePlugin` C ABI v1 |
 | **ProgramRuntime** | `neograph::program` (`ProgramHost`, QuickJS) | 已准入 `ProgramVersion` 编译、QuickJS ES2023 `define()` / `main()`、原子 CAS 日志转换、租约与 `reconnect()`、`fork()`、`GateEvaluator`、子合成网关、`ProgramEventSink` |
 | **Storage v3 与编解码** | `Record Format v3`, `RefCAS`, `Zstd 1.6.0` | 不可变 format-v3 封装、去重 `RefCAS` 共享对象，以及基于内存、SQLite、PostgreSQL `16+` 和 WASM JS 宿主适配器（`NODEFS`、`PGlite`）的检查点/转换持久化 |
-| **Provider 与协议** | `neograph::llm`, `mcp`, `a2a`, `acp`, `grpc` | `SchemaProvider` `0.4.7` 带类型 `ProviderOutcome` 契约、OpenRouter 路由、Responses 留存、`neomcp v0.4.0` MCP 客户端/服务端、A2A、ACP 与可选 gRPC |
+| **Provider 与协议** | `neograph::llm`, `mcp`, `a2a`, `acp`, `grpc` | `SchemaProvider` `0.4.8` 带类型 `ProviderOutcome` 契约、OpenRouter 路由、Responses 留存、`neomcp v0.4.0` MCP 客户端/服务端、A2A、ACP、`sp_grpc` gRPC 客户端及可选 `libgrpc++` 服务端 |
 
 ## 架构
 
-这两张架构图展示了 NeoGraph `0.17.0` 的模块分层、存储与协议绑定、固定的外部依赖以及端到端 `Program` 执行生命周期。青绿色方框表示入口界面与存储后端；蓝色表示 Core 引擎、基础组件与恢复模块；紫色表示 `ProgramRuntime` 及其生命周期状态流转；灰色方框表示 NeoGraph 之外的固定外部依赖。源码位于 [`docs/images/architecture-map.tex`](docs/images/architecture-map.tex)。
+这两张架构图展示了 NeoGraph `0.18.0` 的模块分层、存储与协议绑定、固定的外部依赖以及端到端 `Program` 执行生命周期。青绿色方框表示入口界面与存储后端；蓝色表示 Core 引擎、基础组件与恢复模块；紫色表示 `ProgramRuntime` 及其生命周期状态流转；灰色方框表示 NeoGraph 之外的固定外部依赖。源码位于 [`docs/images/architecture-map.tex`](docs/images/architecture-map.tex)。
 
-![NeoGraph 0.17.0 模块、执行栈、存储与外部依赖](docs/images/architecture-map-1.svg)
+![NeoGraph 0.18.0 模块、执行栈、存储与外部依赖](docs/images/architecture-map-1.svg)
 
 ![Program 运行生命周期：准入、执行、转换、子合成与恢复](docs/images/architecture-map-2.svg)
 
@@ -109,7 +109,7 @@ cmake --build build -j
 ctest --test-dir build --output-on-failure
 ```
 
-在不联网拉取固定 GitHub 归档的离线/隔离环境下，请先将 `SchemaProvider`（`0.4.7`）安装到 `$SDK_PREFIX`，并提供 `neojson`（`v0.1.0`）与 `neomcp`（`v0.4.0`）的本地源码路径：
+在不联网拉取固定 GitHub 归档的离线/隔离环境下，请先将 `SchemaProvider`（`0.4.8`）安装到 `$SDK_PREFIX`，并提供 `neojson`（`v0.1.0`）与 `neomcp`（`v0.4.0`）的本地源码路径：
 
 ```bash
 cmake -S . -B build \
@@ -136,7 +136,7 @@ cmake --build build -j
 | `NEOGRAPH_BUILD_MCP_CLIENT` / `NEOGRAPH_BUILD_MCP_SERVER` | `ON` / `ON` | 构建基于 `neomcp` 的 MCP 客户端（`libcurl 8.5+`）与本地 MCP 服务端 |
 | `NEOGRAPH_BUILD_A2A` / `NEOGRAPH_BUILD_ACP` | `ON` / `ON` | 构建 `neograph::a2a` 与 `neograph::acp` 协议适配器及服务端 |
 | `NEOGRAPH_BUILD_POSTGRES` / `NEOGRAPH_BUILD_SQLITE` | `ON` / `ON` | 启用 PostgreSQL `16+`（`libpq`）与 SQLite `3.35+` 持久化存储 |
-| `NEOGRAPH_BUILD_PYBIND` / `NEOGRAPH_BUILD_GRPC` | `OFF` / `OFF` | 构建 `pybind11 3.1.0` Python 模块及可选的 `gRPC` 服务 |
+| `NEOGRAPH_BUILD_PYBIND` / `NEOGRAPH_BUILD_GRPC_CLIENT` / `NEOGRAPH_BUILD_GRPC` | `OFF` / `ON` / `OFF` | 构建 `pybind11 3.1.0` Python 模块、无依赖 `sp_grpc` gRPC 客户端及可选 `libgrpc++` gRPC 服务端 |
 | `NEOGRAPH_FETCH_SCHEMAPROVIDER` / `_NEOJSON` / `_NEOMCP` | `ON` | 未提供显式 `*_SOURCE_DIR` 或已安装包时下载固定修订版归档 |
 
 仓库还提供了 [scripts/verify_ci.py](scripts/verify_ci.py)，可通过显式指定 `--work-dir` 与 `--jobs` 在本地复现 CI 与打包验证关卡：
@@ -162,6 +162,7 @@ python3 scripts/verify_ci.py native-linux --work-dir build-ci --jobs auto
 | [Doxygen C++ API 参考](https://fox1245.github.io/NeoGraph/) | 托管于 GitHub Pages 的自动生成 C++ 头文件参考 |
 | [docs/README.md](docs/README.md) | 架构、协议、参考及运维文档总索引 |
 | [docs/concepts.md](docs/concepts.md) | Core 通道、归约器、边、`Send`、`Command` 与检查点 |
+| [docs/langgraph-migration.md](docs/langgraph-migration.md) | LangGraph-to-NeoGraph 迁移指南与渐进式披露智能体 `Skill` |
 | [docs/program-guide.md](docs/program-guide.md) | QuickJS ES2023 Program、转换、租约、分叉与恢复 |
 | [docs/python-binding.md](docs/python-binding.md) | Python `SchemaProvider`、带类型消息、`GraphEngine` 与 `LocalProgramHost` |
 | [docs/mcp.md](docs/mcp.md) | MCP 客户端与服务端配置、协商版本与一致性测试 |
@@ -171,6 +172,7 @@ python3 scripts/verify_ci.py native-linux --work-dir build-ci --jobs auto
 | [docs/ABI_POLICY.md](docs/ABI_POLICY.md) | ABI 兼容性、共享库代际与平台支持范围 |
 | [docs/troubleshooting.md](docs/troubleshooting.md) | 离线 CMake 参数、平台/WASM 范围与运行时诊断 |
 | [examples/README.md](examples/README.md) | C++ 示例程序 |
+| [examples/native_plugins/README.md](examples/native_plugins/README.md) | 原生 C ABI v1 动态插件模板（C++、Rust `cdylib`） |
 | [bindings/python/examples/README.md](bindings/python/examples/README.md) | Python 带类型 provider、图与实战示例 |
 | [benchmarks/README.md](benchmarks/README.md) | 基准测试套件、A/B 关卡方法与运行器校准 |
 | [CHANGELOG.md](CHANGELOG.md) | 发布历史与变更日志 |

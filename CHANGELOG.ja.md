@@ -1,4 +1,4 @@
-<!-- neograph-i18n: source=CHANGELOG.md locale=ja source_sha256=139dbe704054ac1f4c74b15e227d754e261554f85ded6c48357ee13b94cd57f9 -->
+<!-- neograph-i18n: source=CHANGELOG.md locale=ja source_sha256=1bba920976937d9d20814714061c8292081622776eb1ef3b9205f915ec990613 -->
 # 変更履歴
 
 **Languages:** [English](CHANGELOG.md) | [한국어](CHANGELOG.ko.md) | [日本語](CHANGELOG.ja.md) | [简体中文](CHANGELOG.zh-CN.md)
@@ -13,7 +13,20 @@ NeoGraph に対するすべての重要な変更は、このファイルに記�
 
 ## [未リリース]
 
+## [0.18.0] - 2026-12-12
+
 ### 追加
+- **依存関係なしの `SchemaProvider::grpc` クライアント（`SchemaProvider` `0.4.8`）および Python `neograph_engine.grpc` バインディング。**
+  - 固定している `SchemaProvider` SDK を `0.4.7` から `0.4.8`（`cmake/NeoGraphSchemaProvider.cmake` のコミット `3fd5fa6b4f7f1d232979df3fe67da7a19c5d6147`、インターフェースリビジョン `7` / 共有 ABI `7`、`sp_grpc` を追加）にアップグレードしました。Python wheel には、対応する SDK ランタイム共有ライブラリ 8 個（`core`、`json`、`descriptor`、`codecs`、`wire`、`grpc`、`transport`、`runtime`）すべてが同梱されます。
+  - `libgrpc++` や `libprotobuf` のランタイム依存なしで `SchemaProvider::grpc` と埋め込み NeoGraph スキーマバンドル（`proto/neograph.grpc-bundle.json`、`scripts/embed_grpc_bundle.py`）上に構築された常時利用可能な `neograph::grpc_client` CMake ターゲット（`neograph::grpc` 名前空間：`GrpcGraphClient`、`GrpcRemoteTool`、`GrpcTool`、`GrpcCheckpointStore`、`GrpcClientOptions`、`GrpcToolConfig`、`GrpcToolJsonOptions`、`GrpcWireMode`）を追加しました。オプションの `libgrpc++` インバウンドサーバー（`make_graph_service`、`run_server`、`make_tool_service`、`run_tool_server`、`make_checkpoint_service`、`run_checkpoint_server`）は引き続き `NEOGRAPH_BUILD_GRPC=ON` の背後に保持されます。
+  - 配布 wheel および `NEOGRAPH_BUILD_PYBIND=ON` のソースビルドで Python `neograph_engine.grpc` サブモジュール（および `neograph_engine` トップレベルの再エクスポート）を公開しました。
+- **Core、Program、Python 向けの統合純粋 C 動的ネイティブプラグインローダー（`NEOGRAPH_PLUGIN_ABI_V1`）。**
+  - [`<neograph/plugin_abi.h>`](include/neograph/plugin_abi.h)（`neograph_plugin_entry_v1`、`NEOGRAPH_PLUGIN_ABI_V1`、`abi_version` と `struct_size` を持つ 64 ビット自然アライン C99/C11 v1 構造体）、`<neograph/plugin.h>`（`neograph::NativePlugin`、`neograph::NativePluginTool`、`NativePluginOptions`、`NativePluginInfo`、`NativePluginNodeInfo`、`NativePluginToolInfo`、`NativePluginUnavailable`、`NATIVE_PLUGINS_AVAILABLE`）、`<neograph/program/native_plugin.h>`（`TrustedNative` Program 向け `load_plugin_native_control`、`make_plugin_native_manifest`）を追加しました。ホストは `RTLD_LOCAL` の `dlopen` / `LoadLibraryExW` の前に正規化ファイルパスと任意/必須の SHA-256 ダイジェストを検証し、ファクトリ・コンパイル済みノード・ツール・実行中ワーカー呼び出し・Program バインディング全体で共有モジュールリースを保持し、`CancelToken` による協調的キャンセルを伝播します。
+  - Python の `load_native_plugin`、`NativePlugin`、`NativePluginTool`、`NativePluginOptions`、`NativePluginInfo`、`NativePluginNodeInfo`、`NativePluginToolInfo`、`NativePluginUnavailable`、`NATIVE_PLUGINS_AVAILABLE`、`NATIVE_PLUGIN_ABI_VERSION`、`NATIVE_PLUGIN_ENTRY_SYMBOL` を公開しました（WebAssembly では `NATIVE_PLUGINS_AVAILABLE` が `False` となり、`NativePluginUnavailable` で fail closed します）。
+  - C++20（[`examples/native_plugins/cpp_plugin/plugin.cpp`](examples/native_plugins/cpp_plugin/plugin.cpp)）およびゼロ依存 Rust `cdylib`（[`examples/native_plugins/rust_plugin/src/lib.rs`](examples/native_plugins/rust_plugin/src/lib.rs)）のテンプレートを追加し、4 言語の [`examples/native_plugins/README.md`](examples/native_plugins/README.md) と [`docs/ABI_POLICY.md`](docs/ABI_POLICY.md) の C ABI v1 契約とあわせて整備しました。
+- **公式の LangGraph-to-NeoGraph マイグレーション `Skill` および 4 言語マイグレーションガイド。**
+  - 4 つのモジュール式リファレンスプレイブック（`concept-mapping`、`python-migration`、`native-and-program-migration`、`gotchas-and-parity-checklist`、各 EN/KO/JA/ZH-CN）を備えた段階的開示（Progressive Disclosure）型エージェント `Skill` [`skills/langgraph-to-neograph-migration/SKILL.md`](skills/langgraph-to-neograph-migration/SKILL.md) を追加し、`pyproject.toml` を通じて Python ソース配布物（sdist）に同梱しました。
+  - 韓国語・日本語・簡体字中国語訳付きの [`docs/langgraph-migration.md`](docs/langgraph-migration.md) を追加し、[`docs/README.md`](docs/README.md) と [`README.md`](README.md) に索引付けしました。
 - **4つのエンジン不変量サーフェスに対する Python バインディングのパリティ対応。**
   - **Program の副作用調整（Reconciliation）:** `LocalProgramHost.reconcile(...)` および `reconcile_async(...)`、`ProgramEffectIdempotency`、`ProgramEffectReconciliation`（`None_`、`Completed`、`Failed`、`Unknown`）、および `ProgramPendingEffect` プロパティ（`idempotency`、`reconciliation`、`reconciled_result`、`core_node`、`core_interrupt_value`）。
   - **PostgreSQL による Program 永続化:** `NEOGRAPH_BUILD_POSTGRES=ON` でビルドした際の `PostgresProgramStore`（`PostgreSQLProgramStore`）、`PostgresProgramTransitionStore`（`PostgreSQLProgramTransitionStore`）、および `LocalProgramHost(..., postgres_connection_string=...)`（`sqlite_directory` とは相互排他）。

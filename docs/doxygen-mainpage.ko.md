@@ -1,9 +1,9 @@
-<!-- neograph-i18n: source=docs/doxygen-mainpage.md locale=ko source_sha256=d318de191e05615a1ac876440de7d1fcc048276d39c8ca92b54685f925d6887e -->
+<!-- neograph-i18n: source=docs/doxygen-mainpage.md locale=ko source_sha256=b9ddabff3df6d7aa6a0ade4d8bcc2dd3e5042332191c70fd7fe024f56148207a -->
 # NeoGraph C++ API 레퍼런스 {#mainpage}
 
 **Languages:** [English](doxygen-mainpage.md) | [한국어](doxygen-mainpage.ko.md) | [日本語](doxygen-mainpage.ja.md) | [简体中文](doxygen-mainpage.zh-CN.md)
 
-NeoGraph `0.17.0`은 상태 유지 그래프 워크플로와 내구성 있는 에이전트 프로그램 런타임을 제공하는 C++20 라이브러리("C++용 LangGraph")이며, 선택적 Python(`3.9–3.14`) 및 Emscripten WebAssembly 바인딩을 지원합니다. 이 사이트는 `include/neograph/`의 공개 C++ 헤더를 바탕으로 **자동 생성한 레퍼런스**입니다.
+NeoGraph `0.18.0`은 상태 유지 그래프 워크플로와 내구성 있는 에이전트 프로그램 런타임을 제공하는 C++20 라이브러리("C++용 LangGraph")이며, 선택적 Python(`3.9–3.14`) 및 Emscripten WebAssembly 바인딩을 지원합니다. 이 사이트는 `include/neograph/`의 공개 C++ 헤더를 바탕으로 **자동 생성한 레퍼런스**입니다.
 
 ## 시작하기
 
@@ -13,6 +13,7 @@ NeoGraph를 처음 쓴다면 **설명 위주의 문서를 먼저 읽으세요**.
 |---|---|
 | NeoGraph 개요, 아키텍처, 빌드 설정 | [README](https://github.com/fox1245/NeoGraph#readme) |
 | 기본 개념 — Core 채널, 리듀서, 엣지, `Send`, `Command` | [핵심 개념](https://github.com/fox1245/NeoGraph/blob/master/docs/concepts.md) |
+| LangGraph 마이그레이션 (Python, JS/WASM, C ABI 플러그인, gRPC) | [LangGraph 마이그레이션 가이드](https://github.com/fox1245/NeoGraph/blob/master/docs/langgraph-migration.md) |
 | 내구성 있는 QuickJS Program, 전환, 리스, 포크, 리플레이 | [Program 가이드](https://github.com/fox1245/NeoGraph/blob/master/docs/program-guide.md) |
 | Python 바인딩 (`SchemaProvider`, `Graph`, `LocalProgramHost`) | [Python 바인딩 가이드](https://github.com/fox1245/NeoGraph/blob/master/docs/python-binding.md) |
 | MCP, A2A, ACP 프로토콜 연동 | [MCP 가이드](https://github.com/fox1245/NeoGraph/blob/master/docs/mcp.md) |
@@ -23,9 +24,9 @@ NeoGraph를 처음 쓴다면 **설명 위주의 문서를 먼저 읽으세요**.
 
 ## 아키텍처
 
-모듈, 저장소 백엔드(Record Format v3 + `RefCAS` + 포함된 `Zstd 1.6.0`), 외부 의존성(`SchemaProvider` 0.4.7, `neojson` v0.1.0, `neomcp` v0.4.0) 및 내구성 있는 `Program` 수명 주기([TikZ 원본](https://github.com/fox1245/NeoGraph/blob/master/docs/images/architecture-map.tex)):
+모듈, 저장소 백엔드(Record Format v3 + `RefCAS` + 포함된 `Zstd 1.6.0`), 외부 의존성(`SchemaProvider` 0.4.8, `neojson` v0.1.0, `neomcp` v0.4.0) 및 내구성 있는 `Program` 수명 주기([TikZ 원본](https://github.com/fox1245/NeoGraph/blob/master/docs/images/architecture-map.tex)):
 
-![NeoGraph 0.17.0 모듈, 실행 스택, 저장소 및 외부 의존성](images/architecture-map-1.svg)
+![NeoGraph 0.18.0 모듈, 실행 스택, 저장소 및 외부 의존성](images/architecture-map-1.svg)
 
 ![Program 실행 수명 주기: 승인, 실행, 전환, 자식 합성 및 복구](images/architecture-map-2.svg)
 
@@ -42,7 +43,7 @@ using namespace neograph::graph;
 
 하위 네임스페이스는 다음과 같습니다.
 
-- `neograph`                  — 기본 타입(`Provider`, `Tool`, `ChatMessage`, 훅, strict 런타임, 테넌트 저장소)
+- `neograph`                  — 기본 타입(`Provider`, `Tool`, `ChatMessage`, `NativePlugin` / `NEOGRAPH_PLUGIN_ABI_V1`, 훅, strict 런타임, 테넌트 저장소)
 - `neograph::graph`           — `GraphEngine`, 채널/리듀서(`StableFirst`), 노드, 체크포인트, `ProviderCallBroker`
 - `neograph::program`         — QuickJS ES2023 `ProgramRuntime`, `ProgramStore`, `ProgramTransitionStore`, `GateEvaluator`, 자식 합성
 - `neograph::llm`             — `SchemaProvider`, `Agent`, 타입 기반 SDK 런타임
@@ -50,7 +51,7 @@ using namespace neograph::graph;
 - `neograph::harness`         — Harness 계약 기본 요소
 - `neograph::a2a`             — Agent-to-Agent(A2A) 클라이언트, 서버, 협업 어댑터
 - `neograph::acp`             — Agent Client Protocol(ACP) 서버 및 HTTP 전송 계층
-- `neograph::grpc`            — 선택적 gRPC `GraphService`, 체크포인트 저장소, 도구 서비스
+- `neograph::grpc`            — 의존성 없는 `SchemaProvider::grpc` 클라이언트(`neograph::grpc_client`: `GrpcGraphClient`, `GrpcRemoteTool`, `GrpcTool`, `GrpcCheckpointStore`)와 선택적 `libgrpc++` 인바운드 서버(`GraphService`, `ToolService`)
 - `neograph::async`           — 코루틴 및 독립형 Asio `io_context` 기반 HTTP/HTTPS/WS/SSE 인프라
 - `neograph::observability`   — 추적, 메트릭, 런타임 이벤트 sink
 - `neograph::tenant`          — 테넌트별 격리 및 리소스 회계
@@ -85,7 +86,7 @@ provider 호출은 `sp::runtime::Result`를 반환합니다. 이는 `sp::Complet
 
 wire 증거는 계열이 제공하는 선택 사항입니다. `sp::Completion::wire_envelope`는 null일 수 있습니다(Python에서는 `ProviderCompletion.wire_envelope`가 `None`입니다). 버퍼링 방식 Chat은 현재 전체 응답 JSON을 `raw_events`에 `type == "chat.completion"`인 `RawWire`로 보관하며, 문서는 `payload`에 들어 있고 `wire_envelope`는 null로 둡니다. 증거는 계열이 보관하는 위치에서 읽어야 하며, 대체 envelope를 만들어 내지 않습니다. 네이티브 continuation과 raw 버퍼는 보호되는 증거로 남으며 트레이스 payload에서는 제외됩니다.
 
-이 변경은 0.16 이전 API와 소스 호환 및 바이너리 호환을 모두 깨뜨립니다. 모든 C++ 소비자와 사용자 정의 provider를 새 헤더·라이브러리에 맞춰 다시 컴파일해야 합니다. `CompletionParams`, `ChatCompletion`, `CompletionProvider`, `OpenAIProvider`, `RateLimitedProvider`, `SchemaPrimitiveRegistry`, descriptor 인터프리터, Responses WebSocket 경로는 제거되었고 별칭이나 호환용 브리지도 없습니다. 고정된 SDK 대상은 `0.4.7` 알파(인터페이스 리비전 7 / 공유 ABI 7, `spna3`, out-of-line 기능 검사)입니다. 알파는 안정 API를 약속하지 않습니다.
+이 변경은 0.16 이전 API와 소스 호환 및 바이너리 호환을 모두 깨뜨립니다. 모든 C++ 소비자와 사용자 정의 provider를 새 헤더·라이브러리에 맞춰 다시 컴파일해야 합니다. `CompletionParams`, `ChatCompletion`, `CompletionProvider`, `OpenAIProvider`, `RateLimitedProvider`, `SchemaPrimitiveRegistry`, descriptor 인터프리터, Responses WebSocket 경로는 제거되었고 별칭이나 호환용 브리지도 없습니다. 고정된 SDK 대상은 `0.4.8` 알파(인터페이스 리비전 7 / 공유 ABI 7, `spna3`, `sp_grpc`, out-of-line 기능 검사)입니다. 알파는 안정 API를 약속하지 않습니다.
 
 Python에서는 `SchemaProvider(ValidatedDescriptor, ProviderRuntimeOptions, SchemaProviderDefaults)`와 `make_provider_request`를 쓰고, 메시지는 타입이 있는 `ProviderMessage` 파트로 만듭니다. `prepare`는 `PreparedProviderRequest`를 반환하고, `dispatch`는 이를 한 번만 소비합니다. `invoke`는 요청을 준비하고 dispatch까지 합니다. `ProviderOutcome`은 변경할 수 없는 completion/failure/partial 뷰를 보존하며, 알 수 없는 사용량은 `None`입니다. 그래프의 `ChatMessage`는 별도의 편의 타입이며 provider 메시지의 별칭이 아닙니다. 블로킹 provider 호출은 GIL을 놓습니다. Python 비동기 호출자는 `asyncio.to_thread`를 쓸 수 있습니다. 생성자, 오류, 제한 사항은 [`Python 바인딩 가이드`](https://github.com/fox1245/NeoGraph/blob/master/docs/python-binding.md)를 참고하세요.
 

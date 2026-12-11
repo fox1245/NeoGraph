@@ -1,7 +1,7 @@
 # NeoGraph
 
 [![CI](https://github.com/fox1245/NeoGraph/actions/workflows/ci.yml/badge.svg)](https://github.com/fox1245/NeoGraph/actions/workflows/ci.yml)
-[![Docs](https://img.shields.io/badge/docs-Doxygen%200.17.0-blue)](https://fox1245.github.io/NeoGraph/)
+[![Docs](https://img.shields.io/badge/docs-Doxygen%200.18.0-blue)](https://fox1245.github.io/NeoGraph/)
 [![PyPI](https://img.shields.io/pypi/v/neograph-engine)](https://pypi.org/project/neograph-engine/)
 [![Python](https://img.shields.io/badge/python-3.9%E2%80%933.14-blue)](pyproject.toml)
 [![C++20](https://img.shields.io/badge/C%2B%2B-20-blue)](CMakeLists.txt)
@@ -9,16 +9,16 @@
 
 **Languages:** [English](README.md) | [한국어](README.ko.md) | [日本語](README.ja.md) | [简体中文](README.zh-CN.md)
 
-NeoGraph `0.17.0` is a C++20 stateful graph workflow engine and durable agent program runtime ("LangGraph for C++"), with optional Python (`3.9–3.14`) and Emscripten WebAssembly bindings. See the generated [API reference](https://fox1245.github.io/NeoGraph/) for complete C++ header documentation.
+NeoGraph `0.18.0` is a C++20 stateful graph workflow engine and durable agent program runtime ("LangGraph for C++"), with optional Python (`3.9–3.14`) and Emscripten WebAssembly bindings. See the generated [API reference](https://fox1245.github.io/NeoGraph/) for complete C++ header documentation.
 
 ## Overview
 
-NeoGraph separates deterministic superstep graph execution (`neograph::graph`) from durable JavaScript/native control programs (`neograph::program`) and typed external LLM provider contracts (`SchemaProvider` `0.4.7`):
+NeoGraph separates deterministic superstep graph execution (`neograph::graph`) from durable JavaScript/native control programs (`neograph::program`) and typed external LLM provider contracts (`SchemaProvider` `0.4.8`):
 
-- **Stateful Graph Execution (`neograph::graph`)**: Pregel-style parallel supersteps over typed channels and reducers (including `StableFirst`), dynamic `Send` fan-out, `Command` routing, interrupts and human-in-the-loop resume, `CheckpointDurability` (`PerStep` and `AtBarriers`), and time-travel replay.
+- **Stateful Graph Execution (`neograph::graph`)**: Pregel-style parallel supersteps over typed channels and reducers (including `StableFirst`), dynamic `Send` fan-out, `Command` routing, interrupts and human-in-the-loop resume, `CheckpointDurability` (`PerStep` and `AtBarriers`), time-travel replay, and verified `NEOGRAPH_PLUGIN_ABI_V1` dynamic native plugins (`NativePlugin` / `load_native_plugin`).
 - **Durable Storage v3 & RefCAS**: Record Format v3 envelopes and shared content-addressed blobs (`RefCAS`) compressed with vendored `Zstd 1.6.0` across In-Memory, SQLite (`3.35+` host / `3.54.1` bundled in Linux wheels), PostgreSQL `16+`, and Emscripten WebAssembly stores (`SQLite NODEFS`, `PGlite`).
-- **Durable ProgramRuntime (`neograph::program`)**: Sandboxed QuickJS ES2023 `define()` + `main()` execution backed by `ProgramStore` and `ProgramTransitionStore` atomic compare-and-publish (CAS), lease fencing and `reconnect()`, `fork()`, `GateEvaluator`, child synthesis gateway (`proposal -> compile -> admit -> publish`), `ProviderCallBroker` monetary microunit holds/tiers, and `ProgramEventSink` outboxes.
-- **Typed Providers & Agent Protocols**: `SchemaProvider` SDK `0.4.7` (interface revision 7 / shared ABI 7, `spna3`), `neojson v0.1.0`, `neomcp v0.4.0` (MCP `2025-11-25`..`2024-11-05` HTTP/stdio), A2A client/server, ACP server, optional gRPC, and standalone Asio `1.38.2` + `cpp-httplib 0.67.0` async coroutines.
+- **Durable ProgramRuntime (`neograph::program`)**: Sandboxed QuickJS ES2023 `define()` + `main()` execution (and `TrustedNative` C ABI plugin bindings) backed by `ProgramStore` and `ProgramTransitionStore` atomic compare-and-publish (CAS), lease fencing and `reconnect()`, `fork()`, `GateEvaluator`, child synthesis gateway (`proposal -> compile -> admit -> publish`), `ProviderCallBroker` monetary microunit holds/tiers, and `ProgramEventSink` outboxes.
+- **Typed Providers & Agent Protocols**: `SchemaProvider` SDK `0.4.8` (interface revision 7 / shared ABI 7, `spna3`, `sp_grpc`), `neojson v0.1.0`, `neomcp v0.4.0` (MCP `2025-11-25`..`2024-11-05` HTTP/stdio), A2A client/server, ACP server, dependency-free schema-driven gRPC client (`neograph::grpc_client` / `neograph_engine.grpc`) plus optional `libgrpc++` inbound servers, and standalone Asio `1.38.2` + `cpp-httplib 0.67.0` async coroutines.
 - **Selective CI Gating**: `scripts/check_ci_relevance.py` skips heavy native, wheel, and protocol-interop suites on documentation-only or packaging-metadata-only pull requests while failing closed on build, dependency, or version changes.
 
 ## Core and ProgramRuntime
@@ -27,16 +27,16 @@ NeoGraph splits graph state execution from durable program orchestration so each
 
 | Layer | Namespace / Module | Core Responsibilities |
 |---|---|---|
-| **Core** | `neograph::graph` (`GraphEngine`) | Compiled graph topology validation, typed channels and reducers (`StableFirst`), deterministic supersteps, `Send` / `Command`, interrupt/resume, step checkpoints (`PerStep` / `AtBarriers`), `ProviderCallBroker` |
+| **Core** | `neograph::graph` (`GraphEngine`) | Compiled graph topology validation, typed channels and reducers (`StableFirst`), deterministic supersteps, `Send` / `Command`, interrupt/resume, step checkpoints (`PerStep` / `AtBarriers`), `ProviderCallBroker`, `NativePlugin` C ABI v1 |
 | **ProgramRuntime** | `neograph::program` (`ProgramHost`, QuickJS) | Admitted `ProgramVersion` compilation, QuickJS ES2023 `define()` / `main()`, atomic CAS journal transitions, leases & `reconnect()`, `fork()`, `GateEvaluator`, child synthesis gateway, `ProgramEventSink` |
 | **Storage v3 & Codecs** | `Record Format v3`, `RefCAS`, `Zstd 1.6.0` | Immutable format-v3 envelopes, deduplicated `RefCAS` shared blobs, checkpoint/transition persistence on In-Memory, SQLite, PostgreSQL `16+`, and WASM JS host adapters (`NODEFS`, `PGlite`) |
-| **Providers & Protocols** | `neograph::llm`, `mcp`, `a2a`, `acp`, `grpc` | `SchemaProvider` `0.4.7` typed `ProviderOutcome` contracts, OpenRouter routing, Responses retention, `neomcp v0.4.0` MCP client/server, A2A, ACP, optional gRPC |
+| **Providers & Protocols** | `neograph::llm`, `mcp`, `a2a`, `acp`, `grpc` | `SchemaProvider` `0.4.8` typed `ProviderOutcome` contracts, OpenRouter routing, Responses retention, `neomcp v0.4.0` MCP client/server, A2A, ACP, `sp_grpc` gRPC client and optional `libgrpc++` server |
 
 ## Architecture
 
-The two architecture maps show NeoGraph `0.17.0` module layering, storage/protocol bindings, external pinned dependencies, and the end-to-end `Program` execution lifecycle. Teal boxes mark entry surfaces and storage backends; blue marks Core engine, foundation, and recovery components; purple marks `ProgramRuntime` and its lifecycle transitions; grey boxes mark pinned external dependencies outside NeoGraph. Generated from [`docs/images/architecture-map.tex`](docs/images/architecture-map.tex).
+The two architecture maps show NeoGraph `0.18.0` module layering, storage/protocol bindings, external pinned dependencies, and the end-to-end `Program` execution lifecycle. Teal boxes mark entry surfaces and storage backends; blue marks Core engine, foundation, and recovery components; purple marks `ProgramRuntime` and its lifecycle transitions; grey boxes mark pinned external dependencies outside NeoGraph. Generated from [`docs/images/architecture-map.tex`](docs/images/architecture-map.tex).
 
-![NeoGraph 0.17.0 modules, execution stack, storage, and external dependencies](docs/images/architecture-map-1.svg)
+![NeoGraph 0.18.0 modules, execution stack, storage, and external dependencies](docs/images/architecture-map-1.svg)
 
 ![Program run lifecycle: admission, execution, transitions, child synthesis, and recovery](docs/images/architecture-map-2.svg)
 
@@ -106,7 +106,7 @@ cmake --build build -j
 ctest --test-dir build --output-on-failure
 ```
 
-For air-gapped or offline builds without fetching pinned GitHub archives, pre-install `SchemaProvider` (`0.4.7`) into `$SDK_PREFIX` and supply local checkouts of `neojson` (`v0.1.0`) and `neomcp` (`v0.4.0`):
+For air-gapped or offline builds without fetching pinned GitHub archives, pre-install `SchemaProvider` (`0.4.8`) into `$SDK_PREFIX` and supply local checkouts of `neojson` (`v0.1.0`) and `neomcp` (`v0.4.0`):
 
 ```bash
 cmake -S . -B build \
@@ -133,7 +133,7 @@ Key CMake configuration options (`CMakeLists.txt` and `cmake/*.cmake`):
 | `NEOGRAPH_BUILD_MCP_CLIENT` / `NEOGRAPH_BUILD_MCP_SERVER` | `ON` / `ON` | Build `neomcp`-backed MCP client (`libcurl 8.5+`) and local MCP servers |
 | `NEOGRAPH_BUILD_A2A` / `NEOGRAPH_BUILD_ACP` | `ON` / `ON` | Build `neograph::a2a` and `neograph::acp` protocol adapters and servers |
 | `NEOGRAPH_BUILD_POSTGRES` / `NEOGRAPH_BUILD_SQLITE` | `ON` / `ON` | Enable PostgreSQL `16+` (`libpq`) and SQLite `3.35+` durable stores |
-| `NEOGRAPH_BUILD_PYBIND` / `NEOGRAPH_BUILD_GRPC` | `OFF` / `OFF` | Build `pybind11 3.1.0` Python module and optional `gRPC` services |
+| `NEOGRAPH_BUILD_PYBIND` / `NEOGRAPH_BUILD_GRPC_CLIENT` / `NEOGRAPH_BUILD_GRPC` | `OFF` / `ON` / `OFF` | Build `pybind11 3.1.0` Python module, dependency-free `sp_grpc` gRPC client, and optional `libgrpc++` gRPC servers |
 | `NEOGRAPH_FETCH_SCHEMAPROVIDER` / `_NEOJSON` / `_NEOMCP` | `ON` | Fetch revision-pinned archives when explicit `*_SOURCE_DIR` / `find_package` is absent |
 
 The repository also provides [scripts/verify_ci.py](scripts/verify_ci.py) to mirror local and CI verification gates with an explicit `--work-dir` and `--jobs`:
@@ -158,6 +158,7 @@ python3 scripts/verify_ci.py native-linux --work-dir build-ci --jobs auto
 | [Doxygen C++ API Reference](https://fox1245.github.io/NeoGraph/) | Generated C++ header reference hosted on GitHub Pages |
 | [docs/README.md](docs/README.md) | Complete index of architecture, protocol, reference, and operational docs |
 | [docs/concepts.md](docs/concepts.md) | Core channels, reducers, edges, `Send`, `Command`, and checkpoints |
+| [docs/langgraph-migration.md](docs/langgraph-migration.md) | LangGraph-to-NeoGraph migration guide and progressive-disclosure agent `Skill` |
 | [docs/program-guide.md](docs/program-guide.md) | QuickJS ES2023 Programs, transitions, leases, fork, and recovery |
 | [docs/python-binding.md](docs/python-binding.md) | Python `SchemaProvider`, typed messages, `GraphEngine`, and `LocalProgramHost` |
 | [docs/mcp.md](docs/mcp.md) | MCP client and server setup, negotiated revisions, and conformance |
@@ -167,6 +168,7 @@ python3 scripts/verify_ci.py native-linux --work-dir build-ci --jobs auto
 | [docs/ABI_POLICY.md](docs/ABI_POLICY.md) | ABI compatibility, shared library generation, and platform scope |
 | [docs/troubleshooting.md](docs/troubleshooting.md) | Offline CMake flags, platform/WASM scope, and runtime diagnostics |
 | [examples/README.md](examples/README.md) | C++ example programs |
+| [examples/native_plugins/README.md](examples/native_plugins/README.md) | Native C ABI v1 dynamic plugin templates (C++, Rust `cdylib`) |
 | [bindings/python/examples/README.md](bindings/python/examples/README.md) | Python typed provider, graph, and cookbook examples |
 | [benchmarks/README.md](benchmarks/README.md) | Benchmark suites, A/B gate methodology, and runner calibration |
 | [CHANGELOG.md](CHANGELOG.md) | Release history and changelog |

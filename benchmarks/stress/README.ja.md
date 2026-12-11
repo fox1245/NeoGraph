@@ -1,4 +1,4 @@
-<!-- neograph-i18n: source=benchmarks/stress/README.md locale=ja source_sha256=f7a15aaca1baeb2b351db5d8ddc6d21ee72900eb1f2b8f705eca3b09c0011c72 -->
+<!-- neograph-i18n: source=benchmarks/stress/README.md locale=ja source_sha256=87178794072dfd0a37a3a5ea84177f47c7be0bf8d3164169be016865fdf7c954 -->
 # NeoGraphの持続的な並行実行のストレスベンチマーク
 
 **Languages:** [English](README.md) | [한국어](README.ko.md) | [日本語](README.ja.md) | [简体中文](README.zh-CN.md)
@@ -16,7 +16,7 @@ Windowsではプロセスのワーキングセットのカウンターを、Linu
 ## ビルドと実行
 
 外部のSchemaProvider SDKをインストールし、そのプレフィックスを設定します。LLMとオプションのNeoGraphのlibcurlバックエンドを無効にしても、Coreには `SchemaProvider::runtime` が必要です。プレフィックスの代わりに、`NEOGRAPH_SCHEMAPROVIDER_SOURCE_DIR` で、SDKのソースのチェックアウトを明示的に指定することもできます。そのビルドには、C++20、Python、libcurl 7.88以上、OpenSSL Cryptoが必要です。依存関係とプラットフォームの制約については、[ビルドガイド](../../README.md)を参照してください。このレシピは、ネットワークからの取得と、使わないNeoGraphの統合を無効にします。
-NeoGraph `0.16.0` では、alpha SDK `0.4.7`（インターフェースのリビジョンと共有世代は7）を使い、それに合ったヘッダーとライブラリーで再ビルドしてください。
+NeoGraph `0.18.0` では、SchemaProvider SDK `0.4.8`（インターフェースのリビジョンと共有世代は7）を使い、それに合ったヘッダーとライブラリーで再ビルドしてください。
 
 ```bash
 # Set SCHEMAPROVIDER_PREFIX to the installed SDK prefix.

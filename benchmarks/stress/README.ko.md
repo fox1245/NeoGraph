@@ -1,4 +1,4 @@
-<!-- neograph-i18n: source=benchmarks/stress/README.md locale=ko source_sha256=f7a15aaca1baeb2b351db5d8ddc6d21ee72900eb1f2b8f705eca3b09c0011c72 -->
+<!-- neograph-i18n: source=benchmarks/stress/README.md locale=ko source_sha256=87178794072dfd0a37a3a5ea84177f47c7be0bf8d3164169be016865fdf7c954 -->
 # NeoGraph 지속 동시 실행 스트레스 벤치마크
 
 **Languages:** [English](README.md) | [한국어](README.ko.md) | [日本語](README.ja.md) | [简体中文](README.zh-CN.md)
@@ -16,7 +16,7 @@ Windows에서는 프로세스의 working-set 카운터를, Linux에서는 `/proc
 ## 빌드와 실행
 
 외부 SchemaProvider SDK를 설치하고 prefix를 지정합니다. LLM과 NeoGraph의 선택적 libcurl 백엔드를 꺼도 Core에는 `SchemaProvider::runtime`이 필요합니다. prefix 대신 `NEOGRAPH_SCHEMAPROVIDER_SOURCE_DIR`로 SDK 소스 체크아웃을 직접 지정할 수도 있습니다. 이 경우 SDK 빌드에는 C++20, Python, libcurl 7.88 이상, OpenSSL Crypto가 필요합니다. 의존성과 플랫폼 제약은 [빌드 가이드](../../README.md)를 참고하세요. 아래 명령은 네트워크 다운로드와 쓰지 않는 NeoGraph 통합 기능을 끕니다.
-NeoGraph `0.16.0`에는 알파 SDK `0.4.7`, 인터페이스 리비전/공유 라이브러리 세대 7을 쓰고, 맞는 헤더와 라이브러리로 다시 빌드해야 합니다.
+NeoGraph `0.18.0`에는 SchemaProvider SDK `0.4.8`, 인터페이스 리비전/공유 라이브러리 세대 7을 쓰고, 맞는 헤더와 라이브러리로 다시 빌드해야 합니다.
 
 ```bash
 # Set SCHEMAPROVIDER_PREFIX to the installed SDK prefix.
