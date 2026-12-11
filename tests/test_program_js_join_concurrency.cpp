@@ -934,11 +934,9 @@ TEST(ProgramJsJoinConcurrencyTest, JavaScriptJoinOnHostLoopDeterministicSchedule
     std::exception_ptr           resumed_error;
     std::optional<ProgramResult> resumed_res;
     hosted.loop.spawn(
-        [&]() -> asio::awaitable<ProgramResult> {
-            co_return co_await runtime->resume_async(
-                JoinTestHarness::kOwner, paused.run_id(),
-                make_resume(paused, "ok", "trace-host-reconcile-resume"));
-        }(),
+        runtime->resume_async(
+            JoinTestHarness::kOwner, paused.run_id(),
+            make_resume(paused, "ok", "trace-host-reconcile-resume")),
         [&](std::exception_ptr e, ProgramResult value) {
             resumed_error = e;
             if (!e) resumed_res = std::move(value);

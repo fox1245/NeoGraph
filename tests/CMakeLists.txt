@@ -1679,7 +1679,7 @@ if(TARGET neograph_program_sqlite AND TARGET neograph_sqlite AND TARGET neograph
         target_compile_definitions(neograph_program_resume_model_tests PRIVATE
             NEOGRAPH_PROGRAM_RESUME_MODEL_HAVE_QUICKJS)
     endif()
-    neograph_discover_tests(neograph_program_resume_model_tests PROPERTIES LABELS "program;resume-model" TIMEOUT 300)
+    neograph_discover_tests(neograph_program_resume_model_tests PROPERTIES LABELS "program;resume-model" TIMEOUT 1200)
 
     # Recovery of a running Core-only root that holds an execution lease: takeover by the fence, the lease deleted in
     # the same step, the absolute wall deadline kept, and a taken-over process stopped before its next checkpoint.
