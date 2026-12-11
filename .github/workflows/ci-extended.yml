@@ -211,11 +211,22 @@ jobs:
           if-no-files-found: error
           retention-days: 90
 
-  # Observed 76-108 minutes on hosted runners (build and serial ctest both vary by about 40%
-  # between days); the limit keeps headroom for a slow day without failing the nightly run.
+  # Sharded into 7 parallel runners (core/Python/examples plus 6 GTest shards) so
+  # serialized PostgreSQL suites and static ASan binaries stay ~25-38 minutes per shard.
   sanitizer-test:
     runs-on: ubuntu-24.04
-    timeout-minutes: 180
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        shard:
+          - core-python-examples
+          - gtest-1/6
+          - gtest-2/6
+          - gtest-3/6
+          - gtest-4/6
+          - gtest-5/6
+          - gtest-6/6
     services:
       postgres:
         image: postgres:16-alpine
@@ -265,7 +276,7 @@ jobs:
       - name: Verify full ASan UBSan LSan native, examples and Python
         env:
           NEOGRAPH_TEST_POSTGRES_URL: postgresql://postgres:test@localhost:5432/neograph_test
-        run: python scripts/verify_ci.py asan --work-dir build-asan --jobs auto --ccache
+        run: python scripts/verify_ci.py asan --work-dir build-asan --jobs auto --ccache --shard "${{ matrix.shard }}"
       - name: Disk usage
         if: always()
         run: df -h /
@@ -276,7 +287,7 @@ jobs:
         if: always()
         run: ccache --show-stats
       - name: Save ccache
-        if: always()
+        if: always() && matrix.shard == 'core-python-examples'
         uses: actions/cache/save@v4
         with:
           path: ~/.ccache

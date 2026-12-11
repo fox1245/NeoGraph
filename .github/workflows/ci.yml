@@ -214,8 +214,34 @@ jobs:
           arch: x64
       - name: Install SDK transport dependencies
         uses: ./.github/actions/windows-transport-deps
+      - name: Install ccache
+        shell: pwsh
+        run: |
+          choco install ccache -y --no-progress
+          if ($LASTEXITCODE -ne 0) { throw 'choco install ccache failed' }
+      - name: Restore ccache
+        uses: actions/cache@v4
+        with:
+          path: ~/.ccache
+          key: ccache-${{ runner.os }}-${{ github.sha }}
+          restore-keys: |
+            ccache-${{ runner.os }}-
+      - name: Configure ccache
+        shell: pwsh
+        run: |
+          $ccacheDir = Join-Path $env:USERPROFILE '.ccache'
+          New-Item -ItemType Directory -Force -Path $ccacheDir | Out-Null
+          "CCACHE_DIR=$ccacheDir" | Out-File -Append -Encoding ascii $env:GITHUB_ENV
+          $env:CCACHE_DIR = $ccacheDir
+          ccache --max-size=500M
+          ccache --set-config=depend_mode=true
+          ccache --zero-stats
       - name: Verify DB-free native MSVC (Ninja), C ABI and full ctest
-        run: python scripts/verify_ci.py native-windows --work-dir build-native --jobs auto
+        run: python scripts/verify_ci.py native-windows --work-dir build-native --jobs auto --ccache
+      - name: ccache stats
+        if: always()
+        shell: pwsh
+        run: ccache --show-stats
       - name: Upload test logs on failure
         if: failure()
         uses: actions/upload-artifact@v4
