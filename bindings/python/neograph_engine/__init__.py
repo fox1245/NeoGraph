@@ -644,6 +644,30 @@ try:
 except ImportError:
     _HAVE_MCP = False
 
+try:
+    from ._neograph import grpc  # noqa: F401
+    from ._neograph.grpc import (  # noqa: F401
+        GrpcWireMode,
+        GrpcClientOptions,
+        GrpcHealthResult,
+        GrpcRunGraphRequest,
+        GrpcRunGraphResponse,
+        GrpcGraphEvent,
+        GrpcGraphClient,
+        GrpcRemoteTool,
+        GrpcToolJsonOptions,
+        GrpcToolConfig,
+        GrpcTool,
+        GrpcCheckpointStore,
+        CheckpointWriteFenceError,
+        ToolRequestRejected,
+        RemoteControlFailure,
+        CancelledException,
+    )
+    _HAVE_GRPC = True
+except ImportError:
+    _HAVE_GRPC = False
+
 # Re-import the C++ Tool / NodeContext bindings under private names so
 # we can shadow them with Python-side wrappers below.
 from ._neograph import Tool as _CppTool
@@ -1184,6 +1208,27 @@ if _HAVE_LLM:
 
 if _HAVE_A2A:
     __all__.append("a2a")
+
+if _HAVE_GRPC:
+    __all__.extend([
+        "grpc",
+        "GrpcWireMode",
+        "GrpcClientOptions",
+        "GrpcHealthResult",
+        "GrpcRunGraphRequest",
+        "GrpcRunGraphResponse",
+        "GrpcGraphEvent",
+        "GrpcGraphClient",
+        "GrpcRemoteTool",
+        "GrpcToolJsonOptions",
+        "GrpcToolConfig",
+        "GrpcTool",
+        "GrpcCheckpointStore",
+        "CheckpointWriteFenceError",
+        "ToolRequestRejected",
+        "RemoteControlFailure",
+        "CancelledException",
+    ])
 
 if _HAVE_POSTGRES:
     __all__.append("PostgresCheckpointStore")

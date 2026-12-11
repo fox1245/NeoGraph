@@ -2,29 +2,32 @@
 //
 // Two mirror halves of the same `ToolService.CallTool` RPC:
 //
-//   * run_tool_server  — SERVE local C++ functions over gRPC (the fair
-//     gRPC counterpart of MCP's JSON-RPC 2.0 `tools/call`; example 55).
-//   * GrpcRemoteTool    — CONSUME a remote ToolService method as an
-//     ordinary neograph::Tool, so an Agent/ReAct loop can call a tool
-//     that lives in another process/language with no code change on
-//     the agent side (example 57).
+//   * run_tool_server  — SERVE local C++ functions over gRPC (requires
+//     -DNEOGRAPH_BUILD_GRPC=ON / libgrpc++).
+//   * GrpcRemoteTool   — CONSUME a remote ToolService method as an
+//     ordinary neograph::Tool, backed by SchemaProvider::grpc
+//     (neograph::grpc_client; zero libgrpc++/libprotobuf dependency).
 //
-// Opt-in (NEOGRAPH_BUILD_GRPC). Whole header behind NEOGRAPH_HAVE_GRPC
-// so the umbrella include never pulls grpc++.
-//
-// make_tool_service() returns a std::unique_ptr<::grpc::Service>, which the
-// caller destroys: the header therefore includes the gRPC service base
-// (<grpcpp/impl/service_type.h>), and including it alone is enough to build
-// and destroy the service. The generated neograph.grpc.pb.h is not needed.
+// Client declarations are available whenever NEOGRAPH_HAVE_GRPC_CLIENT or
+// NEOGRAPH_HAVE_GRPC is defined; server declarations remain behind
+// NEOGRAPH_HAVE_GRPC.
 
 #pragma once
 
-#ifdef NEOGRAPH_HAVE_GRPC
+#if defined(NEOGRAPH_HAVE_GRPC_CLIENT) || defined(NEOGRAPH_HAVE_GRPC)
 
 #include <chrono>
-#include <functional>
 #include <memory>
 #include <string>
+
+#include <neograph/api.h>
+#include <neograph/grpc/client_options.h>
+#include <neograph/tool.h>
+
+#include <asio/awaitable.hpp>
+
+#ifdef NEOGRAPH_HAVE_GRPC
+#include <functional>
 #include <unordered_map>
 
 // ::grpc::Service, complete for the destructor of the returned unique_ptr.
@@ -34,14 +37,12 @@
 #include <grpcpp/impl/codegen/service_type.h>
 #endif
 
-#include <neograph/api.h>   // NEOGRAPH_API
 #include <neograph/grpc/serve_options.h>
-#include <neograph/tool.h>  // neograph::Tool, ChatTool, json
-
-#include <asio/awaitable.hpp>
+#endif  // NEOGRAPH_HAVE_GRPC
 
 namespace neograph::grpc {
 
+#ifdef NEOGRAPH_HAVE_GRPC
 /// name → fn(arguments_json) → result_json. A failure the fn throws is a
 /// tool error in the payload, like MCP's isError: ToolCallResponse.error holds
 /// its public message (never what()) and error_code its stable code
@@ -71,31 +72,30 @@ NEOGRAPH_API void run_tool_server(
     const std::string& address,
     std::unordered_map<std::string, ToolFn> tools,
     const ServeOptions& options);
+#endif  // NEOGRAPH_HAVE_GRPC
 
 /// A neograph::Tool whose execute() round-trips to a remote
 /// ToolService.CallTool over gRPC. Drop it into an Agent's tool list
 /// like any local Tool — the agent never knows the work runs in
 /// another process.
-///
-/// The simple ToolService proto has no "list tools" RPC, so the
-/// definition (name / description / parameter schema the LLM sees) is
-/// supplied at construction. A non-empty ToolCallResponse.error from
-/// the server, or a non-OK status, is rethrown as std::runtime_error naming
-/// the remote code (an ordinary tool failure; a remote run control code is
-/// not mapped back to a local control signal), and DEADLINE_EXCEEDED as a
-/// timed-out call.
-///
-/// pimpl so the class itself exposes no generated or protobuf type (same
-/// posture as GrpcCheckpointStore).
-class NEOGRAPH_API GrpcRemoteTool : public neograph::Tool,
-                                     public neograph::ContextualAsyncTool {
+class NEOGRAPH_GRPC_CLIENT_API GrpcRemoteTool : public neograph::Tool,
+                                                public neograph::ContextualAsyncTool {
 public:
-    /// target e.g. "tool-host:50091". Insecure channel.
+    /// target e.g. "127.0.0.1:50091" / "localhost:50091" (h2c on loopback) or
+    /// "tool-host:443" / "https://tool-host:443" (TLS on remote hosts).
     GrpcRemoteTool(const std::string& target,
                    std::string name,
                    std::string description,
                    neograph::json parameters);
+    /// Full client configuration (TLS CA file, GrpcWeb mode, timeouts, metadata).
+    GrpcRemoteTool(GrpcClientOptions options,
+                   std::string name,
+                   std::string description,
+                   neograph::json parameters);
     ~GrpcRemoteTool() override;
+
+    GrpcRemoteTool(const GrpcRemoteTool&) = delete;
+    GrpcRemoteTool& operator=(const GrpcRemoteTool&) = delete;
 
     ChatTool get_definition() const override;
     std::string execute(const neograph::json& arguments) override;
@@ -118,4 +118,4 @@ private:
 
 }  // namespace neograph::grpc
 
-#endif  // NEOGRAPH_HAVE_GRPC
+#endif  // NEOGRAPH_HAVE_GRPC_CLIENT || NEOGRAPH_HAVE_GRPC

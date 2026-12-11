@@ -52,7 +52,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 
 DENIED_ROOTS = ("/opt/homebrew/opt", "/opt/homebrew/Cellar",
                 "/usr/local/opt", "/usr/local/Cellar")
-SDK_COMPONENTS = ("core", "json", "descriptor", "codecs", "wire", "transport", "runtime")
+SDK_COMPONENTS = ("core", "json", "descriptor", "codecs", "wire", "grpc", "transport", "runtime")
 MARKER = "NEOGRAPH_MACOS_RELOCATION_RESULT="
 TEXT = "local arithmetic: 42"
 MODEL = "relocation-local-model"

@@ -97,6 +97,23 @@
 #define NEOGRAPH_PROGRAM_API
 #endif
 
+// Dependency-free gRPC client declarations are owned by neograph_grpc_client and
+// consumed by neograph_grpc. A distinct macro prevents Windows shared builds from
+// exporting imported declarations from neograph_grpc.
+#if defined(NEOGRAPH_STATIC_BUILD)
+#define NEOGRAPH_GRPC_CLIENT_API
+#elif defined(_WIN32) || defined(__CYGWIN__)
+#if defined(NEOGRAPH_BUILDING_GRPC_CLIENT)
+#define NEOGRAPH_GRPC_CLIENT_API __declspec(dllexport)
+#else
+#define NEOGRAPH_GRPC_CLIENT_API __declspec(dllimport)
+#endif
+#elif defined(__GNUC__) && __GNUC__ >= 4
+#define NEOGRAPH_GRPC_CLIENT_API __attribute__((visibility("default")))
+#else
+#define NEOGRAPH_GRPC_CLIENT_API
+#endif
+
 // PR 4 (v0.4.0): cross-compiler deprecation-warning suppression.
 // Used inside the engine where the legacy 8-virtual default chain
 // and add_cancel_hook fallback paths legitimately call deprecated

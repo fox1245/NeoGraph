@@ -35,6 +35,11 @@
 #ifdef NEOGRAPH_CONSUMER_HAS_ACP
 #include <neograph/acp/types.h>
 #endif
+#ifdef NEOGRAPH_CONSUMER_HAS_GRPC_CLIENT
+#include <neograph/grpc/client_options.h>
+#include <neograph/grpc/graph_client.h>
+#include <neograph/grpc/grpc_tool.h>
+#endif
 
 #include <cstdlib>
 #include <iostream>
@@ -247,6 +252,17 @@ int main() {
         std::cerr << "installed ACP type surface failed\n";
         return EXIT_FAILURE;
     }
+#endif
+
+#ifdef NEOGRAPH_CONSUMER_HAS_GRPC_CLIENT
+    if (neograph::grpc::normalize_grpc_target("127.0.0.1:50051") != "http://127.0.0.1:50051") {
+        std::cerr << "installed gRPC client target normalization failed\n";
+        return EXIT_FAILURE;
+    }
+    neograph::grpc::GrpcClientOptions grpc_opts;
+    grpc_opts.target = "127.0.0.1:50051";
+    neograph::grpc::GrpcGraphClient grpc_client(std::move(grpc_opts));
+    (void)grpc_client;
 #endif
     return EXIT_SUCCESS;
 }

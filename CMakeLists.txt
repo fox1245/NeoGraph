@@ -173,6 +173,7 @@ option(NEOGRAPH_BUILD_HARNESS_MCP_BINARY
        OFF)
 option(NEOGRAPH_BUILD_PYBIND   "Build Python bindings (pybind11)"        OFF)
 # gRPC adds protobuf and its transport dependencies only when requested.
+option(NEOGRAPH_BUILD_GRPC_CLIENT "Build neograph::grpc_client (schema-driven gRPC client via SchemaProvider::grpc)" ON)
 option(NEOGRAPH_BUILD_GRPC     "Build neograph::grpc (gRPC GraphEngine service — needs grpc++/protoc)" OFF)
 # Optional NeoGraph HTTP/2 pool. SchemaProvider's independent transport always
 # requires libcurl, regardless of this option.
@@ -267,6 +268,16 @@ if(NEOGRAPH_WASM_HOST OR NOT NEOGRAPH_THREADS)
     set(NEOGRAPH_LLM_HOST_ONLY ON)
 else()
     set(NEOGRAPH_LLM_HOST_ONLY OFF)
+endif()
+
+if(NEOGRAPH_BUILD_GRPC_CLIENT AND NEOGRAPH_THREADS AND NOT NEOGRAPH_WASM_HOST)
+    set(_neograph_build_grpc_client ON)
+else()
+    set(_neograph_build_grpc_client OFF)
+endif()
+if(NEOGRAPH_BUILD_GRPC AND NOT _neograph_build_grpc_client)
+    message(FATAL_ERROR
+        "NEOGRAPH_BUILD_GRPC=ON requires NEOGRAPH_BUILD_GRPC_CLIENT=ON with OS threads (non-WASM)")
 endif()
 
 if(NEOGRAPH_BUILD_WASM_JS)
@@ -1831,6 +1842,51 @@ if(NEOGRAPH_BUILD_ACP_HTTP_SERVER)
 endif()
 
 # ===========================================================================
+# neograph::grpc_client — schema-driven gRPC client via SchemaProvider::grpc.
+# ===========================================================================
+if(_neograph_build_grpc_client)
+    set(_ng_grpc_bundle "${PROJECT_SOURCE_DIR}/proto/neograph.grpc-bundle.json")
+    set(_ng_grpc_client_gen "${CMAKE_CURRENT_BINARY_DIR}/grpc_client_gen")
+    file(MAKE_DIRECTORY "${_ng_grpc_client_gen}")
+
+    add_custom_command(
+        OUTPUT "${_ng_grpc_client_gen}/neograph_proto_bundle.h"
+        COMMAND "${Python3_EXECUTABLE}"
+                "${PROJECT_SOURCE_DIR}/scripts/embed_grpc_bundle.py"
+                --input "${_ng_grpc_bundle}"
+                --output "${_ng_grpc_client_gen}/neograph_proto_bundle.h"
+        DEPENDS
+            "${_ng_grpc_bundle}"
+            "${PROJECT_SOURCE_DIR}/scripts/embed_grpc_bundle.py"
+        COMMENT "Embedding NeoGraph gRPC schema bundle"
+        VERBATIM)
+
+    add_library(neograph_grpc_client
+        "${_ng_grpc_client_gen}/neograph_proto_bundle.h"
+        src/grpc/client_options.cpp
+        src/grpc/grpc_checkpoint_client.cpp
+        src/grpc/grpc_remote_tool.cpp
+        src/grpc/graph_client.cpp
+        src/grpc/grpc_tool.cpp
+    )
+    target_include_directories(neograph_grpc_client
+        PUBLIC
+            $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include>
+            $<INSTALL_INTERFACE:include>
+        PRIVATE
+            $<BUILD_INTERFACE:${_ng_grpc_client_gen}>
+    )
+    target_compile_definitions(neograph_grpc_client
+        PRIVATE NEOGRAPH_BUILDING_GRPC_CLIENT
+        PUBLIC  NEOGRAPH_HAVE_GRPC_CLIENT)
+    target_link_libraries(neograph_grpc_client
+        PUBLIC  neograph_core SchemaProvider::grpc SchemaProvider::transport
+    )
+    target_compile_features(neograph_grpc_client PUBLIC cxx_std_20)
+    add_library(neograph::grpc_client ALIAS neograph_grpc_client)
+endif()
+
+# ===========================================================================
 # neograph::grpc — expose a compiled GraphEngine over gRPC.
 #
 # Opt-in only (NEOGRAPH_BUILD_GRPC, default OFF). When ON, protoc +
@@ -1886,7 +1942,7 @@ if(NEOGRAPH_BUILD_GRPC)
                 NEOGRAPH_VERSION_STR="${NEOGRAPH_VERSION}"
         PUBLIC  NEOGRAPH_HAVE_GRPC)
     target_link_libraries(neograph_grpc
-        PUBLIC  neograph_core protobuf::libprotobuf gRPC::grpc++
+        PUBLIC  neograph_grpc_client protobuf::libprotobuf gRPC::grpc++
     )
     target_compile_features(neograph_grpc PUBLIC cxx_std_20)
     add_library(neograph::grpc ALIAS neograph_grpc)
@@ -1934,6 +1990,7 @@ set(_NEOGRAPH_VERSIONED_LIBRARY_TARGETS
     neograph_a2a
     neograph_acp
     neograph_acp_http_server
+    neograph_grpc_client
     neograph_grpc)
 if(UNIX AND NOT APPLE)
     set(_NEOGRAPH_LIBRARY_INSTALL_RPATH "$ORIGIN")
@@ -3162,7 +3219,7 @@ if(NEOGRAPH_INSTALL_EXPORT)
         list(APPEND NEOGRAPH_EXPORT_TARGETS neograph_sqlite3)
     endif()
 
-    foreach(_comp program program_sqlite program_postgres async llm mcp_types mcp mcp_server harness mcp_sqlite mcp_http_server a2a acp acp_http_server grpc util postgres sqlite)
+    foreach(_comp program program_sqlite program_postgres async llm mcp_types mcp mcp_server harness mcp_sqlite mcp_http_server a2a acp acp_http_server grpc_client grpc util postgres sqlite)
         if(TARGET neograph_${_comp})
             list(APPEND NEOGRAPH_EXPORT_TARGETS neograph_${_comp})
             list(APPEND NEOGRAPH_COMPONENTS_BUILT ${_comp})
@@ -3226,7 +3283,7 @@ if(NEOGRAPH_INSTALL_EXPORT)
         string(APPEND NEOGRAPH_CONFIG_DEPENDENCIES "find_dependency(Threads)\n")
     endif()
     string(APPEND NEOGRAPH_CONFIG_DEPENDENCIES
-        "find_dependency(SchemaProvider 0.4.7 EXACT CONFIG REQUIRED COMPONENTS ${NEOGRAPH_SCHEMAPROVIDER_COMPONENTS})")
+        "find_dependency(SchemaProvider 0.4.8 EXACT CONFIG REQUIRED COMPONENTS ${NEOGRAPH_SCHEMAPROVIDER_COMPONENTS})")
     if(TARGET neograph_async OR (TARGET neograph_llm AND NOT NEOGRAPH_LLM_HOST_ONLY) OR TARGET neograph_acp_http_server)
         string(APPEND NEOGRAPH_CONFIG_DEPENDENCIES "\nfind_dependency(OpenSSL)")
     endif()
@@ -3306,6 +3363,10 @@ if(NEOGRAPH_BUILD_PYBIND)
     if(TARGET neograph_a2a)
         list(APPEND NEOGRAPH_PYBIND_LIBS neograph_a2a)
     endif()
+    # Include the dependency-free gRPC client when enabled.
+    if(TARGET neograph_grpc_client)
+        list(APPEND NEOGRAPH_PYBIND_LIBS neograph_grpc_client)
+    endif()
 
     # Installed libraries must not retain SDK checkout or build-tree paths.
     if(UNIX AND NOT APPLE)
@@ -3327,9 +3388,9 @@ if(NEOGRAPH_BUILD_PYBIND)
         RUNTIME DESTINATION neograph_engine
         ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR} EXCLUDE_FROM_ALL)
 
-    # SchemaProvider splits its runtime across seven libraries. Imported static
+    # SchemaProvider splits its runtime across libraries. Imported static
     # packages are already absorbed by the engine and need no loader files.
-    foreach(_component core json descriptor codecs wire transport runtime)
+    foreach(_component core json descriptor codecs wire grpc transport runtime)
         set(_sdk_target SchemaProvider::${_component})
         if(NOT TARGET ${_sdk_target})
             continue()

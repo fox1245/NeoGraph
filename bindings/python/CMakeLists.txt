@@ -127,6 +127,14 @@ if(TARGET neograph::a2a)
     target_compile_definitions(_neograph PRIVATE NEOGRAPH_PYBIND_HAS_A2A)
 endif()
 
+# Dependency-free gRPC client (SchemaProvider::grpc). Bound when
+# neograph::grpc_client was built; surfaces as `neograph_engine.grpc.*`.
+if(TARGET neograph::grpc_client)
+    target_sources(_neograph PRIVATE src/bind_grpc.cpp)
+    target_link_libraries(_neograph PRIVATE neograph::grpc_client)
+    target_compile_definitions(_neograph PRIVATE NEOGRAPH_PYBIND_HAS_GRPC_CLIENT)
+endif()
+
 target_link_libraries(_neograph PRIVATE
     neograph::core
 )

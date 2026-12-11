@@ -4,22 +4,19 @@
 //
 //   * GrpcCheckpointStore  — a CheckpointStore the engine SETS; every
 //     save/load round-trips to a remote gRPC CheckpointService instead
-//     of a local DB. The agent process carries no DB driver.
+//     of a local DB. Backed by SchemaProvider::grpc (neograph::grpc_client),
+//     which requires no libgrpc++ / libprotobuf dependency.
 //   * CheckpointServiceImpl + run_checkpoint_server — the SERVER side:
 //     wraps any real CheckpointStore (InMemory/Sqlite/Postgres) and
-//     exposes it over gRPC. Lives in a separate process, owns the DB.
+//     exposes it over gRPC (requires -DNEOGRAPH_BUILD_GRPC=ON / libgrpc++).
 //
-// Opt-in (NEOGRAPH_BUILD_GRPC=ON, default OFF). Whole header behind
-// NEOGRAPH_HAVE_GRPC so the umbrella include never pulls grpc++.
-//
-// make_checkpoint_service() returns a std::unique_ptr<::grpc::Service>, which
-// the caller destroys: the header therefore includes the gRPC service base
-// (<grpcpp/impl/service_type.h>), and including it alone is enough to build
-// and destroy the service. The generated neograph.grpc.pb.h is not needed.
+// Client declarations are available whenever NEOGRAPH_HAVE_GRPC_CLIENT or
+// NEOGRAPH_HAVE_GRPC is defined; server declarations remain behind
+// NEOGRAPH_HAVE_GRPC.
 
 #pragma once
 
-#ifdef NEOGRAPH_HAVE_GRPC
+#if defined(NEOGRAPH_HAVE_GRPC_CLIENT) || defined(NEOGRAPH_HAVE_GRPC)
 
 #include <chrono>
 #include <memory>
@@ -27,6 +24,11 @@
 #include <string>
 #include <vector>
 
+#include <neograph/api.h>
+#include <neograph/graph/checkpoint.h>
+#include <neograph/grpc/client_options.h>
+
+#ifdef NEOGRAPH_HAVE_GRPC
 // ::grpc::Service, complete for the destructor of the returned unique_ptr.
 #if __has_include(<grpcpp/impl/service_type.h>)
 #include <grpcpp/impl/service_type.h>
@@ -34,8 +36,8 @@
 #include <grpcpp/impl/codegen/service_type.h>
 #endif
 
-#include <neograph/graph/checkpoint.h>
 #include <neograph/grpc/serve_options.h>
+#endif  // NEOGRAPH_HAVE_GRPC
 
 namespace neograph::grpc {
 
@@ -49,18 +51,23 @@ namespace neograph::grpc {
 // Every checkpoint then save/loads over gRPC. The sync checkpoint
 // operations, managed-budget denial query, and owned journal operations are
 // overridden; async peers inherit the base facade (run_sync over the sync
-// impl), and pending-writes stay the legacy no-op default.
-class NEOGRAPH_API GrpcCheckpointStore : public neograph::graph::CheckpointStore {
+// impl).
+class NEOGRAPH_GRPC_CLIENT_API GrpcCheckpointStore : public neograph::graph::CheckpointStore {
 public:
-    /// target e.g. "localhost:50071" / "cp-host:50071". Insecure
-    /// channel (wire your own TLS via the stub ctor in a wrapper if
-    /// needed — same posture as GraphService::run_server).
+    /// target e.g. "localhost:50071" / "127.0.0.1:50071" (h2c on loopback) or
+    /// "cp-host:443" / "https://cp-host:443" (TLS on remote hosts).
     explicit GrpcCheckpointStore(const std::string& target);
     /// Settlement requires actual shared trusted archive custody reachable
     /// from both endpoints. Portable outcome JSON cannot authorize a refund.
     GrpcCheckpointStore(const std::string& target,
                         std::shared_ptr<sp::NativeArchive> native_archive);
+    /// Full client configuration (TLS CA file, GrpcWeb mode, timeouts, metadata).
+    explicit GrpcCheckpointStore(GrpcClientOptions options,
+                                 std::shared_ptr<sp::NativeArchive> native_archive = {});
     ~GrpcCheckpointStore() override;
+
+    GrpcCheckpointStore(const GrpcCheckpointStore&) = delete;
+    GrpcCheckpointStore& operator=(const GrpcCheckpointStore&) = delete;
 
     /// Every RPC's deadline (30 s by default), so a stalled server cannot hold
     /// a run. Throws std::invalid_argument for a non-positive value.
@@ -148,6 +155,7 @@ private:
     std::unique_ptr<Impl> impl_;
 };
 
+#ifdef NEOGRAPH_HAVE_GRPC
 // ── Server side ──────────────────────────────────────────────────────
 //
 // Build + run a blocking gRPC CheckpointService backed by `backend`
@@ -180,17 +188,18 @@ NEOGRAPH_API void run_checkpoint_server(
     std::shared_ptr<neograph::graph::CheckpointStore> backend,
     std::shared_ptr<sp::NativeArchive> native_archive,
     const ServeOptions& options);
+#endif  // NEOGRAPH_HAVE_GRPC
 
 // ── Serialization (exposed for tests / payload-size measurement) ─────
 //
 // Full Checkpoint ⇄ JSON. Handles the fields a flat field-per-column
 // mapping cannot: next_nodes (vector), interrupt_phase (enum via to_string /
 // parse_checkpoint_phase), barrier_state (nested map), schema_version.
-NEOGRAPH_API std::string checkpoint_to_json(
+NEOGRAPH_GRPC_CLIENT_API std::string checkpoint_to_json(
     const neograph::graph::Checkpoint& cp);
-NEOGRAPH_API neograph::graph::Checkpoint checkpoint_from_json(
+NEOGRAPH_GRPC_CLIENT_API neograph::graph::Checkpoint checkpoint_from_json(
     const std::string& s);
 
 }  // namespace neograph::grpc
 
-#endif  // NEOGRAPH_HAVE_GRPC
+#endif  // NEOGRAPH_HAVE_GRPC_CLIENT || NEOGRAPH_HAVE_GRPC

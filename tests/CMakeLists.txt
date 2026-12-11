@@ -695,6 +695,23 @@ if(NEOGRAPH_BUILD_ACP)
     endif()
 endif()
 
+if(_neograph_build_grpc_client)
+    add_executable(neograph_grpc_client_tests
+        test_grpc_client.cpp)
+    target_link_libraries(neograph_grpc_client_tests PRIVATE
+        neograph::grpc_client GTest::gtest_main)
+    target_compile_definitions(neograph_grpc_client_tests PRIVATE
+        NEOGRAPH_SOURCE_DIR="${PROJECT_SOURCE_DIR}"
+        NEOGRAPH_EXPECTED_VERSION="${NEOGRAPH_VERSION}")
+    if(NEOGRAPH_BUILD_GRPC)
+        target_link_libraries(neograph_grpc_client_tests PRIVATE neograph::grpc)
+        target_compile_definitions(neograph_grpc_client_tests PRIVATE
+            NEOGRAPH_TEST_HAS_GRPC_SERVER)
+    endif()
+    add_test(NAME neograph.grpc_client
+             COMMAND neograph_grpc_client_tests)
+endif()
+
 if(NEOGRAPH_BUILD_GRPC)
     add_executable(neograph_grpc_graph_contract_tests
         test_graph_host_grpc_contract.cpp)

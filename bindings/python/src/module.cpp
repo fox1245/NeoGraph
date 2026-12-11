@@ -70,6 +70,9 @@ void init_a2a(py::module_& m);
 #ifdef NEOGRAPH_PYBIND_HAS_MCP
 void init_mcp(py::module_& m);
 #endif
+#ifdef NEOGRAPH_PYBIND_HAS_GRPC_CLIENT
+void init_grpc(py::module_& m);
+#endif
 
 // Register bind_vector classes for the OPAQUE vector types. Must run
 // BEFORE any other init_* so call sites that use these vectors can
@@ -150,6 +153,9 @@ PYBIND11_MODULE(_neograph, m) {
 #endif
 #ifdef NEOGRAPH_PYBIND_HAS_MCP
     neograph::pybind::init_mcp(m);
+#endif
+#ifdef NEOGRAPH_PYBIND_HAS_GRPC_CLIENT
+    neograph::pybind::init_grpc(m);
 #endif
 
     // Stop the binding's threads before the interpreter shuts down: a thread

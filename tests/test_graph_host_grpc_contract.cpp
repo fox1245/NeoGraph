@@ -1439,12 +1439,12 @@ TEST(GraphHostGRPCContract, FailedPreconditionWithNonRefusalDetailsPreservesOrig
     service.next_save_status = ::grpc::Status(
         ::grpc::StatusCode::FAILED_PRECONDITION,
         "database is in read-only mode",
-        "plain-text error details");
+        "");
     try {
         store.save(cp, CheckpointWriteFence{"owner-a", "run-1", 1});
-        FAIL() << "Expected std::runtime_error for plain-text FAILED_PRECONDITION";
+        FAIL() << "Expected std::runtime_error for plain FAILED_PRECONDITION";
     } catch (const CheckpointWriteFenceError&) {
-        FAIL() << "Plain-text FAILED_PRECONDITION must not be classified as fence refusal";
+        FAIL() << "Plain FAILED_PRECONDITION must not be classified as fence refusal";
     } catch (const std::runtime_error& err) {
         EXPECT_NE(std::string(err.what()).find("SaveCheckpoint RPC failed: database is in read-only mode"),
                   std::string::npos)
@@ -1456,15 +1456,22 @@ TEST(GraphHostGRPCContract, FailedPreconditionWithNonRefusalDetailsPreservesOrig
 
     service.next_save_status = ::grpc::Status(
         ::grpc::StatusCode::FAILED_PRECONDITION,
-        "non-string code precondition failure",
-        R"({"code":1})");
+        "non-fence precondition failure",
+        neograph::grpc::detail::status_details(
+            ::grpc::StatusCode::FAILED_PRECONDITION,
+            "non-fence precondition failure",
+            neograph::grpc::detail::ErrorInfo{
+                "OTHER_PRECONDITION",
+                std::string(neograph::grpc::detail::kErrorDomain),
+                {{"code", "NG.Other"}},
+            }));
     try {
         store.save(cp, CheckpointWriteFence{"owner-a", "run-1", 1});
-        FAIL() << "Expected std::runtime_error for non-string code FAILED_PRECONDITION";
+        FAIL() << "Expected std::runtime_error for non-fence ErrorInfo FAILED_PRECONDITION";
     } catch (const CheckpointWriteFenceError&) {
-        FAIL() << "Numeric code FAILED_PRECONDITION must not be classified as fence refusal";
+        FAIL() << "Non-fence ErrorInfo FAILED_PRECONDITION must not be classified as fence refusal";
     } catch (const std::runtime_error& err) {
-        EXPECT_NE(std::string(err.what()).find("SaveCheckpoint RPC failed: non-string code precondition failure"),
+        EXPECT_NE(std::string(err.what()).find("SaveCheckpoint RPC failed: non-fence precondition failure"),
                   std::string::npos)
             << err.what();
         EXPECT_EQ(std::string(err.what()).find("Malformed checkpoint write fence refusal"),
@@ -1475,7 +1482,14 @@ TEST(GraphHostGRPCContract, FailedPreconditionWithNonRefusalDetailsPreservesOrig
     service.next_save_status = ::grpc::Status(
         ::grpc::StatusCode::FAILED_PRECONDITION,
         "refusal missing fences",
-        R"({"code":"G_CHECKPOINT_WRITE_FENCE","run_id":"run-1"})");
+        neograph::grpc::detail::status_details(
+            ::grpc::StatusCode::FAILED_PRECONDITION,
+            "refusal missing fences",
+            neograph::grpc::detail::ErrorInfo{
+                "CHECKPOINT_WRITE_FENCE_STALE",
+                std::string(neograph::grpc::detail::kErrorDomain),
+                {{"code", CheckpointWriteFenceError::kErrorCode}, {"run_id", "run-1"}},
+            }));
     try {
         store.save(cp, CheckpointWriteFence{"owner-a", "run-1", 1});
         FAIL() << "Expected protocol error for refusal missing fences";
@@ -1485,6 +1499,70 @@ TEST(GraphHostGRPCContract, FailedPreconditionWithNonRefusalDetailsPreservesOrig
         EXPECT_NE(std::string(err.what()).find("Malformed checkpoint write fence refusal"),
                   std::string::npos)
             << err.what();
+    }
+
+    service.next_save_status = ::grpc::Status(
+        ::grpc::StatusCode::FAILED_PRECONDITION,
+        "non-fence reason failure",
+        neograph::grpc::detail::status_details(
+            ::grpc::StatusCode::FAILED_PRECONDITION,
+            "non-fence reason failure",
+            neograph::grpc::detail::ErrorInfo{
+                "OTHER_REASON",
+                std::string(neograph::grpc::detail::kErrorDomain),
+                {{"code", CheckpointWriteFenceError::kErrorCode},
+                 {"owner_scope", "owner-a"},
+                 {"run_id", "run-1"},
+                 {"writer_fence", "1"},
+                 {"stored_fence", "2"}},
+            }));
+    try {
+        store.save(cp, CheckpointWriteFence{"owner-a", "run-1", 1});
+        FAIL() << "Expected std::runtime_error when ErrorInfo reason is not CHECKPOINT_WRITE_FENCE_STALE";
+    } catch (const CheckpointWriteFenceError&) {
+        FAIL() << "Wrong ErrorInfo reason must not be classified as fence refusal";
+    } catch (const std::runtime_error& err) {
+        EXPECT_NE(std::string(err.what()).find("SaveCheckpoint RPC failed: non-fence reason failure"),
+                  std::string::npos)
+            << err.what();
+    }
+
+    service.next_save_status = ::grpc::Status(
+        ::grpc::StatusCode::FAILED_PRECONDITION,
+        "refusal inverted fences",
+        neograph::grpc::detail::status_details(
+            ::grpc::StatusCode::FAILED_PRECONDITION,
+            "refusal inverted fences",
+            neograph::grpc::detail::ErrorInfo{
+                "CHECKPOINT_WRITE_FENCE_STALE",
+                std::string(neograph::grpc::detail::kErrorDomain),
+                {{"code", CheckpointWriteFenceError::kErrorCode},
+                 {"owner_scope", "owner-a"},
+                 {"run_id", "run-1"},
+                 {"writer_fence", "3"},
+                 {"stored_fence", "2"}},
+            }));
+    try {
+        store.save(cp, CheckpointWriteFence{"owner-a", "run-1", 3});
+        FAIL() << "Expected protocol error when writer_fence >= stored_fence";
+    } catch (const CheckpointWriteFenceError&) {
+        FAIL() << "Inverted fence refusal must throw protocol error, not CheckpointWriteFenceError";
+    } catch (const std::runtime_error& err) {
+        EXPECT_NE(std::string(err.what()).find("Malformed checkpoint write fence refusal"),
+                  std::string::npos)
+            << err.what();
+    }
+
+    service.next_save_status = ::grpc::Status(
+        ::grpc::StatusCode::FAILED_PRECONDITION,
+        "corrupt status details",
+        "plain-text error details");
+    try {
+        store.save(cp, CheckpointWriteFence{"owner-a", "run-1", 1});
+        FAIL() << "Expected fail-closed std::runtime_error for non-protobuf details";
+    } catch (const CheckpointWriteFenceError&) {
+        FAIL() << "Non-protobuf details must not be classified as CheckpointWriteFenceError";
+    } catch (const std::runtime_error&) {
     }
 
     server->Shutdown(std::chrono::system_clock::now() + 2s);
