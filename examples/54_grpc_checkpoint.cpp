@@ -121,14 +121,19 @@ int main() {
         R"("params":{"checkpoint":)" + cp_json + "}}";
 
     // ── In-process InMemory baseline ────────────────────────────────
-    double base_save = time_us(ITERS, [&]{ backend->save(cp); });
+    // InMemoryCheckpointStore enforces write fences when exposed via
+    // CheckpointService; raise a fence once and pass it on both paths
+    // so the baseline and gRPC measurements stay like-for-like.
+    CheckpointWriteFence fence{"example_54", "bench-run", CheckpointWriteFence::kInitialFence};
+    fence.fence = backend->raise_fence(fence.owner_scope, fence.run_id, fence.fence);
+    double base_save = time_us(ITERS, [&]{ backend->save(cp, fence); });
     double base_load = time_us(ITERS, [&]{
         (void)backend->load_latest("t-bench"); });
 
     // ── gRPC round-trip ─────────────────────────────────────────────
     neograph::grpc::GrpcCheckpointStore store(addr);
-    store.save(cp);  // warm the channel
-    double g_save = time_us(ITERS, [&]{ store.save(cp); });
+    store.save(cp, fence);  // warm the channel
+    double g_save = time_us(ITERS, [&]{ store.save(cp, fence); });
     double g_load = time_us(ITERS, [&]{
         (void)store.load_latest("t-bench"); });
 
