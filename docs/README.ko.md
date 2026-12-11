@@ -1,4 +1,4 @@
-<!-- neograph-i18n: source=docs/README.md locale=ko source_sha256=fe0e366626160489a53106532e2564d08cf01b64769c541064053306586d8196 -->
+<!-- neograph-i18n: source=docs/README.md locale=ko source_sha256=50c65c9137661416f0d384eca0be263c9aa56c7e248471240545c33ce5902662 -->
 # NeoGraph 문서
 
 **Languages:** [English](README.md) | [한국어](README.ko.md) | [日本語](README.ja.md) | [简体中文](README.zh-CN.md)
@@ -29,6 +29,7 @@
 | [비동기 가이드](ASYNC_GUIDE.md)와 [동시성](concurrency.md) | 실행기를 고르고, 엔진 하나를 여러 세션이 공유하고, 비동기 provider와 도구를 작성하고, 실행을 취소하고 싶을 때. |
 | [런타임 컨텍스트와 엄격한 개입 계층](STRICT_RUNTIME_INTERPOSITION.md) | 필수 컨텍스트, Hook, provider 디스패치 영수증을 모델의 재량에 맡기지 않고 강제하고 싶을 때. |
 | [마이그레이션 가이드](migration-v0.4-to-v1.0.md) | 이전 노드 API(`execute`와 그 변형)로 작성한 코드를 `run(NodeInput)`으로, `CompletionParams`와 `complete`로 작성한 코드를 타입이 지정된 provider 요청으로 옮길 때. |
+| [LangGraph 마이그레이션](langgraph-migration.md) | 모듈형 마이그레이션 Skill을 사용해 Python 또는 JavaScript LangGraph 워크플로를 NeoGraph Core, `NEOGRAPH_PLUGIN_ABI_V1` 네이티브 플러그인, `sp_grpc`, QuickJS `Program`, 또는 WebAssembly로 이전할 때. |
 | [Valgrind와 새니타이저](VALGRIND.md) | NeoGraph의 메모리 검사와 새니타이저 검사를 실행할 때. |
 
 ## 레퍼런스

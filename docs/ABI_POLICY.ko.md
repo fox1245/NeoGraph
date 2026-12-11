@@ -1,4 +1,4 @@
-<!-- neograph-i18n: source=docs/ABI_POLICY.md locale=ko source_sha256=8ecef231202ae4181bb9f3941315bc0cbad9a3479be046eec725eb17321d4f16 -->
+<!-- neograph-i18n: source=docs/ABI_POLICY.md locale=ko source_sha256=e9f2a21019fa8505b7147da95ab11235e1a790c357bee6f8dcbafb88a292ddaf -->
 # 바이너리 호환 정책
 
 **Languages:** [English](ABI_POLICY.md) | [한국어](ABI_POLICY.ko.md) | [日本語](ABI_POLICY.ja.md) | [简体中文](ABI_POLICY.zh-CN.md)

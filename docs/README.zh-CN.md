@@ -1,4 +1,4 @@
-<!-- neograph-i18n: source=docs/README.md locale=zh-CN source_sha256=fe0e366626160489a53106532e2564d08cf01b64769c541064053306586d8196 -->
+<!-- neograph-i18n: source=docs/README.md locale=zh-CN source_sha256=50c65c9137661416f0d384eca0be263c9aa56c7e248471240545c33ce5902662 -->
 # NeoGraph 文档
 
 **Languages:** [English](README.md) | [한국어](README.ko.md) | [日本語](README.ja.md) | [简体中文](README.zh-CN.md)
@@ -29,6 +29,7 @@
 | [异步指南](ASYNC_GUIDE.md)和[并发](concurrency.md) | 选择执行器、让多个会话共享一个引擎、编写异步 provider 和工具、取消运行。 |
 | [运行时上下文与严格介入](STRICT_RUNTIME_INTERPOSITION.md) | 让必需的上下文、Hook 和 provider 派发回执成为强制要求，不再交给模型自行决定。 |
 | [迁移指南](migration-v0.4-to-v1.0.md) | 把基于旧节点 API（`execute` 及其变体）的代码迁移到 `run(NodeInput)`，把基于 `CompletionParams` 和 `complete` 的代码迁移到带类型的 provider 请求。 |
+| [LangGraph 迁移指南](langgraph-migration.md) | 使用模块化迁移 Skill 将 Python 或 JavaScript LangGraph 工作流迁移至 NeoGraph Core、`NEOGRAPH_PLUGIN_ABI_V1` 原生插件、`sp_grpc`、QuickJS `Program` 或 WebAssembly。 |
 | [Valgrind 与 sanitizer](VALGRIND.md) | 运行 NeoGraph 的内存检查和 sanitizer 检查。 |
 
 ## 参考

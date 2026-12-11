@@ -1,5 +1,7 @@
 # Native C ABI v1 Dynamic Plugin Examples
 
+**Languages:** [English](README.md) | [한국어](README.ko.md) | [日本語](README.ja.md) | [简体中文](README.zh-CN.md)
+
 NeoGraph `v0.18.0+` allows Python and C++ hosts to load dynamic shared libraries
 (`.so` / `.dylib` / `.dll`) compiled in C, C++, Rust, or any C-ABI language via
 `neograph::NativePlugin::load()` (C++) or `neograph_engine.load_native_plugin()` (Python).
