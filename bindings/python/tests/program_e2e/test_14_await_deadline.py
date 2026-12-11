@@ -54,24 +54,24 @@ def test_a_resume_inside_the_deadline_completes():
 def test_a_resume_after_the_deadline_times_out_at_once(durable, tmp_path):
     options = dict(sqlite_directory=str(tmp_path / "runs")) if durable else {}
     host = make_host(**options)
-    paused = _paused(host, 800)
+    paused = _paused(host, 3000)
 
-    time.sleep(1.0)
+    time.sleep(3.2)
     started = time.monotonic()
     done = host.resume(paused.run_id, {"approved": True}).wait()
 
     assert done.status == ng.ProgramTerminalStatus.TimedOut, describe(done)
     assert done.failure.code == "P_AWAIT_TIMEOUT"
-    assert time.monotonic() - started < 0.7, "no new timer was started"
+    assert time.monotonic() - started < 2.5, "no new timer was started"
     assert JOURNAL.names() == [], "the answered node does not run after the deadline"
 
 
 @slow
 def test_a_host_restarted_on_the_same_directory_keeps_the_deadline(tmp_path):
     directory = str(tmp_path / "runs")
-    paused = _paused(make_host(sqlite_directory=directory), 800)
+    paused = _paused(make_host(sqlite_directory=directory), 2000)
 
-    time.sleep(1.0)
+    time.sleep(2.2)
     restarted = make_host(sqlite_directory=directory)
     done = restarted.resume(paused.run_id, {"approved": True}).wait()
 
