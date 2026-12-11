@@ -7,6 +7,5 @@
 src/async/*	The ASYNC component (HTTP and WebSocket clients over sockets and TLS) is not built for a WebAssembly host.
 src/mcp/client.cpp	The MCP client (sockets, subprocess pipes) is not built for a WebAssembly host.
 src/a2a/client.cpp	The A2A client (sockets and TLS) is not built for a WebAssembly host.
-src/grpc/*	The gRPC component is not built for a WebAssembly host.
 src/core/postgres_checkpoint.cpp	The PostgreSQL checkpoint store (libpq sockets) is not built for a WebAssembly host.
 src/core/host_loop.cpp	The HostLoop waits on a timer of its own to learn that Asio has dispatched the timers up to a deadline; telling itself of that deadline would only repeat it.
