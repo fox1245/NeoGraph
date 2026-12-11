@@ -312,6 +312,13 @@ def native(args):
         ctest(build, args.jobs, env=env)
 
 
+def log_disk_usage(stage, path):
+    usage = shutil.disk_usage(path)
+    gib = 1024 ** 3
+    print(f"[disk:{stage}] used={usage.used / gib:.1f}GiB free={usage.free / gib:.1f}GiB "
+          f"total={usage.total / gib:.1f}GiB", flush=True)
+
+
 def sanitizer(args):
     require_platform("Linux")
     build = args.work_dir / "build"
@@ -383,6 +390,7 @@ def sanitizer(args):
         missing_examples = set(ASAN_EXAMPLES) - (set(wave2_targets) | wave1_set)
         if missing_examples:
             raise RuntimeError(f"Expected ASAN_EXAMPLES missing from Ninja targets: {sorted(missing_examples)}")
+        log_disk_usage("asan-after-configure", build)
         build_targets(build, args.jobs, *wave1_targets, prefix=prefix)
         sanitizer_ctest(build, args.jobs, "-E", "BIG_|valgrind|^pybind_|^(example|cookbook)[.]", env=env,
                         prefix=prefix, timeout=SANITIZER_TEST_TIMEOUT)
@@ -397,14 +405,22 @@ def sanitizer(args):
         py_env["PYTHONPATH"] = python_env(build)["PYTHONPATH"]
         py_env["ASAN_OPTIONS"] = "detect_leaks=1:halt_on_error=1:abort_on_error=0:print_suppressions=0"
         run([sys.executable, "-m", "pytest", "bindings/python/tests/", "-q"], env=py_env)
+        log_disk_usage("asan-after-wave1-tests", build)
         tests_dir = build / "tests"
         if tests_dir.is_dir():
             for entry in tests_dir.iterdir():
                 if (entry.is_file() and not entry.is_symlink() and os.access(entry, os.X_OK)
                         and ".so" not in entry.name and not entry.name.endswith((".a", ".dwo", ".o", ".py", ".sh"))):
                     entry.unlink()
+            tests_cmake = tests_dir / "CMakeFiles"
+            if tests_cmake.is_dir():
+                for artifact in tests_cmake.rglob("*"):
+                    if artifact.is_file() and not artifact.is_symlink() and artifact.suffix in (".o", ".dwo"):
+                        artifact.unlink()
+        log_disk_usage("asan-after-wave1-cleanup", build)
         if wave2_targets:
             build_targets(build, args.jobs, *wave2_targets, prefix=prefix)
+        log_disk_usage("asan-after-wave2-build", build)
         sanitizer_ctest(build, args.jobs, "-L", "examples-offline", "-E", "^examples[.]index$",
                         env=env, prefix=prefix, timeout=SANITIZER_TEST_TIMEOUT)
         for example in ASAN_EXAMPLES:
@@ -417,9 +433,13 @@ def sanitizer(args):
         # 79 minutes, more than half of the job. On a slow runner a few timing-bound tests can
         # still miss their budget in parallel, so failures without a sanitizer report get one
         # serial retry.
-        sanitizer_ctest(build, args.jobs if asan else min(args.jobs, 2), "-E",
-                        "BIG_|valgrind|^pybind_" if asan else "BIG_|valgrind", env=env, prefix=prefix,
-                        timeout=SANITIZER_TEST_TIMEOUT if asan else TEST_TIMEOUT)
+        # SoundnessAgreement.VerdictsMatchTheReferenceOnEveryHarnessGraph is a purely single-threaded
+        # combinatorial verifier (covered in full by native Release and ASan+UBSan+LSan) near 900s under -O1 TSan.
+        sanitizer_ctest(
+            build, args.jobs if asan else min(args.jobs, 2), "-E",
+            "BIG_|valgrind|^pybind_" if asan else "BIG_|valgrind|^SoundnessAgreement[.]VerdictsMatchTheReferenceOnEveryHarnessGraph$",
+            env=env, prefix=prefix,
+            timeout=SANITIZER_TEST_TIMEOUT if asan else TEST_TIMEOUT)
         for example in ASAN_EXAMPLES if asan else TSAN_EXAMPLES:
             run([*prefix, binary(build, example)], env=env, timeout=90)
         if asan:
