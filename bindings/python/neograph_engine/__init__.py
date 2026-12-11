@@ -433,6 +433,19 @@ from ._neograph import (
     ConditionRegistry,
     GraphRegistry,
 
+    # Dynamic native C ABI plugins
+    NATIVE_PLUGINS_AVAILABLE,
+    NATIVE_PLUGIN_ABI_VERSION,
+    NATIVE_PLUGIN_ENTRY_SYMBOL,
+    NativePluginUnavailable,
+    NativePluginOptions,
+    NativePluginNodeInfo,
+    NativePluginToolInfo,
+    NativePluginInfo,
+    NativePluginTool,
+    NativePlugin,
+    load_native_plugin,
+
     # Topology schema export (issue #56) — drift-proof palette source
     # without an argument this reflects the legacy process-global palette;
     # pass a GraphRegistry to export the selected built-in + scoped palette.
@@ -1179,6 +1192,17 @@ __all__ = [
     "ReducerRegistry",
     "ConditionRegistry",
     "GraphRegistry",
+    "NATIVE_PLUGINS_AVAILABLE",
+    "NATIVE_PLUGIN_ABI_VERSION",
+    "NATIVE_PLUGIN_ENTRY_SYMBOL",
+    "NativePluginUnavailable",
+    "NativePluginOptions",
+    "NativePluginNodeInfo",
+    "NativePluginToolInfo",
+    "NativePluginInfo",
+    "NativePluginTool",
+    "NativePlugin",
+    "load_native_plugin",
     "export_schema",
     "node",
     "GraphEngine",

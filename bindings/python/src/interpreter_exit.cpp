@@ -3,6 +3,7 @@
 #include "core/process_generation.h"
 
 #include <neograph/graph/executor.h>
+#include <neograph/plugin.h>
 
 namespace neograph::pybind {
 namespace {
@@ -43,6 +44,7 @@ void quiesce_before_finalization() {
     if (!process_forked_since_import()) neograph::graph::wait_for_node_attempts();
     close_async_runtime();
     close_worker_pools();
+    neograph::detail::quiesce_plugin_worker_pool();
 }
 
 }  // namespace neograph::pybind

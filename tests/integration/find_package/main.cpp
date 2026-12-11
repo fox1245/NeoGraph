@@ -10,6 +10,8 @@
 
 #include <neograph/neograph.h>
 #include <neograph/async/run_sync.h>
+#include <neograph/plugin.h>
+#include <neograph/plugin_abi.h>
 #include <descriptor/descriptor.h>
 #include <json/json.h>
 #ifdef NEOGRAPH_CONSUMER_HAS_MCP_TYPES
@@ -264,5 +266,12 @@ int main() {
     neograph::grpc::GrpcGraphClient grpc_client(std::move(grpc_opts));
     (void)grpc_client;
 #endif
+    static_assert(NEOGRAPH_PLUGIN_ABI_V1 == 1, "expected C plugin ABI v1");
+    neograph::NativePluginOptions plugin_opts;
+    if (plugin_opts.entry_symbol != NEOGRAPH_PLUGIN_ENTRY_SYMBOL ||
+        plugin_opts.max_input_bytes == 0 || plugin_opts.max_output_bytes == 0) {
+        std::cerr << "installed NativePluginOptions defaults failed\n";
+        return EXIT_FAILURE;
+    }
     return EXIT_SUCCESS;
 }

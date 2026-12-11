@@ -81,6 +81,7 @@ pybind11_add_module(_neograph
     src/bind_state.cpp
     src/bind_graph.cpp
     src/bind_node.cpp
+    src/bind_plugin.cpp
     src/bind_parity.cpp
     src/bind_runtime_context.cpp
     src/bind_hooks.cpp
@@ -275,8 +276,13 @@ if(Python3_Interpreter_FOUND AND NEOGRAPH_BUILD_TESTS)
         COMMAND "${Python3_EXECUTABLE}" -m pytest
                 -q "${CMAKE_CURRENT_SOURCE_DIR}/tests"
         WORKING_DIRECTORY "${CMAKE_BINARY_DIR}")
+    set(_pybind_smoke_env "PYTHONPATH=${CMAKE_BINARY_DIR}")
+    if(TARGET neograph_test_native_plugin)
+        list(APPEND _pybind_smoke_env
+            "NEOGRAPH_TEST_PLUGIN_PATH=$<TARGET_FILE:neograph_test_native_plugin>")
+    endif()
     set_tests_properties(pybind_smoke PROPERTIES
-        ENVIRONMENT "PYTHONPATH=${CMAKE_BINARY_DIR}"
+        ENVIRONMENT "${_pybind_smoke_env}"
         TIMEOUT 900)
 
     # The interpreter's exit, alone and quickly: the exit hook of the binding in a process that exits cleanly, and in

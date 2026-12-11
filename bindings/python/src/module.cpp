@@ -58,6 +58,7 @@ void init_artifact(py::module_& m);
 void init_state(py::module_& m);
 void init_graph(py::module_& m);
 void init_node(py::module_& m);
+void init_plugin(py::module_& m);
 void init_parity(py::module_& m);   // Store + validator (#97)
 void init_runtime_context(py::module_& m);
 void init_hooks(py::module_& m);
@@ -141,6 +142,7 @@ PYBIND11_MODULE(_neograph, m) {
     neograph::pybind::init_state(m);
     neograph::pybind::init_graph(m);
     neograph::pybind::init_node(m);
+    neograph::pybind::init_plugin(m);
     neograph::pybind::init_artifact(m);
     neograph::pybind::init_parity(m);
     neograph::pybind::init_hooks(m);

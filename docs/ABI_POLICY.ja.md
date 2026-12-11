@@ -50,3 +50,12 @@ WASMでのランタイム統合は確立されていません。wheelタグが�
 ## インストールの検証
 
 `python scripts/verify_ci.py install --work-dir <fresh-output> --jobs 2` は、インストール済みコンシューマーのチェックを実行します。プラットフォームが対応しているコンシューマーの行に合わせて、`--shared`、`--core-only`、または `--program --quickjs` を使ってください。このドライバーは、チェックアウトした状態でも、展開したsdistからでも、GitやBashなしで動作します。
+
+## 動的プラグイン C ABI (`NEOGRAPH_PLUGIN_ABI_V1`)
+
+`neograph::NativePlugin::load()` または Python の `load_native_plugin()` で読み込まれる動的ライブラリ（`.so`、`.dylib`、`.dll`）は、`<neograph/plugin_abi.h>` で定義された純粋な C v1 エントリポイント `neograph_plugin_entry_v1` を使用します:
+
+- 構造体は 64 ビット自然アラインの C99/C11 レイアウトを採用し、`abi_version` と `struct_size` を保持します。ホストは未対応バージョンや切り詰められた構造体を拒否し、v1 ディスクリプタ配列（`nodes`、`tools`、`program_controls`）は固定の v1 構造体ストライドを使用します。
+- C++ 例外や他言語のパニックは C ABI 境界を越えてはなりません。借用スパン（`neograph_plugin_byte_span_v1`）は同期コールバック呼び出し中のみ有効で、プラグインが返す所有バッファ（`neograph_plugin_owned_bytes_v1`）は NeoGraph が内容をコピーした後にプラグイン側アロケータドメインの `release` を最大 1 回呼び出して解放します。
+- `expected_sha256` または `require_sha256` が指定されている場合、NeoGraph はパスを正規化し、`dlopen`（`RTLD_LOCAL`）や `LoadLibraryExW` の前に SHA-256 ダイジェストを検証します。
+- NeoGraph は登録済みノードファクトリ、コンパイル済みノードインスタンス、ツールアダプタ、実行中ワーカー処理、`Program` ネイティブ制御バインディング全体で共有モジュールリースを保持し、全リースが静止した後にのみ `plugin_destroy` と OS アンロードを実行します。WebAssembly ホストでは `NATIVE_PLUGINS_AVAILABLE = false` となり、`NativePluginUnavailable` で拒否されます。

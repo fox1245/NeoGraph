@@ -735,6 +735,50 @@ if(NEOGRAPH_BUILD_GRPC)
     endforeach()
 endif()
 
+if(NOT NEOGRAPH_WASM_HOST)
+    add_library(neograph_test_native_plugin MODULE
+        fixtures/test_native_plugin.c)
+    target_include_directories(neograph_test_native_plugin PRIVATE
+        ${PROJECT_SOURCE_DIR}/include)
+    if(TARGET Threads::Threads)
+        target_link_libraries(neograph_test_native_plugin PRIVATE Threads::Threads)
+    endif()
+    set_target_properties(neograph_test_native_plugin PROPERTIES
+        C_STANDARD 11
+        C_STANDARD_REQUIRED ON)
+
+    add_library(neograph_test_bad_native_plugin MODULE
+        fixtures/test_bad_native_plugin.c)
+    target_include_directories(neograph_test_bad_native_plugin PRIVATE
+        ${PROJECT_SOURCE_DIR}/include)
+    set_target_properties(neograph_test_bad_native_plugin PROPERTIES
+        C_STANDARD 11
+        C_STANDARD_REQUIRED ON)
+
+    add_executable(neograph_plugin_tests
+        test_native_plugin.cpp
+        plugin_abi_c_smoke.c)
+    target_link_libraries(neograph_plugin_tests PRIVATE
+        neograph::core
+        GTest::gtest_main)
+    set_source_files_properties(plugin_abi_c_smoke.c PROPERTIES
+        LANGUAGE C)
+    set_target_properties(neograph_plugin_tests PROPERTIES
+        C_STANDARD 11
+        C_STANDARD_REQUIRED ON)
+    if(TARGET neograph::program)
+        target_link_libraries(neograph_plugin_tests PRIVATE neograph::program)
+        target_compile_definitions(neograph_plugin_tests PRIVATE NEOGRAPH_TEST_HAS_PROGRAM)
+    endif()
+    target_compile_definitions(neograph_plugin_tests PRIVATE
+        NEOGRAPH_TEST_NATIVE_PLUGIN_PATH="$<TARGET_FILE:neograph_test_native_plugin>"
+        NEOGRAPH_TEST_BAD_NATIVE_PLUGIN_PATH="$<TARGET_FILE:neograph_test_bad_native_plugin>")
+    add_dependencies(neograph_plugin_tests
+        neograph_test_native_plugin
+        neograph_test_bad_native_plugin)
+    add_test(NAME neograph.plugin COMMAND neograph_plugin_tests)
+endif()
+
 # Smoke tests for the async::async_get helper added with the A2A client
 # — the GET path was new and build_request gained a method parameter,
 # so these guard the surface against future POST/GET regressions.

@@ -15,6 +15,23 @@
 #include <utility>
 
 namespace neograph::program {
+namespace detail {
+namespace {
+thread_local std::size_t g_native_completion_depth = 0;
+
+struct NativeCompletionScope {
+    NativeCompletionScope() noexcept { ++detail::g_native_completion_depth; }
+    ~NativeCompletionScope() noexcept { --detail::g_native_completion_depth; }
+    NativeCompletionScope(const NativeCompletionScope&)            = delete;
+    NativeCompletionScope& operator=(const NativeCompletionScope&) = delete;
+};
+}  // namespace
+
+bool in_native_completion() noexcept {
+    return g_native_completion_depth > 0;
+}
+}  // namespace detail
+
 namespace {
 
 constexpr std::size_t kMinimumBindingSize =
@@ -379,15 +396,17 @@ extern "C" void native_completion(void*                                     user
                                     const neograph_program_native_result_v1* result) noexcept {
     auto* const lease = static_cast<detail::NativeCallbackLease*>(userdata);
     if (!lease) return;
-    // Keep the invocation and plugin binding alive for the whole callback
-    // body.  The callback reference is retained until the first callback
-    // returns; the invocation handle reference keeps this tombstone available
-    // for duplicate callbacks while callers inspect the result.
-    const auto invocation = lease->invocation;
+    // Track callback depth before taking invocation/binding ownership so the
+    // final binding_keepalive reference is destroyed while
+    // detail::in_native_completion() is still true.
+    detail::NativeCompletionScope completion_scope;
+    auto                          invocation        = lease->invocation;
+    auto                          binding_keepalive = invocation ? invocation->binding : nullptr;
     if (lease->callback_started.exchange(true, std::memory_order_acq_rel)) {
         // A duplicate completion is ignored semantically, but its owned bytes
         // still belong to this callback and must be released exactly once.
         release_duplicate_payload(result);
+        invocation.reset();
         return;
     }
     try {
@@ -402,6 +421,7 @@ extern "C" void native_completion(void*                                     user
                      protocol_failure("P_NATIVE_CALLBACK_EXCEPTION",
                                       "Native completion handling failed unexpectedly"));
     }
+    invocation.reset();
     release_callback_lease(lease);
 }
 

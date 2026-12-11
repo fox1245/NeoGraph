@@ -49,3 +49,12 @@ WASM runtime integration is not established. A wheel tag describes Python, ABI a
 ## Verifying an installation
 
 `python scripts/verify_ci.py install --work-dir <fresh-output> --jobs 2` runs the installed-consumer checks. Use `--shared`, `--core-only`, or `--program --quickjs` for the corresponding platform-supported consumer row. The driver works from a checkout or extracted sdist without Git or Bash.
+
+## Dynamic Plugin C ABI (`NEOGRAPH_PLUGIN_ABI_V1`)
+
+Custom dynamic libraries (`.so`, `.dylib`, `.dll`) loaded via `neograph::NativePlugin::load()` or Python `load_native_plugin()` bind through the pure-C v1 entry point `neograph_plugin_entry_v1` in `<neograph/plugin_abi.h>`:
+
+- Structs use 64-bit natural-aligned C99/C11 layouts and carry `abi_version` and `struct_size`. Hosts reject unsupported versions or truncated structs; v1 descriptor arrays (`nodes`, `tools`, `program_controls`) use the fixed v1 struct element stride.
+- No C++ exception or foreign panic may cross the C ABI boundary. Borrowed `neograph_plugin_byte_span_v1` inputs are valid only during the synchronous call; returned `neograph_plugin_owned_bytes_v1` buffers are copied by NeoGraph before invoking the plugin's allocator-domain `release` callback at most once.
+- When `expected_sha256` or `require_sha256` is configured, NeoGraph canonicalizes the file path and verifies the SHA-256 digest before `dlopen` (`RTLD_LOCAL`) or `LoadLibraryExW`.
+- NeoGraph retains a shared module lease across every registered node factory, compiled node instance, tool adapter, in-flight worker invocation, and `Program` native control binding, calling `plugin_destroy` and unloading the OS library only after all leases quiesce. WebAssembly hosts set `NATIVE_PLUGINS_AVAILABLE = false` and refuse with `NativePluginUnavailable`.

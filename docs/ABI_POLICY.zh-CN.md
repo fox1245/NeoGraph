@@ -50,3 +50,12 @@ WASM 上的运行时集成尚未确立。wheel 标签只描述 Python/ABI/平台
 ## 安装验证
 
 `python scripts/verify_ci.py install --work-dir <fresh-output> --jobs 2` 运行对已安装使用方的检查。选用对应的、该平台支持的使用方配置时，加上 `--shared`、`--core-only` 或 `--program --quickjs`。这个驱动脚本可以在源码检出或解压后的 sdist 中运行，不需要 Git 或 Bash。
+
+## 动态插件 C ABI (`NEOGRAPH_PLUGIN_ABI_V1`)
+
+通过 `neograph::NativePlugin::load()` 或 Python `load_native_plugin()` 加载的动态库（`.so`、`.dylib`、`.dll`）统一通过 `<neograph/plugin_abi.h>` 中定义的纯 C v1 入口 `neograph_plugin_entry_v1` 接入：
+
+- 所有结构体均采用 64 位自然对齐的 C99/C11 布局，并携带 `abi_version` 与 `struct_size`。宿主会拒绝不支持的 ABI 版本或截断的结构体；v1 描述符数组（`nodes`、`tools`、`program_controls`）使用固定的 v1 结构体步长。
+- 不允许任何 C++ 异常或外部 panic 跨越 C ABI 边界。借用视图（`neograph_plugin_byte_span_v1`）仅在同步回调期间有效；插件返回的自有输出缓冲区（`neograph_plugin_owned_bytes_v1`）会先由 NeoGraph 复制，随后最多调用一次插件分配器域中的 `release` 回调释放。
+- 当配置了 `expected_sha256` 或 `require_sha256` 时，NeoGraph 会先规范化路径并在调用 `dlopen`（`RTLD_LOCAL`）或 `LoadLibraryExW` 之前校验 SHA-256 摘要。
+- NeoGraph 会在节点工厂、已编译节点实例、工具适配器、在途工作线程调用以及 `Program` 原生控制绑定之间持有共享模块租约，仅在所有租约全部结束后才调用 `plugin_destroy` 并卸载 OS 动态库。在 WebAssembly 宿主上，`NATIVE_PLUGINS_AVAILABLE = false` 且加载调用会以 `NativePluginUnavailable` 拒绝。

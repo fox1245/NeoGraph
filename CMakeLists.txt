@@ -766,6 +766,7 @@ set(NEOGRAPH_CORE_SOURCES
     src/core/harness_bench.cpp
     src/core/tenant.cpp
     src/core/process_generation.cpp
+    src/core/plugin.cpp
     src/observability/openinference.cpp
 )
 add_library(neograph_core ${NEOGRAPH_CORE_SOURCES})
@@ -808,6 +809,9 @@ target_link_libraries(neograph_core
 )
 if(NEOGRAPH_THREADS)
     target_link_libraries(neograph_core PUBLIC Threads::Threads)
+endif()
+if(CMAKE_DL_LIBS AND NOT NEOGRAPH_WASM_HOST)
+    target_link_libraries(neograph_core PRIVATE ${CMAKE_DL_LIBS})
 endif()
 
 # Owned provider requests/results and asio coroutines are public C++20 contracts.
@@ -926,6 +930,7 @@ if(NEOGRAPH_BUILD_PROGRAM)
         src/program/record_v3_stream.cpp
         src/program/record_v3_tuple.cpp
         src/program/record_v3_typed.cpp
+        src/program/native_plugin.cpp
     )
     target_include_directories(neograph_program
         PUBLIC

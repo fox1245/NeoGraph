@@ -50,3 +50,12 @@ WASM 런타임 통합은 확인되지 않았습니다. wheel 태그는 Python/AB
 ## 설치 검증
 
 `python scripts/verify_ci.py install --work-dir <fresh-output> --jobs 2`는 설치된 소비자 검사를 실행합니다. 각 플랫폼이 지원하는 소비자 행에 맞춰 `--shared`, `--core-only`, `--program --quickjs` 중 하나를 사용합니다. 이 드라이버는 Git이나 Bash 없이 체크아웃한 저장소나 압축을 푼 sdist에서 실행됩니다.
+
+## 동적 플러그인 C ABI (`NEOGRAPH_PLUGIN_ABI_V1`)
+
+`neograph::NativePlugin::load()` 또는 Python `load_native_plugin()`을 통해 로드되는 동적 라이브러리(`.so`, `.dylib`, `.dll`)는 `<neograph/plugin_abi.h>`에 정의된 순수 C v1 진입점 `neograph_plugin_entry_v1`을 사용합니다:
+
+- 구조체는 64비트 자연 정렬 C99/C11 레이아웃을 따르며 `abi_version`과 `struct_size`를 포함합니다. 호스트는 지원되지 않는 ABI 버전이나 잘린 구조체를 거부하며, v1 디스크립터 배열(`nodes`, `tools`, `program_controls`)은 고정된 v1 구조체 보폭(element stride)을 사용합니다.
+- C++ 예외나 외부 패닉은 C ABI 경계를 넘을 수 없습니다. 차용 스팬(`neograph_plugin_byte_span_v1`)은 동기 콜백 호출 동안만 유효하며, 플러그인이 반환한 소유 버퍼(`neograph_plugin_owned_bytes_v1`)는 NeoGraph가 바이트를 복사한 뒤 플러그인 할당자 도메인의 `release` 콜백을 최대 1회 호출해 해제합니다.
+- `expected_sha256` 또는 `require_sha256`가 설정된 경우, NeoGraph는 파일 경로를 정규화하고 OS 라이브러리 로드(`dlopen`/`RTLD_LOCAL` 또는 `LoadLibraryExW`) 이전에 SHA-256 다이제스트를 검증합니다.
+- NeoGraph는 등록된 노드 팩토리, 컴파일된 노드 인스턴스, 도구 어댑터, 실행 중인 워커 작업, `Program` 네이티브 제어 바인딩 전체에 걸쳐 공유 모듈 임대를 유지하며, 모든 임대가 종료된 뒤에만 `plugin_destroy` 및 OS 라이브러리 언로드를 수행합니다. WebAssembly 호스트에서는 `NATIVE_PLUGINS_AVAILABLE = false`를 노출하고 `NativePluginUnavailable` 예외로 거부합니다.
