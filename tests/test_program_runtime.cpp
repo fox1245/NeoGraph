@@ -20273,9 +20273,10 @@ TEST(ProgramRuntimeTest, ExpandTaskGraphSchemaTwoRefusesUnsetDimensionsBeforeAny
     const auto result = parent.wait();
 
     EXPECT_EQ(result.status(), ProgramTerminalStatus::Failed);
-    ASSERT_TRUE(result.failure().has_value());
-    EXPECT_EQ(result.failure()->code, "P_EXPAND_REJECTED");
-    const auto& diagnostics = result.failure()->witness["diagnostics"];
+    const auto failure = result.failure();
+    ASSERT_TRUE(failure.has_value());
+    EXPECT_EQ(failure->code, "P_EXPAND_REJECTED");
+    const auto& diagnostics = failure->witness["diagnostics"];
     ASSERT_EQ(diagnostics.size(), 4U);  // monetary_microunits and output_bytes of both tasks
     for (std::size_t index = 0; index < diagnostics.size(); ++index)
         EXPECT_EQ(diagnostics[index]["code"], "P_PROPOSAL_BUDGET_ZERO");
@@ -36025,8 +36026,8 @@ TEST_P(ProgramTransitionLimitSurfacing, AnEndThatDoesNotFitAfterAStoredCheckpoin
     const auto first  = stored_run(journal, run_id);
     const auto keys   = [](const ProgramResult& r) {
         std::string out;
-        if (r.failure())
-            for (const auto& [name, value] : r.failure()->witness.items()) out += name + ",";
+        if (const auto failure = r.failure())
+            for (const auto& [name, value] : failure->witness.items()) out += name + ",";
         return out;
     };
     const auto describe = [&](const char* label, const ProgramResult& r, const std::optional<ProgramRunRecord>& s) {
@@ -42620,9 +42621,10 @@ private:
 
 void expect_store_write_failure_end_not_stored(const ProgramResult& result) {
     EXPECT_EQ(result.status(), ProgramTerminalStatus::Failed) << failure_detail(result);
-    ASSERT_TRUE(result.failure().has_value()) << result.serialize_canonical();
-    EXPECT_EQ(result.failure()->code, "P_JOURNAL_CONFLICT") << result.serialize_canonical();
-    const auto& witness = result.failure()->witness;
+    const auto failure = result.failure();
+    ASSERT_TRUE(failure.has_value()) << result.serialize_canonical();
+    EXPECT_EQ(failure->code, "P_JOURNAL_CONFLICT") << result.serialize_canonical();
+    const auto& witness = failure->witness;
     ASSERT_TRUE(witness.is_object() && witness.contains("end_not_stored")) << witness.dump();
     EXPECT_EQ(witness["end_not_stored"].value("kind", std::string()), "journal") << witness.dump();
     EXPECT_EQ(witness["end_not_stored"].value("code", std::string()), "P_JOURNAL_CONFLICT")
@@ -42744,9 +42746,10 @@ TEST(ProgramRuntimeTest, TransientStepCheckpointWriteFailureLeavesRunRecoverable
             const auto reconnected = recovery->reconnect("tenant:runtime", run_id).wait();
             ASSERT_EQ(reconnected.status(), ProgramTerminalStatus::Interrupted)
                 << failure_detail(reconnected);
-            ASSERT_TRUE(reconnected.interrupt().has_value());
-            ASSERT_TRUE(reconnected.interrupt()->pending_effect.has_value());
-            const auto& pending = *reconnected.interrupt()->pending_effect;
+            const auto intr = reconnected.interrupt();
+            ASSERT_TRUE(intr.has_value());
+            ASSERT_TRUE(intr->pending_effect.has_value());
+            const auto& pending = *intr->pending_effect;
             EXPECT_EQ(pending.core_node(), "plan");
             EXPECT_EQ(pending.state(), ProgramPendingState::Awaiting);
 

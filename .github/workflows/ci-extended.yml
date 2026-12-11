@@ -87,7 +87,7 @@ jobs:
   # users configure with under test. Its build is serial per project, so it takes about 35 minutes.
   build-windows-vs:
     runs-on: windows-2022
-    timeout-minutes: 90
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -245,7 +245,7 @@ jobs:
           python-version: '3.12'
       - name: Install build and Python test dependencies
         run: |
-          bash scripts/ci_apt_install.sh cmake build-essential libssl-dev libcurl4-openssl-dev \
+          bash scripts/ci_apt_install.sh cmake build-essential ninja-build lld libssl-dev libcurl4-openssl-dev \
             libpq-dev postgresql-client libsqlite3-dev pkg-config ccache
           python -m pip install --quiet pytest pydantic certifi
       - name: Restore ccache

@@ -1253,7 +1253,9 @@ void prove_native_program_failure_custody(bool ordinary_failure, bool hold_finis
     EXPECT_EQ(restored.provider_budget_authority()->reserved, *claim);
     EXPECT_EQ(restored.provider_budget_authority()->provider_effects,
               result.provider_budget_authority()->provider_effects);
-    const auto& restored_outcome = *restored.failure()->provider_outcome;
+    const auto restored_failure = restored.failure();
+    ASSERT_TRUE(restored_failure.has_value() && restored_failure->provider_outcome != nullptr);
+    const auto& restored_outcome = *restored_failure->provider_outcome;
     const auto& native_message = std::holds_alternative<sp::Completion>(restored_outcome)
         ? std::get<sp::Completion>(restored_outcome).messages.front()
         : std::get<sp::Failure>(restored_outcome).partial.messages.front();
@@ -1300,20 +1302,21 @@ void prove_native_program_failure_custody(bool ordinary_failure, bool hold_finis
         return handle.wait();
     }();
     ASSERT_EQ(portable.status(), ProgramTerminalStatus::Failed);
-    ASSERT_TRUE(portable.failure() && portable.failure()->provider_outcome &&
-                portable.failure()->provider_cause);
-    EXPECT_NE(portable.failure()->provider_outcome, actual);
-    const auto& portable_messages = outcome_messages(*portable.failure()->provider_outcome);
+    const auto portable_failure = portable.failure();
+    ASSERT_TRUE(portable_failure && portable_failure->provider_outcome &&
+                portable_failure->provider_cause);
+    EXPECT_NE(portable_failure->provider_outcome, actual);
+    const auto& portable_messages = outcome_messages(*portable_failure->provider_outcome);
     ASSERT_EQ(portable_messages.size(), outcome_messages(*actual).size());
     for (std::size_t i = 0; i < portable_messages.size(); ++i) {
         EXPECT_FALSE(portable_messages[i].native);
         EXPECT_EQ(portable_messages[i].parts.size(), outcome_messages(*actual)[i].parts.size());
     }
-    EXPECT_EQ(portable.failure()->witness.at("provider_outcome_native_retained"), false);
-    EXPECT_TRUE(portable.failure()->witness.at("provider_outcome").at("native_archive_reference")
+    EXPECT_EQ(portable_failure->witness.at("provider_outcome_native_retained"), false);
+    EXPECT_TRUE(portable_failure->witness.at("provider_outcome").at("native_archive_reference")
                     .is_null());
     try {
-        std::rethrow_exception(portable.failure()->provider_cause);
+        std::rethrow_exception(portable_failure->provider_cause);
     } catch (const ProviderFailure& error) {
         EXPECT_TRUE(ordinary_failure);
         EXPECT_EQ(error.outcome(), actual);

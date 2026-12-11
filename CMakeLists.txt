@@ -25,6 +25,9 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 # so the library, tests, Python wheels and installed-package builds take it.
 if(MSVC)
     add_compile_options(/utf-8 /bigobj)
+    if(CMAKE_GENERATOR MATCHES "^Visual Studio")
+        add_compile_options(/MP)
+    endif()
 endif()
 
 # Hardening complements release optimization; sanitizer builds provide their own

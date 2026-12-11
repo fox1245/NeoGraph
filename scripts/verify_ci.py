@@ -316,6 +316,7 @@ def sanitizer(args):
     require_platform("Linux")
     build = args.work_dir / "build"
     asan = args.profile == "asan"
+    generator = "Ninja" if (asan and shutil.which("ninja")) else None
     options = definitions(CMAKE_BUILD_TYPE="Debug", NEOGRAPH_BUILD_TESTS="ON",
                           NEOGRAPH_BUILD_EXAMPLES="ON", NEOGRAPH_BUILD_BENCHMARKS="OFF",
                           NEOGRAPH_BUILD_ACP_HTTP_SERVER="ON",
@@ -329,16 +330,21 @@ def sanitizer(args):
         if re.search(r"^\s*leak:.*(?:neograph::|NeoGraph)", suppression.read_text(), re.MULTILINE):
             raise RuntimeError("LSan suppressions must never match NeoGraph symbols")
         flags = "-fsanitize=address,undefined -fno-omit-frame-pointer -O1 -ffunction-sections -fdata-sections"
-        link_flags = "-fsanitize=address,undefined -Wl,--gc-sections -Wl,--compress-debug-sections=zlib"
-        # Line tables (-g1), section GC, and compressed DWARF keep full symbolized function/file/line
-        # reports while keeping static sanitizer binaries comfortably within runner disk limits.
+        link_flags = "-fsanitize=address,undefined -Wl,--gc-sections"
+        if shutil.which("ld.lld"):
+            link_flags += " -fuse-ld=lld"
+        # Line tables (-g1 -gsplit-dwarf), section GC, lld, and 2-way link pooling keep full
+        # symbolized reports while avoiding GNU ld OOM and multi-binary debug duplication.
         options += definitions(NEOGRAPH_BUILD_COOKBOOK_JARVIS="ON", NEOGRAPH_JARVIS_FORCE_MOCK="ON",
                                NEOGRAPH_BUILD_PROGRAM="ON", NEOGRAPH_BUILD_QUICKJS_CONTROL="ON",
                                NEOGRAPH_BUILD_PYBIND="ON", CMAKE_C_FLAGS=flags, CMAKE_CXX_FLAGS=flags,
-                               CMAKE_C_FLAGS_DEBUG="-g1", CMAKE_CXX_FLAGS_DEBUG="-g1",
+                               CMAKE_C_FLAGS_DEBUG="-g1 -gsplit-dwarf",
+                               CMAKE_CXX_FLAGS_DEBUG="-g1 -gsplit-dwarf",
                                CMAKE_EXE_LINKER_FLAGS=link_flags,
                                CMAKE_SHARED_LINKER_FLAGS=link_flags,
                                CMAKE_MODULE_LINKER_FLAGS=link_flags)
+        if generator == "Ninja":
+            options += definitions(CMAKE_JOB_POOLS="link=2", CMAKE_JOB_POOL_LINK="link")
         env.update(ASAN_OPTIONS="detect_leaks=1:halt_on_error=1:abort_on_error=0:strict_init_order=1",
                    UBSAN_OPTIONS="print_stacktrace=1:halt_on_error=1",
                    LSAN_OPTIONS=f"suppressions={suppression}:exitcode=23")
@@ -354,30 +360,79 @@ def sanitizer(args):
     if args.ccache:
         require_tools("ccache")
         options += definitions(CMAKE_C_COMPILER_LAUNCHER="ccache", CMAKE_CXX_COMPILER_LAUNCHER="ccache")
-    configure(build, options)
-    build_targets(build, args.jobs, prefix=prefix)
-    # pybind_* tests run separately below with the interpreter preload boundary.
-    # The tests share no state (each takes its own temporary directories, ports and
-    # PostgreSQL schemas), so the ASan run uses every job; one at a time it took
-    # 79 minutes, more than half of the job. On a slow runner a few timing-bound tests can
-    # still miss their budget in parallel, so failures without a sanitizer report get one
-    # serial retry.
-    sanitizer_ctest(build, args.jobs if asan else min(args.jobs, 2), "-E",
-                    "BIG_|valgrind|^pybind_" if asan else "BIG_|valgrind", env=env, prefix=prefix,
-                    timeout=SANITIZER_TEST_TIMEOUT if asan else TEST_TIMEOUT)
-    for example in ASAN_EXAMPLES if asan else TSAN_EXAMPLES:
-        run([*prefix, binary(build, example)], env=env, timeout=90)
-    if asan:
+    configure(build, options, generator=generator)
+    if asan and generator == "Ninja":
+        targets_out = run(["ninja", "-C", build, "-t", "targets", "all"], capture=True).stdout
+        all_ninja_targets = {line.split(":", 1)[0].strip() for line in targets_out.splitlines() if ":" in line}
+        wave1_targets = ["tests/all", "_neograph"]
+        for opt_target in (
+            "example_program_plan_intake",
+            "example_harness_mcp_server",
+            "neograph_harness_mcp",
+            "cookbook_program_chatbot",
+            "example_acp_server",
+            "example_mcp_server",
+        ):
+            if opt_target in all_ninja_targets:
+                wave1_targets.append(opt_target)
+        wave1_set = set(wave1_targets)
+        wave2_targets = sorted(
+            t for t in all_ninja_targets
+            if re.fullmatch(r"(example_[A-Za-z0-9_]+|cookbook_[A-Za-z0-9_]+)", t) and t not in wave1_set
+        )
+        missing_examples = set(ASAN_EXAMPLES) - (set(wave2_targets) | wave1_set)
+        if missing_examples:
+            raise RuntimeError(f"Expected ASAN_EXAMPLES missing from Ninja targets: {sorted(missing_examples)}")
+        build_targets(build, args.jobs, *wave1_targets, prefix=prefix)
+        sanitizer_ctest(build, args.jobs, "-E", "BIG_|valgrind|^pybind_|^(example|cookbook)[.]", env=env,
+                        prefix=prefix, timeout=SANITIZER_TEST_TIMEOUT)
         preload = []
         for library in ("libasan.so", "libstdc++.so"):
             location = run(["gcc", f"-print-file-name={library}"], capture=True).stdout.strip()
             if not Path(location).is_file():
                 raise RuntimeError(f"Compiler did not resolve required preload library: {library}")
             preload.append(location)
-        env["LD_PRELOAD"] = ":".join(preload)
-        env["PYTHONPATH"] = python_env(build)["PYTHONPATH"]
-        env["ASAN_OPTIONS"] = "detect_leaks=1:halt_on_error=1:abort_on_error=0:print_suppressions=0"
-        run([sys.executable, "-m", "pytest", "bindings/python/tests/", "-q"], env=env)
+        py_env = env.copy()
+        py_env["LD_PRELOAD"] = ":".join(preload)
+        py_env["PYTHONPATH"] = python_env(build)["PYTHONPATH"]
+        py_env["ASAN_OPTIONS"] = "detect_leaks=1:halt_on_error=1:abort_on_error=0:print_suppressions=0"
+        run([sys.executable, "-m", "pytest", "bindings/python/tests/", "-q"], env=py_env)
+        tests_dir = build / "tests"
+        if tests_dir.is_dir():
+            for entry in tests_dir.iterdir():
+                if (entry.is_file() and not entry.is_symlink() and os.access(entry, os.X_OK)
+                        and ".so" not in entry.name and not entry.name.endswith((".a", ".dwo", ".o", ".py", ".sh"))):
+                    entry.unlink()
+        if wave2_targets:
+            build_targets(build, args.jobs, *wave2_targets, prefix=prefix)
+        sanitizer_ctest(build, args.jobs, "-L", "examples-offline", "-E", "^examples[.]index$",
+                        env=env, prefix=prefix, timeout=SANITIZER_TEST_TIMEOUT)
+        for example in ASAN_EXAMPLES:
+            run([*prefix, binary(build, example)], env=env, timeout=90)
+    else:
+        build_targets(build, args.jobs, prefix=prefix)
+        # pybind_* tests run separately below with the interpreter preload boundary.
+        # The tests share no state (each takes its own temporary directories, ports and
+        # PostgreSQL schemas), so the ASan run uses every job; one at a time it took
+        # 79 minutes, more than half of the job. On a slow runner a few timing-bound tests can
+        # still miss their budget in parallel, so failures without a sanitizer report get one
+        # serial retry.
+        sanitizer_ctest(build, args.jobs if asan else min(args.jobs, 2), "-E",
+                        "BIG_|valgrind|^pybind_" if asan else "BIG_|valgrind", env=env, prefix=prefix,
+                        timeout=SANITIZER_TEST_TIMEOUT if asan else TEST_TIMEOUT)
+        for example in ASAN_EXAMPLES if asan else TSAN_EXAMPLES:
+            run([*prefix, binary(build, example)], env=env, timeout=90)
+        if asan:
+            preload = []
+            for library in ("libasan.so", "libstdc++.so"):
+                location = run(["gcc", f"-print-file-name={library}"], capture=True).stdout.strip()
+                if not Path(location).is_file():
+                    raise RuntimeError(f"Compiler did not resolve required preload library: {library}")
+                preload.append(location)
+            env["LD_PRELOAD"] = ":".join(preload)
+            env["PYTHONPATH"] = python_env(build)["PYTHONPATH"]
+            env["ASAN_OPTIONS"] = "detect_leaks=1:halt_on_error=1:abort_on_error=0:print_suppressions=0"
+            run([sys.executable, "-m", "pytest", "bindings/python/tests/", "-q"], env=env)
 
 
 # The tests of the MSVC AddressSanitizer job. CoroutineLocalDestructionTest is the probe of the toolchain and runs first.
