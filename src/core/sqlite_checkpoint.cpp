@@ -2486,18 +2486,28 @@ asio::awaitable<void> SqliteCheckpointStore::put_writes_async(
     const std::string& thread_id,
     const std::string& parent_checkpoint_id,
     const PendingWrite& write) {
-    if (!queues_writes()) {
-        check_opened_in_this_process();
+    struct Impl {
+        static asio::awaitable<void> run(SqliteCheckpointStore* self,
+                                         std::string thread_id,
+                                         std::string parent_checkpoint_id,
+                                         PendingWrite write) {
+            if (!self->queues_writes()) {
+                self->check_opened_in_this_process();
 #if !NEOGRAPH_BUILD_THREADS && (defined(__EMSCRIPTEN__) || defined(__wasi__))
-        if (is_exact_sqlite_store(*this)) {
-            put_writes(thread_id, parent_checkpoint_id, write);
-            co_return;
-        }
+                if (is_exact_sqlite_store(*self)) {
+                    self->put_writes(thread_id, parent_checkpoint_id, write);
+                    co_return;
+                }
 #endif
-        co_await CheckpointStore::put_writes_async(thread_id, parent_checkpoint_id, write);
-        co_return;
-    }
-    co_await put_writes_async(thread_id, parent_checkpoint_id, write, CheckpointWriteFence{});
+                co_await self->CheckpointStore::put_writes_async(
+                    thread_id, parent_checkpoint_id, write);
+                co_return;
+            }
+            co_await self->put_writes_async(
+                thread_id, parent_checkpoint_id, write, CheckpointWriteFence{});
+        }
+    };
+    return Impl::run(this, thread_id, parent_checkpoint_id, write);
 }
 
 asio::awaitable<void> SqliteCheckpointStore::put_writes_async(
@@ -2505,34 +2515,47 @@ asio::awaitable<void> SqliteCheckpointStore::put_writes_async(
     const std::string& parent_checkpoint_id,
     const PendingWrite& write,
     CheckpointWriteFence fence) {
-    check_opened_in_this_process();
-    if (!queues_writes()) {
+    struct Impl {
+        static asio::awaitable<void> run(SqliteCheckpointStore* self,
+                                         std::string thread_id,
+                                         std::string parent_checkpoint_id,
+                                         PendingWrite write,
+                                         CheckpointWriteFence fence) {
+            self->check_opened_in_this_process();
+            if (!self->queues_writes()) {
 #if !NEOGRAPH_BUILD_THREADS && (defined(__EMSCRIPTEN__) || defined(__wasi__))
-        if (is_exact_sqlite_store(*this)) {
-            put_writes(thread_id, parent_checkpoint_id, write, fence);
-            co_return;
-        }
+                if (is_exact_sqlite_store(*self)) {
+                    self->put_writes(thread_id, parent_checkpoint_id, write, fence);
+                    co_return;
+                }
 #endif
-        co_await CheckpointStore::put_writes_async(thread_id, parent_checkpoint_id, write, std::move(fence));
-        co_return;
-    }
-    // The checks that put_writes makes before its transaction, made before the write is queued: a malformed
-    // write is refused to its own caller and never reaches a batch.
-    if (write.native_result) throw std::invalid_argument("Native pending writes require explicit archive serialization");
-    const auto resolved = resolve_store_write_fence(supports_write_fence(), fence);
-    invoke_before_write_hook(thread_id, resolved);
-    require_fence_in_sqlite_range(resolved);
-    auto queued                  = std::make_shared<QueuedWrite>();
-    queued->kind                 = QueuedWrite::Kind::PendingWrite;
-    queued->thread_id            = thread_id;
-    queued->fence                = resolved;
-    queued->parent_checkpoint_id = parent_checkpoint_id;
-    queued->write                = write;
-    queued->writes_text          = to_text(write.writes);
-    queued->command_text         = to_text(write.command);
-    queued->sends_text           = to_text(write.sends);
-    queued->bytes = queued->writes_text.size() + queued->command_text.size() + queued->sends_text.size();
-    co_await await_queued_write(std::move(queued));
+                co_await self->CheckpointStore::put_writes_async(
+                    thread_id, parent_checkpoint_id, write, std::move(fence));
+                co_return;
+            }
+            // The checks that put_writes makes before its transaction, made before the write is queued: a malformed
+            // write is refused to its own caller and never reaches a batch.
+            if (write.native_result) {
+                throw std::invalid_argument("Native pending writes require explicit archive serialization");
+            }
+            const auto resolved = resolve_store_write_fence(self->supports_write_fence(), fence);
+            self->invoke_before_write_hook(thread_id, resolved);
+            require_fence_in_sqlite_range(resolved);
+            auto queued                  = std::make_shared<QueuedWrite>();
+            queued->kind                 = QueuedWrite::Kind::PendingWrite;
+            queued->thread_id            = std::move(thread_id);
+            queued->fence                = resolved;
+            queued->parent_checkpoint_id = std::move(parent_checkpoint_id);
+            queued->writes_text          = to_text(write.writes);
+            queued->command_text         = to_text(write.command);
+            queued->sends_text           = to_text(write.sends);
+            queued->write                = std::move(write);
+            queued->bytes =
+                queued->writes_text.size() + queued->command_text.size() + queued->sends_text.size();
+            co_await self->await_queued_write(std::move(queued));
+        }
+    };
+    return Impl::run(this, thread_id, parent_checkpoint_id, write, std::move(fence));
 }
 
 std::vector<PendingWrite> SqliteCheckpointStore::get_writes(
@@ -3470,16 +3493,21 @@ std::size_t SqliteCheckpointStore::commit_queue_threads_for_test() {
 
 asio::awaitable<void> SqliteCheckpointStore::save_async(const Checkpoint& cp) {
 #if !NEOGRAPH_BUILD_THREADS && (defined(__EMSCRIPTEN__) || defined(__wasi__))
-    if (opened_in_another_process()) [[unlikely]] {
-        co_await asio::this_coro::executor;
-        throw StoreOpenedInAnotherProcess(kStoreName);
-    }
-    if (is_exact_sqlite_store(*this)) {
-        save(cp);
-        co_return;
-    }
-    auto op = CheckpointStore::save_async(cp);
-    co_await std::move(op);
+    struct Impl {
+        static asio::awaitable<void> run(SqliteCheckpointStore* self, Checkpoint cp) {
+            if (self->opened_in_another_process()) [[unlikely]] {
+                co_await asio::this_coro::executor;
+                throw StoreOpenedInAnotherProcess(kStoreName);
+            }
+            if (is_exact_sqlite_store(*self)) {
+                self->save(cp);
+                co_return;
+            }
+            auto op = self->CheckpointStore::save_async(cp);
+            co_await std::move(op);
+        }
+    };
+    return Impl::run(this, cp);
 #else
     if (opened_in_another_process()) [[unlikely]] return refused_in_another_process<void>();
     return CheckpointStore::save_async(cp);
@@ -3488,16 +3516,22 @@ asio::awaitable<void> SqliteCheckpointStore::save_async(const Checkpoint& cp) {
 
 asio::awaitable<void> SqliteCheckpointStore::save_async(const Checkpoint& cp, CheckpointWriteFence fence) {
 #if !NEOGRAPH_BUILD_THREADS && (defined(__EMSCRIPTEN__) || defined(__wasi__))
-    if (opened_in_another_process()) [[unlikely]] {
-        co_await asio::this_coro::executor;
-        throw StoreOpenedInAnotherProcess(kStoreName);
-    }
-    if (is_exact_sqlite_store(*this)) {
-        save(cp, fence);
-        co_return;
-    }
-    auto op = CheckpointStore::save_async(cp, std::move(fence));
-    co_await std::move(op);
+    struct Impl {
+        static asio::awaitable<void> run(SqliteCheckpointStore* self, Checkpoint cp,
+                                         CheckpointWriteFence fence) {
+            if (self->opened_in_another_process()) [[unlikely]] {
+                co_await asio::this_coro::executor;
+                throw StoreOpenedInAnotherProcess(kStoreName);
+            }
+            if (is_exact_sqlite_store(*self)) {
+                self->save(cp, fence);
+                co_return;
+            }
+            auto op = self->CheckpointStore::save_async(cp, std::move(fence));
+            co_await std::move(op);
+        }
+    };
+    return Impl::run(this, cp, std::move(fence));
 #else
     if (opened_in_another_process()) [[unlikely]] return refused_in_another_process<void>();
     return CheckpointStore::save_async(cp, std::move(fence));
@@ -3506,13 +3540,19 @@ asio::awaitable<void> SqliteCheckpointStore::save_async(const Checkpoint& cp, Ch
 
 asio::awaitable<std::optional<Checkpoint>> SqliteCheckpointStore::load_latest_async(const std::string& thread_id) {
 #if !NEOGRAPH_BUILD_THREADS && (defined(__EMSCRIPTEN__) || defined(__wasi__))
-    if (opened_in_another_process()) [[unlikely]] {
-        co_await asio::this_coro::executor;
-        throw StoreOpenedInAnotherProcess(kStoreName);
-    }
-    if (is_exact_sqlite_store(*this)) co_return load_latest(thread_id);
-    auto op = CheckpointStore::load_latest_async(thread_id);
-    co_return co_await std::move(op);
+    struct Impl {
+        static asio::awaitable<std::optional<Checkpoint>> run(SqliteCheckpointStore* self,
+                                                              std::string thread_id) {
+            if (self->opened_in_another_process()) [[unlikely]] {
+                co_await asio::this_coro::executor;
+                throw StoreOpenedInAnotherProcess(kStoreName);
+            }
+            if (is_exact_sqlite_store(*self)) co_return self->load_latest(thread_id);
+            auto op = self->CheckpointStore::load_latest_async(thread_id);
+            co_return co_await std::move(op);
+        }
+    };
+    return Impl::run(this, thread_id);
 #else
     if (opened_in_another_process()) [[unlikely]] return refused_in_another_process<std::optional<Checkpoint>>();
     return CheckpointStore::load_latest_async(thread_id);
@@ -3521,13 +3561,19 @@ asio::awaitable<std::optional<Checkpoint>> SqliteCheckpointStore::load_latest_as
 
 asio::awaitable<std::optional<Checkpoint>> SqliteCheckpointStore::load_by_id_async(const std::string& id) {
 #if !NEOGRAPH_BUILD_THREADS && (defined(__EMSCRIPTEN__) || defined(__wasi__))
-    if (opened_in_another_process()) [[unlikely]] {
-        co_await asio::this_coro::executor;
-        throw StoreOpenedInAnotherProcess(kStoreName);
-    }
-    if (is_exact_sqlite_store(*this)) co_return load_by_id(id);
-    auto op = CheckpointStore::load_by_id_async(id);
-    co_return co_await std::move(op);
+    struct Impl {
+        static asio::awaitable<std::optional<Checkpoint>> run(SqliteCheckpointStore* self,
+                                                              std::string id) {
+            if (self->opened_in_another_process()) [[unlikely]] {
+                co_await asio::this_coro::executor;
+                throw StoreOpenedInAnotherProcess(kStoreName);
+            }
+            if (is_exact_sqlite_store(*self)) co_return self->load_by_id(id);
+            auto op = self->CheckpointStore::load_by_id_async(id);
+            co_return co_await std::move(op);
+        }
+    };
+    return Impl::run(this, id);
 #else
     if (opened_in_another_process()) [[unlikely]] return refused_in_another_process<std::optional<Checkpoint>>();
     return CheckpointStore::load_by_id_async(id);
@@ -3536,13 +3582,19 @@ asio::awaitable<std::optional<Checkpoint>> SqliteCheckpointStore::load_by_id_asy
 
 asio::awaitable<std::vector<Checkpoint>> SqliteCheckpointStore::list_async(const std::string& thread_id, int limit) {
 #if !NEOGRAPH_BUILD_THREADS && (defined(__EMSCRIPTEN__) || defined(__wasi__))
-    if (opened_in_another_process()) [[unlikely]] {
-        co_await asio::this_coro::executor;
-        throw StoreOpenedInAnotherProcess(kStoreName);
-    }
-    if (is_exact_sqlite_store(*this)) co_return list(thread_id, limit);
-    auto op = CheckpointStore::list_async(thread_id, limit);
-    co_return co_await std::move(op);
+    struct Impl {
+        static asio::awaitable<std::vector<Checkpoint>> run(SqliteCheckpointStore* self,
+                                                            std::string thread_id, int limit) {
+            if (self->opened_in_another_process()) [[unlikely]] {
+                co_await asio::this_coro::executor;
+                throw StoreOpenedInAnotherProcess(kStoreName);
+            }
+            if (is_exact_sqlite_store(*self)) co_return self->list(thread_id, limit);
+            auto op = self->CheckpointStore::list_async(thread_id, limit);
+            co_return co_await std::move(op);
+        }
+    };
+    return Impl::run(this, thread_id, limit);
 #else
     if (opened_in_another_process()) [[unlikely]] return refused_in_another_process<std::vector<Checkpoint>>();
     return CheckpointStore::list_async(thread_id, limit);
@@ -3551,16 +3603,21 @@ asio::awaitable<std::vector<Checkpoint>> SqliteCheckpointStore::list_async(const
 
 asio::awaitable<void> SqliteCheckpointStore::delete_thread_async(const std::string& thread_id) {
 #if !NEOGRAPH_BUILD_THREADS && (defined(__EMSCRIPTEN__) || defined(__wasi__))
-    if (opened_in_another_process()) [[unlikely]] {
-        co_await asio::this_coro::executor;
-        throw StoreOpenedInAnotherProcess(kStoreName);
-    }
-    if (is_exact_sqlite_store(*this)) {
-        delete_thread(thread_id);
-        co_return;
-    }
-    auto op = CheckpointStore::delete_thread_async(thread_id);
-    co_await std::move(op);
+    struct Impl {
+        static asio::awaitable<void> run(SqliteCheckpointStore* self, std::string thread_id) {
+            if (self->opened_in_another_process()) [[unlikely]] {
+                co_await asio::this_coro::executor;
+                throw StoreOpenedInAnotherProcess(kStoreName);
+            }
+            if (is_exact_sqlite_store(*self)) {
+                self->delete_thread(thread_id);
+                co_return;
+            }
+            auto op = self->CheckpointStore::delete_thread_async(thread_id);
+            co_await std::move(op);
+        }
+    };
+    return Impl::run(this, thread_id);
 #else
     if (opened_in_another_process()) [[unlikely]] return refused_in_another_process<void>();
     return CheckpointStore::delete_thread_async(thread_id);
@@ -3570,16 +3627,22 @@ asio::awaitable<void> SqliteCheckpointStore::delete_thread_async(const std::stri
 asio::awaitable<void> SqliteCheckpointStore::delete_thread_async(const std::string& thread_id,
                                                                  CheckpointWriteFence fence) {
 #if !NEOGRAPH_BUILD_THREADS && (defined(__EMSCRIPTEN__) || defined(__wasi__))
-    if (opened_in_another_process()) [[unlikely]] {
-        co_await asio::this_coro::executor;
-        throw StoreOpenedInAnotherProcess(kStoreName);
-    }
-    if (is_exact_sqlite_store(*this)) {
-        delete_thread(thread_id, fence);
-        co_return;
-    }
-    auto op = CheckpointStore::delete_thread_async(thread_id, std::move(fence));
-    co_await std::move(op);
+    struct Impl {
+        static asio::awaitable<void> run(SqliteCheckpointStore* self, std::string thread_id,
+                                         CheckpointWriteFence fence) {
+            if (self->opened_in_another_process()) [[unlikely]] {
+                co_await asio::this_coro::executor;
+                throw StoreOpenedInAnotherProcess(kStoreName);
+            }
+            if (is_exact_sqlite_store(*self)) {
+                self->delete_thread(thread_id, fence);
+                co_return;
+            }
+            auto op = self->CheckpointStore::delete_thread_async(thread_id, std::move(fence));
+            co_await std::move(op);
+        }
+    };
+    return Impl::run(this, thread_id, std::move(fence));
 #else
     if (opened_in_another_process()) [[unlikely]] return refused_in_another_process<void>();
     return CheckpointStore::delete_thread_async(thread_id, std::move(fence));
@@ -3589,13 +3652,20 @@ asio::awaitable<void> SqliteCheckpointStore::delete_thread_async(const std::stri
 asio::awaitable<std::vector<PendingWrite>> SqliteCheckpointStore::get_writes_async(
     const std::string& thread_id, const std::string& parent_checkpoint_id) {
 #if !NEOGRAPH_BUILD_THREADS && (defined(__EMSCRIPTEN__) || defined(__wasi__))
-    if (opened_in_another_process()) [[unlikely]] {
-        co_await asio::this_coro::executor;
-        throw StoreOpenedInAnotherProcess(kStoreName);
-    }
-    if (is_exact_sqlite_store(*this)) co_return get_writes(thread_id, parent_checkpoint_id);
-    auto op = CheckpointStore::get_writes_async(thread_id, parent_checkpoint_id);
-    co_return co_await std::move(op);
+    struct Impl {
+        static asio::awaitable<std::vector<PendingWrite>> run(SqliteCheckpointStore* self,
+                                                              std::string thread_id,
+                                                              std::string parent_checkpoint_id) {
+            if (self->opened_in_another_process()) [[unlikely]] {
+                co_await asio::this_coro::executor;
+                throw StoreOpenedInAnotherProcess(kStoreName);
+            }
+            if (is_exact_sqlite_store(*self)) co_return self->get_writes(thread_id, parent_checkpoint_id);
+            auto op = self->CheckpointStore::get_writes_async(thread_id, parent_checkpoint_id);
+            co_return co_await std::move(op);
+        }
+    };
+    return Impl::run(this, thread_id, parent_checkpoint_id);
 #else
     if (opened_in_another_process()) [[unlikely]] return refused_in_another_process<std::vector<PendingWrite>>();
     return CheckpointStore::get_writes_async(thread_id, parent_checkpoint_id);
@@ -3605,16 +3675,22 @@ asio::awaitable<std::vector<PendingWrite>> SqliteCheckpointStore::get_writes_asy
 asio::awaitable<void> SqliteCheckpointStore::clear_writes_async(const std::string& thread_id,
                                                                 const std::string& parent_checkpoint_id) {
 #if !NEOGRAPH_BUILD_THREADS && (defined(__EMSCRIPTEN__) || defined(__wasi__))
-    if (opened_in_another_process()) [[unlikely]] {
-        co_await asio::this_coro::executor;
-        throw StoreOpenedInAnotherProcess(kStoreName);
-    }
-    if (is_exact_sqlite_store(*this)) {
-        clear_writes(thread_id, parent_checkpoint_id);
-        co_return;
-    }
-    auto op = CheckpointStore::clear_writes_async(thread_id, parent_checkpoint_id);
-    co_await std::move(op);
+    struct Impl {
+        static asio::awaitable<void> run(SqliteCheckpointStore* self, std::string thread_id,
+                                         std::string parent_checkpoint_id) {
+            if (self->opened_in_another_process()) [[unlikely]] {
+                co_await asio::this_coro::executor;
+                throw StoreOpenedInAnotherProcess(kStoreName);
+            }
+            if (is_exact_sqlite_store(*self)) {
+                self->clear_writes(thread_id, parent_checkpoint_id);
+                co_return;
+            }
+            auto op = self->CheckpointStore::clear_writes_async(thread_id, parent_checkpoint_id);
+            co_await std::move(op);
+        }
+    };
+    return Impl::run(this, thread_id, parent_checkpoint_id);
 #else
     if (opened_in_another_process()) [[unlikely]] return refused_in_another_process<void>();
     return CheckpointStore::clear_writes_async(thread_id, parent_checkpoint_id);
@@ -3625,16 +3701,24 @@ asio::awaitable<void> SqliteCheckpointStore::clear_writes_async(const std::strin
                                                                 const std::string& parent_checkpoint_id,
                                                                 CheckpointWriteFence fence) {
 #if !NEOGRAPH_BUILD_THREADS && (defined(__EMSCRIPTEN__) || defined(__wasi__))
-    if (opened_in_another_process()) [[unlikely]] {
-        co_await asio::this_coro::executor;
-        throw StoreOpenedInAnotherProcess(kStoreName);
-    }
-    if (is_exact_sqlite_store(*this)) {
-        clear_writes(thread_id, parent_checkpoint_id, fence);
-        co_return;
-    }
-    auto op = CheckpointStore::clear_writes_async(thread_id, parent_checkpoint_id, std::move(fence));
-    co_await std::move(op);
+    struct Impl {
+        static asio::awaitable<void> run(SqliteCheckpointStore* self, std::string thread_id,
+                                         std::string parent_checkpoint_id,
+                                         CheckpointWriteFence fence) {
+            if (self->opened_in_another_process()) [[unlikely]] {
+                co_await asio::this_coro::executor;
+                throw StoreOpenedInAnotherProcess(kStoreName);
+            }
+            if (is_exact_sqlite_store(*self)) {
+                self->clear_writes(thread_id, parent_checkpoint_id, fence);
+                co_return;
+            }
+            auto op = self->CheckpointStore::clear_writes_async(
+                thread_id, parent_checkpoint_id, std::move(fence));
+            co_await std::move(op);
+        }
+    };
+    return Impl::run(this, thread_id, parent_checkpoint_id, std::move(fence));
 #else
     if (opened_in_another_process()) [[unlikely]] return refused_in_another_process<void>();
     return CheckpointStore::clear_writes_async(thread_id, parent_checkpoint_id, std::move(fence));
@@ -3830,7 +3914,7 @@ struct SqliteDeltaImpl {
 #endif
         auto out = std::make_shared<std::pair<std::optional<Checkpoint>, std::uint64_t>>();
         co_await detail::run_on_blocking_pool(
-            [store = std::move(store), thread_id = std::move(thread_id), out] {
+            [store, thread_id = std::move(thread_id), out] {
                 *out = static_cast<SqliteCheckpointStore&>(*store).load_latest_with_token_impl(thread_id);
             });
         co_return std::move(*out);
@@ -3845,7 +3929,7 @@ struct SqliteDeltaImpl {
 #endif
         auto out = std::make_shared<std::pair<std::optional<Checkpoint>, std::uint64_t>>();
         co_await detail::run_on_blocking_pool(
-            [store = std::move(store), id = std::move(id), out] {
+            [store, id = std::move(id), out] {
                 *out = static_cast<SqliteCheckpointStore&>(*store).load_by_id_with_token_impl(id);
             });
         co_return std::move(*out);
@@ -3873,7 +3957,7 @@ struct SqliteDeltaImpl {
 #endif
         auto out = std::make_shared<std::uint64_t>(0);
         co_await detail::run_on_blocking_pool(
-            [store = std::move(store),
+            [store,
              cp = std::move(cp),
              fence = std::move(fence),
              delta = std::move(delta),
@@ -3935,7 +4019,7 @@ struct SqliteDeltaImpl {
 #endif
         auto out = std::make_shared<std::uint64_t>(0);
         co_await detail::run_on_blocking_pool(
-            [store = std::move(store),
+            [store,
              lease = std::move(lease),
              cp = std::move(cp),
              fence = std::move(fence),

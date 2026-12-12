@@ -15,3 +15,7 @@ ProgramRuntimeTest.JavaScriptRejoiningPausedChildDoesNotRecoverUncompletedSecond
 # stale runtime unable to retire cleanly when the probe fails.
 ProgramRuntimeTest.JavaScriptReconnectTakesOverARunningRunAndFencesTheStaleRuntime
 ProgramRuntimeTest.JavaScriptRecoverChildrenTakesOverARunningChildAndFencesTheStaleRuntime
+
+# Fence conflict throws CheckpointWriteFenceError out of PauseFenceConflictCheckpointStore::save while an
+# ng.all coroutine frame holds unwind locals; fails under MSVC /fsanitize=address when the probe fails.
+ProgramRuntimeTest.JavaScriptAllRetainsPausedChildWhenParentCheckpointFenceConflicts

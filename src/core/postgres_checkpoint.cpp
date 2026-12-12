@@ -4517,89 +4517,123 @@ asio::awaitable<std::uint64_t> PostgresCheckpointStore::load_fence_async(
 }
 
 asio::awaitable<void> PostgresCheckpointStore::save_async(const Checkpoint& cp) {
-    co_await save_async(cp, CheckpointWriteFence{});
+    return save_async(cp, CheckpointWriteFence{});
 }
 
 asio::awaitable<void> PostgresCheckpointStore::save_async(
     const Checkpoint& cp, CheckpointWriteFence write_fence) {
-    co_await detail::PgDeltaImpl::save_async_on(
-        *this, cp, std::move(write_fence), nullptr, /*publish=*/false);
+    struct Impl {
+        static asio::awaitable<void> run(PostgresCheckpointStore* store, Checkpoint cp,
+                                         CheckpointWriteFence write_fence) {
+            co_await detail::PgDeltaImpl::save_async_on(
+                *store, std::move(cp), std::move(write_fence), nullptr, /*publish=*/false);
+        }
+    };
+    return Impl::run(this, cp, std::move(write_fence));
 }
 
 asio::awaitable<std::optional<Checkpoint>> PostgresCheckpointStore::load_latest_async(
     const std::string& thread_id) {
-    check_opened_in_this_process();
-    // GCC 13 ICE workaround: build the param vector outside the
-    // coroutine lambda; brace-init inside a coroutine body hits
-    // build_special_member_call.
-    std::vector<std::string> params{thread_id};
+    struct Impl {
+        static asio::awaitable<std::optional<Checkpoint>> run(PostgresCheckpointStore* store,
+                                                              std::string thread_id) {
+            store->check_opened_in_this_process();
+            // GCC 13 ICE workaround: build the param vector outside the
+            // coroutine lambda; brace-init inside a coroutine body hits
+            // build_special_member_call.
+            std::vector<std::string> params{std::move(thread_id)};
 
-    auto operation = [&, params](pg_conn* c) -> asio::awaitable<std::optional<Checkpoint>> {
-        auto res = co_await exec_prepared_cached_async(this, c, sql_load_latest(), params);
-        if (PQntuples(res) == 0) co_return std::nullopt;
-        co_return co_await finish_load_async(c, row_to_loaded(res, 0), this);
+            auto operation = [&, params](pg_conn* c) -> asio::awaitable<std::optional<Checkpoint>> {
+                auto res =
+                    co_await exec_prepared_cached_async(store, c, sql_load_latest(), params);
+                if (PQntuples(res) == 0) co_return std::nullopt;
+                co_return co_await finish_load_async(c, row_to_loaded(res, 0), store);
+            };
+            co_return co_await store->with_conn_async(operation);
+        }
     };
-    co_return co_await with_conn_async(operation);
+    return Impl::run(this, thread_id);
 }
 
 asio::awaitable<std::optional<Checkpoint>> PostgresCheckpointStore::load_by_id_async(
     const std::string& id) {
-    check_opened_in_this_process();
-    std::vector<std::string> params{id};
+    struct Impl {
+        static asio::awaitable<std::optional<Checkpoint>> run(PostgresCheckpointStore* store,
+                                                              std::string id) {
+            store->check_opened_in_this_process();
+            std::vector<std::string> params{std::move(id)};
 
-    auto operation = [&, params](pg_conn* c) -> asio::awaitable<std::optional<Checkpoint>> {
-        auto res = co_await exec_prepared_cached_async(this, c, sql_load_by_id(), params);
-        if (PQntuples(res) == 0) co_return std::nullopt;
-        co_return co_await finish_load_async(c, row_to_loaded(res, 0), this);
+            auto operation = [&, params](pg_conn* c) -> asio::awaitable<std::optional<Checkpoint>> {
+                auto res =
+                    co_await exec_prepared_cached_async(store, c, sql_load_by_id(), params);
+                if (PQntuples(res) == 0) co_return std::nullopt;
+                co_return co_await finish_load_async(c, row_to_loaded(res, 0), store);
+            };
+            co_return co_await store->with_conn_async(operation);
+        }
     };
-    co_return co_await with_conn_async(operation);
+    return Impl::run(this, id);
 }
 
 asio::awaitable<std::vector<Checkpoint>> PostgresCheckpointStore::list_async(
     const std::string& thread_id, int limit) {
-    check_opened_in_this_process();
-    std::vector<std::string> params{thread_id, std::to_string(limit)};
+    struct Impl {
+        static asio::awaitable<std::vector<Checkpoint>> run(PostgresCheckpointStore* store,
+                                                            std::string thread_id, int limit) {
+            store->check_opened_in_this_process();
+            std::vector<std::string> params{std::move(thread_id), std::to_string(limit)};
 
-    auto operation = [&, params](pg_conn* c) -> asio::awaitable<std::vector<Checkpoint>> {
-        auto res = co_await exec_prepared_cached_async(this, c, sql_list_checkpoints(), params);
-        std::vector<Checkpoint> out;
-        int                     n = PQntuples(res);
-        out.reserve(n);
-        for (int i = 0; i < n; ++i) {
-            out.push_back(co_await finish_load_async(c, row_to_loaded(res, i), this));
+            auto operation = [&, params](pg_conn* c) -> asio::awaitable<std::vector<Checkpoint>> {
+                auto res =
+                    co_await exec_prepared_cached_async(store, c, sql_list_checkpoints(), params);
+                std::vector<Checkpoint> out;
+                int                     n = PQntuples(res);
+                out.reserve(n);
+                for (int i = 0; i < n; ++i) {
+                    out.push_back(co_await finish_load_async(c, row_to_loaded(res, i), store));
+                }
+                co_return out;
+            };
+            co_return co_await store->with_conn_async(operation);
         }
-        co_return out;
     };
-    co_return co_await with_conn_async(operation);
+    return Impl::run(this, thread_id, limit);
 }
 
 asio::awaitable<void> PostgresCheckpointStore::delete_thread_async(const std::string& thread_id) {
-    co_await delete_thread_async(thread_id, CheckpointWriteFence{});
+    return delete_thread_async(thread_id, CheckpointWriteFence{});
 }
 
 asio::awaitable<void> PostgresCheckpointStore::delete_thread_async(
     const std::string& thread_id, CheckpointWriteFence write_fence) {
-    check_opened_in_this_process();
-    invoke_pg_before_write(this, thread_id, write_fence);
-    std::vector<std::string> params{thread_id};
-    auto                     operation = [&, params](pg_conn* c) -> asio::awaitable<void> {
-        auto mutation = [&]() -> asio::awaitable<bool> {
-            co_await check_fence_on_conn_async(c, write_fence);
-            invoke_pg_write_guard(this, c, params.front());
-            (void)co_await exec_params_async(
-                c, "DELETE FROM neograph_checkpoint_writes WHERE thread_id = $1", params);
-            (void)co_await exec_params_async(
-                c, "DELETE FROM neograph_checkpoint_blobs WHERE thread_id = $1", params);
-            (void)co_await exec_params_async(
-                c, "DELETE FROM neograph_checkpoint_blob_variants WHERE thread_id = $1", params);
-            (void)co_await exec_params_async(
-                c, "DELETE FROM neograph_checkpoints WHERE thread_id = $1", params);
-            co_return true;
-        };
-        (void)co_await journal_transaction_async(c, params.front(), mutation);
+    struct Impl {
+        static asio::awaitable<void> run(PostgresCheckpointStore* store, std::string thread_id,
+                                         CheckpointWriteFence write_fence) {
+            store->check_opened_in_this_process();
+            invoke_pg_before_write(store, thread_id, write_fence);
+            std::vector<std::string> params{std::move(thread_id)};
+            auto                     operation = [&, params](pg_conn* c) -> asio::awaitable<void> {
+                auto mutation = [&]() -> asio::awaitable<bool> {
+                    co_await check_fence_on_conn_async(c, write_fence);
+                    invoke_pg_write_guard(store, c, params.front());
+                    (void)co_await exec_params_async(
+                        c, "DELETE FROM neograph_checkpoint_writes WHERE thread_id = $1", params);
+                    (void)co_await exec_params_async(
+                        c, "DELETE FROM neograph_checkpoint_blobs WHERE thread_id = $1", params);
+                    (void)co_await exec_params_async(
+                        c, "DELETE FROM neograph_checkpoint_blob_variants WHERE thread_id = $1",
+                        params);
+                    (void)co_await exec_params_async(
+                        c, "DELETE FROM neograph_checkpoints WHERE thread_id = $1", params);
+                    co_return true;
+                };
+                (void)co_await journal_transaction_async(c, params.front(), mutation);
+            };
+            co_await store->with_conn_async(operation);
+            evict_pg_lineage_thread(store, params.front());
+        }
     };
-    co_await with_conn_async(operation);
-    evict_pg_lineage_thread(this, params.front());
+    return Impl::run(this, thread_id, std::move(write_fence));
 }
 
 asio::awaitable<bool> PostgresCheckpointStore::requires_managed_budget_async(std::string thread_id) {
@@ -4769,7 +4803,7 @@ asio::awaitable<void> PostgresCheckpointStore::put_writes_async(
     const std::string&  thread_id,
     const std::string&  parent_checkpoint_id,
     const PendingWrite& write) {
-    co_await put_writes_async(thread_id, parent_checkpoint_id, write, CheckpointWriteFence{});
+    return put_writes_async(thread_id, parent_checkpoint_id, write, CheckpointWriteFence{});
 }
 
 asio::awaitable<void> wait_put_write_entry_async(
@@ -4837,412 +4871,447 @@ asio::awaitable<void> PostgresCheckpointStore::put_writes_async(
     const std::string&  parent_checkpoint_id,
     const PendingWrite& write,
     CheckpointWriteFence write_fence) {
-    check_opened_in_this_process();
-    if (write.native_result) throw std::invalid_argument("Native pending writes require explicit archive serialization");
-    invoke_pg_before_write(this, thread_id, write_fence);
-    // Build params outside the coroutine lambda (GCC 13 ICE avoidance).
-    std::string       writes_str  = to_jsonb_text(write.writes);
-    std::string       command_str = to_jsonb_text(write.command);
-    std::string       sends_str   = to_jsonb_text(write.sends);
-    const std::string step_str    = std::to_string(write.step);
-    const std::string ts_str      = std::to_string(write.timestamp);
-
-    if (has_pg_write_guard(this)) {
-        std::vector<std::string> insert_params{
-            thread_id,
-            parent_checkpoint_id,
-            "",  // $3 = seq — filled per-attempt
-            write.task_id,
-            write.task_path,
-            write.node_name,
-            writes_str,
-            command_str,
-            sends_str,
-            step_str,
-            ts_str,
-        };
-        std::vector<std::string> seq_params{thread_id, parent_checkpoint_id};
-        auto operation = [&, insert_params, seq_params](pg_conn* c) mutable -> asio::awaitable<void> {
-            // Async BEGIN/COMMIT — matches sync put_writes's seq+INSERT
-            // transactionality so concurrent puts on the same parent
-            // don't collide.
-            std::exception_ptr error;
-            try {
-                (void)co_await exec_sql_async(c, "BEGIN");
-                co_await check_fence_on_conn_async(this, c, write_fence);
-                invoke_pg_write_guard(this, c, thread_id);
-                auto seq_res =
-                    co_await exec_prepared_cached_async(this, c, kSqlPutWriteSeq, seq_params);
-                int next_seq     = col_int(seq_res, 0, 0);
-                insert_params[2] = std::to_string(next_seq);
-
-                (void)co_await exec_prepared_cached_async(this, c, kSqlPutWriteInsert, insert_params);
-
-                (void)co_await exec_sql_async(c, "COMMIT");
-                co_return;
-            } catch (const QueryNotDrained&) {
-                throw;
-            } catch (const BrokenConnection&) {
-                throw;
-            } catch (...) {
-                error = std::current_exception();
+    struct Impl {
+        static asio::awaitable<void> run(PostgresCheckpointStore* store,
+                                         std::string              thread_id,
+                                         std::string              parent_checkpoint_id,
+                                         PendingWrite             write,
+                                         CheckpointWriteFence     write_fence) {
+            store->check_opened_in_this_process();
+            if (write.native_result) {
+                throw std::invalid_argument(
+                    "Native pending writes require explicit archive serialization");
             }
-            try {
-                (void)co_await exec_sql_async(c, "ROLLBACK");
-            } catch (...) {
-                throw QueryNotDrained{error, false};
-            }
-            std::rethrow_exception(error);
-        };
-        co_await with_conn_async(operation);
-        co_return;
-    }
+            invoke_pg_before_write(store, thread_id, write_fence);
+            // Build params outside the coroutine lambda (GCC 13 ICE avoidance).
+            std::string       writes_str  = to_jsonb_text(write.writes);
+            std::string       command_str = to_jsonb_text(write.command);
+            std::string       sends_str   = to_jsonb_text(write.sends);
+            const std::string step_str    = std::to_string(write.step);
+            const std::string ts_str      = std::to_string(write.timestamp);
 
-    auto             state = pool_wait_state(this);
-    PutWriteBatchKey key{
-        thread_id,
-        parent_checkpoint_id,
-        write_fence.active(),
-        write_fence.owner_scope,
-        write_fence.run_id,
-        write_fence.fence,
-    };
-    auto self_entry         = std::make_shared<PutWriteEntry>();
-    self_entry->task_id     = write.task_id;
-    self_entry->task_path   = write.task_path;
-    self_entry->node_name   = write.node_name;
-    self_entry->writes_str  = std::move(writes_str);
-    self_entry->command_str = std::move(command_str);
-    self_entry->sends_str   = std::move(sends_str);
-    self_entry->step        = write.step;
-    self_entry->timestamp   = write.timestamp;
-
-    bool become_leader = false;
-    {
-        std::lock_guard lock(state->put_coalescer.mutex);
-        auto&           lane = state->put_coalescer.lanes[key];
-        if (!lane.in_flight) {
-            lane.in_flight = true;
-            become_leader  = true;
-        } else {
-            lane.pending.push_back(self_entry);
-        }
-    }
-
-    if (!become_leader) {
-        co_await wait_put_write_entry_async(state, key, self_entry);
-        std::exception_ptr done_err;
-        bool               is_done = false;
-        {
-            std::lock_guard lock(state->put_coalescer.mutex);
-            if (self_entry->done) {
-                is_done  = true;
-                done_err = self_entry->error;
-            }
-        }
-        if (is_done) {
-            if (done_err) std::rethrow_exception(done_err);
-            co_return;
-        }
-    }
-
-    struct LeaderHandoffGuard {
-        std::shared_ptr<PoolWaitState>              state;
-        PutWriteBatchKey                            key;
-        std::vector<std::shared_ptr<PutWriteEntry>> batch;
-        bool                                        finished = false;
-
-        LeaderHandoffGuard(std::shared_ptr<PoolWaitState> s,
-                           PutWriteBatchKey               k,
-                           std::shared_ptr<PutWriteEntry> self)
-            : state(std::move(s)), key(std::move(k)) {
-            batch.push_back(std::move(self));
-        }
-
-        void drain_pending(std::size_t max_batch = 64) {
-            std::lock_guard lk(state->put_coalescer.mutex);
-            auto            it = state->put_coalescer.lanes.find(key);
-            if (it == state->put_coalescer.lanes.end()) return;
-            auto& pending = it->second.pending;
-            while (!pending.empty() && batch.size() < max_batch) {
-                auto next = std::move(pending.front());
-                pending.pop_front();
-                if (!next->cancelled) {
-                    next->in_batch = true;
-                    batch.push_back(std::move(next));
-                }
-            }
-        }
-
-        void complete(std::exception_ptr err) {
-            std::vector<std::function<void(std::error_code)>> wakes;
-            {
-                std::lock_guard lk(state->put_coalescer.mutex);
-                wakes.reserve(batch.size() + 1);
-                for (const auto& e : batch) {
-                    e->done  = true;
-                    e->error = err;
-                    if (auto cb = std::exchange(e->wake_cb, nullptr)) {
-                        wakes.push_back(std::move(cb));
-                    }
-                }
-                handoff_locked(wakes);
-                finished = true;
-            }
-            for (auto& cb : wakes) {
-                cb(std::error_code{});
-            }
-        }
-
-        void requeue_followers_and_abort_leader(std::exception_ptr leader_err) {
-            std::vector<std::function<void(std::error_code)>> wakes;
-            {
-                std::lock_guard lk(state->put_coalescer.mutex);
-                if (!batch.empty()) {
-                    batch[0]->done  = true;
-                    batch[0]->error = leader_err;
-                    if (auto cb = std::exchange(batch[0]->wake_cb, nullptr)) {
-                        wakes.push_back(std::move(cb));
-                    }
-                    auto& pending = state->put_coalescer.lanes[key].pending;
-                    for (std::size_t i = batch.size(); i-- > 1;) {
-                        batch[i]->in_batch = false;
-                        if (!batch[i]->cancelled) {
-                            pending.push_front(std::move(batch[i]));
-                        }
-                    }
-                    batch.resize(1);
-                }
-                handoff_locked(wakes);
-                finished = true;
-            }
-            for (auto& cb : wakes) {
-                cb(std::error_code{});
-            }
-        }
-
-        ~LeaderHandoffGuard() {
-            if (finished) return;
-            std::exception_ptr fallback_err;
-            try {
-                throw std::runtime_error("put_writes_async: leader aborted");
-            } catch (...) {
-                fallback_err = std::current_exception();
-            }
-            std::vector<std::function<void(std::error_code)>> wakes;
-            {
-                std::lock_guard lk(state->put_coalescer.mutex);
-                for (const auto& e : batch) {
-                    if (!e->done) {
-                        e->done  = true;
-                        e->error = fallback_err;
-                        if (auto cb = std::exchange(e->wake_cb, nullptr)) {
-                            wakes.push_back(std::move(cb));
-                        }
-                    }
-                }
-                handoff_locked(wakes);
-            }
-            for (auto& cb : wakes) {
-                cb(std::error_code{});
-            }
-        }
-
-    private:
-        void handoff_locked(std::vector<std::function<void(std::error_code)>>& wakes) {
-            auto it = state->put_coalescer.lanes.find(key);
-            if (it == state->put_coalescer.lanes.end()) return;
-            auto& pending = it->second.pending;
-            while (!pending.empty() && pending.front()->cancelled) {
-                pending.pop_front();
-            }
-            if (!pending.empty()) {
-                auto next = std::move(pending.front());
-                pending.pop_front();
-                next->promoted = true;
-                if (auto cb = std::exchange(next->wake_cb, nullptr)) {
-                    wakes.push_back(std::move(cb));
-                }
-                return;
-            }
-            it->second.in_flight = false;
-            state->put_coalescer.lanes.erase(it);
-        }
-    };
-
-    LeaderHandoffGuard guard(state, key, std::move(self_entry));
-    if ((co_await asio::this_coro::cancellation_state).cancelled() != asio::cancellation_type::none) {
-        const auto aborted = std::make_exception_ptr(asio::system_error(asio::error::operation_aborted));
-        guard.complete(aborted);
-        std::rethrow_exception(aborted);
-    }
-    bool               batch_frozen = false;
-    auto               shared_sql_in_doubt = std::make_shared<bool>(false);
-    std::exception_ptr batch_err;
-    try {
-        auto operation = [this, key, write_fence, &guard, &batch_frozen, shared_sql_in_doubt](
-                             pg_conn* c) mutable -> asio::awaitable<void> {
-            if (!batch_frozen) {
-                if ((co_await asio::this_coro::cancellation_state).cancelled() !=
-                    asio::cancellation_type::none) {
-                    throw asio::system_error(asio::error::operation_aborted);
-                }
-                guard.drain_pending(64);
-                batch_frozen = true;
-            }
-            const std::string fence_active_str = key.fence_active ? "true" : "false";
-            const std::string fence_str        = std::to_string(key.fence);
-
-            if (guard.batch.size() == 1) {
-                const auto&              e = *guard.batch[0];
-                std::vector<std::string> fast_params{
-                    key.thread_id,
-                    key.parent_checkpoint_id,
-                    e.task_id,
-                    e.task_path,
-                    e.node_name,
-                    e.writes_str,
-                    e.command_str,
-                    e.sends_str,
-                    std::to_string(e.step),
-                    std::to_string(e.timestamp),
-                    fence_active_str,
-                    key.owner_scope,
-                    key.run_id,
-                    fence_str,
+            if (has_pg_write_guard(store)) {
+                std::vector<std::string> insert_params{
+                    thread_id,
+                    parent_checkpoint_id,
+                    "",  // $3 = seq — filled per-attempt
+                    write.task_id,
+                    write.task_path,
+                    write.node_name,
+                    writes_str,
+                    command_str,
+                    sends_str,
+                    step_str,
+                    ts_str,
                 };
-                auto fast_res =
-                    co_await exec_prepared_cached_async(this, c, kSqlPutWriteFast, fast_params);
-                if (!PQgetisnull(fast_res, 0, 0)) {
+                std::vector<std::string> seq_params{thread_id, parent_checkpoint_id};
+                auto                     operation = [&, insert_params, seq_params](
+                                     pg_conn* c) mutable -> asio::awaitable<void> {
+                    // Async BEGIN/COMMIT — matches sync put_writes's seq+INSERT
+                    // transactionality so concurrent puts on the same parent
+                    // don't collide.
+                    std::exception_ptr error;
+                    try {
+                        (void)co_await exec_sql_async(c, "BEGIN");
+                        co_await check_fence_on_conn_async(store, c, write_fence);
+                        invoke_pg_write_guard(store, c, thread_id);
+                        auto seq_res = co_await exec_prepared_cached_async(
+                            store, c, kSqlPutWriteSeq, seq_params);
+                        int next_seq     = col_int(seq_res, 0, 0);
+                        insert_params[2] = std::to_string(next_seq);
+
+                        (void)co_await exec_prepared_cached_async(
+                            store, c, kSqlPutWriteInsert, insert_params);
+
+                        (void)co_await exec_sql_async(c, "COMMIT");
+                        co_return;
+                    } catch (const QueryNotDrained&) {
+                        throw;
+                    } catch (const BrokenConnection&) {
+                        throw;
+                    } catch (...) {
+                        error = std::current_exception();
+                    }
+                    try {
+                        (void)co_await exec_sql_async(c, "ROLLBACK");
+                    } catch (...) {
+                        throw QueryNotDrained{error, false};
+                    }
+                    std::rethrow_exception(error);
+                };
+                co_await store->with_conn_async(operation);
+                co_return;
+            }
+
+            auto             state = pool_wait_state(store);
+            PutWriteBatchKey key{
+                std::move(thread_id),
+                std::move(parent_checkpoint_id),
+                write_fence.active(),
+                write_fence.owner_scope,
+                write_fence.run_id,
+                write_fence.fence,
+            };
+            auto self_entry         = std::make_shared<PutWriteEntry>();
+            self_entry->task_id     = std::move(write.task_id);
+            self_entry->task_path   = std::move(write.task_path);
+            self_entry->node_name   = std::move(write.node_name);
+            self_entry->writes_str  = std::move(writes_str);
+            self_entry->command_str = std::move(command_str);
+            self_entry->sends_str   = std::move(sends_str);
+            self_entry->step        = write.step;
+            self_entry->timestamp   = write.timestamp;
+
+            bool become_leader = false;
+            {
+                std::lock_guard lock(state->put_coalescer.mutex);
+                auto&           lane = state->put_coalescer.lanes[key];
+                if (!lane.in_flight) {
+                    lane.in_flight = true;
+                    become_leader  = true;
+                } else {
+                    lane.pending.push_back(self_entry);
+                }
+            }
+
+            if (!become_leader) {
+                co_await wait_put_write_entry_async(state, key, self_entry);
+                std::exception_ptr done_err;
+                bool               is_done = false;
+                {
+                    std::lock_guard lock(state->put_coalescer.mutex);
+                    if (self_entry->done) {
+                        is_done  = true;
+                        done_err = self_entry->error;
+                    }
+                }
+                if (is_done) {
+                    if (done_err) std::rethrow_exception(done_err);
                     co_return;
                 }
-                if (write_fence.active() && !PQgetisnull(fast_res, 0, 1)) {
-                    const std::uint64_t stored = std::stoull(col_text(fast_res, 0, 1));
-                    if (stored > write_fence.fence) {
-                        throw CheckpointWriteFenceError(CheckpointWriteFenceRefusal{
-                            write_fence.owner_scope, write_fence.run_id, write_fence.fence, stored});
-                    }
-                }
-                co_await exec_put_write_fallback_on_conn_async(
-                    this, c, key, write_fence, guard.batch);
-                co_return;
             }
 
-            // Shared coalesced batches must not abort other callers if only the
-            // leader's cancellation slot fires; execute batch SQL uncancelled.
-            auto ex = co_await asio::this_coro::executor;
-            co_await asio::co_spawn(
-                ex,
-                exec_shared_put_write_batch_on_conn_async(
-                    this, c, key, write_fence, guard.batch, shared_sql_in_doubt),
-                asio::bind_cancellation_slot(asio::cancellation_slot{}, asio::use_awaitable));
-            co_return;
-        };
-        co_await with_conn_async(operation);
-    } catch (...) {
-        batch_err = std::current_exception();
-    }
-    if (batch_err && guard.batch.size() > 1 && !*shared_sql_in_doubt &&
-        is_operation_aborted(batch_err)) {
-        guard.requeue_followers_and_abort_leader(batch_err);
-    } else {
-        guard.complete(batch_err);
-    }
-    if (batch_err) {
-        std::rethrow_exception(batch_err);
-    }
+            struct LeaderHandoffGuard {
+                std::shared_ptr<PoolWaitState>              state;
+                PutWriteBatchKey                            key;
+                std::vector<std::shared_ptr<PutWriteEntry>> batch;
+                bool                                        finished = false;
+
+                LeaderHandoffGuard(std::shared_ptr<PoolWaitState> s,
+                                   PutWriteBatchKey               k,
+                                   std::shared_ptr<PutWriteEntry> self)
+                    : state(std::move(s)), key(std::move(k)) {
+                    batch.push_back(std::move(self));
+                }
+
+                void drain_pending(std::size_t max_batch = 64) {
+                    std::lock_guard lk(state->put_coalescer.mutex);
+                    auto            it = state->put_coalescer.lanes.find(key);
+                    if (it == state->put_coalescer.lanes.end()) return;
+                    auto& pending = it->second.pending;
+                    while (!pending.empty() && batch.size() < max_batch) {
+                        auto next = std::move(pending.front());
+                        pending.pop_front();
+                        if (!next->cancelled) {
+                            next->in_batch = true;
+                            batch.push_back(std::move(next));
+                        }
+                    }
+                }
+
+                void complete(std::exception_ptr err) {
+                    std::vector<std::function<void(std::error_code)>> wakes;
+                    {
+                        std::lock_guard lk(state->put_coalescer.mutex);
+                        wakes.reserve(batch.size() + 1);
+                        for (const auto& e : batch) {
+                            e->done  = true;
+                            e->error = err;
+                            if (auto cb = std::exchange(e->wake_cb, nullptr)) {
+                                wakes.push_back(std::move(cb));
+                            }
+                        }
+                        handoff_locked(wakes);
+                        finished = true;
+                    }
+                    for (auto& cb : wakes) {
+                        cb(std::error_code{});
+                    }
+                }
+
+                void requeue_followers_and_abort_leader(std::exception_ptr leader_err) {
+                    std::vector<std::function<void(std::error_code)>> wakes;
+                    {
+                        std::lock_guard lk(state->put_coalescer.mutex);
+                        if (!batch.empty()) {
+                            batch[0]->done  = true;
+                            batch[0]->error = leader_err;
+                            if (auto cb = std::exchange(batch[0]->wake_cb, nullptr)) {
+                                wakes.push_back(std::move(cb));
+                            }
+                            auto& pending = state->put_coalescer.lanes[key].pending;
+                            for (std::size_t i = batch.size(); i-- > 1;) {
+                                batch[i]->in_batch = false;
+                                if (!batch[i]->cancelled) {
+                                    pending.push_front(std::move(batch[i]));
+                                }
+                            }
+                            batch.resize(1);
+                        }
+                        handoff_locked(wakes);
+                        finished = true;
+                    }
+                    for (auto& cb : wakes) {
+                        cb(std::error_code{});
+                    }
+                }
+
+                ~LeaderHandoffGuard() {
+                    if (finished) return;
+                    std::exception_ptr fallback_err;
+                    try {
+                        throw std::runtime_error("put_writes_async: leader aborted");
+                    } catch (...) {
+                        fallback_err = std::current_exception();
+                    }
+                    std::vector<std::function<void(std::error_code)>> wakes;
+                    {
+                        std::lock_guard lk(state->put_coalescer.mutex);
+                        for (const auto& e : batch) {
+                            if (!e->done) {
+                                e->done  = true;
+                                e->error = fallback_err;
+                                if (auto cb = std::exchange(e->wake_cb, nullptr)) {
+                                    wakes.push_back(std::move(cb));
+                                }
+                            }
+                        }
+                        handoff_locked(wakes);
+                    }
+                    for (auto& cb : wakes) {
+                        cb(std::error_code{});
+                    }
+                }
+
+            private:
+                void handoff_locked(std::vector<std::function<void(std::error_code)>>& wakes) {
+                    auto it = state->put_coalescer.lanes.find(key);
+                    if (it == state->put_coalescer.lanes.end()) return;
+                    auto& pending = it->second.pending;
+                    while (!pending.empty() && pending.front()->cancelled) {
+                        pending.pop_front();
+                    }
+                    if (!pending.empty()) {
+                        auto next = std::move(pending.front());
+                        pending.pop_front();
+                        next->promoted = true;
+                        if (auto cb = std::exchange(next->wake_cb, nullptr)) {
+                            wakes.push_back(std::move(cb));
+                        }
+                        return;
+                    }
+                    it->second.in_flight = false;
+                    state->put_coalescer.lanes.erase(it);
+                }
+            };
+
+            LeaderHandoffGuard guard(state, key, std::move(self_entry));
+            if ((co_await asio::this_coro::cancellation_state).cancelled() !=
+                asio::cancellation_type::none) {
+                const auto aborted =
+                    std::make_exception_ptr(asio::system_error(asio::error::operation_aborted));
+                guard.complete(aborted);
+                std::rethrow_exception(aborted);
+            }
+            bool               batch_frozen = false;
+            auto               shared_sql_in_doubt = std::make_shared<bool>(false);
+            std::exception_ptr batch_err;
+            try {
+                auto operation = [store, key, write_fence, &guard, &batch_frozen,
+                                  shared_sql_in_doubt](pg_conn* c) mutable -> asio::awaitable<void> {
+                    if (!batch_frozen) {
+                        if ((co_await asio::this_coro::cancellation_state).cancelled() !=
+                            asio::cancellation_type::none) {
+                            throw asio::system_error(asio::error::operation_aborted);
+                        }
+                        guard.drain_pending(64);
+                        batch_frozen = true;
+                    }
+                    const std::string fence_active_str = key.fence_active ? "true" : "false";
+                    const std::string fence_str        = std::to_string(key.fence);
+
+                    if (guard.batch.size() == 1) {
+                        const auto&              e = *guard.batch[0];
+                        std::vector<std::string> fast_params{
+                            key.thread_id,
+                            key.parent_checkpoint_id,
+                            e.task_id,
+                            e.task_path,
+                            e.node_name,
+                            e.writes_str,
+                            e.command_str,
+                            e.sends_str,
+                            std::to_string(e.step),
+                            std::to_string(e.timestamp),
+                            fence_active_str,
+                            key.owner_scope,
+                            key.run_id,
+                            fence_str,
+                        };
+                        auto fast_res = co_await exec_prepared_cached_async(
+                            store, c, kSqlPutWriteFast, fast_params);
+                        if (!PQgetisnull(fast_res, 0, 0)) {
+                            co_return;
+                        }
+                        if (write_fence.active() && !PQgetisnull(fast_res, 0, 1)) {
+                            const std::uint64_t stored = std::stoull(col_text(fast_res, 0, 1));
+                            if (stored > write_fence.fence) {
+                                throw CheckpointWriteFenceError(CheckpointWriteFenceRefusal{
+                                    write_fence.owner_scope, write_fence.run_id, write_fence.fence,
+                                    stored});
+                            }
+                        }
+                        co_await exec_put_write_fallback_on_conn_async(
+                            store, c, key, write_fence, guard.batch);
+                        co_return;
+                    }
+
+                    // Shared coalesced batches must not abort other callers if only the
+                    // leader's cancellation slot fires; execute batch SQL uncancelled.
+                    auto ex = co_await asio::this_coro::executor;
+                    co_await asio::co_spawn(
+                        ex,
+                        exec_shared_put_write_batch_on_conn_async(
+                            store, c, key, write_fence, guard.batch, shared_sql_in_doubt),
+                        asio::bind_cancellation_slot(asio::cancellation_slot{}, asio::use_awaitable));
+                    co_return;
+                };
+                co_await store->with_conn_async(operation);
+            } catch (...) {
+                batch_err = std::current_exception();
+            }
+            if (batch_err && guard.batch.size() > 1 && !*shared_sql_in_doubt &&
+                is_operation_aborted(batch_err)) {
+                guard.requeue_followers_and_abort_leader(batch_err);
+            } else {
+                guard.complete(batch_err);
+            }
+            if (batch_err) {
+                std::rethrow_exception(batch_err);
+            }
+        }
+    };
+    return Impl::run(this, thread_id, parent_checkpoint_id, write, std::move(write_fence));
 }
 
 asio::awaitable<std::vector<PendingWrite>> PostgresCheckpointStore::get_writes_async(
     const std::string& thread_id, const std::string& parent_checkpoint_id) {
-    check_opened_in_this_process();
-    std::vector<std::string> params{thread_id, parent_checkpoint_id};
-    auto operation = [&, params](pg_conn* c) -> asio::awaitable<std::vector<PendingWrite>> {
-        auto res = co_await exec_prepared_cached_async(this, c, kSqlGetWrites, params);
-        std::vector<PendingWrite> out;
-        int                       n = PQntuples(res);
-        out.reserve(n);
-        int task_id_col   = col_idx(res, "task_id");
-        int task_path_col = col_idx(res, "task_path");
-        int node_name_col = col_idx(res, "node_name");
-        int writes_col    = col_idx(res, "writes_json");
-        int command_col   = col_idx(res, "command_json");
-        int sends_col     = col_idx(res, "sends_json");
-        int step_col      = col_idx(res, "step");
-        int ts_col        = col_idx(res, "timestamp_ms");
-        for (int i = 0; i < n; ++i) {
-            PendingWrite pw;
-            pw.task_id   = col_text(res, i, task_id_col);
-            pw.task_path = col_text(res, i, task_path_col);
-            pw.node_name = col_text(res, i, node_name_col);
-            pw.writes    = parse_jsonb_text(col_text(res, i, writes_col));
-            pw.command   = parse_jsonb_text(col_text(res, i, command_col));
-            pw.sends     = parse_jsonb_text(col_text(res, i, sends_col));
-            pw.step      = col_i64(res, i, step_col);
-            pw.timestamp = col_i64(res, i, ts_col);
-            out.push_back(std::move(pw));
+    struct Impl {
+        static asio::awaitable<std::vector<PendingWrite>> run(PostgresCheckpointStore* store,
+                                                              std::string              thread_id,
+                                                              std::string parent_checkpoint_id) {
+            store->check_opened_in_this_process();
+            std::vector<std::string> params{std::move(thread_id), std::move(parent_checkpoint_id)};
+            auto operation = [&, params](pg_conn* c) -> asio::awaitable<std::vector<PendingWrite>> {
+                auto res = co_await exec_prepared_cached_async(store, c, kSqlGetWrites, params);
+                std::vector<PendingWrite> out;
+                int                       n = PQntuples(res);
+                out.reserve(n);
+                int task_id_col   = col_idx(res, "task_id");
+                int task_path_col = col_idx(res, "task_path");
+                int node_name_col = col_idx(res, "node_name");
+                int writes_col    = col_idx(res, "writes_json");
+                int command_col   = col_idx(res, "command_json");
+                int sends_col     = col_idx(res, "sends_json");
+                int step_col      = col_idx(res, "step");
+                int ts_col        = col_idx(res, "timestamp_ms");
+                for (int i = 0; i < n; ++i) {
+                    PendingWrite pw;
+                    pw.task_id   = col_text(res, i, task_id_col);
+                    pw.task_path = col_text(res, i, task_path_col);
+                    pw.node_name = col_text(res, i, node_name_col);
+                    pw.writes    = parse_jsonb_text(col_text(res, i, writes_col));
+                    pw.command   = parse_jsonb_text(col_text(res, i, command_col));
+                    pw.sends     = parse_jsonb_text(col_text(res, i, sends_col));
+                    pw.step      = col_i64(res, i, step_col);
+                    pw.timestamp = col_i64(res, i, ts_col);
+                    out.push_back(std::move(pw));
+                }
+                co_return out;
+            };
+            co_return co_await store->with_conn_async(operation);
         }
-        co_return out;
     };
-    co_return co_await with_conn_async(operation);
+    return Impl::run(this, thread_id, parent_checkpoint_id);
 }
 
 asio::awaitable<void> PostgresCheckpointStore::clear_writes_async(
     const std::string& thread_id, const std::string& parent_checkpoint_id) {
-    co_await clear_writes_async(thread_id, parent_checkpoint_id, CheckpointWriteFence{});
+    return clear_writes_async(thread_id, parent_checkpoint_id, CheckpointWriteFence{});
 }
 
 asio::awaitable<void> PostgresCheckpointStore::clear_writes_async(
     const std::string& thread_id, const std::string& parent_checkpoint_id,
     CheckpointWriteFence write_fence) {
-    check_opened_in_this_process();
-    invoke_pg_before_write(this, thread_id, write_fence);
-    std::vector<std::string> fast_params{
-        thread_id,
-        parent_checkpoint_id,
-        write_fence.active() ? "true" : "false",
-        write_fence.owner_scope,
-        write_fence.run_id,
-        std::to_string(write_fence.fence),
-    };
-    std::vector<std::string> params{thread_id, parent_checkpoint_id};
-    auto operation = [&, fast_params, params](pg_conn* c) -> asio::awaitable<void> {
-        if (!has_pg_write_guard(this)) {
-            auto fast_res = co_await exec_prepared_cached_async(this, c, kSqlClearWritesFast, fast_params);
-            if (col_text(fast_res, 0, 0) == "t") {
-                co_return;
-            }
-            if (write_fence.active() && !PQgetisnull(fast_res, 0, 1)) {
-                const std::uint64_t stored = std::stoull(col_text(fast_res, 0, 1));
-                if (stored > write_fence.fence) {
-                    throw CheckpointWriteFenceError(CheckpointWriteFenceRefusal{
-                        write_fence.owner_scope, write_fence.run_id, write_fence.fence, stored});
+    struct Impl {
+        static asio::awaitable<void> run(PostgresCheckpointStore* store,
+                                         std::string              thread_id,
+                                         std::string              parent_checkpoint_id,
+                                         CheckpointWriteFence     write_fence) {
+            store->check_opened_in_this_process();
+            invoke_pg_before_write(store, thread_id, write_fence);
+            std::vector<std::string> fast_params{
+                thread_id,
+                parent_checkpoint_id,
+                write_fence.active() ? "true" : "false",
+                write_fence.owner_scope,
+                write_fence.run_id,
+                std::to_string(write_fence.fence),
+            };
+            std::vector<std::string> params{thread_id, parent_checkpoint_id};
+            auto operation = [&, fast_params, params](pg_conn* c) -> asio::awaitable<void> {
+                if (!has_pg_write_guard(store)) {
+                    auto fast_res = co_await exec_prepared_cached_async(
+                        store, c, kSqlClearWritesFast, fast_params);
+                    if (col_text(fast_res, 0, 0) == "t") {
+                        co_return;
+                    }
+                    if (write_fence.active() && !PQgetisnull(fast_res, 0, 1)) {
+                        const std::uint64_t stored = std::stoull(col_text(fast_res, 0, 1));
+                        if (stored > write_fence.fence) {
+                            throw CheckpointWriteFenceError(CheckpointWriteFenceRefusal{
+                                write_fence.owner_scope, write_fence.run_id, write_fence.fence,
+                                stored});
+                        }
+                    }
                 }
-            }
+                std::exception_ptr error;
+                try {
+                    (void)co_await exec_sql_async(c, "BEGIN");
+                    co_await check_fence_on_conn_async(store, c, write_fence);
+                    invoke_pg_write_guard(store, c, thread_id);
+                    (void)co_await exec_prepared_cached_async(
+                        store, c, kSqlClearWritesSql, params);
+                    (void)co_await exec_sql_async(c, "COMMIT");
+                    co_return;
+                } catch (const QueryNotDrained&) {
+                    throw;
+                } catch (const BrokenConnection&) {
+                    throw;
+                } catch (...) {
+                    error = std::current_exception();
+                }
+                try {
+                    (void)co_await exec_sql_async(c, "ROLLBACK");
+                } catch (...) {
+                    throw QueryNotDrained{error, false};
+                }
+                std::rethrow_exception(error);
+            };
+            co_await store->with_conn_async(operation);
         }
-        std::exception_ptr error;
-        try {
-            (void)co_await exec_sql_async(c, "BEGIN");
-            co_await check_fence_on_conn_async(this, c, write_fence);
-            invoke_pg_write_guard(this, c, thread_id);
-            (void)co_await exec_prepared_cached_async(this, c, kSqlClearWritesSql, params);
-            (void)co_await exec_sql_async(c, "COMMIT");
-            co_return;
-        } catch (const QueryNotDrained&) {
-            throw;
-        } catch (const BrokenConnection&) {
-            throw;
-        } catch (...) {
-            error = std::current_exception();
-        }
-        try {
-            (void)co_await exec_sql_async(c, "ROLLBACK");
-        } catch (...) {
-            throw QueryNotDrained{error, false};
-        }
-        std::rethrow_exception(error);
     };
-    co_await with_conn_async(operation);
+    return Impl::run(this, thread_id, parent_checkpoint_id, std::move(write_fence));
 }
 
 // The store does not publish shared-bank forks: the base class's operations, after the check of a child's copy.

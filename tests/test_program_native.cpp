@@ -1002,9 +1002,11 @@ TEST(NativeProgramRuntimeTest, GrantedDeadlineIncludesBlockingInvokeCallback) {
     // The budget has to outlast the start of the run on a loaded host: when the
     // deadline passed before the callback was dispatched, the run timed out
     // without calling it.
-    fixture.state.block_before_return = std::chrono::milliseconds(800);
-    auto short_budget                 = native_runtime_budget();
-    short_budget.wall_time_ms         = 400;
+    constexpr std::uint64_t kGrantedWallMs = 2000;
+    constexpr std::uint64_t kBlockMs       = 3000;
+    fixture.state.block_before_return      = std::chrono::milliseconds(kBlockMs);
+    auto short_budget                      = native_runtime_budget();
+    short_budget.wall_time_ms              = kGrantedWallMs;
     const auto version                = fixture.admit(42, short_budget);
 
     const auto started = std::chrono::steady_clock::now();
@@ -1014,7 +1016,7 @@ TEST(NativeProgramRuntimeTest, GrantedDeadlineIncludesBlockingInvokeCallback) {
             json{{"left", 3}, {"right", 4}}, short_budget, "trace-native-blocking-dispatch", {}});
     const auto elapsed = std::chrono::steady_clock::now() - started;
 
-    EXPECT_GE(elapsed, std::chrono::milliseconds(800));
+    EXPECT_GE(elapsed, std::chrono::milliseconds(kBlockMs));
     ASSERT_EQ(result.status(), ProgramTerminalStatus::TimedOut)
         << (result.failure() ? result.failure()->code + ": " + result.failure()->message + " " +
                                    result.failure()->witness.dump()
@@ -1023,9 +1025,10 @@ TEST(NativeProgramRuntimeTest, GrantedDeadlineIncludesBlockingInvokeCallback) {
     EXPECT_EQ(result.failure()->code, "P_RUNTIME_TIMEOUT");
     // #443: the record says how far past its grant the run was when it ended.
     const auto wall = result.failure()->witness["wall_time_ms"];
-    EXPECT_EQ(wall["granted"], json(400));
-    EXPECT_GE(wall["used"].get<std::uint64_t>(), 800U);
-    EXPECT_EQ(wall["over_by"].get<std::uint64_t>(), wall["used"].get<std::uint64_t>() - 400U);
+    EXPECT_EQ(wall["granted"], json(kGrantedWallMs));
+    EXPECT_GE(wall["used"].get<std::uint64_t>(), kBlockMs);
+    EXPECT_EQ(wall["over_by"].get<std::uint64_t>(),
+              wall["used"].get<std::uint64_t>() - kGrantedWallMs);
     EXPECT_EQ(wall["used"].get<std::uint64_t>(), result.usage().wall_time_ms);
     EXPECT_EQ(fixture.state.invocation_calls.load(), 1U);
     EXPECT_EQ(fixture.state.output_releases.load(), 1U);

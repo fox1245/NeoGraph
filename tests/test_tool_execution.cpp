@@ -617,7 +617,8 @@ TEST(ToolExecutionController, ProcessBridgePreservesTypedTerminalDetails) {
     policy.implementation = ToolExecutionImplementation::BlockingProcess;
     policy.effect = ToolEffectClass::ReadOnly;
     policy.idempotency = ToolIdempotency::Idempotent;
-    policy.execution_timeout = 1s;
+    // Allow headroom under parallel CI load so the flood probe tests Killed + output_truncated rather than timing out.
+    policy.execution_timeout = 10s;
     policy.output_limit_bytes = 4096;
     policies->upsert("process-probe", policy);
     auto controller = std::make_shared<ToolExecutionController>(

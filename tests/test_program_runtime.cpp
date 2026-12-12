@@ -5043,6 +5043,38 @@ TEST(ProgramRuntimeTest, JavaScriptRetainedCommandsShareTheQuickJsMemoryCeiling)
     }
 }
 
+TEST(ProgramRuntimeTest, JavaScriptNativeBridgeLimitDenialPreservesAllocatorWitness) {
+    // Repeat one shared 64 KiB JS string across 40 object keys so JS heap usage stays small
+    // while command serialization exceeds the 2 MiB ceiling inside reserve_native_bytes().
+    const auto source = ProgramSource::from_javascript("test:native-bridge-limit-witness.js",
+                                                       R"JS(
+            export function* main() {
+                const chunk = "x".repeat(65536);
+                const input = {};
+                for (let index = 0; index < 40; ++index) {
+                    input["k" + index] = chunk;
+                }
+                yield ng.callCore("main", input, "oversized");
+            }
+        )JS");
+    JavaScriptCompileLimits limits;
+    limits.memory_limit_bytes  = 2u * 1024u * 1024u;
+    limits.max_stack_bytes     = 128u * 1024u;
+    limits.max_interrupt_polls = 100'000'000u;
+    auto generator =
+        neograph::program::detail::JavaScriptGenerator::open(source, json::object(), limits);
+    ASSERT_TRUE(generator.has_value());
+    try {
+        (void)generator->next();
+        FAIL() << "expected reserve_native_bytes memory rejection";
+    } catch (const neograph::program::detail::JavaScriptCompileError& error) {
+        EXPECT_EQ(error.code(), "P_JS_RESOURCE_LIMIT");
+        ASSERT_TRUE(error.witness().contains("allocator_limit_denied_count"));
+        EXPECT_GT(error.witness().at("allocator_limit_denied_count").get<std::size_t>(), 0U);
+        ASSERT_TRUE(error.witness().contains("native_peak_bytes"));
+    }
+}
+
 TEST(ProgramRuntimeTest, JavaScriptCommandFinalizersReleaseNativeMemoryCharges) {
     const auto source = ProgramSource::from_javascript("test:native-command-release.js",
                                                        R"JS(
@@ -20241,9 +20273,10 @@ TEST(ProgramRuntimeTest, ExpandTaskGraphSchemaTwoRefusesUnsetDimensionsBeforeAny
     const auto result = parent.wait();
 
     EXPECT_EQ(result.status(), ProgramTerminalStatus::Failed);
-    ASSERT_TRUE(result.failure().has_value());
-    EXPECT_EQ(result.failure()->code, "P_EXPAND_REJECTED");
-    const auto& diagnostics = result.failure()->witness["diagnostics"];
+    const auto failure = result.failure();
+    ASSERT_TRUE(failure.has_value());
+    EXPECT_EQ(failure->code, "P_EXPAND_REJECTED");
+    const auto& diagnostics = failure->witness["diagnostics"];
     ASSERT_EQ(diagnostics.size(), 4U);  // monetary_microunits and output_bytes of both tasks
     for (std::size_t index = 0; index < diagnostics.size(); ++index)
         EXPECT_EQ(diagnostics[index]["code"], "P_PROPOSAL_BUDGET_ZERO");
@@ -35993,8 +36026,8 @@ TEST_P(ProgramTransitionLimitSurfacing, AnEndThatDoesNotFitAfterAStoredCheckpoin
     const auto first  = stored_run(journal, run_id);
     const auto keys   = [](const ProgramResult& r) {
         std::string out;
-        if (r.failure())
-            for (const auto& [name, value] : r.failure()->witness.items()) out += name + ",";
+        if (const auto failure = r.failure())
+            for (const auto& [name, value] : failure->witness.items()) out += name + ",";
         return out;
     };
     const auto describe = [&](const char* label, const ProgramResult& r, const std::optional<ProgramRunRecord>& s) {
@@ -42588,9 +42621,10 @@ private:
 
 void expect_store_write_failure_end_not_stored(const ProgramResult& result) {
     EXPECT_EQ(result.status(), ProgramTerminalStatus::Failed) << failure_detail(result);
-    ASSERT_TRUE(result.failure().has_value()) << result.serialize_canonical();
-    EXPECT_EQ(result.failure()->code, "P_JOURNAL_CONFLICT") << result.serialize_canonical();
-    const auto& witness = result.failure()->witness;
+    const auto failure = result.failure();
+    ASSERT_TRUE(failure.has_value()) << result.serialize_canonical();
+    EXPECT_EQ(failure->code, "P_JOURNAL_CONFLICT") << result.serialize_canonical();
+    const auto& witness = failure->witness;
     ASSERT_TRUE(witness.is_object() && witness.contains("end_not_stored")) << witness.dump();
     EXPECT_EQ(witness["end_not_stored"].value("kind", std::string()), "journal") << witness.dump();
     EXPECT_EQ(witness["end_not_stored"].value("code", std::string()), "P_JOURNAL_CONFLICT")
@@ -42712,9 +42746,10 @@ TEST(ProgramRuntimeTest, TransientStepCheckpointWriteFailureLeavesRunRecoverable
             const auto reconnected = recovery->reconnect("tenant:runtime", run_id).wait();
             ASSERT_EQ(reconnected.status(), ProgramTerminalStatus::Interrupted)
                 << failure_detail(reconnected);
-            ASSERT_TRUE(reconnected.interrupt().has_value());
-            ASSERT_TRUE(reconnected.interrupt()->pending_effect.has_value());
-            const auto& pending = *reconnected.interrupt()->pending_effect;
+            const auto intr = reconnected.interrupt();
+            ASSERT_TRUE(intr.has_value());
+            ASSERT_TRUE(intr->pending_effect.has_value());
+            const auto& pending = *intr->pending_effect;
             EXPECT_EQ(pending.core_node(), "plan");
             EXPECT_EQ(pending.state(), ProgramPendingState::Awaiting);
 

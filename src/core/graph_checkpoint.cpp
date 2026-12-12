@@ -156,17 +156,23 @@ void run_on_checkpoint_pool(const asio::any_io_executor& caller_executor, Handle
         auto handoff = async::detail::LoopHandoff::open(
             caller_executor, [handler = std::move(handler)]() mutable { handler(); });
         asio::post(blocking_checkpoint_pool().get_executor(),
-                   [work = std::move(work), handoff = std::move(handoff)]() mutable {
-                       work();
+                   [task = std::optional<Work>(std::in_place, std::move(work)),
+                    handoff = std::move(handoff)]() mutable {
+                       (*task)();
+                       // Destroy `task` (and every captured shared_ptr / store reference) before waking
+                       // the caller so synchronous scopes cannot outlive or race pool-thread cleanup.
+                       task.reset();
                        handoff->finish();
                    });
         return;
     }
     auto completion = std::make_shared<Handler>(std::move(handler));
     asio::post(blocking_checkpoint_pool().get_executor(),
-               [work = std::move(work), completion = std::move(completion),
+               [task = std::optional<Work>(std::in_place, std::move(work)),
+                completion = std::move(completion),
                 executor = caller_executor]() mutable {
-                   work();
+                   (*task)();
+                   task.reset();
                    post_checkpoint_completion(executor, std::move(completion));
                });
 }
@@ -330,67 +336,118 @@ public:
     }
 
     asio::awaitable<void> save_async(const Checkpoint& cp) override {
-        if (async_) {
-            co_await async_->save_async(cp);
-        } else {
-            auto core = core_;
-            co_await run_blocking_checkpoint(
-                [core = std::move(core), cp] { core->save(cp); });
-        }
+        struct Impl {
+            static asio::awaitable<void> run(CapabilityCheckpointStore* self, Checkpoint cp) {
+                if (self->async_) {
+                    co_await self->async_->save_async(cp);
+                } else {
+                    auto core = self->core_;
+                    co_await run_blocking_checkpoint(
+                        [core = std::move(core), cp = std::move(cp)] { core->save(cp); });
+                }
+            }
+        };
+        return Impl::run(this, cp);
     }
     asio::awaitable<void> save_async(const Checkpoint& cp,
                                      CheckpointWriteFence fence) override {
-        if (async_) {
-            co_await async_->save_async(cp, std::move(fence));
-        } else {
-            auto core = core_;
-            co_await run_blocking_checkpoint(
-                [core = std::move(core), cp, fence = std::move(fence)] {
-                    core->save(cp, fence);
-                });
-        }
+        struct Impl {
+            static asio::awaitable<void> run(CapabilityCheckpointStore* self, Checkpoint cp,
+                                             CheckpointWriteFence fence) {
+                if (self->async_) {
+                    co_await self->async_->save_async(cp, std::move(fence));
+                } else {
+                    auto core = self->core_;
+                    co_await run_blocking_checkpoint(
+                        [core = std::move(core), cp = std::move(cp), fence = std::move(fence)] {
+                            core->save(cp, fence);
+                        });
+                }
+            }
+        };
+        return Impl::run(this, cp, std::move(fence));
     }
     asio::awaitable<std::optional<Checkpoint>>
     load_latest_async(const std::string& thread_id) override {
-        if (async_) co_return co_await async_->load_latest_async(thread_id);
-        auto core = core_;
-        co_return co_await run_blocking_checkpoint<std::optional<Checkpoint>>(
-            [core = std::move(core), thread_id] { return core->load_latest(thread_id); });
+        struct Impl {
+            static asio::awaitable<std::optional<Checkpoint>> run(CapabilityCheckpointStore* self,
+                                                                  std::string thread_id) {
+                if (self->async_) co_return co_await self->async_->load_latest_async(thread_id);
+                auto core = self->core_;
+                co_return co_await run_blocking_checkpoint<std::optional<Checkpoint>>(
+                    [core = std::move(core), thread_id = std::move(thread_id)] {
+                        return core->load_latest(thread_id);
+                    });
+            }
+        };
+        return Impl::run(this, thread_id);
     }
     asio::awaitable<std::optional<Checkpoint>>
     load_by_id_async(const std::string& id) override {
-        if (async_) co_return co_await async_->load_by_id_async(id);
-        auto core = core_;
-        co_return co_await run_blocking_checkpoint<std::optional<Checkpoint>>(
-            [core = std::move(core), id] { return core->load_by_id(id); });
+        struct Impl {
+            static asio::awaitable<std::optional<Checkpoint>> run(CapabilityCheckpointStore* self,
+                                                                  std::string id) {
+                if (self->async_) co_return co_await self->async_->load_by_id_async(id);
+                auto core = self->core_;
+                co_return co_await run_blocking_checkpoint<std::optional<Checkpoint>>(
+                    [core = std::move(core), id = std::move(id)] {
+                        return core->load_by_id(id);
+                    });
+            }
+        };
+        return Impl::run(this, id);
     }
     asio::awaitable<std::vector<Checkpoint>>
     list_async(const std::string& thread_id, int limit) override {
-        if (async_) co_return co_await async_->list_async(thread_id, limit);
-        auto core = core_;
-        co_return co_await run_blocking_checkpoint<std::vector<Checkpoint>>(
-            [core = std::move(core), thread_id, limit] { return core->list(thread_id, limit); });
+        struct Impl {
+            static asio::awaitable<std::vector<Checkpoint>> run(CapabilityCheckpointStore* self,
+                                                                std::string thread_id, int limit) {
+                if (self->async_) co_return co_await self->async_->list_async(thread_id, limit);
+                auto core = self->core_;
+                co_return co_await run_blocking_checkpoint<std::vector<Checkpoint>>(
+                    [core = std::move(core), thread_id = std::move(thread_id), limit] {
+                        return core->list(thread_id, limit);
+                    });
+            }
+        };
+        return Impl::run(this, thread_id, limit);
     }
     asio::awaitable<void> delete_thread_async(const std::string& thread_id) override {
-        if (async_) {
-            co_await async_->delete_thread_async(thread_id);
-        } else {
-            auto core = core_;
-            co_await run_blocking_checkpoint(
-                [core = std::move(core), thread_id] { core->delete_thread(thread_id); });
-        }
+        struct Impl {
+            static asio::awaitable<void> run(CapabilityCheckpointStore* self,
+                                             std::string thread_id) {
+                if (self->async_) {
+                    co_await self->async_->delete_thread_async(thread_id);
+                } else {
+                    auto core = self->core_;
+                    co_await run_blocking_checkpoint(
+                        [core = std::move(core), thread_id = std::move(thread_id)] {
+                            core->delete_thread(thread_id);
+                        });
+                }
+            }
+        };
+        return Impl::run(this, thread_id);
     }
     asio::awaitable<void> delete_thread_async(const std::string& thread_id,
                                               CheckpointWriteFence fence) override {
-        if (async_) {
-            co_await async_->delete_thread_async(thread_id, std::move(fence));
-        } else {
-            auto core = core_;
-            co_await run_blocking_checkpoint(
-                [core = std::move(core), thread_id, fence = std::move(fence)] {
-                    core->delete_thread(thread_id, fence);
-                });
-        }
+        struct Impl {
+            static asio::awaitable<void> run(CapabilityCheckpointStore* self,
+                                             std::string thread_id,
+                                             CheckpointWriteFence fence) {
+                if (self->async_) {
+                    co_await self->async_->delete_thread_async(thread_id, std::move(fence));
+                } else {
+                    auto core = self->core_;
+                    co_await run_blocking_checkpoint(
+                        [core = std::move(core), thread_id = std::move(thread_id),
+                         fence = std::move(fence)] {
+                            core->delete_thread(thread_id, fence);
+                        });
+                }
+            }
+        };
+        return Impl::run(this, thread_id, std::move(fence));
     }
 
     bool requires_managed_budget(const std::string& thread_id) override {
@@ -740,13 +797,29 @@ std::uint64_t CheckpointStoreCore::load_fence(const std::string&, const std::str
 
 asio::awaitable<void> AsyncCheckpointStore::save_async(const Checkpoint& cp,
                                                        CheckpointWriteFence fence) {
-    if (resolve_store_write_fence(supports_write_fence(), fence).active()) unsupported_write_fence();
-    co_await save_async(cp);
+    struct Impl {
+        static asio::awaitable<void> run(AsyncCheckpointStore* self, Checkpoint cp,
+                                         CheckpointWriteFence fence) {
+            if (resolve_store_write_fence(self->supports_write_fence(), fence).active()) {
+                unsupported_write_fence();
+            }
+            co_await self->save_async(cp);
+        }
+    };
+    return Impl::run(this, cp, std::move(fence));
 }
 asio::awaitable<void> AsyncCheckpointStore::delete_thread_async(const std::string& thread_id,
                                                                 CheckpointWriteFence fence) {
-    if (resolve_store_write_fence(supports_write_fence(), fence).active()) unsupported_write_fence();
-    co_await delete_thread_async(thread_id);
+    struct Impl {
+        static asio::awaitable<void> run(AsyncCheckpointStore* self, std::string thread_id,
+                                         CheckpointWriteFence fence) {
+            if (resolve_store_write_fence(self->supports_write_fence(), fence).active()) {
+                unsupported_write_fence();
+            }
+            co_await self->delete_thread_async(thread_id);
+        }
+    };
+    return Impl::run(this, thread_id, std::move(fence));
 }
 asio::awaitable<std::uint64_t> AsyncCheckpointStore::raise_fence_async(
     std::string, std::string, std::uint64_t) {
@@ -781,20 +854,33 @@ void CheckpointStore::save(const Checkpoint& cp, const CheckpointWriteFence& fen
     save(cp);
 }
 asio::awaitable<void> CheckpointStore::save_async(const Checkpoint& cp) {
-    auto shared_cp = std::make_shared<Checkpoint>(cp);
-    co_await run_blocking_checkpoint([this, shared_cp = std::move(shared_cp)] { save(*shared_cp); });
+    struct Impl {
+        static asio::awaitable<void> run(CheckpointStore* self, Checkpoint cp) {
+            auto shared_cp = std::make_shared<Checkpoint>(std::move(cp));
+            co_await run_blocking_checkpoint([self, shared_cp = std::move(shared_cp)] {
+                self->save(*shared_cp);
+            });
+        }
+    };
+    return Impl::run(this, cp);
 }
 asio::awaitable<void> CheckpointStore::save_async(const Checkpoint& cp,
                                                   CheckpointWriteFence fence) {
-    const auto resolved = resolve_store_write_fence(supports_write_fence(), fence);
-    if (!resolved.active()) {
-        co_await save_async(cp);
-        co_return;
-    }
-    auto shared_cp = std::make_shared<Checkpoint>(cp);
-    co_await run_blocking_checkpoint([this, shared_cp = std::move(shared_cp), resolved] {
-        save(*shared_cp, resolved);
-    });
+    struct Impl {
+        static asio::awaitable<void> run(CheckpointStore* self, Checkpoint cp,
+                                         CheckpointWriteFence fence) {
+            const auto resolved = resolve_store_write_fence(self->supports_write_fence(), fence);
+            if (!resolved.active()) {
+                co_await self->save_async(cp);
+                co_return;
+            }
+            auto shared_cp = std::make_shared<Checkpoint>(std::move(cp));
+            co_await run_blocking_checkpoint([self, shared_cp = std::move(shared_cp), resolved] {
+                self->save(*shared_cp, resolved);
+            });
+        }
+    };
+    return Impl::run(this, cp, std::move(fence));
 }
 
 std::optional<Checkpoint>
@@ -803,8 +889,16 @@ CheckpointStore::load_latest(const std::string&) {
 }
 asio::awaitable<std::optional<Checkpoint>>
 CheckpointStore::load_latest_async(const std::string& thread_id) {
-    co_return co_await run_blocking_checkpoint<std::optional<Checkpoint>>(
-        [this, thread_id] { return load_latest(thread_id); });
+    struct Impl {
+        static asio::awaitable<std::optional<Checkpoint>> run(CheckpointStore* self,
+                                                              std::string thread_id) {
+            co_return co_await run_blocking_checkpoint<std::optional<Checkpoint>>(
+                [self, thread_id = std::move(thread_id)] {
+                    return self->load_latest(thread_id);
+                });
+        }
+    };
+    return Impl::run(this, thread_id);
 }
 
 std::optional<Checkpoint>
@@ -813,8 +907,14 @@ CheckpointStore::load_by_id(const std::string&) {
 }
 asio::awaitable<std::optional<Checkpoint>>
 CheckpointStore::load_by_id_async(const std::string& id) {
-    co_return co_await run_blocking_checkpoint<std::optional<Checkpoint>>(
-        [this, id] { return load_by_id(id); });
+    struct Impl {
+        static asio::awaitable<std::optional<Checkpoint>> run(CheckpointStore* self,
+                                                              std::string id) {
+            co_return co_await run_blocking_checkpoint<std::optional<Checkpoint>>(
+                [self, id = std::move(id)] { return self->load_by_id(id); });
+        }
+    };
+    return Impl::run(this, id);
 }
 
 std::vector<Checkpoint>
@@ -823,8 +923,16 @@ CheckpointStore::list(const std::string&, int) {
 }
 asio::awaitable<std::vector<Checkpoint>>
 CheckpointStore::list_async(const std::string& thread_id, int limit) {
-    co_return co_await run_blocking_checkpoint<std::vector<Checkpoint>>(
-        [this, thread_id, limit] { return list(thread_id, limit); });
+    struct Impl {
+        static asio::awaitable<std::vector<Checkpoint>> run(CheckpointStore* self,
+                                                            std::string thread_id, int limit) {
+            co_return co_await run_blocking_checkpoint<std::vector<Checkpoint>>(
+                [self, thread_id = std::move(thread_id), limit] {
+                    return self->list(thread_id, limit);
+                });
+        }
+    };
+    return Impl::run(this, thread_id, limit);
 }
 
 void CheckpointStore::delete_thread(const std::string&) {
@@ -837,19 +945,32 @@ void CheckpointStore::delete_thread(const std::string& thread_id,
 }
 asio::awaitable<void>
 CheckpointStore::delete_thread_async(const std::string& thread_id) {
-    co_await run_blocking_checkpoint(
-        [this, thread_id] { delete_thread(thread_id); });
+    struct Impl {
+        static asio::awaitable<void> run(CheckpointStore* self, std::string thread_id) {
+            co_await run_blocking_checkpoint([self, thread_id = std::move(thread_id)] {
+                self->delete_thread(thread_id);
+            });
+        }
+    };
+    return Impl::run(this, thread_id);
 }
 asio::awaitable<void>
 CheckpointStore::delete_thread_async(const std::string& thread_id,
                                      CheckpointWriteFence fence) {
-    const auto resolved = resolve_store_write_fence(supports_write_fence(), fence);
-    if (!resolved.active()) {
-        co_await delete_thread_async(thread_id);
-        co_return;
-    }
-    co_await run_blocking_checkpoint(
-        [this, thread_id, resolved] { delete_thread(thread_id, resolved); });
+    struct Impl {
+        static asio::awaitable<void> run(CheckpointStore* self, std::string thread_id,
+                                         CheckpointWriteFence fence) {
+            const auto resolved = resolve_store_write_fence(self->supports_write_fence(), fence);
+            if (!resolved.active()) {
+                co_await self->delete_thread_async(thread_id);
+                co_return;
+            }
+            co_await run_blocking_checkpoint([self, thread_id = std::move(thread_id), resolved] {
+                self->delete_thread(thread_id, resolved);
+            });
+        }
+    };
+    return Impl::run(this, thread_id, std::move(fence));
 }
 
 void CheckpointStore::put_writes(const std::string& thread_id,
@@ -870,57 +991,97 @@ asio::awaitable<void> CheckpointStore::put_writes_async(
     const std::string& thread_id,
     const std::string& parent_checkpoint_id,
     const PendingWrite& write) {
-    auto shared_write = std::make_shared<PendingWrite>(write);
-    co_await run_blocking_checkpoint(
-        [this, thread_id, parent_checkpoint_id, shared_write = std::move(shared_write)] {
-            put_writes(thread_id, parent_checkpoint_id, *shared_write);
-        });
+    struct Impl {
+        static asio::awaitable<void> run(CheckpointStore* self, std::string thread_id,
+                                         std::string parent_checkpoint_id, PendingWrite write) {
+            auto shared_write = std::make_shared<PendingWrite>(std::move(write));
+            co_await run_blocking_checkpoint(
+                [self, thread_id = std::move(thread_id),
+                 parent_checkpoint_id = std::move(parent_checkpoint_id),
+                 shared_write = std::move(shared_write)] {
+                    self->put_writes(thread_id, parent_checkpoint_id, *shared_write);
+                });
+        }
+    };
+    return Impl::run(this, thread_id, parent_checkpoint_id, write);
 }
 asio::awaitable<void> CheckpointStore::put_writes_async(
     const std::string& thread_id,
     const std::string& parent_checkpoint_id,
     const PendingWrite& write,
     CheckpointWriteFence fence) {
-    const auto resolved = resolve_store_write_fence(supports_write_fence(), fence);
-    if (!resolved.active()) {
-        co_await put_writes_async(thread_id, parent_checkpoint_id, write);
-        co_return;
-    }
-    auto shared_write = std::make_shared<PendingWrite>(write);
-    co_await run_blocking_checkpoint(
-        [this, thread_id, parent_checkpoint_id, shared_write = std::move(shared_write), resolved] {
-            put_writes(thread_id, parent_checkpoint_id, *shared_write, resolved);
-        });
+    struct Impl {
+        static asio::awaitable<void> run(CheckpointStore* self, std::string thread_id,
+                                         std::string parent_checkpoint_id, PendingWrite write,
+                                         CheckpointWriteFence fence) {
+            const auto resolved = resolve_store_write_fence(self->supports_write_fence(), fence);
+            if (!resolved.active()) {
+                co_await self->put_writes_async(thread_id, parent_checkpoint_id, write);
+                co_return;
+            }
+            auto shared_write = std::make_shared<PendingWrite>(std::move(write));
+            co_await run_blocking_checkpoint(
+                [self, thread_id = std::move(thread_id),
+                 parent_checkpoint_id = std::move(parent_checkpoint_id),
+                 shared_write = std::move(shared_write), resolved] {
+                    self->put_writes(thread_id, parent_checkpoint_id, *shared_write, resolved);
+                });
+        }
+    };
+    return Impl::run(this, thread_id, parent_checkpoint_id, write, std::move(fence));
 }
 asio::awaitable<std::vector<PendingWrite>> CheckpointStore::get_writes_async(
     const std::string& thread_id,
     const std::string& parent_checkpoint_id) {
-    co_return co_await run_blocking_checkpoint<std::vector<PendingWrite>>(
-        [this, thread_id, parent_checkpoint_id] {
-            return get_writes(thread_id, parent_checkpoint_id);
-        });
+    struct Impl {
+        static asio::awaitable<std::vector<PendingWrite>> run(CheckpointStore* self,
+                                                              std::string thread_id,
+                                                              std::string parent_checkpoint_id) {
+            co_return co_await run_blocking_checkpoint<std::vector<PendingWrite>>(
+                [self, thread_id = std::move(thread_id),
+                 parent_checkpoint_id = std::move(parent_checkpoint_id)] {
+                    return self->get_writes(thread_id, parent_checkpoint_id);
+                });
+        }
+    };
+    return Impl::run(this, thread_id, parent_checkpoint_id);
 }
 asio::awaitable<void> CheckpointStore::clear_writes_async(
     const std::string& thread_id,
     const std::string& parent_checkpoint_id) {
-    co_await run_blocking_checkpoint(
-        [this, thread_id, parent_checkpoint_id] {
-            clear_writes(thread_id, parent_checkpoint_id);
-        });
+    struct Impl {
+        static asio::awaitable<void> run(CheckpointStore* self, std::string thread_id,
+                                         std::string parent_checkpoint_id) {
+            co_await run_blocking_checkpoint(
+                [self, thread_id = std::move(thread_id),
+                 parent_checkpoint_id = std::move(parent_checkpoint_id)] {
+                    self->clear_writes(thread_id, parent_checkpoint_id);
+                });
+        }
+    };
+    return Impl::run(this, thread_id, parent_checkpoint_id);
 }
 asio::awaitable<void> CheckpointStore::clear_writes_async(
     const std::string& thread_id,
     const std::string& parent_checkpoint_id,
     CheckpointWriteFence fence) {
-    const auto resolved = resolve_store_write_fence(supports_write_fence(), fence);
-    if (!resolved.active()) {
-        co_await clear_writes_async(thread_id, parent_checkpoint_id);
-        co_return;
-    }
-    co_await run_blocking_checkpoint(
-        [this, thread_id, parent_checkpoint_id, resolved] {
-            clear_writes(thread_id, parent_checkpoint_id, resolved);
-        });
+    struct Impl {
+        static asio::awaitable<void> run(CheckpointStore* self, std::string thread_id,
+                                         std::string parent_checkpoint_id,
+                                         CheckpointWriteFence fence) {
+            const auto resolved = resolve_store_write_fence(self->supports_write_fence(), fence);
+            if (!resolved.active()) {
+                co_await self->clear_writes_async(thread_id, parent_checkpoint_id);
+                co_return;
+            }
+            co_await run_blocking_checkpoint(
+                [self, thread_id = std::move(thread_id),
+                 parent_checkpoint_id = std::move(parent_checkpoint_id), resolved] {
+                    self->clear_writes(thread_id, parent_checkpoint_id, resolved);
+                });
+        }
+    };
+    return Impl::run(this, thread_id, parent_checkpoint_id, std::move(fence));
 }
 
 void CheckpointStore::commit_step(
@@ -1426,30 +1587,70 @@ void FencedCheckpointStore::delete_thread(const std::string& thread_id,
 }
 
 asio::awaitable<void> FencedCheckpointStore::save_async(const Checkpoint& cp) {
-    co_await inner_->save_async(cp, effective_fence());
+    struct Impl {
+        static asio::awaitable<void> run(FencedCheckpointStore* self, Checkpoint cp) {
+            co_await self->inner_->save_async(cp, self->effective_fence());
+        }
+    };
+    return Impl::run(this, cp);
 }
 asio::awaitable<void> FencedCheckpointStore::save_async(const Checkpoint& cp,
                                                         CheckpointWriteFence fence) {
-    co_await inner_->save_async(cp, effective_fence(fence));
+    struct Impl {
+        static asio::awaitable<void> run(FencedCheckpointStore* self, Checkpoint cp,
+                                         CheckpointWriteFence fence) {
+            co_await self->inner_->save_async(cp, self->effective_fence(fence));
+        }
+    };
+    return Impl::run(this, cp, std::move(fence));
 }
 asio::awaitable<std::optional<Checkpoint>>
 FencedCheckpointStore::load_latest_async(const std::string& thread_id) {
-    co_return co_await inner_->load_latest_async(thread_id);
+    struct Impl {
+        static asio::awaitable<std::optional<Checkpoint>> run(FencedCheckpointStore* self,
+                                                              std::string thread_id) {
+            co_return co_await self->inner_->load_latest_async(thread_id);
+        }
+    };
+    return Impl::run(this, thread_id);
 }
 asio::awaitable<std::optional<Checkpoint>>
 FencedCheckpointStore::load_by_id_async(const std::string& id) {
-    co_return co_await inner_->load_by_id_async(id);
+    struct Impl {
+        static asio::awaitable<std::optional<Checkpoint>> run(FencedCheckpointStore* self,
+                                                              std::string id) {
+            co_return co_await self->inner_->load_by_id_async(id);
+        }
+    };
+    return Impl::run(this, id);
 }
 asio::awaitable<std::vector<Checkpoint>>
 FencedCheckpointStore::list_async(const std::string& thread_id, int limit) {
-    co_return co_await inner_->list_async(thread_id, limit);
+    struct Impl {
+        static asio::awaitable<std::vector<Checkpoint>> run(FencedCheckpointStore* self,
+                                                            std::string thread_id, int limit) {
+            co_return co_await self->inner_->list_async(thread_id, limit);
+        }
+    };
+    return Impl::run(this, thread_id, limit);
 }
 asio::awaitable<void> FencedCheckpointStore::delete_thread_async(const std::string& thread_id) {
-    co_await inner_->delete_thread_async(thread_id, effective_fence());
+    struct Impl {
+        static asio::awaitable<void> run(FencedCheckpointStore* self, std::string thread_id) {
+            co_await self->inner_->delete_thread_async(thread_id, self->effective_fence());
+        }
+    };
+    return Impl::run(this, thread_id);
 }
 asio::awaitable<void> FencedCheckpointStore::delete_thread_async(const std::string& thread_id,
                                                                  CheckpointWriteFence fence) {
-    co_await inner_->delete_thread_async(thread_id, effective_fence(fence));
+    struct Impl {
+        static asio::awaitable<void> run(FencedCheckpointStore* self, std::string thread_id,
+                                         CheckpointWriteFence fence) {
+            co_await self->inner_->delete_thread_async(thread_id, self->effective_fence(fence));
+        }
+    };
+    return Impl::run(this, thread_id, std::move(fence));
 }
 
 void FencedCheckpointStore::put_writes(const std::string& thread_id,
@@ -1482,30 +1683,67 @@ asio::awaitable<void> FencedCheckpointStore::put_writes_async(
     const std::string& thread_id,
     const std::string& parent_checkpoint_id,
     const PendingWrite& write) {
-    co_await inner_->put_writes_async(thread_id, parent_checkpoint_id, write, effective_fence());
+    struct Impl {
+        static asio::awaitable<void> run(FencedCheckpointStore* self, std::string thread_id,
+                                         std::string parent_checkpoint_id, PendingWrite write) {
+            co_await self->inner_->put_writes_async(
+                thread_id, parent_checkpoint_id, write, self->effective_fence());
+        }
+    };
+    return Impl::run(this, thread_id, parent_checkpoint_id, write);
 }
 asio::awaitable<void> FencedCheckpointStore::put_writes_async(
     const std::string& thread_id,
     const std::string& parent_checkpoint_id,
     const PendingWrite& write,
     CheckpointWriteFence fence) {
-    co_await inner_->put_writes_async(thread_id, parent_checkpoint_id, write, effective_fence(fence));
+    struct Impl {
+        static asio::awaitable<void> run(FencedCheckpointStore* self, std::string thread_id,
+                                         std::string parent_checkpoint_id, PendingWrite write,
+                                         CheckpointWriteFence fence) {
+            co_await self->inner_->put_writes_async(
+                thread_id, parent_checkpoint_id, write, self->effective_fence(fence));
+        }
+    };
+    return Impl::run(this, thread_id, parent_checkpoint_id, write, std::move(fence));
 }
 asio::awaitable<std::vector<PendingWrite>> FencedCheckpointStore::get_writes_async(
     const std::string& thread_id,
     const std::string& parent_checkpoint_id) {
-    co_return co_await inner_->get_writes_async(thread_id, parent_checkpoint_id);
+    struct Impl {
+        static asio::awaitable<std::vector<PendingWrite>> run(FencedCheckpointStore* self,
+                                                              std::string thread_id,
+                                                              std::string parent_checkpoint_id) {
+            co_return co_await self->inner_->get_writes_async(thread_id, parent_checkpoint_id);
+        }
+    };
+    return Impl::run(this, thread_id, parent_checkpoint_id);
 }
 asio::awaitable<void> FencedCheckpointStore::clear_writes_async(
     const std::string& thread_id,
     const std::string& parent_checkpoint_id) {
-    co_await inner_->clear_writes_async(thread_id, parent_checkpoint_id, effective_fence());
+    struct Impl {
+        static asio::awaitable<void> run(FencedCheckpointStore* self, std::string thread_id,
+                                         std::string parent_checkpoint_id) {
+            co_await self->inner_->clear_writes_async(
+                thread_id, parent_checkpoint_id, self->effective_fence());
+        }
+    };
+    return Impl::run(this, thread_id, parent_checkpoint_id);
 }
 asio::awaitable<void> FencedCheckpointStore::clear_writes_async(
     const std::string& thread_id,
     const std::string& parent_checkpoint_id,
     CheckpointWriteFence fence) {
-    co_await inner_->clear_writes_async(thread_id, parent_checkpoint_id, effective_fence(fence));
+    struct Impl {
+        static asio::awaitable<void> run(FencedCheckpointStore* self, std::string thread_id,
+                                         std::string parent_checkpoint_id,
+                                         CheckpointWriteFence fence) {
+            co_await self->inner_->clear_writes_async(
+                thread_id, parent_checkpoint_id, self->effective_fence(fence));
+        }
+    };
+    return Impl::run(this, thread_id, parent_checkpoint_id, std::move(fence));
 }
 
 void FencedCheckpointStore::commit_step(
@@ -2282,75 +2520,121 @@ void InMemoryCheckpointStore::delete_thread(const std::string& thread_id,
 }
 
 asio::awaitable<void> InMemoryCheckpointStore::save_async(const Checkpoint& cp) {
-    if (!is_exact_in_memory_store(*this)) {
-        co_await CheckpointStore::save_async(cp);
-        co_return;
-    }
-    save(cp);
+    struct Impl {
+        static asio::awaitable<void> run(InMemoryCheckpointStore* self, Checkpoint cp) {
+            if (!is_exact_in_memory_store(*self)) {
+                co_await self->CheckpointStore::save_async(cp);
+                co_return;
+            }
+            self->save(cp);
+        }
+    };
+    return Impl::run(this, cp);
 }
 
 asio::awaitable<void> InMemoryCheckpointStore::save_async(
     const Checkpoint& cp, CheckpointWriteFence fence) {
-    if (!is_exact_in_memory_store(*this)) {
-        co_await CheckpointStore::save_async(cp, std::move(fence));
-        co_return;
-    }
-    save(cp, fence);
+    struct Impl {
+        static asio::awaitable<void> run(InMemoryCheckpointStore* self, Checkpoint cp,
+                                         CheckpointWriteFence fence) {
+            if (!is_exact_in_memory_store(*self)) {
+                co_await self->CheckpointStore::save_async(cp, std::move(fence));
+                co_return;
+            }
+            self->save(cp, fence);
+        }
+    };
+    return Impl::run(this, cp, std::move(fence));
 }
 
 asio::awaitable<std::optional<Checkpoint>>
 InMemoryCheckpointStore::load_latest_async(const std::string& thread_id) {
-    if (!is_exact_in_memory_store(*this)) {
-        co_return co_await CheckpointStore::load_latest_async(thread_id);
-    }
-    co_return load_latest(thread_id);
+    struct Impl {
+        static asio::awaitable<std::optional<Checkpoint>> run(InMemoryCheckpointStore* self,
+                                                              std::string thread_id) {
+            if (!is_exact_in_memory_store(*self)) {
+                co_return co_await self->CheckpointStore::load_latest_async(thread_id);
+            }
+            co_return self->load_latest(thread_id);
+        }
+    };
+    return Impl::run(this, thread_id);
 }
 
 asio::awaitable<std::optional<Checkpoint>>
 InMemoryCheckpointStore::load_by_id_async(const std::string& id) {
-    if (!is_exact_in_memory_store(*this)) {
-        co_return co_await CheckpointStore::load_by_id_async(id);
-    }
-    co_return load_by_id(id);
+    struct Impl {
+        static asio::awaitable<std::optional<Checkpoint>> run(InMemoryCheckpointStore* self,
+                                                              std::string id) {
+            if (!is_exact_in_memory_store(*self)) {
+                co_return co_await self->CheckpointStore::load_by_id_async(id);
+            }
+            co_return self->load_by_id(id);
+        }
+    };
+    return Impl::run(this, id);
 }
 
 asio::awaitable<std::vector<Checkpoint>>
 InMemoryCheckpointStore::list_async(const std::string& thread_id, int limit) {
-    if (!is_exact_in_memory_store(*this)) {
-        co_return co_await CheckpointStore::list_async(thread_id, limit);
-    }
-    co_return list(thread_id, limit);
+    struct Impl {
+        static asio::awaitable<std::vector<Checkpoint>> run(InMemoryCheckpointStore* self,
+                                                            std::string thread_id, int limit) {
+            if (!is_exact_in_memory_store(*self)) {
+                co_return co_await self->CheckpointStore::list_async(thread_id, limit);
+            }
+            co_return self->list(thread_id, limit);
+        }
+    };
+    return Impl::run(this, thread_id, limit);
 }
 
 asio::awaitable<void>
 InMemoryCheckpointStore::delete_thread_async(const std::string& thread_id) {
-    if (!is_exact_in_memory_store(*this)) {
-        co_await CheckpointStore::delete_thread_async(thread_id);
-        co_return;
-    }
-    delete_thread(thread_id);
+    struct Impl {
+        static asio::awaitable<void> run(InMemoryCheckpointStore* self, std::string thread_id) {
+            if (!is_exact_in_memory_store(*self)) {
+                co_await self->CheckpointStore::delete_thread_async(thread_id);
+                co_return;
+            }
+            self->delete_thread(thread_id);
+        }
+    };
+    return Impl::run(this, thread_id);
 }
 
 asio::awaitable<void>
 InMemoryCheckpointStore::delete_thread_async(const std::string& thread_id,
                                              CheckpointWriteFence fence) {
-    if (!is_exact_in_memory_store(*this)) {
-        co_await CheckpointStore::delete_thread_async(thread_id, std::move(fence));
-        co_return;
-    }
-    delete_thread(thread_id, fence);
+    struct Impl {
+        static asio::awaitable<void> run(InMemoryCheckpointStore* self, std::string thread_id,
+                                         CheckpointWriteFence fence) {
+            if (!is_exact_in_memory_store(*self)) {
+                co_await self->CheckpointStore::delete_thread_async(thread_id, std::move(fence));
+                co_return;
+            }
+            self->delete_thread(thread_id, fence);
+        }
+    };
+    return Impl::run(this, thread_id, std::move(fence));
 }
 
 asio::awaitable<void> InMemoryCheckpointStore::put_writes_async(
     const std::string& thread_id,
     const std::string& parent_checkpoint_id,
     const PendingWrite& write) {
-    if (!is_exact_in_memory_store(*this)) {
-        co_await CheckpointStore::put_writes_async(
-            thread_id, parent_checkpoint_id, write);
-        co_return;
-    }
-    put_writes(thread_id, parent_checkpoint_id, write);
+    struct Impl {
+        static asio::awaitable<void> run(InMemoryCheckpointStore* self, std::string thread_id,
+                                         std::string parent_checkpoint_id, PendingWrite write) {
+            if (!is_exact_in_memory_store(*self)) {
+                co_await self->CheckpointStore::put_writes_async(
+                    thread_id, parent_checkpoint_id, write);
+                co_return;
+            }
+            self->put_writes(thread_id, parent_checkpoint_id, write);
+        }
+    };
+    return Impl::run(this, thread_id, parent_checkpoint_id, write);
 }
 
 asio::awaitable<void> InMemoryCheckpointStore::put_writes_async(
@@ -2358,46 +2642,73 @@ asio::awaitable<void> InMemoryCheckpointStore::put_writes_async(
     const std::string& parent_checkpoint_id,
     const PendingWrite& write,
     CheckpointWriteFence fence) {
-    if (!is_exact_in_memory_store(*this)) {
-        co_await CheckpointStore::put_writes_async(
-            thread_id, parent_checkpoint_id, write, std::move(fence));
-        co_return;
-    }
-    put_writes(thread_id, parent_checkpoint_id, write, fence);
+    struct Impl {
+        static asio::awaitable<void> run(InMemoryCheckpointStore* self, std::string thread_id,
+                                         std::string parent_checkpoint_id, PendingWrite write,
+                                         CheckpointWriteFence fence) {
+            if (!is_exact_in_memory_store(*self)) {
+                co_await self->CheckpointStore::put_writes_async(
+                    thread_id, parent_checkpoint_id, write, std::move(fence));
+                co_return;
+            }
+            self->put_writes(thread_id, parent_checkpoint_id, write, fence);
+        }
+    };
+    return Impl::run(this, thread_id, parent_checkpoint_id, write, std::move(fence));
 }
 
 asio::awaitable<std::vector<PendingWrite>>
 InMemoryCheckpointStore::get_writes_async(
     const std::string& thread_id,
     const std::string& parent_checkpoint_id) {
-    if (!is_exact_in_memory_store(*this)) {
-        co_return co_await CheckpointStore::get_writes_async(
-            thread_id, parent_checkpoint_id);
-    }
-    co_return get_writes(thread_id, parent_checkpoint_id);
+    struct Impl {
+        static asio::awaitable<std::vector<PendingWrite>> run(InMemoryCheckpointStore* self,
+                                                              std::string thread_id,
+                                                              std::string parent_checkpoint_id) {
+            if (!is_exact_in_memory_store(*self)) {
+                co_return co_await self->CheckpointStore::get_writes_async(
+                    thread_id, parent_checkpoint_id);
+            }
+            co_return self->get_writes(thread_id, parent_checkpoint_id);
+        }
+    };
+    return Impl::run(this, thread_id, parent_checkpoint_id);
 }
 
 asio::awaitable<void> InMemoryCheckpointStore::clear_writes_async(
     const std::string& thread_id,
     const std::string& parent_checkpoint_id) {
-    if (!is_exact_in_memory_store(*this)) {
-        co_await CheckpointStore::clear_writes_async(
-            thread_id, parent_checkpoint_id);
-        co_return;
-    }
-    clear_writes(thread_id, parent_checkpoint_id);
+    struct Impl {
+        static asio::awaitable<void> run(InMemoryCheckpointStore* self, std::string thread_id,
+                                         std::string parent_checkpoint_id) {
+            if (!is_exact_in_memory_store(*self)) {
+                co_await self->CheckpointStore::clear_writes_async(
+                    thread_id, parent_checkpoint_id);
+                co_return;
+            }
+            self->clear_writes(thread_id, parent_checkpoint_id);
+        }
+    };
+    return Impl::run(this, thread_id, parent_checkpoint_id);
 }
 
 asio::awaitable<void> InMemoryCheckpointStore::clear_writes_async(
     const std::string& thread_id,
     const std::string& parent_checkpoint_id,
     CheckpointWriteFence fence) {
-    if (!is_exact_in_memory_store(*this)) {
-        co_await CheckpointStore::clear_writes_async(
-            thread_id, parent_checkpoint_id, std::move(fence));
-        co_return;
-    }
-    clear_writes(thread_id, parent_checkpoint_id, fence);
+    struct Impl {
+        static asio::awaitable<void> run(InMemoryCheckpointStore* self, std::string thread_id,
+                                         std::string parent_checkpoint_id,
+                                         CheckpointWriteFence fence) {
+            if (!is_exact_in_memory_store(*self)) {
+                co_await self->CheckpointStore::clear_writes_async(
+                    thread_id, parent_checkpoint_id, std::move(fence));
+                co_return;
+            }
+            self->clear_writes(thread_id, parent_checkpoint_id, fence);
+        }
+    };
+    return Impl::run(this, thread_id, parent_checkpoint_id, std::move(fence));
 }
 
 asio::awaitable<void> InMemoryCheckpointStore::commit_step_async(

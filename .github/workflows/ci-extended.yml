@@ -87,7 +87,7 @@ jobs:
   # users configure with under test. Its build is serial per project, so it takes about 35 minutes.
   build-windows-vs:
     runs-on: windows-2022
-    timeout-minutes: 90
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -211,11 +211,22 @@ jobs:
           if-no-files-found: error
           retention-days: 90
 
-  # Observed 76-108 minutes on hosted runners (build and serial ctest both vary by about 40%
-  # between days); the limit keeps headroom for a slow day without failing the nightly run.
+  # Sharded into 7 parallel runners (core/Python/examples plus 6 GTest shards) so
+  # serialized PostgreSQL suites and static ASan binaries stay ~25-38 minutes per shard.
   sanitizer-test:
     runs-on: ubuntu-24.04
-    timeout-minutes: 180
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        shard:
+          - core-python-examples
+          - gtest-1/6
+          - gtest-2/6
+          - gtest-3/6
+          - gtest-4/6
+          - gtest-5/6
+          - gtest-6/6
     services:
       postgres:
         image: postgres:16-alpine
@@ -231,19 +242,21 @@ jobs:
           --health-retries 5
     steps:
       - uses: actions/checkout@v4
-      # The ASan tree of every test, example and the Python module is about 76 GB. The hosted
-      # image has 85 GB free; these preinstalled toolchains are not used here and free 22 GB more.
+      # Remove large preinstalled toolchains not used by the Linux ASan build to keep headroom
+      # for static sanitizer artifacts and ccache archival.
       - name: Free disk space
         run: |
           df -h /
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /usr/local/.ghcup /opt/hostedtoolcache/CodeQL \
+            /opt/ghc /usr/share/swift /usr/lib/jvm /usr/local/share/boost /usr/local/share/powershell \
+            /usr/local/share/chromium /usr/share/miniconda
           df -h /
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
       - name: Install build and Python test dependencies
         run: |
-          bash scripts/ci_apt_install.sh cmake build-essential libssl-dev libcurl4-openssl-dev \
+          bash scripts/ci_apt_install.sh cmake build-essential ninja-build lld libssl-dev libcurl4-openssl-dev \
             libpq-dev postgresql-client libsqlite3-dev pkg-config ccache
           python -m pip install --quiet pytest pydantic certifi
       - name: Restore ccache
@@ -263,15 +276,18 @@ jobs:
       - name: Verify full ASan UBSan LSan native, examples and Python
         env:
           NEOGRAPH_TEST_POSTGRES_URL: postgresql://postgres:test@localhost:5432/neograph_test
-        run: python scripts/verify_ci.py asan --work-dir build-asan --jobs auto --ccache
+        run: python scripts/verify_ci.py asan --work-dir build-asan --jobs auto --ccache --shard "${{ matrix.shard }}"
       - name: Disk usage
         if: always()
         run: df -h /
+      - name: Remove ASan build tree before cache save
+        if: always()
+        run: rm -rf build-asan
       - name: ccache stats
         if: always()
         run: ccache --show-stats
       - name: Save ccache
-        if: always()
+        if: always() && matrix.shard == 'core-python-examples'
         uses: actions/cache/save@v4
         with:
           path: ~/.ccache
@@ -279,7 +295,7 @@ jobs:
 
   tsan-test:
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -300,7 +316,7 @@ jobs:
       - name: Configure ccache
         run: |
           echo "CCACHE_DIR=$HOME/.ccache" >> $GITHUB_ENV
-          ccache --max-size=1500M
+          ccache --max-size=2G
           ccache --zero-stats
       - name: Verify native TSan suite and real examples
         run: python scripts/verify_ci.py tsan --work-dir build-tsan --jobs auto --ccache

@@ -40,6 +40,11 @@ TSAN_EXAMPLES = (
     "example_classifier_fanout", "example_async_concurrent_runs",
     "example_parallel_fanout", "example_send_command", "example_plan_executor",
 )
+ASAN_CHUNK_SIZE = 16
+ASAN_SPLIT_GTEST_TARGETS = (
+    "neograph_program_tests",
+    "neograph_postgres_v3_store_tests",
+)
 
 
 TIMINGS = []
@@ -287,6 +292,8 @@ def native(args):
     elif system == "Linux" and args.profile == "native-posix":
         options += definitions(NEOGRAPH_BUILD_SQLITE="ON")
     if args.ccache:
+        if system == "Windows" and generator != "Ninja":
+            raise RuntimeError("--ccache on native-windows requires the Ninja generator")
         require_tools("ccache")
         options += definitions(CMAKE_C_COMPILER_LAUNCHER="ccache", CMAKE_CXX_COMPILER_LAUNCHER="ccache")
     build = args.work_dir / "build"
@@ -312,31 +319,164 @@ def native(args):
         ctest(build, args.jobs, env=env)
 
 
+def log_disk_usage(stage, path):
+    usage = shutil.disk_usage(path)
+    gib = 1024 ** 3
+    print(f"[disk:{stage}] used={usage.used / gib:.1f}GiB free={usage.free / gib:.1f}GiB "
+          f"total={usage.total / gib:.1f}GiB", flush=True)
+
+
+def chunks(items, size):
+    """Yield consecutive slices of length at most `size`."""
+    for idx in range(0, len(items), size):
+        yield items[idx:idx + size]
+
+
+def parse_asan_shard(spec):
+    """Parse an optional ASan shard selector into `(mode, index, total)`."""
+    if spec is None:
+        return ("all", 1, 1)
+    if spec == "core-python-examples":
+        return ("core-python-examples", 1, 1)
+    match = re.fullmatch(r"gtest-(\d+)/(\d+)", spec)
+    if match:
+        shard_index, shard_total = int(match.group(1)), int(match.group(2))
+        if 1 <= shard_index <= shard_total <= 16:
+            return ("gtest", shard_index, shard_total)
+    raise ValueError(
+        f"Unsupported --shard value {spec!r}; expected 'core-python-examples' or 'gtest-<i>/<n>'"
+    )
+
+
+_NINJA_EXE_RE = re.compile(
+    r"^(.+?):\s+(?:CXX|C)_EXECUTABLE_LINKER__(.+?)_(?:Debug|Release|RelWithDebInfo|MinSizeRel)$"
+)
+
+
+def ninja_executable_targets(build):
+    """Return `(all_targets, exe_outputs)` for non-dependency executables in a Ninja build."""
+    targets_out = run(["ninja", "-C", build, "-t", "targets", "all"], capture=True).stdout
+    all_targets = set()
+    exe_outputs = {}
+    for line in targets_out.splitlines():
+        if ":" not in line:
+            continue
+        all_targets.add(line.split(":", 1)[0].strip())
+        match = _NINJA_EXE_RE.match(line.strip())
+        if not match:
+            continue
+        out_rel_str, rule_target = match.group(1).strip(), match.group(2).strip()
+        if out_rel_str.endswith(".cmake"):
+            continue
+        out_rel = Path(out_rel_str)
+        if not out_rel.parts or out_rel.parts[0] == "_deps":
+            continue
+        target_name = out_rel.name if out_rel.name in all_targets else rule_target
+        exe_outputs[target_name] = out_rel
+    return all_targets, exe_outputs
+
+
+def parse_gtest_includes(tests_ctest_file):
+    """Map each discovered GTest executable name to its CTest include lines in order."""
+    if not tests_ctest_file.is_file():
+        raise RuntimeError(f"Missing CTest file: {tests_ctest_file}")
+    includes = {}
+    for raw in tests_ctest_file.read_text(encoding="utf-8", errors="replace").splitlines():
+        line = raw.strip()
+        if not line.startswith("include("):
+            continue
+        match = re.search(r'/([^/]+?)(?:\[\d+\]_include|_labels_\d+)\.cmake["\]]*\)$', line)
+        if not match:
+            raise RuntimeError(f"Unrecognized include line in {tests_ctest_file}: {line}")
+        includes.setdefault(match.group(1), []).append(line)
+    return includes
+
+
+def parse_example_smoke_tests(examples_ctest_file):
+    """Map each example/cookbook executable name to its registered offline smoke test names."""
+    mapping = {}
+    if not examples_ctest_file.is_file():
+        return mapping
+    for raw in examples_ctest_file.read_text(encoding="utf-8", errors="replace").splitlines():
+        line = raw.strip()
+        if not line.startswith("add_test("):
+            continue
+        name_match = re.match(r'^add_test\(\s*(?:\[=\[(.*?)\]=\]|"([^"]+)"|([^\s)]+))', line)
+        if not name_match:
+            raise RuntimeError(f"Unrecognized add_test line in {examples_ctest_file}: {line}")
+        test_name = next(group for group in name_match.groups() if group is not None)
+        if test_name == "examples.index":
+            continue
+        exe_match = re.search(r'(?:"--exe"|--exe)\s+(?:\[=\[(.*?)\]=\]|"([^"]+)"|([^\s)]+))', line)
+        if not exe_match:
+            raise RuntimeError(f"Example smoke test {test_name!r} missing --exe argument in {examples_ctest_file}")
+        exe_path = next(group for group in exe_match.groups() if group is not None)
+        mapping.setdefault(Path(exe_path).name, []).append(test_name)
+    return mapping
+
+
+def _unlink_objects(directory):
+    if directory.is_dir():
+        for artifact in directory.rglob("*"):
+            if artifact.is_file() and not artifact.is_symlink() and artifact.suffix in (".o", ".dwo"):
+                artifact.unlink()
+
+
+def unlink_target_artifacts(build, target_name, out_rel, *, remove_gtest_cmake=False):
+    """Delete one target's executable, per-target `.o`/`.dwo`, and optional GTest discovery file."""
+    exe_path = build / out_rel
+    if exe_path.is_file() and not exe_path.is_symlink():
+        exe_path.unlink()
+    _unlink_objects(exe_path.parent / "CMakeFiles" / f"{target_name}.dir")
+    if out_rel.parent == Path("."):
+        _unlink_objects(build / "examples" / "CMakeFiles" / f"{target_name}.dir")
+    if remove_gtest_cmake:
+        tests_dir = build / "tests"
+        prefix = f"{target_name}["
+        if tests_dir.is_dir():
+            for entry in tests_dir.iterdir():
+                if (entry.is_file() and not entry.is_symlink()
+                        and entry.name.startswith(prefix) and entry.name.endswith("]_tests.cmake")):
+                    entry.unlink()
+
+
 def sanitizer(args):
     require_platform("Linux")
     build = args.work_dir / "build"
     asan = args.profile == "asan"
+    shard_mode, shard_index, shard_total = parse_asan_shard(getattr(args, "shard", None))
+    generator = "Ninja" if (asan and shutil.which("ninja")) else None
+    if getattr(args, "shard", None) and not (asan and generator == "Ninja"):
+        raise RuntimeError("--shard requires asan with the Ninja generator")
     options = definitions(CMAKE_BUILD_TYPE="Debug", NEOGRAPH_BUILD_TESTS="ON",
                           NEOGRAPH_BUILD_EXAMPLES="ON", NEOGRAPH_BUILD_BENCHMARKS="OFF",
                           NEOGRAPH_BUILD_ACP_HTTP_SERVER="ON",
                           NEOGRAPH_BUILD_POSTGRES="ON" if asan else "OFF")
     env = os.environ.copy()
     if asan:
-        require_python("pytest", "pydantic", "certifi")
+        if shard_mode != "gtest":
+            require_python("pytest", "pydantic", "certifi")
+            require_tools("gcc")
         require_postgres()
-        require_tools("gcc")
         suppression = ROOT / "tests/lsan_suppressions.txt"
         if re.search(r"^\s*leak:.*(?:neograph::|NeoGraph)", suppression.read_text(), re.MULTILINE):
             raise RuntimeError("LSan suppressions must never match NeoGraph symbols")
-        flags = "-fsanitize=address,undefined -fno-omit-frame-pointer -O1"
-        # Line tables only: sanitizer reports keep their function, file and line. The tree of every
-        # test, example and the Python module is about 76 GB; with -g the build had used 107 GB when it
-        # ran out of disk, still unfinished.
+        flags = "-fsanitize=address,undefined -fno-omit-frame-pointer -O1 -ffunction-sections -fdata-sections"
+        link_flags = "-fsanitize=address,undefined -Wl,--gc-sections"
+        if shutil.which("ld.lld"):
+            link_flags += " -fuse-ld=lld"
+        # Line tables (-g1 -gsplit-dwarf), section GC, lld, and 2-way link pooling keep full
+        # symbolized reports while avoiding GNU ld OOM and multi-binary debug duplication.
         options += definitions(NEOGRAPH_BUILD_COOKBOOK_JARVIS="ON", NEOGRAPH_JARVIS_FORCE_MOCK="ON",
                                NEOGRAPH_BUILD_PROGRAM="ON", NEOGRAPH_BUILD_QUICKJS_CONTROL="ON",
                                NEOGRAPH_BUILD_PYBIND="ON", CMAKE_C_FLAGS=flags, CMAKE_CXX_FLAGS=flags,
-                               CMAKE_C_FLAGS_DEBUG="-g1", CMAKE_CXX_FLAGS_DEBUG="-g1",
-                               CMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined")
+                               CMAKE_C_FLAGS_DEBUG="-g1 -gsplit-dwarf",
+                               CMAKE_CXX_FLAGS_DEBUG="-g1 -gsplit-dwarf",
+                               CMAKE_EXE_LINKER_FLAGS=link_flags,
+                               CMAKE_SHARED_LINKER_FLAGS=link_flags,
+                               CMAKE_MODULE_LINKER_FLAGS=link_flags)
+        if generator == "Ninja":
+            options += definitions(CMAKE_JOB_POOLS="link=2", CMAKE_JOB_POOL_LINK="link")
         env.update(ASAN_OPTIONS="detect_leaks=1:halt_on_error=1:abort_on_error=0:strict_init_order=1",
                    UBSAN_OPTIONS="print_stacktrace=1:halt_on_error=1",
                    LSAN_OPTIONS=f"suppressions={suppression}:exitcode=23")
@@ -352,30 +492,187 @@ def sanitizer(args):
     if args.ccache:
         require_tools("ccache")
         options += definitions(CMAKE_C_COMPILER_LAUNCHER="ccache", CMAKE_CXX_COMPILER_LAUNCHER="ccache")
-    configure(build, options)
-    build_targets(build, args.jobs, prefix=prefix)
-    # pybind_* tests run separately below with the interpreter preload boundary.
-    # The tests share no state (each takes its own temporary directories, ports and
-    # PostgreSQL schemas), so the ASan run uses every job; one at a time it took
-    # 79 minutes, more than half of the job. On a slow runner a few timing-bound tests can
-    # still miss their budget in parallel, so failures without a sanitizer report get one
-    # serial retry.
-    sanitizer_ctest(build, args.jobs if asan else min(args.jobs, 2), "-E",
-                    "BIG_|valgrind|^pybind_" if asan else "BIG_|valgrind", env=env, prefix=prefix,
-                    timeout=SANITIZER_TEST_TIMEOUT if asan else TEST_TIMEOUT)
-    for example in ASAN_EXAMPLES if asan else TSAN_EXAMPLES:
-        run([*prefix, binary(build, example)], env=env, timeout=90)
-    if asan:
-        preload = []
-        for library in ("libasan.so", "libstdc++.so"):
-            location = run(["gcc", f"-print-file-name={library}"], capture=True).stdout.strip()
-            if not Path(location).is_file():
-                raise RuntimeError(f"Compiler did not resolve required preload library: {library}")
-            preload.append(location)
-        env["LD_PRELOAD"] = ":".join(preload)
-        env["PYTHONPATH"] = python_env(build)["PYTHONPATH"]
-        env["ASAN_OPTIONS"] = "detect_leaks=1:halt_on_error=1:abort_on_error=0:print_suppressions=0"
-        run([sys.executable, "-m", "pytest", "bindings/python/tests/", "-q"], env=env)
+    configure(build, options, generator=generator)
+    if asan and generator == "Ninja":
+        all_ninja_targets, exe_outputs = ninja_executable_targets(build)
+        gtest_includes = parse_gtest_includes(build / "tests" / "CTestTestfile.cmake")
+        gtest_targets = sorted(gtest_includes)
+        missing_gtest_exes = [target for target in gtest_targets if target not in exe_outputs]
+        if missing_gtest_exes:
+            raise RuntimeError(f"GTest targets missing from Ninja executable map: {missing_gtest_exes}")
+        test_exe_names = sorted(
+            name for name, rel in exe_outputs.items() if rel.parts and rel.parts[0] == "tests"
+        )
+        non_gtest_test_targets = sorted(set(test_exe_names) - set(gtest_targets))
+        wave1_examples = [
+            target for target in (
+                "example_program_plan_intake",
+                "example_harness_mcp_server",
+                "neograph_harness_mcp",
+                "cookbook_program_chatbot",
+                "example_acp_server",
+                "example_mcp_server",
+            )
+            if target in all_ninja_targets
+        ]
+        example_smoke_map = parse_example_smoke_tests(build / "examples" / "CTestTestfile.cmake")
+        all_smoke_tests = {name for names in example_smoke_map.values() for name in names}
+        wave1_set = set(wave1_examples)
+        wave2_targets = sorted(
+            name for name in exe_outputs
+            if re.fullmatch(r"(example_[A-Za-z0-9_]+|cookbook_[A-Za-z0-9_]+)", name)
+            and name not in wave1_set
+        )
+        missing_examples = set(ASAN_EXAMPLES) - (set(wave2_targets) | wave1_set)
+        if missing_examples:
+            raise RuntimeError(f"Expected ASAN_EXAMPLES missing from Ninja targets: {sorted(missing_examples)}")
+
+        run_phase1_and_examples = shard_mode in ("all", "core-python-examples")
+        run_gtest = shard_mode in ("all", "gtest")
+        ran_smoke_tests = set()
+        ran_asan_examples = set()
+        keep_for_phase2 = {"neograph_record_v3_dictionary_trainer"}
+
+        # Build, test, and unlink in bounded phases (and optional CI shards) so static ASan
+        # binaries stay within runner disk limits and serialized Postgres tests stay parallelized.
+        if run_phase1_and_examples:
+            log_disk_usage("asan-phase1-start", build)
+            build_targets(build, args.jobs, *non_gtest_test_targets, "_neograph", *wave1_examples, prefix=prefix)
+            log_disk_usage("asan-phase1-built", build)
+            sanitizer_ctest(
+                build, args.jobs, "-E", "BIG_|valgrind|^pybind_|^(example|cookbook)[.]|_NOT_BUILT$",
+                env=env, prefix=prefix, timeout=SANITIZER_TEST_TIMEOUT)
+            preload = []
+            for library in ("libasan.so", "libstdc++.so"):
+                location = run(["gcc", f"-print-file-name={library}"], capture=True).stdout.strip()
+                if not Path(location).is_file():
+                    raise RuntimeError(f"Compiler did not resolve required preload library: {library}")
+                preload.append(location)
+            py_env = env.copy()
+            py_env["LD_PRELOAD"] = ":".join(preload)
+            py_env["PYTHONPATH"] = python_env(build)["PYTHONPATH"]
+            py_env["ASAN_OPTIONS"] = "detect_leaks=1:halt_on_error=1:abort_on_error=0:print_suppressions=0"
+            run([sys.executable, "-m", "pytest", "bindings/python/tests/", "-q"], env=py_env)
+            w1_smoke = [name for target in wave1_examples for name in example_smoke_map.get(target, ())]
+            if w1_smoke:
+                w1_regex = "^(" + "|".join(re.escape(name) for name in w1_smoke) + ")$"
+                sanitizer_ctest(build, args.jobs, "-L", "examples-offline", "-R", w1_regex,
+                                env=env, prefix=prefix, timeout=SANITIZER_TEST_TIMEOUT)
+                ran_smoke_tests.update(w1_smoke)
+            for target in wave1_examples:
+                if target in ASAN_EXAMPLES:
+                    run([*prefix, build / exe_outputs[target]], env=env, timeout=90)
+                    ran_asan_examples.add(target)
+
+            for target in non_gtest_test_targets + wave1_examples:
+                if (target not in keep_for_phase2 or not run_gtest) and target in exe_outputs:
+                    unlink_target_artifacts(build, target, exe_outputs[target])
+            for py_dir in (build, build / "neograph_engine", build / "bindings" / "python"):
+                if py_dir.is_dir():
+                    for so_file in py_dir.glob("_neograph*.so"):
+                        if so_file.is_file() and not so_file.is_symlink():
+                            so_file.unlink()
+            _unlink_objects(build / "bindings" / "python" / "CMakeFiles")
+            log_disk_usage("asan-phase1-cleaned", build)
+
+        if run_gtest:
+            if shard_total > 1:
+                split_targets = [target for target in ASAN_SPLIT_GTEST_TARGETS if target in gtest_includes]
+                split_set = set(split_targets)
+                regular_all = [target for target in gtest_targets if target not in split_set]
+                regular_targets = [
+                    target for idx, target in enumerate(regular_all) if idx % shard_total == shard_index - 1
+                ]
+            else:
+                split_targets = []
+                regular_targets = gtest_targets
+
+            print(
+                f"[asan-shard:{args.shard or 'all'}] split={split_targets} regular={len(regular_targets)}",
+                flush=True,
+            )
+            log_disk_usage("asan-gtest-start", build)
+            chunk_dir = build / "_asan_chunk_ctest"
+            for target in split_targets:
+                build_targets(build, args.jobs, target, prefix=prefix)
+                shutil.rmtree(chunk_dir, ignore_errors=True)
+                chunk_dir.mkdir(parents=True, exist_ok=True)
+                (chunk_dir / "CTestTestfile.cmake").write_text(
+                    "\n".join(gtest_includes[target]) + "\n", encoding="utf-8"
+                )
+                sanitizer_ctest(
+                    chunk_dir, args.jobs, "-I", f"{shard_index},,{shard_total}",
+                    "-E", "BIG_|valgrind|^pybind_", env=env, prefix=prefix, timeout=SANITIZER_TEST_TIMEOUT)
+                unlink_target_artifacts(build, target, exe_outputs[target], remove_gtest_cmake=True)
+                log_disk_usage(f"asan-split-{target}", build)
+            for idx, group in enumerate(chunks(regular_targets, ASAN_CHUNK_SIZE), 1):
+                build_targets(build, args.jobs, *group, prefix=prefix)
+                shutil.rmtree(chunk_dir, ignore_errors=True)
+                chunk_dir.mkdir(parents=True, exist_ok=True)
+                chunk_lines = [line for target in group for line in gtest_includes[target]]
+                (chunk_dir / "CTestTestfile.cmake").write_text("\n".join(chunk_lines) + "\n", encoding="utf-8")
+                sanitizer_ctest(chunk_dir, args.jobs, "-E", "BIG_|valgrind|^pybind_",
+                                env=env, prefix=prefix, timeout=SANITIZER_TEST_TIMEOUT)
+                for target in group:
+                    unlink_target_artifacts(build, target, exe_outputs[target], remove_gtest_cmake=True)
+                log_disk_usage(f"asan-gtest-chunk-{idx}", build)
+            shutil.rmtree(chunk_dir, ignore_errors=True)
+            for trainer in keep_for_phase2:
+                if trainer in exe_outputs:
+                    unlink_target_artifacts(build, trainer, exe_outputs[trainer])
+            _unlink_objects(build / "tests" / "CMakeFiles")
+
+        if run_phase1_and_examples:
+            for idx, group in enumerate(chunks(wave2_targets, ASAN_CHUNK_SIZE), 1):
+                build_targets(build, args.jobs, *group, prefix=prefix)
+                group_smoke = [name for target in group for name in example_smoke_map.get(target, ())]
+                if group_smoke:
+                    group_regex = "^(" + "|".join(re.escape(name) for name in group_smoke) + ")$"
+                    sanitizer_ctest(build, args.jobs, "-L", "examples-offline", "-R", group_regex,
+                                    env=env, prefix=prefix, timeout=SANITIZER_TEST_TIMEOUT)
+                    ran_smoke_tests.update(group_smoke)
+                for target in group:
+                    if target in ASAN_EXAMPLES:
+                        run([*prefix, build / exe_outputs[target]], env=env, timeout=90)
+                        ran_asan_examples.add(target)
+                for target in group:
+                    unlink_target_artifacts(build, target, exe_outputs[target])
+                log_disk_usage(f"asan-examples-chunk-{idx}", build)
+
+            missing_smoke = all_smoke_tests - ran_smoke_tests
+            if missing_smoke:
+                raise RuntimeError(f"Offline example smoke tests missed by chunked ASan run: {sorted(missing_smoke)}")
+            missing_asan = set(ASAN_EXAMPLES) - ran_asan_examples
+            if missing_asan:
+                raise RuntimeError(f"ASAN_EXAMPLES missed by chunked ASan run: {sorted(missing_asan)}")
+    else:
+        build_targets(build, args.jobs, prefix=prefix)
+        # pybind_* tests run separately below with the interpreter preload boundary.
+        # The tests share no state (each takes its own temporary directories, ports and
+        # PostgreSQL schemas), so the ASan run uses every job; one at a time it took
+        # 79 minutes, more than half of the job. On a slow runner a few timing-bound tests can
+        # still miss their budget in parallel, so failures without a sanitizer report get one
+        # serial retry.
+        # SoundnessAgreement.VerdictsMatchTheReferenceOnEveryHarnessGraph is a purely single-threaded
+        # combinatorial verifier (covered in full by native Release and ASan+UBSan+LSan) near 900s under -O1 TSan.
+        sanitizer_ctest(
+            build, args.jobs if asan else min(args.jobs, 2), "-E",
+            "BIG_|valgrind|^pybind_" if asan else "BIG_|valgrind|^SoundnessAgreement[.]VerdictsMatchTheReferenceOnEveryHarnessGraph$",
+            env=env, prefix=prefix,
+            timeout=SANITIZER_TEST_TIMEOUT if asan else TEST_TIMEOUT)
+        for example in ASAN_EXAMPLES if asan else TSAN_EXAMPLES:
+            run([*prefix, binary(build, example)], env=env, timeout=90)
+        if asan:
+            preload = []
+            for library in ("libasan.so", "libstdc++.so"):
+                location = run(["gcc", f"-print-file-name={library}"], capture=True).stdout.strip()
+                if not Path(location).is_file():
+                    raise RuntimeError(f"Compiler did not resolve required preload library: {library}")
+                preload.append(location)
+            env["LD_PRELOAD"] = ":".join(preload)
+            env["PYTHONPATH"] = python_env(build)["PYTHONPATH"]
+            env["ASAN_OPTIONS"] = "detect_leaks=1:halt_on_error=1:abort_on_error=0:print_suppressions=0"
+            run([sys.executable, "-m", "pytest", "bindings/python/tests/", "-q"], env=env)
 
 
 # The tests of the MSVC AddressSanitizer job. CoroutineLocalDestructionTest is the probe of the toolchain and runs first.
@@ -418,11 +715,15 @@ def msvc_asan(args):
     version = re.search(r"\b(19\.\d+\.\d+)\b", compiler.stdout)
     if version is None or tuple(map(int, version[1].split("."))) < (19, 50, 0):
         raise RuntimeError("MSVC ASan requires VS 2026 compatible MSVC >=19.50; 19.44 coroutine ASan is unsafe")
+    # MSVC 19.52 <optional> ASan poisoning triggers false-positive use-after-poison under /O2
+    # speculative reads of disengaged storage (Microsoft STL issue #6291). _DISABLE_OPTIONAL_ANNOTATION
+    # disables only <optional> container annotations while preserving all other ASan/STL checks.
     options = minimal_options() + definitions(CMAKE_BUILD_TYPE="Release", NEOGRAPH_BUILD_MCP_CLIENT="OFF",
         NEOGRAPH_BUILD_MCP_SERVER="OFF", NEOGRAPH_BUILD_PROGRAM="ON", NEOGRAPH_BUILD_QUICKJS_CONTROL="ON",
         NEOGRAPH_BUILD_TESTS="ON", NEOGRAPH_BUILD_EXAMPLES="OFF", NEOGRAPH_BUILD_BENCHMARKS="OFF",
-        CMAKE_C_FLAGS="/fsanitize=address /Zi", CMAKE_CXX_FLAGS="/fsanitize=address /Zi",
-        CMAKE_EXE_LINKER_FLAGS="/INCREMENTAL:NO")
+        CMAKE_C_FLAGS="/fsanitize=address /Zi",
+        CMAKE_CXX_FLAGS="/fsanitize=address /Zi /D_DISABLE_OPTIONAL_ANNOTATION",
+        CMAKE_EXE_LINKER_FLAGS="/INCREMENTAL:NO /DEBUG")
     build = args.work_dir / "build"
     configure(build, options, generator="Ninja")
     build_targets(build, args.jobs, "neograph_program_tests", "neograph_quickjs_tests", "neograph_quickjs_c_smoke")
@@ -652,7 +953,8 @@ def main():
     parser.add_argument("--work-dir", required=True, type=Path, help="Fresh owned output directory; never cleaned automatically")
     parser.add_argument("--jobs", required=True, type=jobs_count, help="parallel build jobs: a number or auto")
     parser.add_argument("--ccache", action="store_true",
-                        help="native-linux, native-posix, asan, tsan: use explicitly provisioned ccache")
+                        help="native-linux, native-posix, native-windows, asan, tsan: use explicitly provisioned ccache")
+    parser.add_argument("--shard", help="asan: run a subset ('core-python-examples' or 'gtest-<i>/<n>')")
     parser.add_argument("--shared", action="store_true", help="install: shared-library mode")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--core-only", action="store_true", help="install: Core-only consumer")
@@ -672,8 +974,15 @@ def main():
         parser.error("--quickjs requires --program")
     if any((args.shared, args.core_only, args.program, args.quickjs)) and args.profile != "install":
         parser.error("consumer switches apply only to install")
-    if args.ccache and args.profile not in ("native-linux", "native-posix", "asan", "tsan"):
-        parser.error("--ccache applies only to native-linux, native-posix, asan and tsan")
+    if args.ccache and args.profile not in ("native-linux", "native-posix", "native-windows", "asan", "tsan"):
+        parser.error("--ccache applies only to native-linux, native-posix, native-windows, asan and tsan")
+    if args.shard and args.profile != "asan":
+        parser.error("--shard applies only to asan")
+    if args.shard:
+        try:
+            parse_asan_shard(args.shard)
+        except ValueError as err:
+            parser.error(str(err))
     if args.arch and args.profile != "wheel" or args.release_tag and args.profile != "sdist":
         parser.error("--arch applies to wheel; --release-tag applies to sdist")
     if args.generator and args.profile != "native-windows":

@@ -4,6 +4,7 @@
 #include "fixtures/typed_provider.h"
 #include "fixtures/unique_temp_dir.h"
 #include "fixtures/wal_sync_log.h"
+#include "../src/core/checkpoint_delta_internal.h"
 #include "../src/core/managed_budget_journal.h"
 
 #include <core/native.h>
@@ -2867,6 +2868,140 @@ TEST(CheckpointDurabilityGateTest, T3_BrokeredToolAndManagedProviderTailLoss) {
             EXPECT_EQ(resumed.output.at("channels").at("log").at("value"),
                       ref.output.at("channels").at("log").at("value"));
         }
+    }
+}
+
+TEST(CheckpointDurabilityStoreTest, BlockingPoolReleasesStoreReferenceBeforeCallerResumes) {
+    test_support::UniqueTempDir dir("cp_durability_pool_release");
+    const auto db_path = dir.path() / "pool_release.sqlite";
+    auto store = std::make_shared<SqliteCheckpointStore>(db_path.string());
+    const std::string thread_id = "pool-release-thread";
+
+    Checkpoint cp;
+    cp.thread_id = thread_id;
+    cp.id = "cp-pool-1";
+    cp.step = 0;
+    cp.channel_values = json{{"channels", json::object()}, {"global_version", 1}};
+
+    for (int i = 0; i < 16; ++i) {
+        cp.id = "cp-pool-" + std::to_string(i);
+        cp.step = i;
+        static_cast<void>(async::run_sync(
+            neograph::graph::detail::CheckpointDeltaAccess::save_with_delta_async(store, cp, nullptr)));
+        EXPECT_EQ(store.use_count(), 1L);
+
+        const auto loaded_delta = async::run_sync(
+            neograph::graph::detail::CheckpointDeltaAccess::load_latest_with_token_async(store, thread_id));
+        ASSERT_TRUE(loaded_delta.first.has_value());
+        EXPECT_EQ(loaded_delta.first->id, cp.id);
+        EXPECT_EQ(store.use_count(), 1L);
+
+        const auto loaded_plain = async::run_sync(store->load_latest_async(thread_id));
+        ASSERT_TRUE(loaded_plain.has_value());
+        EXPECT_EQ(loaded_plain->id, cp.id);
+        EXPECT_EQ(store.use_count(), 1L);
+    }
+}
+
+TEST(CheckpointDurabilityStoreTest, DeferredAsyncOperationsOwnTemporaryReferenceArguments) {
+    auto defer = [](auto&& factory) { return factory(); };
+    auto exercise_store = [&](CheckpointStore& store, const CheckpointWriteFence& fence,
+                              std::string prefix) {
+        const std::string thread_id = prefix + "-thread";
+        const auto cp0 = make_checkpoint(thread_id, 0, 10);
+        const auto cp1 = make_checkpoint(thread_id, 1, 20, cp0.id);
+
+        async::run_sync(defer([&] { return store.save_async(make_checkpoint(thread_id, 0, 10)); }));
+        async::run_sync(defer([&] { return store.save_async(Checkpoint(cp0), CheckpointWriteFence{}); }));
+        async::run_sync(defer([&] {
+            auto copy = cp1;
+            return store.save_async(copy, CheckpointWriteFence(fence));
+        }));
+
+        const auto latest = async::run_sync(
+            defer([&] { return store.load_latest_async(std::string(prefix) + "-thread"); }));
+        ASSERT_TRUE(latest.has_value());
+        EXPECT_EQ(latest->id, cp1.id);
+
+        const auto by_id = async::run_sync(
+            defer([&] { return store.load_by_id_async(std::string(cp0.id) + ""); }));
+        ASSERT_TRUE(by_id.has_value());
+        EXPECT_EQ(by_id->id, cp0.id);
+
+        const auto listed = async::run_sync(
+            defer([&] { return store.list_async(std::string(prefix) + "-thread", 10); }));
+        EXPECT_GE(listed.size(), 2U);
+
+        async::run_sync(defer([&] {
+            return store.put_writes_async(
+                std::string(prefix) + "-thread", std::string(cp1.id) + "",
+                make_pending_write("deferred-task-a", 1, 100));
+        }));
+        async::run_sync(defer([&] {
+            return store.put_writes_async(
+                std::string(prefix) + "-thread", std::string(cp1.id) + "",
+                make_pending_write("deferred-task-b", 1, 200), CheckpointWriteFence(fence));
+        }));
+
+        const auto writes = async::run_sync(defer([&] {
+            return store.get_writes_async(std::string(prefix) + "-thread", std::string(cp1.id) + "");
+        }));
+        ASSERT_EQ(writes.size(), 2U);
+
+        async::run_sync(defer([&] {
+            return store.clear_writes_async(
+                std::string(prefix) + "-thread", std::string(cp1.id) + "",
+                CheckpointWriteFence(fence));
+        }));
+        EXPECT_TRUE(async::run_sync(defer([&] {
+            return store.get_writes_async(std::string(prefix) + "-thread", std::string(cp1.id) + "");
+        })).empty());
+
+        async::run_sync(defer([&] {
+            return store.put_writes_async(
+                std::string(prefix) + "-thread", std::string(cp1.id) + "",
+                make_pending_write("deferred-task-c", 1, 300));
+        }));
+        async::run_sync(defer([&] {
+            return store.clear_writes_async(
+                std::string(prefix) + "-thread", std::string(cp1.id) + "");
+        }));
+        EXPECT_TRUE(async::run_sync(defer([&] {
+            return store.get_writes_async(std::string(prefix) + "-thread", std::string(cp1.id) + "");
+        })).empty());
+
+        async::run_sync(defer([&] {
+            return store.delete_thread_async(std::string(prefix) + "-thread",
+                                             CheckpointWriteFence(fence));
+        }));
+        EXPECT_FALSE(async::run_sync(defer([&] {
+            return store.load_latest_async(std::string(prefix) + "-thread");
+        })).has_value());
+
+        async::run_sync(defer([&] { return store.save_async(Checkpoint(cp0)); }));
+        async::run_sync(defer([&] {
+            return store.delete_thread_async(std::string(prefix) + "-thread");
+        }));
+        EXPECT_FALSE(async::run_sync(defer([&] {
+            return store.load_latest_async(std::string(prefix) + "-thread");
+        })).has_value());
+    };
+
+    InMemoryCheckpointStore in_memory;
+    exercise_store(in_memory, CheckpointWriteFence{}, "inmem-def");
+
+    for (const bool with_queue : {false, true}) {
+        test_support::UniqueTempDir dir(with_queue ? "cp_deferred_q" : "cp_deferred_nq");
+        SqliteCheckpointStore::Options opts;
+        if (!with_queue) opts.commit_queue = SqliteCheckpointStore::CommitQueueOptions::off();
+        auto raw_store = std::make_shared<SqliteCheckpointStore>((dir.path() / "deferred.sqlite").string(), opts);
+        ASSERT_EQ(raw_store->raise_fence("owner", "run-deferred", 1U), 1U);
+        const CheckpointWriteFence active_fence{"owner", "run-deferred", 1U};
+
+        exercise_store(*raw_store, CheckpointWriteFence{}, with_queue ? "sq-q" : "sq-nq");
+
+        FencedCheckpointStore fenced(raw_store, active_fence);
+        exercise_store(fenced, active_fence, with_queue ? "sq-fenced-q" : "sq-fenced-nq");
     }
 }
 

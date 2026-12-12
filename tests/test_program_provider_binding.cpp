@@ -1547,8 +1547,9 @@ TEST_P(Priced, ACompletedHttp4xxAnswerReleasesTheHoldAndChargesNothing) {
         ASSERT_TRUE(result.failure());
         // The durable run keeps the outcome in the journal row, not in the failure.
         if (!durable()) {
-            ASSERT_TRUE(result.failure()->provider_outcome);
-            const auto& failed = std::get<sp::Failure>(*result.failure()->provider_outcome);
+            const auto failure = result.failure();
+            ASSERT_TRUE(failure && failure->provider_outcome);
+            const auto& failed = std::get<sp::Failure>(*failure->provider_outcome);
             EXPECT_EQ(failed.error.http_status, status);
             EXPECT_EQ(failed.error.retry_safety, sp::RetrySafety::RejectedBeforeOutput);
         }
@@ -1579,8 +1580,9 @@ TEST_P(Priced, AnAnswerThatCanFollowStartedWorkKeepsTheHold) {
         EXPECT_EQ(result.status(), ProgramTerminalStatus::Failed) << failure_text(result);
         ASSERT_TRUE(result.failure());
         if (!durable()) {
-            ASSERT_TRUE(result.failure()->provider_outcome);
-            const auto& failed = std::get<sp::Failure>(*result.failure()->provider_outcome);
+            const auto failure = result.failure();
+            ASSERT_TRUE(failure && failure->provider_outcome);
+            const auto& failed = std::get<sp::Failure>(*failure->provider_outcome);
             EXPECT_EQ(failed.error.http_status, status);
             EXPECT_EQ(failed.error.retry_safety, sp::RetrySafety::PossiblyAccepted);
         }

@@ -5162,9 +5162,10 @@ private:
 
 void expect_expand_end_not_stored(const ProgramResult& result) {
     EXPECT_EQ(result.status(), ProgramTerminalStatus::Failed) << result.serialize_canonical();
-    ASSERT_TRUE(result.failure().has_value()) << result.serialize_canonical();
-    EXPECT_EQ(result.failure()->code, "P_JOURNAL_CONFLICT") << result.serialize_canonical();
-    const auto& witness = result.failure()->witness;
+    const auto failure = result.failure();
+    ASSERT_TRUE(failure.has_value()) << result.serialize_canonical();
+    EXPECT_EQ(failure->code, "P_JOURNAL_CONFLICT") << result.serialize_canonical();
+    const auto& witness = failure->witness;
     ASSERT_TRUE(witness.is_object() && witness.contains("end_not_stored")) << witness.dump();
     EXPECT_EQ(witness["end_not_stored"].value("kind", std::string()), "journal") << witness.dump();
     EXPECT_EQ(witness["end_not_stored"].value("code", std::string()), "P_JOURNAL_CONFLICT")

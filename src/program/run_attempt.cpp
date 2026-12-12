@@ -190,42 +190,86 @@ public:
     }
 
     asio::awaitable<void> save_async(const graph::Checkpoint& checkpoint) override {
-        validate(checkpoint);
-        co_await inner_->save_async(checkpoint);
+        struct Impl {
+            static asio::awaitable<void> run(ExactCheckpointContentStore* self,
+                                             graph::Checkpoint checkpoint) {
+                self->validate(checkpoint);
+                co_await self->inner_->save_async(checkpoint);
+            }
+        };
+        return Impl::run(this, checkpoint);
     }
     asio::awaitable<void> save_async(const graph::Checkpoint& checkpoint,
                                      graph::CheckpointWriteFence fence) override {
-        validate(checkpoint);
-        co_await inner_->save_async(checkpoint, std::move(fence));
+        struct Impl {
+            static asio::awaitable<void> run(ExactCheckpointContentStore* self,
+                                             graph::Checkpoint checkpoint,
+                                             graph::CheckpointWriteFence fence) {
+                self->validate(checkpoint);
+                co_await self->inner_->save_async(checkpoint, std::move(fence));
+            }
+        };
+        return Impl::run(this, checkpoint, std::move(fence));
     }
     asio::awaitable<std::optional<graph::Checkpoint>> load_latest_async(
         const std::string& thread_id) override {
-        auto checkpoint = co_await inner_->load_latest_async(thread_id);
-        validate(checkpoint);
-        co_return checkpoint;
+        struct Impl {
+            static asio::awaitable<std::optional<graph::Checkpoint>> run(
+                ExactCheckpointContentStore* self, std::string thread_id) {
+                auto checkpoint = co_await self->inner_->load_latest_async(thread_id);
+                self->validate(checkpoint);
+                co_return checkpoint;
+            }
+        };
+        return Impl::run(this, thread_id);
     }
     asio::awaitable<std::optional<graph::Checkpoint>> load_by_id_async(
         const std::string& id) override {
-        auto checkpoint = co_await inner_->load_by_id_async(id);
-        if (id == checkpoint_id_ && !checkpoint) {
-            throw std::runtime_error("Exact checkpoint disappeared before consuming load");
-        }
-        validate(checkpoint);
-        co_return checkpoint;
+        struct Impl {
+            static asio::awaitable<std::optional<graph::Checkpoint>> run(
+                ExactCheckpointContentStore* self, std::string id) {
+                auto checkpoint = co_await self->inner_->load_by_id_async(id);
+                if (id == self->checkpoint_id_ && !checkpoint) {
+                    throw std::runtime_error("Exact checkpoint disappeared before consuming load");
+                }
+                self->validate(checkpoint);
+                co_return checkpoint;
+            }
+        };
+        return Impl::run(this, id);
     }
     asio::awaitable<std::vector<graph::Checkpoint>> list_async(
         const std::string& thread_id,
         int limit) override {
-        auto checkpoints = co_await inner_->list_async(thread_id, limit);
-        for (const auto& checkpoint : checkpoints) validate(checkpoint);
-        co_return checkpoints;
+        struct Impl {
+            static asio::awaitable<std::vector<graph::Checkpoint>> run(
+                ExactCheckpointContentStore* self, std::string thread_id, int limit) {
+                auto checkpoints = co_await self->inner_->list_async(thread_id, limit);
+                for (const auto& checkpoint : checkpoints) self->validate(checkpoint);
+                co_return checkpoints;
+            }
+        };
+        return Impl::run(this, thread_id, limit);
     }
     asio::awaitable<void> delete_thread_async(const std::string& thread_id) override {
-        co_await inner_->delete_thread_async(thread_id);
+        struct Impl {
+            static asio::awaitable<void> run(ExactCheckpointContentStore* self,
+                                             std::string thread_id) {
+                co_await self->inner_->delete_thread_async(thread_id);
+            }
+        };
+        return Impl::run(this, thread_id);
     }
     asio::awaitable<void> delete_thread_async(const std::string& thread_id,
                                               graph::CheckpointWriteFence fence) override {
-        co_await inner_->delete_thread_async(thread_id, std::move(fence));
+        struct Impl {
+            static asio::awaitable<void> run(ExactCheckpointContentStore* self,
+                                             std::string thread_id,
+                                             graph::CheckpointWriteFence fence) {
+                co_await self->inner_->delete_thread_async(thread_id, std::move(fence));
+            }
+        };
+        return Impl::run(this, thread_id, std::move(fence));
     }
     asio::awaitable<bool> requires_managed_budget_async(std::string thread_id) override {
         co_return co_await inner_->requires_managed_budget_async(std::move(thread_id));
@@ -504,30 +548,72 @@ public:
         const std::string& thread_id,
         const std::string& parent_checkpoint_id,
         const graph::PendingWrite& write) override {
-        co_await inner_->put_writes_async(thread_id, parent_checkpoint_id, write);
+        struct Impl {
+            static asio::awaitable<void> run(ExactCheckpointContentStore* self,
+                                             std::string thread_id,
+                                             std::string parent_checkpoint_id,
+                                             graph::PendingWrite write) {
+                co_await self->inner_->put_writes_async(thread_id, parent_checkpoint_id, write);
+            }
+        };
+        return Impl::run(this, thread_id, parent_checkpoint_id, write);
     }
     asio::awaitable<void> put_writes_async(
         const std::string& thread_id,
         const std::string& parent_checkpoint_id,
         const graph::PendingWrite& write,
         graph::CheckpointWriteFence fence) override {
-        co_await inner_->put_writes_async(thread_id, parent_checkpoint_id, write, std::move(fence));
+        struct Impl {
+            static asio::awaitable<void> run(ExactCheckpointContentStore* self,
+                                             std::string thread_id,
+                                             std::string parent_checkpoint_id,
+                                             graph::PendingWrite write,
+                                             graph::CheckpointWriteFence fence) {
+                co_await self->inner_->put_writes_async(
+                    thread_id, parent_checkpoint_id, write, std::move(fence));
+            }
+        };
+        return Impl::run(this, thread_id, parent_checkpoint_id, write, std::move(fence));
     }
     asio::awaitable<std::vector<graph::PendingWrite>> get_writes_async(
         const std::string& thread_id,
         const std::string& parent_checkpoint_id) override {
-        co_return co_await inner_->get_writes_async(thread_id, parent_checkpoint_id);
+        struct Impl {
+            static asio::awaitable<std::vector<graph::PendingWrite>> run(
+                ExactCheckpointContentStore* self, std::string thread_id,
+                std::string parent_checkpoint_id) {
+                co_return co_await self->inner_->get_writes_async(
+                    thread_id, parent_checkpoint_id);
+            }
+        };
+        return Impl::run(this, thread_id, parent_checkpoint_id);
     }
     asio::awaitable<void> clear_writes_async(
         const std::string& thread_id,
         const std::string& parent_checkpoint_id) override {
-        co_await inner_->clear_writes_async(thread_id, parent_checkpoint_id);
+        struct Impl {
+            static asio::awaitable<void> run(ExactCheckpointContentStore* self,
+                                             std::string thread_id,
+                                             std::string parent_checkpoint_id) {
+                co_await self->inner_->clear_writes_async(thread_id, parent_checkpoint_id);
+            }
+        };
+        return Impl::run(this, thread_id, parent_checkpoint_id);
     }
     asio::awaitable<void> clear_writes_async(
         const std::string& thread_id,
         const std::string& parent_checkpoint_id,
         graph::CheckpointWriteFence fence) override {
-        co_await inner_->clear_writes_async(thread_id, parent_checkpoint_id, std::move(fence));
+        struct Impl {
+            static asio::awaitable<void> run(ExactCheckpointContentStore* self,
+                                             std::string thread_id,
+                                             std::string parent_checkpoint_id,
+                                             graph::CheckpointWriteFence fence) {
+                co_await self->inner_->clear_writes_async(
+                    thread_id, parent_checkpoint_id, std::move(fence));
+            }
+        };
+        return Impl::run(this, thread_id, parent_checkpoint_id, std::move(fence));
     }
 
 private:
