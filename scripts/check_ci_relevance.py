@@ -52,14 +52,64 @@ DOC_ASSET_EXACT = frozenset(
 )
 
 DOC_ASSET_SUFFIXES = (".md", ".svg", ".png", ".gif", ".tex")
+NON_CODE_EXACT = frozenset({"tests/live/report.json"})
+NON_CODE_PREFIXES = (
+    "docs/",
+    "skills/",
+)
 WHEEL_INPUT_EXACT = frozenset(
     {
-        "CMakeLists.txt",
+        "bindings/python/CMakeLists.txt",
         "scripts/verify_ci.py",
-        "scripts/check_install_consumer.py",
+        "scripts/embed_grpc_bundle.py",
+        "bindings/python/tests/test_smoke.py",
+        "bindings/python/tests/test_grpc_client.py",
+        "bindings/python/tests/test_native_plugin.py",
     }
 )
-WHEEL_INPUT_PREFIXES = ("cmake/", "bindings/python/")
+WHEEL_INPUT_PREFIXES = (
+    "cmake/",
+    "deps/",
+    "proto/",
+    "bindings/python/src/",
+    "bindings/python/neograph_engine/",
+)
+NATIVE_ARCHIVE_EXACT = frozenset({"scripts/verify_ci.py"})
+NATIVE_ARCHIVE_PREFIXES = ("cmake/", "deps/")
+PROTOCOL_INPUT_EXACT = frozenset(
+    {
+        "CMakeLists.txt",
+        "bindings/python/CMakeLists.txt",
+        "bindings/python/tests/interop/conftest.py",
+        "bindings/python/tests/interop/interop_support.py",
+        "bindings/python/tests/server_ports.py",
+        "tests/CMakeLists.txt",
+        "tests/fixtures/a2a_probe_server.cpp",
+        "tests/fixtures/acp_probe_agent.cpp",
+        "scripts/ci_apt_install.sh",
+    }
+)
+PROTOCOL_INPUT_PREFIXES = (
+    "src/a2a/",
+    "include/neograph/a2a/",
+    "src/acp/",
+    "include/neograph/acp/",
+    "src/mcp/",
+    "include/neograph/mcp/",
+    "src/program/",
+    "include/neograph/program/",
+    "src/async/",
+    "include/neograph/async/",
+    "src/core/",
+    "include/neograph/graph/",
+    "bindings/python/src/",
+    "bindings/python/neograph_engine/",
+    "bindings/python/tests/interop/a2a_suite/",
+    "bindings/python/tests/interop/acp_suite/",
+    "bindings/python/tests/test_protocol",
+    "cmake/",
+    "deps/",
+)
 
 
 def _normalize(path: str) -> str:
@@ -71,13 +121,21 @@ def _normalize(path: str) -> str:
 
 def is_doc_or_asset(path: str) -> bool:
     norm = _normalize(path)
-    if norm in DOC_ASSET_EXACT:
+    if norm in DOC_ASSET_EXACT or norm in NON_CODE_EXACT:
         return True
     if norm.startswith("THIRD_PARTY_LICENSES."):
         return True
-    if norm.startswith("docs/"):
+    if norm.startswith(NON_CODE_PREFIXES):
         return True
     return norm.endswith(DOC_ASSET_SUFFIXES)
+
+
+def is_protocol_input(path: str) -> bool:
+    if path in PROTOCOL_INPUT_EXACT or path.startswith(PROTOCOL_INPUT_PREFIXES):
+        return True
+    if path.startswith("include/neograph/") and path.endswith(".h"):
+        return "/" not in path[len("include/neograph/") :]
+    return False
 
 
 def is_pyproject_metadata_only(
@@ -113,19 +171,21 @@ def classify_diff(
     base_pyproject_text: str | None = None,
     head_pyproject_text: str | None = None,
 ) -> dict[str, object]:
-    """Return booleans `run_native`, `run_wheels`, `run_protocol` plus a concise `reason`."""
+    """Return booleans `run_native`, `run_wheels`, `run_protocol`, `run_native_archive` plus `reason`."""
     files = [_normalize(p) for p in changed_files if _normalize(p)]
     if not files:
         return {
             "run_native": True,
             "run_wheels": True,
             "run_protocol": True,
+            "run_native_archive": True,
             "reason": "no changed files reported (fail closed)",
         }
 
     run_native = False
     run_wheels = False
     run_protocol = False
+    run_native_archive = False
     reasons: list[str] = []
 
     for path in files:
@@ -136,6 +196,7 @@ def classify_diff(
             run_native = True
             run_wheels = True
             run_protocol = True
+            run_native_archive = True
             reasons.append("pyproject.toml build/version/deps changed")
             continue
 
@@ -147,6 +208,7 @@ def classify_diff(
             run_native = True
             run_wheels = True
             run_protocol = True
+            run_native_archive = True
             reasons.append("ci relevance gate changed")
             continue
 
@@ -159,6 +221,7 @@ def classify_diff(
                 reasons.append(f"native-ci:{path}")
             elif path == ".github/workflows/wheels.yml":
                 run_wheels = True
+                run_native_archive = True
                 reasons.append(f"wheels-ci:{path}")
             elif path == ".github/workflows/protocol-interop.yml":
                 run_protocol = True
@@ -168,9 +231,12 @@ def classify_diff(
             continue
 
         run_native = True
-        run_protocol = True
+        if is_protocol_input(path):
+            run_protocol = True
         if path in WHEEL_INPUT_EXACT or path.startswith(WHEEL_INPUT_PREFIXES):
             run_wheels = True
+        if path.startswith(NATIVE_ARCHIVE_PREFIXES) or path in NATIVE_ARCHIVE_EXACT:
+            run_native_archive = True
         reasons.append(f"code:{path}")
 
     summary = ", ".join(reasons[:6])
@@ -180,6 +246,7 @@ def classify_diff(
         "run_native": run_native,
         "run_wheels": run_wheels,
         "run_protocol": run_protocol,
+        "run_native_archive": run_native_archive,
         "reason": summary,
     }
 
@@ -207,6 +274,7 @@ def classify_git_range(repo_root: Path, base: str, head: str) -> dict[str, objec
             "run_native": True,
             "run_wheels": True,
             "run_protocol": True,
+            "run_native_archive": True,
             "reason": f"git diff failed ({diff.returncode}); fail closed",
         }
     changed = [line.strip() for line in diff.stdout.splitlines() if line.strip()]
@@ -231,6 +299,7 @@ def main(argv: list[str] | None = None) -> int:
         f"run_native={'true' if result['run_native'] else 'false'}",
         f"run_wheels={'true' if result['run_wheels'] else 'false'}",
         f"run_protocol={'true' if result['run_protocol'] else 'false'}",
+        f"run_native_archive={'true' if result['run_native_archive'] else 'false'}",
         f"reason={str(result['reason']).splitlines()[0]}",
     ]
     if args.github_output is not None:
