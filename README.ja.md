@@ -1,8 +1,8 @@
-<!-- neograph-i18n: source=README.md locale=ja source_sha256=0f8c37fe8769283f227b104597d05522f0e912416deefdbb0e54626f8ebb4c95 -->
+<!-- neograph-i18n: source=README.md locale=ja source_sha256=bef94f96d3bbb7c97adc1c41a10aac677ac33c7d68e01126cb1da260dbb2627d -->
 # NeoGraph
 
 [![CI](https://github.com/fox1245/NeoGraph/actions/workflows/ci.yml/badge.svg)](https://github.com/fox1245/NeoGraph/actions/workflows/ci.yml)
-[![Docs](https://img.shields.io/badge/docs-Doxygen%200.17.0-blue)](https://fox1245.github.io/NeoGraph/)
+[![Docs](https://img.shields.io/badge/docs-Doxygen%200.18.0-blue)](https://fox1245.github.io/NeoGraph/)
 [![PyPI](https://img.shields.io/pypi/v/neograph-engine)](https://pypi.org/project/neograph-engine/)
 [![Python](https://img.shields.io/badge/python-3.9%E2%80%933.14-blue)](pyproject.toml)
 [![C++20](https://img.shields.io/badge/C%2B%2B-20-blue)](CMakeLists.txt)
@@ -10,16 +10,16 @@
 
 **Languages:** [English](README.md) | [한국어](README.ko.md) | [日本語](README.ja.md) | [简体中文](README.zh-CN.md)
 
-NeoGraph `0.17.0` は、ステートフルなグラフワークフローエンジンと永続的なエージェントプログラムランタイムを提供するC++20ライブラリ（「C++向けLangGraph」）であり、オプションでPython（`3.9–3.14`）およびEmscripten WebAssemblyバインディングを利用できます。C++ヘッダー全体の詳細は、自動生成された [APIリファレンス](https://fox1245.github.io/NeoGraph/) を参照してください。
+NeoGraph `0.18.0` は、ステートフルなグラフワークフローエンジンと永続的なエージェントプログラムランタイムを提供するC++20ライブラリ（「C++向けLangGraph」）であり、オプションでPython（`3.9–3.14`）およびEmscripten WebAssemblyバインディングを利用できます。C++ヘッダー全体の詳細は、自動生成された [APIリファレンス](https://fox1245.github.io/NeoGraph/) を参照してください。
 
 ## 概要
 
-NeoGraph は、決定的なスーパーステップによるグラフ実行（`neograph::graph`）、永続的なJavaScript／ネイティブ制御プログラム（`neograph::program`）、および型付きの外部LLMプロバイダー契約（`SchemaProvider` `0.4.7`）を明確に分離しています。
+NeoGraph は、決定的なスーパーステップによるグラフ実行（`neograph::graph`）、永続的なJavaScript／ネイティブ制御プログラム（`neograph::program`）、および型付きの外部LLMプロバイダー契約（`SchemaProvider` `0.4.8`）を明確に分離しています。
 
-- **ステートフルなグラフ実行（`neograph::graph`）**: 型付きチャネルとリデューサー（`StableFirst` を含む）上のPregelスタイルの並列スーパーステップ、動的な `Send` ファンアウト、`Command` ルーティング、インタラプトとHITL再開、`CheckpointDurability`（`PerStep` および `AtBarriers`）、タイムトラベル再生を備えます。
+- **ステートフルなグラフ実行（`neograph::graph`）**: 型付きチャネルとリデューサー（`StableFirst` を含む）上のPregelスタイルの並列スーパーステップ、動的な `Send` ファンアウト、`Command` ルーティング、インタラプトとHITL再開、`CheckpointDurability`（`PerStep` および `AtBarriers`）、タイムトラベル再生、検証済み `NEOGRAPH_PLUGIN_ABI_V1` 動的ネイティブプラグイン（`NativePlugin` / `load_native_plugin`）を備えます。
 - **永続的な Storage v3 と RefCAS**: In-Memory、SQLite（ホスト `3.35+` / Linux wheel同梱 `3.54.1`）、PostgreSQL `16+`、およびEmscripten WebAssemblyストア（`SQLite NODEFS`、`PGlite`）全体にわたり、Record Format v3エンベロープと同梱の `Zstd 1.6.0` で圧縮されたコンテンツアドレス指定の共有blob（`RefCAS`）を提供します。
-- **永続的な ProgramRuntime（`neograph::program`）**: `ProgramStore` と `ProgramTransitionStore` のアトミック比較公開（CAS）、リースフェンシングと `reconnect()`、`fork()`、`GateEvaluator`、子合成ゲートウェイ（`proposal -> compile -> admit -> publish`）、`ProviderCallBroker` 通貨マイクロユニットホールド／ティア、`ProgramEventSink` アウトボックスに支えられたサンドボックス化QuickJS ES2023 `define()` + `main()` 実行を提供します。
-- **型付きプロバイダーとエージェントプロトコル**: `SchemaProvider` SDK `0.4.7`（インターフェースリビジョン7 / 共有ABI 7、`spna3`）、`neojson v0.1.0`、`neomcp v0.4.0`（MCP `2025-11-25`..`2024-11-05` HTTP/stdio）、A2Aクライアント/サーバー、ACPサーバー、オプションのgRPC、スタンドアロンAsio `1.38.2` + `cpp-httplib 0.67.0` 非同期コルーチンを統合します。
+- **永続的な ProgramRuntime（`neograph::program`）**: `ProgramStore` と `ProgramTransitionStore` のアトミック比較公開（CAS）、リースフェンシングと `reconnect()`、`fork()`、`GateEvaluator`、子合成ゲートウェイ（`proposal -> compile -> admit -> publish`）、`ProviderCallBroker` 通貨マイクロユニットホールド／ティア、`ProgramEventSink` アウトボックスに支えられたサンドボックス化QuickJS ES2023 `define()` + `main()` 実行（および `TrustedNative` C ABI プラグインバインディング）を提供します。
+- **型付きプロバイダーとエージェントプロトコル**: `SchemaProvider` SDK `0.4.8`（インターフェースリビジョン7 / 共有ABI 7、`spna3`、`sp_grpc`）、`neojson v0.1.0`、`neomcp v0.4.0`（MCP `2025-11-25`..`2024-11-05` HTTP/stdio）、A2Aクライアント/サーバー、ACPサーバー、依存関係なしのスキーマ駆動 gRPC クライアント（`neograph::grpc_client` / `neograph_engine.grpc`）およびオプションの `libgrpc++` インバウンドサーバー、スタンドアロンAsio `1.38.2` + `cpp-httplib 0.67.0` 非同期コルーチンを統合します。
 - **選択的 CI ゲーティング**: `scripts/check_ci_relevance.py` により、ドキュメントまたはパッケージメタデータのみを更新するプルリクエストでは重いネイティブ・wheel・プロトコル相互運用スイートを自動的にスキップし、ビルド・依存関係・バージョン変更時はフェイルクローズで全検証を実行します。
 
 <a id="core-and-programruntime"></a>
@@ -29,16 +29,16 @@ NeoGraph はグラフ状態の実行と永続的なプログラムオーケス�
 
 | レイヤー | 名前空間 / モジュール | 主な責務 |
 |---|---|---|
-| **Core** | `neograph::graph` (`GraphEngine`) | コンパイル済みグラフトポロジの検証、型付きチャネルとリデューサー（`StableFirst`）、決定的スーパーステップ、`Send` / `Command`、インタラプト/再開、ステップチェックポイント（`PerStep` / `AtBarriers`）、`ProviderCallBroker` |
+| **Core** | `neograph::graph` (`GraphEngine`) | コンパイル済みグラフトポロジの検証、型付きチャネルとリデューサー（`StableFirst`）、決定的スーパーステップ、`Send` / `Command`、インタラプト/再開、ステップチェックポイント（`PerStep` / `AtBarriers`）、`ProviderCallBroker`、`NativePlugin` C ABI v1 |
 | **ProgramRuntime** | `neograph::program` (`ProgramHost`, QuickJS) | 承認済み `ProgramVersion` のコンパイル、QuickJS ES2023 `define()` / `main()`、アトミックCASジャーナル遷移、リースと `reconnect()`、`fork()`、`GateEvaluator`、子合成ゲートウェイ、`ProgramEventSink` |
 | **Storage v3 とコーデック** | `Record Format v3`, `RefCAS`, `Zstd 1.6.0` | イミュータブルなformat-v3エンベロープ、重複排除済み `RefCAS` 共有blob、In-Memory・SQLite・PostgreSQL `16+` および WASM JS ホストアダプター（`NODEFS`、`PGlite`）でのチェックポイント/遷移永続化 |
-| **プロバイダーとプロトコル** | `neograph::llm`, `mcp`, `a2a`, `acp`, `grpc` | `SchemaProvider` `0.4.7` 型付き `ProviderOutcome` 契約、OpenRouterルーティング、Responses保持、`neomcp v0.4.0` MCPクライアント/サーバー、A2A、ACP、オプションのgRPC |
+| **プロバイダーとプロトコル** | `neograph::llm`, `mcp`, `a2a`, `acp`, `grpc` | `SchemaProvider` `0.4.8` 型付き `ProviderOutcome` 契約、OpenRouterルーティング、Responses保持、`neomcp v0.4.0` MCPクライアント/サーバー、A2A、ACP、`sp_grpc` gRPC クライアントとオプションの `libgrpc++` サーバー |
 
 ## アーキテクチャ
 
-2枚のアーキテクチャ図は、NeoGraph `0.17.0` のモジュール構成、ストレージ/プロトコルバインディング、固定された外部依存関係、およびエンドツーエンドの `Program` 実行ライフサイクルを示しています。青緑色（Teal）はエントリー面とストレージバックエンド、青色（Blue）はCoreエンジン・基盤・リカバリコンポーネント、紫色（Purple）は `ProgramRuntime` とライフサイクル遷移、灰色（Grey）はNeoGraph外部の固定依存関係を表します。ソースは [`docs/images/architecture-map.tex`](docs/images/architecture-map.tex) です。
+2枚のアーキテクチャ図は、NeoGraph `0.18.0` のモジュール構成、ストレージ/プロトコルバインディング、固定された外部依存関係、およびエンドツーエンドの `Program` 実行ライフサイクルを示しています。青緑色（Teal）はエントリー面とストレージバックエンド、青色（Blue）はCoreエンジン・基盤・リカバリコンポーネント、紫色（Purple）は `ProgramRuntime` とライフサイクル遷移、灰色（Grey）はNeoGraph外部の固定依存関係を表します。ソースは [`docs/images/architecture-map.tex`](docs/images/architecture-map.tex) です。
 
-![NeoGraph 0.17.0 モジュール構成、実行スタック、ストレージ、外部依存](docs/images/architecture-map-1.svg)
+![NeoGraph 0.18.0 モジュール構成、実行スタック、ストレージ、外部依存](docs/images/architecture-map-1.svg)
 
 ![Program実行ライフサイクル：アドミッション、実行、遷移、子合成、リカバリ](docs/images/architecture-map-2.svg)
 
@@ -109,7 +109,7 @@ cmake --build build -j
 ctest --test-dir build --output-on-failure
 ```
 
-固定されたGitHubアーカイブを取得しないエアギャップ／オフライン環境では、あらかじめ `SchemaProvider`（`0.4.7`）を `$SDK_PREFIX` にインストールし、`neojson`（`v0.1.0`）と `neomcp`（`v0.4.0`）のローカルチェックアウトを指定します。
+固定されたGitHubアーカイブを取得しないエアギャップ／オフライン環境では、あらかじめ `SchemaProvider`（`0.4.8`）を `$SDK_PREFIX` にインストールし、`neojson`（`v0.1.0`）と `neomcp`（`v0.4.0`）のローカルチェックアウトを指定します。
 
 ```bash
 cmake -S . -B build \
@@ -136,7 +136,7 @@ cmake --build build -j
 | `NEOGRAPH_BUILD_MCP_CLIENT` / `NEOGRAPH_BUILD_MCP_SERVER` | `ON` / `ON` | `neomcp` ベースのMCPクライアント（`libcurl 8.5+`）およびローカルMCPサーバーをビルド |
 | `NEOGRAPH_BUILD_A2A` / `NEOGRAPH_BUILD_ACP` | `ON` / `ON` | `neograph::a2a` および `neograph::acp` プロトコルアダプターとサーバーをビルド |
 | `NEOGRAPH_BUILD_POSTGRES` / `NEOGRAPH_BUILD_SQLITE` | `ON` / `ON` | PostgreSQL `16+`（`libpq`）および SQLite `3.35+` 永続ストアを有効化 |
-| `NEOGRAPH_BUILD_PYBIND` / `NEOGRAPH_BUILD_GRPC` | `OFF` / `OFF` | `pybind11 3.1.0` Pythonモジュールおよびオプションの `gRPC` サービスをビルド |
+| `NEOGRAPH_BUILD_PYBIND` / `NEOGRAPH_BUILD_GRPC_CLIENT` / `NEOGRAPH_BUILD_GRPC` | `OFF` / `ON` / `OFF` | `pybind11 3.1.0` Pythonモジュール、依存関係なしの `sp_grpc` gRPCクライアント、およびオプションの `libgrpc++` gRPCサーバーをビルド |
 | `NEOGRAPH_FETCH_SCHEMAPROVIDER` / `_NEOJSON` / `_NEOMCP` | `ON` | 明示的な `*_SOURCE_DIR` / `find_package` がない場合にリビジョン固定アーカイブを取得 |
 
 リポジトリには、`--work-dir` と `--jobs` を明示してローカルおよびCI検証ゲートを実行できる [scripts/verify_ci.py](scripts/verify_ci.py) も用意されています。
@@ -162,6 +162,7 @@ python3 scripts/verify_ci.py native-linux --work-dir build-ci --jobs auto
 | [Doxygen C++ API リファレンス](https://fox1245.github.io/NeoGraph/) | GitHub Pagesで公開されている自動生成C++ヘッダーリファレンス |
 | [docs/README.md](docs/README.md) | アーキテクチャ、プロトコル、リファレンス、運用ドキュメントの一覧 |
 | [docs/concepts.md](docs/concepts.md) | Coreチャネル、リデューサー、エッジ、`Send`、`Command`、チェックポイント |
+| [docs/langgraph-migration.md](docs/langgraph-migration.md) | LangGraph-to-NeoGraphマイグレーションガイドと段階的開示エージェント `Skill` |
 | [docs/program-guide.md](docs/program-guide.md) | QuickJS ES2023 Program、遷移、リース、fork、リカバリ |
 | [docs/python-binding.md](docs/python-binding.md) | Python `SchemaProvider`、型付きメッセージ、`GraphEngine`、`LocalProgramHost` |
 | [docs/mcp.md](docs/mcp.md) | MCPクライアント/サーバー構成、ネゴシエートされたリビジョン、適合性検証 |
@@ -171,6 +172,7 @@ python3 scripts/verify_ci.py native-linux --work-dir build-ci --jobs auto
 | [docs/ABI_POLICY.md](docs/ABI_POLICY.md) | ABI互換性、共有ライブラリ世代、プラットフォーム対応範囲 |
 | [docs/troubleshooting.md](docs/troubleshooting.md) | オフラインCMakeフラグ、プラットフォーム/WASM範囲、ランタイム診断 |
 | [examples/README.md](examples/README.md) | C++サンプルプログラム一覧 |
+| [examples/native_plugins/README.md](examples/native_plugins/README.md) | ネイティブ C ABI v1 動的プラグインテンプレート（C++、Rust `cdylib`） |
 | [bindings/python/examples/README.md](bindings/python/examples/README.md) | Pythonの型付きプロバイダー、グラフ、クックブックサンプル |
 | [benchmarks/README.md](benchmarks/README.md) | ベンチマークスイート、A/Bゲート手法、ランナー校正 |
 | [CHANGELOG.md](CHANGELOG.md) | リリース履歴と変更ログ |

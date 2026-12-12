@@ -1,4 +1,4 @@
-% NeoGraph 0.17.0 architecture map (two pages). Build into a scratch directory:
+% NeoGraph 0.18.0 architecture map (two pages). Build into a scratch directory:
 %   xelatex -interaction=nonstopmode -halt-on-error architecture-map.tex
 %   dvisvgm --pdf --page=1- --no-fonts --output=architecture-map-%p.svg architecture-map.pdf
 % Each node is preceded by the verified repository source files it describes.
@@ -50,8 +50,8 @@
 % ============================================================================
 \begin{tikzpicture}[x=1cm,y=1cm]
 \node[lab,anchor=north west,text width=38.0cm] (p1ttl) at (0.8,29.1) {%
-  {\Large\bfseries NeoGraph 0.17.0 architecture: modules, storage v3, and external stack}\\[3pt]%
-  {\footnotesize Solid colored groups show NeoGraph subsystems (0.17.0 metadata on master); grey cards show pinned or vendored external dependencies.}%
+  {\Large\bfseries NeoGraph {0.18.0}\ architecture: modules, storage v3, and external stack}\\[3pt]%
+  {\footnotesize Solid colored groups show NeoGraph subsystems (0.18.0 metadata on master); grey cards show pinned or vendored external dependencies.}%
 };
 
 % ---------------- Tier 1: Entry Surfaces & Protocol Adapters (y=26.2) ----------------
@@ -61,8 +61,8 @@
 \node[surf] (g_py) at (6.8,26.2) {\textbf{Python (pybind11)}\\\cn{neograph_engine}, \cn{bind_graph.cpp}};
 % source: wasm/module.cpp; wasm/neograph.mjs
 \node[surf] (g_wasm) at (10.8,26.2) {\textbf{WASM / JS}\\\cn{module.cpp}, \cn{neograph.mjs}};
-% source: src/grpc/graph_service.cpp
-\node[surf] (g_grpc) at (14.8,26.2) {\textbf{gRPC service}\\\cn{GraphService} (opt-in, off by default)};
+% source: src/grpc/graph_client.cpp; src/grpc/graph_service.cpp
+\node[surf] (g_grpc) at (14.8,26.2) {\textbf{gRPC client \& service}\\\cn{sp_grpc} client + opt-in \cn{GraphService}};
 
 % source: include/neograph/program/runtime.h
 \node[surf,text width=3.30cm] (h_cpp) at (20.4,26.2) {\textbf{Program C++ API}\\\cn{ProgramRuntime}, \cn{ProgramCatalog}};
@@ -104,8 +104,8 @@
 \node[core] (c_hook) at (2.8,17.75) {\textbf{Hooks \& Outbox/RPC}\\\cn{HookRuntime}, mandatory hooks};
 % source: src/core/context_store.cpp; src/core/context_transform.cpp; src/core/strict_runtime.cpp; src/core/prompt_prefix.cpp; src/core/runtime_turn_assembler.cpp
 \node[core] (c_ctx) at (6.8,17.75) {\textbf{Context \& StableFirst}\\v2 receipts, prefix cache assembly};
-% source: src/core/tool_dispatch.cpp; src/core/tool_execution.cpp; src/core/controlled_provider.cpp; src/core/managed_budget_journal.cpp
-\node[core] (c_tool) at (10.8,17.75) {\textbf{Tools \& Provider Broker}\\effect broker, managed budget};
+% source: src/core/plugin.cpp; src/core/tool_dispatch.cpp; src/core/tool_execution.cpp; src/core/controlled_provider.cpp; src/core/managed_budget_journal.cpp
+\node[core] (c_tool) at (10.8,17.75) {\textbf{Tools, Plugins \& Broker}\\\cn{NativePlugin} C ABI v1,\\effect broker};
 % source: src/core/store.cpp; src/core/tenant.cpp; src/core/host_admission.cpp; src/core/react_graph.cpp; src/core/deep_research_graph.cpp
 \node[core] (c_ten) at (14.8,17.75) {\textbf{Store, Tenant \& Prebuilts}\\cross-thread store, ReAct, DeepResearch};
 
@@ -167,8 +167,8 @@
 \node[stor,text width=6.60cm,minimum height=1.18cm] (st_pg) at (19.6,11.9) {\textbf{PostgreSQL 16+}\\\cn{PostgresCheckpointStore}, \cn{postgres_v3_*}, \cn{PostgreSQLProgramStore}};
 % source: wasm/pglite_planner.cpp; wasm/pglite_stores.mjs; wasm/js_stores.cpp
 \node[stor,text width=6.60cm,minimum height=1.18cm] (st_wasm) at (26.9,11.9) {\textbf{WASM PGlite \& JS Host Adapters}\\\cn{pglite_planner.cpp}, \cn{pglite_stores.mjs}, \cn{js_stores.cpp} (5 store interfaces)};
-% source: src/grpc/grpc_checkpoint.cpp
-\node[stor,text width=6.60cm,minimum height=1.18cm] (st_grpc) at (34.2,11.9) {\textbf{gRPC Checkpoint Service}\\\cn{GrpcCheckpointStore} (remote Core checkpoint backend)};
+% source: src/grpc/grpc_checkpoint_client.cpp; src/grpc/grpc_checkpoint.cpp
+\node[stor,text width=6.60cm,minimum height=1.18cm] (st_grpc) at (34.2,11.9) {\textbf{gRPC Checkpoint Store}\\\cn{GrpcCheckpointStore} (\cn{sp_grpc} remote backend)};
 
 \node[frm,inner sep=7pt,fit=(stor_banner)(st_mem)(st_sq)(st_pg)(st_wasm)(st_grpc)] (storframe) {};
 
@@ -185,7 +185,7 @@
 \node[core,text width=6.60cm,minimum height=1.15cm] (i_obs) at (34.2,7.9) {\textbf{Observability}\\\cn{Tracer}, OpenInference span export};
 
 % source: cmake/NeoGraphSchemaProvider.cmake
-\node[ext,text width=6.60cm,minimum height=1.15cm] (e_sp) at (5.0,5.2) {\textbf{SchemaProvider SDK 0.4.7}\\pinned \cn{a27a3deb4} (rev 7 / ABI 7, \cn{spna3}, \cn{js_host})};
+\node[ext,text width=6.60cm,minimum height=1.15cm] (e_sp) at (5.0,5.2) {\textbf{SchemaProvider SDK 0.4.8}\\pinned \cn{3fd5fa6b4} (rev 7 / ABI 7, \cn{spna3}, \cn{sp_grpc}, \cn{js_host})};
 % source: CMakeLists.txt
 \node[ext,text width=6.60cm,minimum height=1.15cm] (e_net) at (12.3,5.2) {\textbf{Async \& Transport Stack}\\vendored \cn{Asio 1.38.2}, \cn{cpp-httplib 0.67.0}, \cn{libcurl}, OpenSSL 3};
 % source: cmake/NeoGraphNeomcp.cmake
@@ -247,7 +247,8 @@
 % Clean right-side dashed Zstd link through empty corridor between columns 4 & 5 (x=30.55)
 \coordinate (zstd_corridor_top) at (30.55, 10.35);
 \coordinate (zstd_corridor_bot) at (30.55, 6.25);
-\draw[fld] (st_pg.south) -- ++(0,-0.55) -| (zstd_corridor_top) -- (zstd_corridor_bot) node[el,right,pos=0.52] {Zstd 1.6.0} -| ([xshift=1.4cm]e_json.north);
+\draw[fld] (st_pg.south) -- ++(0,-0.55) -| (zstd_corridor_top) -- (zstd_corridor_bot) -| ([xshift=1.4cm]e_json.north);
+\node[el] at (25.0, 10.76) {Zstd 1.6.0};
 
 % ---------------- Legend Page 1 (y=3.1) ----------------
 \node[lab,anchor=west] at (0.8,3.1) {\textbf{Legend:}};
@@ -277,7 +278,7 @@
 % ============================================================================
 \begin{tikzpicture}[x=1cm,y=1cm]
 \node[lab,anchor=north west,text width=37.6cm] (p2ttl) at (0.6,28.1) {%
-  {\Large\bfseries NeoGraph 0.17.0 architecture: Program run lifecycle, atomic CAS publications, and recovery}\\[3pt]%
+  {\Large\bfseries NeoGraph {0.18.0}\ architecture: Program run lifecycle, atomic CAS publications, and recovery}\\[3pt]%
   {\footnotesize From QuickJS or native builder source to admitted generation, deterministic child runs, synthesis, and crash recovery against \cn{ProgramTransitionStore}.}%
 };
 
@@ -355,13 +356,17 @@
 \draw[fl] (k2.east) -- (k3.west) node[el,above=2pt,pos=0.5] {run};
 \draw[fl] (k3.east) -- (k4.west) node[el,above=2pt,pos=0.5] {result};
 
-% Resume feedback ABOVE k1..k4 at y=11.65 (zero collision with spawn below!)
-\draw[fl] ([xshift=-12pt]k4.north) -- ++(0,0.75) -| ([xshift=12pt]k1.north) node[el,above=2pt,pos=0.25] {\cn{main()} resumes with result};
+% Resume feedback ABOVE k1..k4 at y=11.65 (label centered cleanly over k3 away from k2 riser)
+\draw[fl] ([xshift=-12pt]k4.north) -- ++(0,0.75) -| ([xshift=12pt]k1.north);
+\node[el,above=2pt] at (22.0,11.65) {\cn{main()} resumes with result};
 
 % Publications to ProgramTransitionStore spine (well separated above resume loop)
+\coordinate (pub_k2) at ([xshift=12pt,yshift=1.55cm]k2.north);
+\coordinate (pub_k4) at ([xshift=12pt,yshift=1.55cm]k4.north);
 \draw[fl] (s5.east) -- (s5.east -| bar.west) node[el,above=2pt,pos=0.72] {initial publication};
-\draw[fl] ([xshift=12pt]k2.north) -- ++(0,1.55) -- (31.8,12.45) -- (bar.west |- 31.8,12.45) node[el,above=2pt,pos=0.3] {publishes};
-\draw[fl] ([xshift=12pt]k4.north) -- ++(0,1.55);
+\draw[line width=0.7pt, black!72] ([xshift=12pt]k2.north) -- (pub_k2);
+\draw[line width=0.7pt, black!72] ([xshift=12pt]k4.north) -- (pub_k4);
+\draw[fl] (pub_k2) -- (pub_k4) -- node[el,above=2pt,pos=0.5] {publishes} (bar.west |- pub_k4);
 \draw[fl] (s7.east) -- ++(0.9,0) |- (26.5,4.6) -- (30.7,4.6) node[el,above=2pt,pos=0.5] {terminal publication} |- (bar.west |- 30.7,5.65);
 
 % ---------------- Center Lower: Child Hierarchy (y=6.2) ----------------

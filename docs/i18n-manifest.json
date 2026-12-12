@@ -5,7 +5,8 @@
   "strict": true,
   "excluded": {
     "THIRD_PARTY_LICENSES.md": "Legal notices remain in their authoritative original form.",
-    "skills/neograph-harness-authoring/SKILL.md": "Agent execution contract, not user documentation."
+    "skills/neograph-harness-authoring/SKILL.md": "Agent execution contract, not user documentation.",
+    "skills/langgraph-to-neograph-migration/SKILL.md": "Agent execution contract, not user documentation."
   },
   "path_overrides": {
     "docs/reference-en.md": {

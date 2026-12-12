@@ -1,4 +1,4 @@
-<!-- neograph-i18n: source=docs/ABI_POLICY.md locale=ko source_sha256=8ecef231202ae4181bb9f3941315bc0cbad9a3479be046eec725eb17321d4f16 -->
+<!-- neograph-i18n: source=docs/ABI_POLICY.md locale=ko source_sha256=d232c1aedada806ad952121b11b2fdc5e784cd97794eaeb9c88ac43a79a844f7 -->
 # 바이너리 호환 정책
 
 **Languages:** [English](ABI_POLICY.md) | [한국어](ABI_POLICY.ko.md) | [日本語](ABI_POLICY.ja.md) | [简体中文](ABI_POLICY.zh-CN.md)
@@ -33,13 +33,13 @@ CheckpointStore는 명시적인 어댑터 마이그레이션을 위해 기존 �
 
 ## SDK와 Python 경계
 
-Core는 LLM 노드를 꺼 두더라도 외부 `SchemaProvider::runtime`이 필요합니다. 선택된 SDK 릴리스는 `0.4.7` 알파이고, 공개 SDK `main` 라인에서 `cmake/NeoGraphSchemaProvider.cmake`가 고정한 커밋, 인터페이스 리비전 `7`, 공유 라이브러리 ABI 리비전 `7`이며 out-of-line capability 검사를 사용합니다. 안정적인 인터페이스라는 주장은 아닙니다. 맞는 SDK 구성 요소는 함께 설치해야 합니다. SDK의 `libsp_*.so.7` 세대는 NeoGraph의 로더 세대, Python의 `abi3` wheel 태그와 각각 별개입니다.
+Core는 LLM 노드를 꺼 두더라도 외부 `SchemaProvider::runtime`이 필요합니다. 선택된 SDK 릴리스는 `0.4.8` 알파이고, 공개 SDK `main` 라인에서 `cmake/NeoGraphSchemaProvider.cmake`가 고정한 커밋, 인터페이스 리비전 `7`, 공유 라이브러리 ABI 리비전 `7`이며 out-of-line capability 검사를 사용합니다. 안정적인 인터페이스라는 주장은 아닙니다. 맞는 SDK 구성 요소는 함께 설치해야 합니다. SDK의 `libsp_*.so.7` 세대는 NeoGraph의 로더 세대, Python의 `abi3` wheel 태그와 각각 별개입니다.
 
 인터페이스 7에서는 미디어가 타입을 갖습니다. 메시지, outcome, 이벤트에서 `sp::Media`가 `sp::Image`를 대체합니다. 또한 요청 제어를 각 family 고유의 타입으로 확장하고, 채팅이 아닌 엔드포인트와 실시간 세션을 클라이언트에 추가합니다. 공개 레이아웃이 전반에 걸쳐 바뀌며, NeoGraph의 핸드셰이크는 `RequiredProvider` capability를 포함해 인터페이스 7을 요구합니다. SDK 소비자, NeoGraph, Python 확장을 함께 다시 빌드해야 하며, 이전의 헤더나 라이브러리는 인터페이스 7과 호환되지 않습니다. 블로킹 래퍼는 SDK 이벤트 루프와 콜백 워커로의 재진입을 계속 거부합니다. 네이티브 archive v3 / `spna3`는 바뀌지 않았습니다. 이식 가능한 JSON은 버전이 따로 있는 별개의 형식으로, NeoGraph는 provider 메시지, provider outcome, runtime history record를 v3로 기록합니다. v2 레코드도 계속 읽으며, 그 바이트는 그대로 유지합니다. v3 provider outcome에는 미디어 파트, 인용, 타입이 있는 도구 결과 내용, 에러 이유, 실제 응답한 모델이 추가됩니다. 정규 outcome의 usage는 금액 메타데이터가 있을 때에 한해 선택 필드 `provider_cost`를 추가합니다. 금액 메타데이터가 없던 과거 기록은 원래 바이트를 그대로 유지하며 비용을 지어내지 않습니다.
 
 Python은 준비된 핸들과 불변 outcome을 포함한 타입 기반 provider 계약을 공개하며, 기존 completion shim은 없습니다. 확장 모듈과 거기에 맞는 라이브러리는 wheel 하나로 함께 설치합니다. wheel에 포함된 NeoGraph 라이브러리나 SDK 라이브러리를 개별적으로 교체해서는 안 됩니다. 그래프의 ChatMessage 편의 값은 네이티브 ProviderMessage의 보관(custody)을 대체하지 않습니다. [Python 바인딩](python-binding.md)을 참고하세요.
 
-wheel에는 curl을 쓰지 않는 와이어 계층을 포함해, 맞는 SDK 런타임 공유 라이브러리 일곱 개가 들어 있습니다. SDK의 C++ 헤더나 CMake 패키지는 포함되지 않으므로 C++ 소비자는 SDK를 따로 설치해야 합니다. 소스는 명시적으로 지정한 `NEOGRAPH_SCHEMAPROVIDER_SOURCE_DIR`을 가장 먼저 사용하고, 없으면 설치된 패키지, 그것도 없으면 리비전이 고정된 공개 아카이브를 폴백으로 사용합니다. 설치된 SDK로 오프라인 빌드하려면 `NEOGRAPH_FETCH_SCHEMAPROVIDER=OFF`로 설정하고, SDK의 prefix는 `CMAKE_PREFIX_PATH`로 지정합니다.
+wheel에는 curl을 쓰지 않는 와이어 계층과 의존성 없는 `sp_grpc` 클라이언트 계층을 포함해, 맞는 SDK 런타임 공유 라이브러리 여덟 개(`core`, `json`, `descriptor`, `codecs`, `wire`, `grpc`, `transport`, `runtime`)가 들어 있습니다. SDK의 C++ 헤더나 CMake 패키지는 포함되지 않으므로 C++ 소비자는 SDK를 따로 설치해야 합니다. 소스는 명시적으로 지정한 `NEOGRAPH_SCHEMAPROVIDER_SOURCE_DIR`을 가장 먼저 사용하고, 없으면 설치된 패키지, 그것도 없으면 리비전이 고정된 공개 아카이브를 폴백으로 사용합니다. 설치된 SDK로 오프라인 빌드하려면 `NEOGRAPH_FETCH_SCHEMAPROVIDER=OFF`로 설정하고, SDK의 prefix는 `CMAKE_PREFIX_PATH`로 지정합니다.
 
 ## 설치 이름과 플랫폼 한계
 
@@ -50,3 +50,12 @@ WASM 런타임 통합은 확인되지 않았습니다. wheel 태그는 Python/AB
 ## 설치 검증
 
 `python scripts/verify_ci.py install --work-dir <fresh-output> --jobs 2`는 설치된 소비자 검사를 실행합니다. 각 플랫폼이 지원하는 소비자 행에 맞춰 `--shared`, `--core-only`, `--program --quickjs` 중 하나를 사용합니다. 이 드라이버는 Git이나 Bash 없이 체크아웃한 저장소나 압축을 푼 sdist에서 실행됩니다.
+
+## 동적 플러그인 C ABI (`NEOGRAPH_PLUGIN_ABI_V1`)
+
+`neograph::NativePlugin::load()` 또는 Python `load_native_plugin()`을 통해 로드되는 동적 라이브러리(`.so`, `.dylib`, `.dll`)는 `<neograph/plugin_abi.h>`에 정의된 순수 C v1 진입점 `neograph_plugin_entry_v1`을 사용합니다:
+
+- 구조체는 64비트 자연 정렬 C99/C11 레이아웃을 따르며 `abi_version`과 `struct_size`를 포함합니다. 호스트는 지원되지 않는 ABI 버전이나 잘린 구조체를 거부하며, v1 디스크립터 배열(`nodes`, `tools`, `program_controls`)은 고정된 v1 구조체 보폭(element stride)을 사용합니다.
+- C++ 예외나 외부 패닉은 C ABI 경계를 넘을 수 없습니다. 차용 스팬(`neograph_plugin_byte_span_v1`)은 동기 콜백 호출 동안만 유효하며, 플러그인이 반환한 소유 버퍼(`neograph_plugin_owned_bytes_v1`)는 NeoGraph가 바이트를 복사한 뒤 플러그인 할당자 도메인의 `release` 콜백을 최대 1회 호출해 해제합니다.
+- `expected_sha256` 또는 `require_sha256`가 설정된 경우, NeoGraph는 파일 경로를 정규화하고 OS 라이브러리 로드(`dlopen`/`RTLD_LOCAL` 또는 `LoadLibraryExW`) 이전에 SHA-256 다이제스트를 검증합니다.
+- NeoGraph는 등록된 노드 팩토리, 컴파일된 노드 인스턴스, 도구 어댑터, 실행 중인 워커 작업, `Program` 네이티브 제어 바인딩 전체에 걸쳐 공유 모듈 임대를 유지하며, 모든 임대가 종료된 뒤에만 `plugin_destroy` 및 OS 라이브러리 언로드를 수행합니다. WebAssembly 호스트에서는 `NATIVE_PLUGINS_AVAILABLE = false`를 노출하고 `NativePluginUnavailable` 예외로 거부합니다.

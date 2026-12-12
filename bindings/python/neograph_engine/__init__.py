@@ -433,6 +433,19 @@ from ._neograph import (
     ConditionRegistry,
     GraphRegistry,
 
+    # Dynamic native C ABI plugins
+    NATIVE_PLUGINS_AVAILABLE,
+    NATIVE_PLUGIN_ABI_VERSION,
+    NATIVE_PLUGIN_ENTRY_SYMBOL,
+    NativePluginUnavailable,
+    NativePluginOptions,
+    NativePluginNodeInfo,
+    NativePluginToolInfo,
+    NativePluginInfo,
+    NativePluginTool,
+    NativePlugin,
+    load_native_plugin,
+
     # Topology schema export (issue #56) — drift-proof palette source
     # without an argument this reflects the legacy process-global palette;
     # pass a GraphRegistry to export the selected built-in + scoped palette.
@@ -643,6 +656,30 @@ try:
     _HAVE_MCP = True
 except ImportError:
     _HAVE_MCP = False
+
+try:
+    from ._neograph import grpc  # noqa: F401
+    from ._neograph.grpc import (  # noqa: F401
+        GrpcWireMode,
+        GrpcClientOptions,
+        GrpcHealthResult,
+        GrpcRunGraphRequest,
+        GrpcRunGraphResponse,
+        GrpcGraphEvent,
+        GrpcGraphClient,
+        GrpcRemoteTool,
+        GrpcToolJsonOptions,
+        GrpcToolConfig,
+        GrpcTool,
+        GrpcCheckpointStore,
+        CheckpointWriteFenceError,
+        ToolRequestRejected,
+        RemoteControlFailure,
+        CancelledException,
+    )
+    _HAVE_GRPC = True
+except ImportError:
+    _HAVE_GRPC = False
 
 # Re-import the C++ Tool / NodeContext bindings under private names so
 # we can shadow them with Python-side wrappers below.
@@ -1155,6 +1192,17 @@ __all__ = [
     "ReducerRegistry",
     "ConditionRegistry",
     "GraphRegistry",
+    "NATIVE_PLUGINS_AVAILABLE",
+    "NATIVE_PLUGIN_ABI_VERSION",
+    "NATIVE_PLUGIN_ENTRY_SYMBOL",
+    "NativePluginUnavailable",
+    "NativePluginOptions",
+    "NativePluginNodeInfo",
+    "NativePluginToolInfo",
+    "NativePluginInfo",
+    "NativePluginTool",
+    "NativePlugin",
+    "load_native_plugin",
     "export_schema",
     "node",
     "GraphEngine",
@@ -1184,6 +1232,27 @@ if _HAVE_LLM:
 
 if _HAVE_A2A:
     __all__.append("a2a")
+
+if _HAVE_GRPC:
+    __all__.extend([
+        "grpc",
+        "GrpcWireMode",
+        "GrpcClientOptions",
+        "GrpcHealthResult",
+        "GrpcRunGraphRequest",
+        "GrpcRunGraphResponse",
+        "GrpcGraphEvent",
+        "GrpcGraphClient",
+        "GrpcRemoteTool",
+        "GrpcToolJsonOptions",
+        "GrpcToolConfig",
+        "GrpcTool",
+        "GrpcCheckpointStore",
+        "CheckpointWriteFenceError",
+        "ToolRequestRejected",
+        "RemoteControlFailure",
+        "CancelledException",
+    ])
 
 if _HAVE_POSTGRES:
     __all__.append("PostgresCheckpointStore")

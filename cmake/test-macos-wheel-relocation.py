@@ -52,7 +52,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 
 DENIED_ROOTS = ("/opt/homebrew/opt", "/opt/homebrew/Cellar",
                 "/usr/local/opt", "/usr/local/Cellar")
-SDK_COMPONENTS = ("core", "json", "descriptor", "codecs", "wire", "transport", "runtime")
+SDK_COMPONENTS = ("core", "json", "descriptor", "codecs", "wire", "grpc", "transport", "runtime")
 MARKER = "NEOGRAPH_MACOS_RELOCATION_RESULT="
 TEXT = "local arithmetic: 42"
 MODEL = "relocation-local-model"
@@ -60,7 +60,7 @@ OPERATIONS = ("buffered:6*7", "stream:6*7", "reject:6*7", "graph:6*7")
 
 
 # The version the wheel under test is built with (pyproject.toml); raised with each release.
-EXPECTED_VERSION = "0.17.0"
+EXPECTED_VERSION = "0.18.0"
 
 def require(condition, message):
     if not condition:

@@ -695,6 +695,23 @@ if(NEOGRAPH_BUILD_ACP)
     endif()
 endif()
 
+if(_neograph_build_grpc_client)
+    add_executable(neograph_grpc_client_tests
+        test_grpc_client.cpp)
+    target_link_libraries(neograph_grpc_client_tests PRIVATE
+        neograph::grpc_client GTest::gtest_main)
+    target_compile_definitions(neograph_grpc_client_tests PRIVATE
+        NEOGRAPH_SOURCE_DIR="${PROJECT_SOURCE_DIR}"
+        NEOGRAPH_EXPECTED_VERSION="${NEOGRAPH_VERSION}")
+    if(NEOGRAPH_BUILD_GRPC)
+        target_link_libraries(neograph_grpc_client_tests PRIVATE neograph::grpc)
+        target_compile_definitions(neograph_grpc_client_tests PRIVATE
+            NEOGRAPH_TEST_HAS_GRPC_SERVER)
+    endif()
+    add_test(NAME neograph.grpc_client
+             COMMAND neograph_grpc_client_tests)
+endif()
+
 if(NEOGRAPH_BUILD_GRPC)
     add_executable(neograph_grpc_graph_contract_tests
         test_graph_host_grpc_contract.cpp)
@@ -716,6 +733,50 @@ if(NEOGRAPH_BUILD_GRPC)
         add_test(NAME neograph.grpc_${_header}_header
                  COMMAND neograph_grpc_${_header}_header_tests)
     endforeach()
+endif()
+
+if(NOT NEOGRAPH_WASM_HOST)
+    add_library(neograph_test_native_plugin MODULE
+        fixtures/test_native_plugin.c)
+    target_include_directories(neograph_test_native_plugin PRIVATE
+        ${PROJECT_SOURCE_DIR}/include)
+    if(TARGET Threads::Threads)
+        target_link_libraries(neograph_test_native_plugin PRIVATE Threads::Threads)
+    endif()
+    set_target_properties(neograph_test_native_plugin PROPERTIES
+        C_STANDARD 11
+        C_STANDARD_REQUIRED ON)
+
+    add_library(neograph_test_bad_native_plugin MODULE
+        fixtures/test_bad_native_plugin.c)
+    target_include_directories(neograph_test_bad_native_plugin PRIVATE
+        ${PROJECT_SOURCE_DIR}/include)
+    set_target_properties(neograph_test_bad_native_plugin PROPERTIES
+        C_STANDARD 11
+        C_STANDARD_REQUIRED ON)
+
+    add_executable(neograph_plugin_tests
+        test_native_plugin.cpp
+        plugin_abi_c_smoke.c)
+    target_link_libraries(neograph_plugin_tests PRIVATE
+        neograph::core
+        GTest::gtest_main)
+    set_source_files_properties(plugin_abi_c_smoke.c PROPERTIES
+        LANGUAGE C)
+    set_target_properties(neograph_plugin_tests PROPERTIES
+        C_STANDARD 11
+        C_STANDARD_REQUIRED ON)
+    if(TARGET neograph::program)
+        target_link_libraries(neograph_plugin_tests PRIVATE neograph::program)
+        target_compile_definitions(neograph_plugin_tests PRIVATE NEOGRAPH_TEST_HAS_PROGRAM)
+    endif()
+    target_compile_definitions(neograph_plugin_tests PRIVATE
+        NEOGRAPH_TEST_NATIVE_PLUGIN_PATH="$<TARGET_FILE:neograph_test_native_plugin>"
+        NEOGRAPH_TEST_BAD_NATIVE_PLUGIN_PATH="$<TARGET_FILE:neograph_test_bad_native_plugin>")
+    add_dependencies(neograph_plugin_tests
+        neograph_test_native_plugin
+        neograph_test_bad_native_plugin)
+    add_test(NAME neograph.plugin COMMAND neograph_plugin_tests)
 endif()
 
 # Smoke tests for the async::async_get helper added with the A2A client

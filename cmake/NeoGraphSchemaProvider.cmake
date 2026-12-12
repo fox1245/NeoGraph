@@ -5,15 +5,24 @@ option(NEOGRAPH_FETCH_SCHEMAPROVIDER
 
 # Pin the SDK source, not a moving branch or release tag.
 set(NEOGRAPH_SCHEMAPROVIDER_REVISION
-    "a27a3deb406589d3fcf0f2cd5a89ba0397661238")
+    "3fd5fa6b4f7f1d232979df3fe67da7a19c5d6147")
 
-# What NeoGraph needs of the SDK: the runtime, and the libcurl transport wherever the SDK can have one. The
-# transport runs its own I/O threads, so a single-thread build has none, and neither has a WebAssembly host.
+# What NeoGraph needs of the SDK: the runtime, the libcurl transport wherever the SDK can have one, and
+# sp_grpc when the schema-driven gRPC client is enabled. The transport runs its own I/O threads, so a
+# single-thread build has none, and neither has a WebAssembly host.
 set(NEOGRAPH_SCHEMAPROVIDER_COMPONENTS runtime)
 set(_neograph_sp_transport OFF)
 if(NEOGRAPH_THREADS AND NOT NEOGRAPH_WASM_HOST)
     list(APPEND NEOGRAPH_SCHEMAPROVIDER_COMPONENTS transport)
     set(_neograph_sp_transport ON)
+endif()
+if(_neograph_build_grpc_client)
+    list(APPEND NEOGRAPH_SCHEMAPROVIDER_COMPONENTS grpc)
+    set(SP_BUILD_GRPC ON CACHE BOOL "Build SchemaProvider::grpc (follows NEOGRAPH_BUILD_GRPC_CLIENT)" FORCE)
+    set(SP_GRPC_ZLIB "OFF" CACHE STRING "Build SchemaProvider::grpc without zlib to keep dependency set fixed" FORCE)
+    set(SP_GRPC_NGHTTP2 "OFF" CACHE STRING "Build SchemaProvider::grpc without libnghttp2 to keep dependency set fixed" FORCE)
+else()
+    set(SP_BUILD_GRPC OFF CACHE BOOL "Build SchemaProvider::grpc (follows NEOGRAPH_BUILD_GRPC_CLIENT)" FORCE)
 endif()
 
 # The JavaScript module sends over the SDK's JavaScript host (an executor over setTimeout and an HTTP transport over
@@ -36,7 +45,7 @@ set(SP_WITH_SODIUM OFF CACHE STRING "Build SchemaProvider without libsodium (Neo
 unset(_neograph_sp_transport)
 
 if(NOT NEOGRAPH_SCHEMAPROVIDER_SOURCE_DIR)
-    find_package(SchemaProvider 0.4.7 EXACT CONFIG QUIET COMPONENTS ${_neograph_sp_required_components})
+    find_package(SchemaProvider 0.4.8 EXACT CONFIG QUIET COMPONENTS ${_neograph_sp_required_components})
     if(NOT SchemaProvider_FOUND)
         if(NOT NEOGRAPH_FETCH_SCHEMAPROVIDER)
             message(FATAL_ERROR

@@ -28,6 +28,7 @@ This page lists the documents in this directory, with the main READMEs elsewhere
 | [Async guide](ASYNC_GUIDE.md) and [Concurrency](concurrency.md) | Choose an executor, share one engine between sessions, write async providers and tools, and cancel a run. |
 | [Runtime context and strict interposition](STRICT_RUNTIME_INTERPOSITION.md) | Make required context, Hooks and provider dispatch receipts mandatory instead of leaving them to the model. |
 | [Migration guide](migration-v0.4-to-v1.0.md) | Move code written for the older node API (`execute` and its variants) to `run(NodeInput)`, and code written for `CompletionParams` and `complete` to typed provider requests. |
+| [LangGraph migration](langgraph-migration.md) | Migrate Python or JavaScript LangGraph workflows to NeoGraph Core, `NEOGRAPH_PLUGIN_ABI_V1` native plugins, `sp_grpc`, QuickJS `Program`, or WebAssembly using the modular migration skill. |
 | [Valgrind and sanitizers](VALGRIND.md) | Run NeoGraph's memory and sanitizer checks. |
 
 ## Reference

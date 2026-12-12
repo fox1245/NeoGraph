@@ -1,11 +1,11 @@
-<!-- neograph-i18n: source=docs/python-binding.md locale=ja source_sha256=9159bf051fe83a8536d0976c000f5c6fced1f0ddf37b63b1ea2d7f8ea6239af6 -->
+<!-- neograph-i18n: source=docs/python-binding.md locale=ja source_sha256=72df13b8e1d93364aea42f5f20399e60e1a7f2e824ca89fe1137e4b8be4bd78e -->
 # Pythonバインディング
 
 **Languages:** [English](python-binding.md) | [한국어](python-binding.ko.md) | [日本語](python-binding.ja.md) | [简体中文](python-binding.zh-CN.md)
 
-`neograph-engine` は、同じC++ランタイムをpybind11で公開したパッケージです。wheelでは、Core、LLM、Program/QuickJS、MCP、SQLiteによるランタイムの永続化が有効になっています。wheelを使わずソースからビルドした場合は、コンパイルしたコンポーネントだけが公開されます。
+`neograph-engine` は、同じC++ランタイムをpybind11で公開したパッケージです。wheelでは、Core、LLM、Program/QuickJS、MCP、依存関係なしの `sp_grpc` クライアント（`neograph_engine.grpc`）、検証済み動的ネイティブプラグイン（`load_native_plugin`）、SQLiteによるランタイムの永続化が有効になっています。wheelを使わずソースからビルドした場合は、コンパイルしたコンポーネントだけが公開されます。
 
-このガイドの内容は、SchemaProvider SDK `0.4.7`（インターフェースリビジョン `7`、共有ライブラリのABIリビジョン `7`）でビルドしたwheelが前提です。同梱されているコンポーネントは、まとめてインストールしてください。`complete` を公開している古いwheelはプロバイダーのインターフェースが異なるため、以下の型付きのサンプルは動きません。
+このガイドの内容は、SchemaProvider SDK `0.4.8`（インターフェースリビジョン `7`、共有ライブラリのABIリビジョン `7`）でビルドしたwheelが前提です。同梱されているコンポーネントは、まとめてインストールしてください。`complete` を公開している古いwheelはプロバイダーのインターフェースが異なるため、以下の型付きのサンプルは動きません。
 
 ```bash
 pip install neograph-engine
@@ -945,9 +945,9 @@ LLMスパンのフィールドには、admission済みのモデル、宣言し�
 
 公開パッケージは、オプションのC++コンポーネントがあるかどうかを、正直に示します。
 
-- `_HAVE_PROGRAM`、`_HAVE_SQLITE`、`_HAVE_POSTGRES`、`_HAVE_MCP`、`_HAVE_A2A`
+- `_HAVE_PROGRAM`、`_HAVE_SQLITE`、`_HAVE_POSTGRES`、`_HAVE_MCP`、`_HAVE_A2A`、`_HAVE_GRPC`
 - 存在しないコンポーネントは、Pythonでエミュレートされず、単に存在しません
-- PyPIのwheelでは、Program/QuickJS、LLM、MCP、SQLiteが有効です。ソースビルドでは、CMakeのオプションに従います
+- PyPIのwheelでは、Program/QuickJS、LLM、MCP、SQLite、依存関係なしのgRPCクライアント（`neograph_engine.grpc`）、動的ネイティブプラグイン（`load_native_plugin`）が有効です。ソースビルドでは、CMakeのオプションに従います
 
 ## テストとサンプル
 

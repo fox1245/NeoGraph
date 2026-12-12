@@ -1,4 +1,4 @@
-<!-- neograph-i18n: source=docs/README.md locale=ja source_sha256=fe0e366626160489a53106532e2564d08cf01b64769c541064053306586d8196 -->
+<!-- neograph-i18n: source=docs/README.md locale=ja source_sha256=50c65c9137661416f0d384eca0be263c9aa56c7e248471240545c33ce5902662 -->
 # NeoGraphドキュメント
 
 **Languages:** [English](README.md) | [한국어](README.ko.md) | [日本語](README.ja.md) | [简体中文](README.zh-CN.md)
@@ -29,6 +29,7 @@
 | [非同期ガイド](ASYNC_GUIDE.md)と[並行実行](concurrency.md) | エグゼキューターを選ぶ、1つのエンジンを複数のセッションで共有する、非同期の provider とツールを書く、実行をキャンセルする。 |
 | [ランタイムコンテキストと厳密なインターポジション](STRICT_RUNTIME_INTERPOSITION.md) | 必須コンテキスト、Hook、provider ディスパッチのレシートを、モデルの裁量に任せず強制する。 |
 | [移行ガイド](migration-v0.4-to-v1.0.md) | 旧ノード API(`execute` とその派生)で書いたコードを `run(NodeInput)` へ、`CompletionParams` と `complete` で書いたコードを型付き provider リクエストへ移す。 |
+| [LangGraph 移行ガイド](langgraph-migration.md) | モジュール型移行 Skill を使って、Python または JavaScript の LangGraph ワークフローを NeoGraph Core、`NEOGRAPH_PLUGIN_ABI_V1` ネイティブプラグイン、`sp_grpc`、QuickJS `Program`、または WebAssembly へ移行する。 |
 | [Valgrind とサニタイザー](VALGRIND.md) | NeoGraph のメモリ検査とサニタイザー検査を実行する。 |
 
 ## リファレンス

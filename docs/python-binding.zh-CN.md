@@ -1,11 +1,11 @@
-<!-- neograph-i18n: source=docs/python-binding.md locale=zh-CN source_sha256=9159bf051fe83a8536d0976c000f5c6fced1f0ddf37b63b1ea2d7f8ea6239af6 -->
+<!-- neograph-i18n: source=docs/python-binding.md locale=zh-CN source_sha256=72df13b8e1d93364aea42f5f20399e60e1a7f2e824ca89fe1137e4b8be4bd78e -->
 # Python 绑定
 
 **Languages:** [English](python-binding.md) | [한국어](python-binding.ko.md) | [日本語](python-binding.ja.md) | [简体中文](python-binding.zh-CN.md)
 
-`neograph-engine` 是同一套 C++ 运行时的 pybind11 接口。wheel 启用了 Core、LLM、Program/QuickJS、MCP 和 SQLite 运行时持久化；从源码构建时，可选组件只有编译进去的才会暴露。
+`neograph-engine` 是同一套 C++ 运行时的 pybind11 接口。wheel 启用了 Core、LLM、Program/QuickJS、MCP、无依赖 `sp_grpc` 客户端（`neograph_engine.grpc`）、经校验的动态原生插件（`load_native_plugin`）和 SQLite 运行时持久化；从源码构建时，可选组件只有编译进去的才会暴露。
 
-本指南要求使用针对 SchemaProvider SDK `0.4.7`、接口修订版 `7` 和共享库 ABI 修订版 `7` 构建的 wheel，并且要连同其捆绑的组件一起安装。仍然暴露 `complete` 的旧版 wheel 使用的是另一套 provider 接口，无法运行下面带类型的示例。
+本指南要求使用针对 SchemaProvider SDK `0.4.8`、接口修订版 `7` 和共享库 ABI 修订版 `7` 构建的 wheel，并且要连同其捆绑的组件一起安装。仍然暴露 `complete` 的旧版 wheel 使用的是另一套 provider 接口，无法运行下面带类型的示例。
 
 ```bash
 pip install neograph-engine
@@ -935,9 +935,9 @@ native replay、reasoning parts、原始 envelope 和原始事件都不会进入
 
 公开的包会如实标明可选的 C++ 组件：
 
-- `_HAVE_PROGRAM`、`_HAVE_SQLITE`、`_HAVE_POSTGRES`、`_HAVE_MCP`、`_HAVE_A2A`；
+- `_HAVE_PROGRAM`、`_HAVE_SQLITE`、`_HAVE_POSTGRES`、`_HAVE_MCP`、`_HAVE_A2A`、`_HAVE_GRPC`；
 - 缺失的组件就是不存在，不会在 Python 里模拟；
-- PyPI wheel 启用了 Program/QuickJS、LLM、MCP 和 SQLite；从源码构建则取决于 CMake 选项。
+- PyPI wheel 启用了 Program/QuickJS、LLM、MCP、SQLite、无依赖 gRPC 客户端（`neograph_engine.grpc`）与动态原生插件（`load_native_plugin`）；从源码构建则取决于 CMake 选项。
 
 ## 测试与示例
 

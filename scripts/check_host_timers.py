@@ -52,6 +52,7 @@ CLOCK_FILES = (
     "src/core/host_admission.cpp",
     "src/core/hook_runtime.cpp",
     "src/core/hook_outbox.cpp",
+    "src/core/plugin.cpp",
     "src/core/tool_dispatch.cpp",
 )
 HEADER_SUFFIXES = frozenset((".h", ".hh", ".hpp", ".hxx", ".inl", ".ipp"))

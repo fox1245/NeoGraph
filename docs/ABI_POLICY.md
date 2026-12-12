@@ -32,13 +32,13 @@ CheckpointStore retains its legacy layout for the explicit adapter migration. Sy
 
 ## SDK and Python boundaries
 
-Core requires external `SchemaProvider::runtime`, even with LLM nodes disabled. The selected SDK release is `0.4.7` alpha, the public commit on the SDK's `main` line that `cmake/NeoGraphSchemaProvider.cmake` pins, interface revision `7`, shared-library ABI revision `7`, with out-of-line capability checks; this is not a stable-interface claim. Install matching SDK components together. Its `libsp_*.so.7` generation is separate from NeoGraph's loader generation and from Python's `abi3` wheel tag.
+Core requires external `SchemaProvider::runtime`, even with LLM nodes disabled. The selected SDK release is `0.4.8` alpha, the public commit on the SDK's `main` line that `cmake/NeoGraphSchemaProvider.cmake` pins, interface revision `7`, shared-library ABI revision `7`, with out-of-line capability checks; this is not a stable-interface claim. Install matching SDK components together. Its `libsp_*.so.7` generation is separate from NeoGraph's loader generation and from Python's `abi3` wheel tag.
 
 Interface 7 makes media typed: `sp::Media` replaces `sp::Image` in messages, outcomes and events. It also grows the request controls into each family's own types, and adds the non-chat endpoints and realtime sessions to the client. Public layouts change throughout, and NeoGraph's handshakes require interface 7 with its `RequiredProvider` capabilities. Rebuild SDK consumers, NeoGraph and Python extensions together; earlier headers or libraries are not interchangeable with interface 7. Blocking wrappers continue rejecting SDK event-loop and callback-worker re-entry. Native archive v3 / `spna3` is unchanged. Portable JSON is a separate format with its own version: NeoGraph writes provider messages, provider outcomes and runtime history records in v3, and still reads their v2 records, whose bytes are kept. A v3 provider outcome adds media parts, citations, typed tool result content, the error reason and the served model. Canonical outcome usage adds optional `provider_cost` only when monetary metadata is present; absence-only historical records retain their original bytes and do not fabricate costs.
 
 Python exposes the typed provider contract, including prepared handles and immutable outcomes; there is no legacy completion shim. Install the extension and its matching libraries as one wheel. Do not replace a bundled NeoGraph or SDK library individually. Graph ChatMessage convenience values do not replace native ProviderMessage custody. See [Python binding](python-binding.md).
 
-The wheel bundles the seven matching SDK runtime shared libraries, including the curl-free wire layer, not the SDK's C++ headers or CMake package. C++ consumers install the SDK separately. Source resolution prefers an explicit `NEOGRAPH_SCHEMAPROVIDER_SOURCE_DIR`, then an installed package, then the public revision-pinned archive fallback. Set `NEOGRAPH_FETCH_SCHEMAPROVIDER=OFF` for an offline build with an installed SDK; provide its prefix through `CMAKE_PREFIX_PATH`.
+The wheel bundles the eight matching SDK runtime shared libraries (`core`, `json`, `descriptor`, `codecs`, `wire`, `grpc`, `transport`, `runtime`), including the curl-free wire layer and dependency-free `sp_grpc` client layer, not the SDK's C++ headers or CMake package. C++ consumers install the SDK separately. Source resolution prefers an explicit `NEOGRAPH_SCHEMAPROVIDER_SOURCE_DIR`, then an installed package, then the public revision-pinned archive fallback. Set `NEOGRAPH_FETCH_SCHEMAPROVIDER=OFF` for an offline build with an installed SDK; provide its prefix through `CMAKE_PREFIX_PATH`.
 
 ## Installed names and platform limits
 
@@ -49,3 +49,12 @@ WASM runtime integration is not established. A wheel tag describes Python, ABI a
 ## Verifying an installation
 
 `python scripts/verify_ci.py install --work-dir <fresh-output> --jobs 2` runs the installed-consumer checks. Use `--shared`, `--core-only`, or `--program --quickjs` for the corresponding platform-supported consumer row. The driver works from a checkout or extracted sdist without Git or Bash.
+
+## Dynamic Plugin C ABI (`NEOGRAPH_PLUGIN_ABI_V1`)
+
+Custom dynamic libraries (`.so`, `.dylib`, `.dll`) loaded via `neograph::NativePlugin::load()` or Python `load_native_plugin()` bind through the pure-C v1 entry point `neograph_plugin_entry_v1` in `<neograph/plugin_abi.h>`:
+
+- Structs use 64-bit natural-aligned C99/C11 layouts and carry `abi_version` and `struct_size`. Hosts reject unsupported versions or truncated structs; v1 descriptor arrays (`nodes`, `tools`, `program_controls`) use the fixed v1 struct element stride.
+- No C++ exception or foreign panic may cross the C ABI boundary. Borrowed `neograph_plugin_byte_span_v1` inputs are valid only during the synchronous call; returned `neograph_plugin_owned_bytes_v1` buffers are copied by NeoGraph before invoking the plugin's allocator-domain `release` callback at most once.
+- When `expected_sha256` or `require_sha256` is configured, NeoGraph canonicalizes the file path and verifies the SHA-256 digest before `dlopen` (`RTLD_LOCAL`) or `LoadLibraryExW`.
+- NeoGraph retains a shared module lease across every registered node factory, compiled node instance, tool adapter, in-flight worker invocation, and `Program` native control binding, calling `plugin_destroy` and unloading the OS library only after all leases quiesce. WebAssembly hosts set `NATIVE_PLUGINS_AVAILABLE = false` and refuse with `NativePluginUnavailable`.

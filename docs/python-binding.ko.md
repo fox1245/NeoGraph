@@ -1,11 +1,11 @@
-<!-- neograph-i18n: source=docs/python-binding.md locale=ko source_sha256=9159bf051fe83a8536d0976c000f5c6fced1f0ddf37b63b1ea2d7f8ea6239af6 -->
+<!-- neograph-i18n: source=docs/python-binding.md locale=ko source_sha256=72df13b8e1d93364aea42f5f20399e60e1a7f2e824ca89fe1137e4b8be4bd78e -->
 # Python 바인딩
 
 **Languages:** [English](python-binding.md) | [한국어](python-binding.ko.md) | [日本語](python-binding.ja.md) | [简体中文](python-binding.zh-CN.md)
 
-`neograph-engine`은 같은 C++ 런타임을 pybind11로 감싼 Python 인터페이스입니다. wheel에는 Core, LLM, Program/QuickJS, MCP, SQLite 런타임 영속성(durability)이 켜져 있습니다. 소스에서 선택적으로 빌드하면 컴파일한 컴포넌트만 노출됩니다.
+`neograph-engine`은 같은 C++ 런타임을 pybind11로 감싼 Python 인터페이스입니다. wheel에는 Core, LLM, Program/QuickJS, MCP, 의존성 없는 `sp_grpc` 클라이언트(`neograph_engine.grpc`), 검증된 동적 네이티브 플러그인(`load_native_plugin`), SQLite 런타임 영속성(durability)이 켜져 있습니다. 소스에서 선택적으로 빌드하면 컴파일한 컴포넌트만 노출됩니다.
 
-이 가이드의 내용은 SchemaProvider SDK `0.4.7`(인터페이스 리비전 `7`, 공유 라이브러리 ABI 리비전 `7`)에 맞춰 빌드한 wheel이 있어야 실행됩니다. wheel에 함께 들어 있는 컴포넌트는 같이 설치해야 합니다. `complete`를 노출하는 이전 wheel은 provider 인터페이스가 달라서 아래의 타입 기반 예제를 실행할 수 없습니다.
+이 가이드의 내용은 SchemaProvider SDK `0.4.8`(인터페이스 리비전 `7`, 공유 라이브러리 ABI 리비전 `7`)에 맞춰 빌드한 wheel이 있어야 실행됩니다. wheel에 함께 들어 있는 컴포넌트는 같이 설치해야 합니다. `complete`를 노출하는 이전 wheel은 provider 인터페이스가 달라서 아래의 타입 기반 예제를 실행할 수 없습니다.
 
 ```bash
 pip install neograph-engine
@@ -933,9 +933,9 @@ LLM span 필드에는 승인(admission)된 모델, 선언한 temperature/출력 
 
 공개 패키지는 선택적 C++ 컴포넌트가 포함되었는지를 사실대로 표시합니다.
 
-- `_HAVE_PROGRAM`, `_HAVE_SQLITE`, `_HAVE_POSTGRES`, `_HAVE_MCP`, `_HAVE_A2A` 플래그
+- `_HAVE_PROGRAM`, `_HAVE_SQLITE`, `_HAVE_POSTGRES`, `_HAVE_MCP`, `_HAVE_A2A`, `_HAVE_GRPC` 플래그
 - 포함되지 않은 컴포넌트는 Python으로 흉내 내지 않고 아예 노출하지 않음
-- PyPI wheel은 Program/QuickJS, LLM, MCP, SQLite를 켜 두며, 소스 빌드는 CMake 옵션을 따름
+- PyPI wheel은 Program/QuickJS, LLM, MCP, SQLite, 의존성 없는 gRPC 클라이언트(`neograph_engine.grpc`), 동적 네이티브 플러그인(`load_native_plugin`)을 켜 두며, 소스 빌드는 CMake 옵션을 따름
 
 ## 테스트와 예제
 

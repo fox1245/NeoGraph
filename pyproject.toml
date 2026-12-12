@@ -5,7 +5,7 @@ build-backend = "scikit_build_core.build"
 
 [project]
 name = "neograph-engine"
-version = "0.17.0"
+version = "0.18.0"
 description = "C++ graph agent engine with Python bindings"
 readme = "README.md"
 requires-python = ">=3.9"
@@ -94,7 +94,10 @@ sdist.include = [
     "benchmarks/quickjs_performance_preregistration.json", "benchmarks/ci_ab_gates.json",
     "skills/neograph-harness-authoring/SKILL.md",
     "skills/neograph-harness-authoring/references/chat-template-proposals.md",
+    "skills/langgraph-to-neograph-migration/SKILL.md",
+    "skills/langgraph-to-neograph-migration/references/*.md",
     "scripts/verify_ci.py", "scripts/check_install_consumer.py",
+    "scripts/embed_grpc_bundle.py",
     "scripts/check_ci_benchmarks.py", "scripts/run_quickjs_performance.py", "scripts/run_ci_ab_gates.py",
     "scripts/audit_legacy_drain.py", "scripts/check_cross_repository_compatibility.py",
     "scripts/check_older_binary_compatibility.py",

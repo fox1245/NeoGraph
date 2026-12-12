@@ -163,7 +163,7 @@ def minimal_options():
     # Same explicit optional-component boundary used by the old install gate.
     return definitions(**{f"NEOGRAPH_BUILD_{name}": "OFF" for name in (
         "ASYNC", "LLM", "MCP", "MCP_HTTP_SERVER", "A2A", "ACP", "ACP_HTTP_SERVER", "UTIL",
-        "POSTGRES", "SQLITE", "GRPC", "PYBIND", "HARNESS_MCP_BINARY", "PROGRAM",
+        "POSTGRES", "SQLITE", "GRPC_CLIENT", "GRPC", "PYBIND", "HARNESS_MCP_BINARY", "PROGRAM",
     )}, NEOGRAPH_USE_LIBCURL="OFF")
 
 
@@ -559,8 +559,8 @@ def simple_native(args):
             NEOGRAPH_BUILD_ACP="OFF", NEOGRAPH_BUILD_POSTGRES="OFF", NEOGRAPH_BUILD_SQLITE="OFF",
             NEOGRAPH_USE_LIBCURL="OFF", NEOGRAPH_BUILD_EXAMPLES="OFF")
         configure(build, options)
-        build_targets(build, args.jobs, "neograph_grpc_graph_contract_tests")
-        ctest(build, args.jobs, "-R", "^neograph.grpc_graph_contract$")
+        build_targets(build, args.jobs, "neograph_grpc_graph_contract_tests", "neograph_grpc_client_tests")
+        ctest(build, args.jobs, "-R", "^neograph\\.(grpc_graph_contract|grpc_client)$")
     elif args.profile == "benchmark":
         require_platform("Linux")
         configure(build, definitions(CMAKE_BUILD_TYPE="Release", NEOGRAPH_BUILD_BENCHMARKS="ON",

@@ -24,6 +24,7 @@
 #include <neograph/graph/state.h>
 #include <neograph/graph/types.h>
 #include <neograph/json.h>
+#include <neograph/plugin.h>
 
 #include "../src/core/canonical_json.h"
 #include "../tests/fixtures/canonical_json_golden_vectors.h"
@@ -255,6 +256,23 @@ void check_native_plugin() {
     }
 }
 #endif
+
+void check_core_native_plugin() {
+    check(!neograph::NATIVE_PLUGINS_AVAILABLE,
+          "core-plugin: dynamic plugins are declared unavailable");
+    try {
+        static_cast<void>(neograph::NativePlugin::load("/tmp/nonexistent-plugin.so"));
+        check(false, "core-plugin: loading a dynamic plugin is refused", "load succeeded");
+    } catch (const neograph::NativePluginUnavailable& error) {
+        check(true, "core-plugin: loading a dynamic plugin is refused with NativePluginUnavailable");
+        check(dynamic_cast<const ConfigurationFailure*>(&error) != nullptr &&
+                  dynamic_cast<const std::runtime_error*>(&error) != nullptr,
+              "core-plugin: the refusal is a configuration failure, never retried");
+    } catch (const std::exception& error) {
+        check(false, "core-plugin: loading a dynamic plugin is refused with NativePluginUnavailable",
+              error.what());
+    }
+}
 
 #ifdef NEOGRAPH_WASM_CHECKS_LLM
 // A host that never runs: it declares itself pumped, queues what it is given and starts no request.
@@ -774,6 +792,7 @@ int main() {
     check_budget_on_the_in_memory_store();
     check_synchronous_store();
     check_budget_with_deadline();
+    check_core_native_plugin();
 #ifdef NEOGRAPH_WASM_CHECKS_SQLITE
     check_sqlite_checkpoint_store();
 #endif

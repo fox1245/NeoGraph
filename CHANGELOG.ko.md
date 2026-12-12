@@ -1,4 +1,4 @@
-<!-- neograph-i18n: source=CHANGELOG.md locale=ko source_sha256=139dbe704054ac1f4c74b15e227d754e261554f85ded6c48357ee13b94cd57f9 -->
+<!-- neograph-i18n: source=CHANGELOG.md locale=ko source_sha256=1bba920976937d9d20814714061c8292081622776eb1ef3b9205f915ec990613 -->
 # 변경 로그
 
 **Languages:** [English](CHANGELOG.md) | [한국어](CHANGELOG.ko.md) | [日本語](CHANGELOG.ja.md) | [简体中文](CHANGELOG.zh-CN.md)
@@ -13,7 +13,20 @@ NeoGraph에 대한 모든 주요 변경 사항은 이 파일에 기록됩니다.
 
 ## [Unreleased]
 
+## [0.18.0] - 2026-12-12
+
 ### 추가됨
+- **의존성 없는 `SchemaProvider::grpc` 클라이언트(`SchemaProvider` `0.4.8`) 및 Python `neograph_engine.grpc` 바인딩.**
+  - 고정된 `SchemaProvider` SDK를 `0.4.7`에서 `0.4.8`(`cmake/NeoGraphSchemaProvider.cmake` 커밋 `3fd5fa6b4f7f1d232979df3fe67da7a19c5d6147`, 인터페이스 리비전 `7` / 공유 ABI `7`, `sp_grpc` 추가)로 업그레이드했습니다. 이제 Python wheel에는 일치하는 SDK 런타임 공유 라이브러리 여덟 개(`core`, `json`, `descriptor`, `codecs`, `wire`, `grpc`, `transport`, `runtime`)가 모두 포함됩니다.
+  - `libgrpc++`나 `libprotobuf` 런타임 의존성 없이 `SchemaProvider::grpc`와 내장 NeoGraph 스키마 번들(`proto/neograph.grpc-bundle.json`, `scripts/embed_grpc_bundle.py`) 위에서 동작하는 상시 사용 가능한 `neograph::grpc_client` CMake 타겟(`neograph::grpc` 네임스페이스: `GrpcGraphClient`, `GrpcRemoteTool`, `GrpcTool`, `GrpcCheckpointStore`, `GrpcClientOptions`, `GrpcToolConfig`, `GrpcToolJsonOptions`, `GrpcWireMode`)을 추가했습니다. 선택적 `libgrpc++` 인바운드 서버(`make_graph_service`, `run_server`, `make_tool_service`, `run_tool_server`, `make_checkpoint_service`, `run_checkpoint_server`)는 계속 `NEOGRAPH_BUILD_GRPC=ON` 뒤에 유지됩니다.
+  - 배포되는 wheel과 `NEOGRAPH_BUILD_PYBIND=ON` 소스 빌드에서 Python `neograph_engine.grpc` 하위 모듈(및 `neograph_engine` 최상위 재내보내기)을 노출했습니다.
+- **Core, Program, Python용 통합 순수 C 동적 네이티브 플러그인 로더(`NEOGRAPH_PLUGIN_ABI_V1`).**
+  - [`<neograph/plugin_abi.h>`](include/neograph/plugin_abi.h)(`neograph_plugin_entry_v1`, `NEOGRAPH_PLUGIN_ABI_V1`, `abi_version`과 `struct_size`를 갖춘 64비트 자연 정렬 C99/C11 v1 구조체), `<neograph/plugin.h>`(`neograph::NativePlugin`, `neograph::NativePluginTool`, `NativePluginOptions`, `NativePluginInfo`, `NativePluginNodeInfo`, `NativePluginToolInfo`, `NativePluginUnavailable`, `NATIVE_PLUGINS_AVAILABLE`), `<neograph/program/native_plugin.h>`(`TrustedNative` Program용 `load_plugin_native_control`, `make_plugin_native_manifest`)를 추가했습니다. 호스트는 `RTLD_LOCAL` `dlopen` / `LoadLibraryExW` 이전에 정규화된 파일 경로와 선택/필수 SHA-256 다이제스트를 검증하고, 팩토리·컴파일된 노드·도구·실행 중 워커 호출·Program 바인딩 전반에서 공유 모듈 리스를 유지하며, `CancelToken` 기반 협력적 취소를 전파합니다.
+  - Python `load_native_plugin`, `NativePlugin`, `NativePluginTool`, `NativePluginOptions`, `NativePluginInfo`, `NativePluginNodeInfo`, `NativePluginToolInfo`, `NativePluginUnavailable`, `NATIVE_PLUGINS_AVAILABLE`, `NATIVE_PLUGIN_ABI_VERSION`, `NATIVE_PLUGIN_ENTRY_SYMBOL`을 노출했습니다(`NATIVE_PLUGINS_AVAILABLE`는 WebAssembly에서 `False`이며 `NativePluginUnavailable`로 fail closed 합니다).
+  - C++20([`examples/native_plugins/cpp_plugin/plugin.cpp`](examples/native_plugins/cpp_plugin/plugin.cpp)) 및 무의존성 Rust `cdylib`([`examples/native_plugins/rust_plugin/src/lib.rs`](examples/native_plugins/rust_plugin/src/lib.rs)) 템플릿을 추가하고, 4개 언어 [`examples/native_plugins/README.md`](examples/native_plugins/README.md) 및 [`docs/ABI_POLICY.md`](docs/ABI_POLICY.md) C ABI v1 계약을 함께 문서화했습니다.
+- **공식 LangGraph-to-NeoGraph 마이그레이션 `Skill` 및 4개 언어 마이그레이션 가이드.**
+  - 4개의 모듈형 레퍼런스 플레이북(`concept-mapping`, `python-migration`, `native-and-program-migration`, `gotchas-and-parity-checklist`, 각 EN/KO/JA/ZH-CN)을 갖춘 점진적 공개(Progressive Disclosure) 에이전트 `Skill` [`skills/langgraph-to-neograph-migration/SKILL.md`](skills/langgraph-to-neograph-migration/SKILL.md)를 추가하고 `pyproject.toml`을 통해 Python 소스 배포판(sdist)에 포함했습니다.
+  - 한국어·일본어·간체 중국어 번역을 포함한 [`docs/langgraph-migration.md`](docs/langgraph-migration.md)를 추가하고 [`docs/README.md`](docs/README.md)와 [`README.md`](README.md)에 색인했습니다.
 - **4개 엔진 불변량 표면에 대한 Python 바인딩 동등성 지원.**
   - **Program 부작용 조정(Reconciliation):** `LocalProgramHost.reconcile(...)` 및 `reconcile_async(...)`, `ProgramEffectIdempotency`, `ProgramEffectReconciliation`(`None_`, `Completed`, `Failed`, `Unknown`), 그리고 `ProgramPendingEffect` 속성(`idempotency`, `reconciliation`, `reconciled_result`, `core_node`, `core_interrupt_value`).
   - **PostgreSQL Program 영속성:** `NEOGRAPH_BUILD_POSTGRES=ON`으로 빌드할 때 `PostgresProgramStore`(`PostgreSQLProgramStore`), `PostgresProgramTransitionStore`(`PostgreSQLProgramTransitionStore`), 및 `LocalProgramHost(..., postgres_connection_string=...)`(`sqlite_directory`와 상호 배타적).

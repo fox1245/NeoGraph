@@ -1,8 +1,8 @@
-<!-- neograph-i18n: source=README.md locale=ko source_sha256=0f8c37fe8769283f227b104597d05522f0e912416deefdbb0e54626f8ebb4c95 -->
+<!-- neograph-i18n: source=README.md locale=ko source_sha256=bef94f96d3bbb7c97adc1c41a10aac677ac33c7d68e01126cb1da260dbb2627d -->
 # NeoGraph
 
 [![CI](https://github.com/fox1245/NeoGraph/actions/workflows/ci.yml/badge.svg)](https://github.com/fox1245/NeoGraph/actions/workflows/ci.yml)
-[![Docs](https://img.shields.io/badge/docs-Doxygen%200.17.0-blue)](https://fox1245.github.io/NeoGraph/)
+[![Docs](https://img.shields.io/badge/docs-Doxygen%200.18.0-blue)](https://fox1245.github.io/NeoGraph/)
 [![PyPI](https://img.shields.io/pypi/v/neograph-engine)](https://pypi.org/project/neograph-engine/)
 [![Python](https://img.shields.io/badge/python-3.9%E2%80%933.14-blue)](pyproject.toml)
 [![C++20](https://img.shields.io/badge/C%2B%2B-20-blue)](CMakeLists.txt)
@@ -10,16 +10,16 @@
 
 **Languages:** [English](README.md) | [한국어](README.ko.md) | [日本語](README.ja.md) | [简体中文](README.zh-CN.md)
 
-NeoGraph `0.17.0`은 상태 유지 그래프 워크플로 엔진과 내구성 있는 에이전트 프로그램 런타임을 제공하는 C++20 라이브러리("C++용 LangGraph")이며, 선택적 Python(`3.9–3.14`) 및 Emscripten WebAssembly 바인딩을 지원합니다. 전체 C++ 헤더 문서는 자동 생성된 [API 레퍼런스](https://fox1245.github.io/NeoGraph/)에서 확인할 수 있습니다.
+NeoGraph `0.18.0`은 상태 유지 그래프 워크플로 엔진과 내구성 있는 에이전트 프로그램 런타임을 제공하는 C++20 라이브러리("C++용 LangGraph")이며, 선택적 Python(`3.9–3.14`) 및 Emscripten WebAssembly 바인딩을 지원합니다. 전체 C++ 헤더 문서는 자동 생성된 [API 레퍼런스](https://fox1245.github.io/NeoGraph/)에서 확인할 수 있습니다.
 
 ## 개요
 
-NeoGraph는 결정적 슈퍼스텝 그래프 실행(`neograph::graph`), 내구성 있는 JavaScript/네이티브 제어 프로그램(`neograph::program`), 그리고 타입 기반 외부 LLM provider 계약(`SchemaProvider` `0.4.7`)을 명확히 분리합니다.
+NeoGraph는 결정적 슈퍼스텝 그래프 실행(`neograph::graph`), 내구성 있는 JavaScript/네이티브 제어 프로그램(`neograph::program`), 그리고 타입 기반 외부 LLM provider 계약(`SchemaProvider` `0.4.8`)을 명확히 분리합니다.
 
-- **상태 유지 그래프 실행 (`neograph::graph`)**: 타입이 있는 채널과 리듀서(`StableFirst` 포함) 위의 Pregel 스타일 병렬 슈퍼스텝, 동적 `Send` 팬아웃, `Command` 라우팅, 인터럽트 및 HITL 재개, `CheckpointDurability` (`PerStep` 및 `AtBarriers`), 타임트래블 리플레이를 지원합니다.
+- **상태 유지 그래프 실행 (`neograph::graph`)**: 타입이 있는 채널과 리듀서(`StableFirst` 포함) 위의 Pregel 스타일 병렬 슈퍼스텝, 동적 `Send` 팬아웃, `Command` 라우팅, 인터럽트 및 HITL 재개, `CheckpointDurability` (`PerStep` 및 `AtBarriers`), 타임트래블 리플레이, 그리고 검증된 `NEOGRAPH_PLUGIN_ABI_V1` 동적 네이티브 플러그인(`NativePlugin` / `load_native_plugin`)을 지원합니다.
 - **내구성 있는 Storage v3 및 RefCAS**: In-Memory, SQLite(호스트 `3.35+` / Linux wheel 내장 `3.54.1`), PostgreSQL `16+`, Emscripten WebAssembly 저장소(`SQLite NODEFS`, `PGlite`) 전반에 걸쳐 Record Format v3 봉투와 포함된 `Zstd 1.6.0`으로 압축된 콘텐츠 주소 기반 공유 blob(`RefCAS`)을 지원합니다.
-- **내구성 있는 ProgramRuntime (`neograph::program`)**: `ProgramStore`와 `ProgramTransitionStore`의 원자적 비교-게시(CAS), 리스 펜싱 및 `reconnect()`, `fork()`, `GateEvaluator`, 자식 합성 게이트웨이(`proposal -> compile -> admit -> publish`), `ProviderCallBroker` 통화 마이크로유닛 홀드/티어, `ProgramEventSink` 아웃박스로 뒷받침되는 샌드박스 QuickJS ES2023 `define()` + `main()` 실행을 제공합니다.
-- **타입 기반 Provider 및 에이전트 프로토콜**: `SchemaProvider` SDK `0.4.7`(인터페이스 리비전 7 / 공유 ABI 7, `spna3`), `neojson v0.1.0`, `neomcp v0.4.0`(MCP `2025-11-25`..`2024-11-05` HTTP/stdio), A2A 클라이언트/서버, ACP 서버, 선택적 gRPC, 독립형 Asio `1.38.2` + `cpp-httplib 0.67.0` 비동기 코루틴을 통합합니다.
+- **내구성 있는 ProgramRuntime (`neograph::program`)**: `ProgramStore`와 `ProgramTransitionStore`의 원자적 비교-게시(CAS), 리스 펜싱 및 `reconnect()`, `fork()`, `GateEvaluator`, 자식 합성 게이트웨이(`proposal -> compile -> admit -> publish`), `ProviderCallBroker` 통화 마이크로유닛 홀드/티어, `ProgramEventSink` 아웃박스로 뒷받침되는 샌드박스 QuickJS ES2023 `define()` + `main()` 실행(및 `TrustedNative` C ABI 플러그인 바인딩)을 제공합니다.
+- **타입 기반 Provider 및 에이전트 프로토콜**: `SchemaProvider` SDK `0.4.8`(인터페이스 리비전 7 / 공유 ABI 7, `spna3`, `sp_grpc`), `neojson v0.1.0`, `neomcp v0.4.0`(MCP `2025-11-25`..`2024-11-05` HTTP/stdio), A2A 클라이언트/서버, ACP 서버, 의존성 없는 스키마 기반 gRPC 클라이언트(`neograph::grpc_client` / `neograph_engine.grpc`)와 선택적 `libgrpc++` 인바운드 서버, 독립형 Asio `1.38.2` + `cpp-httplib 0.67.0` 비동기 코루틴을 통합합니다.
 - **선택적 CI 게이팅**: `scripts/check_ci_relevance.py`는 문서 또는 패키징 메타데이터만 수정된 풀 리퀘스트에서 무거운 네이티브·wheel·프로토콜 상호운용성 스위트를 자동으로 건너뛰며, 빌드·의존성·버전 변경 시에는 fail-closed 원칙으로 전체 검증을 수행합니다.
 
 <a id="core-and-programruntime"></a>
@@ -29,16 +29,16 @@ NeoGraph는 그래프 상태 실행과 내구성 있는 프로그램 오케스�
 
 | 계층 | 네임스페이스 / 모듈 | 핵심 책임 |
 |---|---|---|
-| **Core** | `neograph::graph` (`GraphEngine`) | 컴파일된 그래프 토폴로지 검증, 타입 채널 및 리듀서(`StableFirst`), 결정적 슈퍼스텝, `Send` / `Command`, 인터럽트/재개, 단계별 체크포인트(`PerStep` / `AtBarriers`), `ProviderCallBroker` |
+| **Core** | `neograph::graph` (`GraphEngine`) | 컴파일된 그래프 토폴로지 검증, 타입 채널 및 리듀서(`StableFirst`), 결정적 슈퍼스텝, `Send` / `Command`, 인터럽트/재개, 단계별 체크포인트(`PerStep` / `AtBarriers`), `ProviderCallBroker`, `NativePlugin` C ABI v1 |
 | **ProgramRuntime** | `neograph::program` (`ProgramHost`, QuickJS) | 승인된 `ProgramVersion` 컴파일, QuickJS ES2023 `define()` / `main()`, 원자적 CAS 저널 전환, 리스 및 `reconnect()`, `fork()`, `GateEvaluator`, 자식 합성 게이트웨이, `ProgramEventSink` |
 | **Storage v3 & 코덱** | `Record Format v3`, `RefCAS`, `Zstd 1.6.0` | 불변 format-v3 봉투, 중복 제거된 `RefCAS` 공유 blob, In-Memory·SQLite·PostgreSQL `16+` 및 WASM JS 호스트 어댑터(`NODEFS`, `PGlite`) 기반 체크포인트/전환 영속화 |
-| **Provider & 프로토콜** | `neograph::llm`, `mcp`, `a2a`, `acp`, `grpc` | `SchemaProvider` `0.4.7` 타입 기반 `ProviderOutcome` 계약, OpenRouter 라우팅, Responses 보존, `neomcp v0.4.0` MCP 클라이언트/서버, A2A, ACP, 선택적 gRPC |
+| **Provider & 프로토콜** | `neograph::llm`, `mcp`, `a2a`, `acp`, `grpc` | `SchemaProvider` `0.4.8` 타입 기반 `ProviderOutcome` 계약, OpenRouter 라우팅, Responses 보존, `neomcp v0.4.0` MCP 클라이언트/서버, A2A, ACP, `sp_grpc` gRPC 클라이언트 및 선택적 `libgrpc++` 서버 |
 
 ## 아키텍처
 
-두 아키텍처 다이어그램은 NeoGraph `0.17.0`의 모듈 계층 구조, 저장소/프로토콜 바인딩, 고정된 외부 의존성, 그리고 종단 간 `Program` 실행 수명 주기를 보여줍니다. 청록색(Teal) 상자는 진입 표면과 저장소 백엔드를, 파란색(Blue)은 Core 엔진·기반 계층·복구 컴포넌트를, 보라색(Purple)은 `ProgramRuntime`과 수명 주기 전환을, 회색(Grey) 상자는 NeoGraph 외부의 고정 의존성을 나타냅니다. 원본은 [`docs/images/architecture-map.tex`](docs/images/architecture-map.tex)에서 생성되었습니다.
+두 아키텍처 다이어그램은 NeoGraph `0.18.0`의 모듈 계층 구조, 저장소/프로토콜 바인딩, 고정된 외부 의존성, 그리고 종단 간 `Program` 실행 수명 주기를 보여줍니다. 청록색(Teal) 상자는 진입 표면과 저장소 백엔드를, 파란색(Blue)은 Core 엔진·기반 계층·복구 컴포넌트를, 보라색(Purple)은 `ProgramRuntime`과 수명 주기 전환을, 회색(Grey) 상자는 NeoGraph 외부의 고정 의존성을 나타냅니다. 원본은 [`docs/images/architecture-map.tex`](docs/images/architecture-map.tex)에서 생성되었습니다.
 
-![NeoGraph 0.17.0 모듈, 실행 스택, 저장소 및 외부 의존성](docs/images/architecture-map-1.svg)
+![NeoGraph 0.18.0 모듈, 실행 스택, 저장소 및 외부 의존성](docs/images/architecture-map-1.svg)
 
 ![Program 실행 수명 주기: 승인, 실행, 전환, 자식 합성 및 복구](docs/images/architecture-map-2.svg)
 
@@ -109,7 +109,7 @@ cmake --build build -j
 ctest --test-dir build --output-on-failure
 ```
 
-고정된 GitHub archive를 내려받지 않는 폐쇄망/오프라인 빌드에서는 `$SDK_PREFIX`에 `SchemaProvider` (`0.4.7`)를 먼저 설치하고 `neojson` (`v0.1.0`)과 `neomcp` (`v0.4.0`)의 로컬 체크아웃 경로를 지정합니다.
+고정된 GitHub archive를 내려받지 않는 폐쇄망/오프라인 빌드에서는 `$SDK_PREFIX`에 `SchemaProvider` (`0.4.8`)를 먼저 설치하고 `neojson` (`v0.1.0`)과 `neomcp` (`v0.4.0`)의 로컬 체크아웃 경로를 지정합니다.
 
 ```bash
 cmake -S . -B build \
@@ -136,7 +136,7 @@ cmake --build build -j
 | `NEOGRAPH_BUILD_MCP_CLIENT` / `NEOGRAPH_BUILD_MCP_SERVER` | `ON` / `ON` | `neomcp` 기반 MCP 클라이언트(`libcurl 8.5+`) 및 로컬 MCP 서버 빌드 |
 | `NEOGRAPH_BUILD_A2A` / `NEOGRAPH_BUILD_ACP` | `ON` / `ON` | `neograph::a2a` 및 `neograph::acp` 프로토콜 어댑터와 서버 빌드 |
 | `NEOGRAPH_BUILD_POSTGRES` / `NEOGRAPH_BUILD_SQLITE` | `ON` / `ON` | PostgreSQL `16+` (`libpq`) 및 SQLite `3.35+` 영속 저장소 활성화 |
-| `NEOGRAPH_BUILD_PYBIND` / `NEOGRAPH_BUILD_GRPC` | `OFF` / `OFF` | `pybind11 3.1.0` Python 모듈 및 선택적 `gRPC` 서비스 빌드 |
+| `NEOGRAPH_BUILD_PYBIND` / `NEOGRAPH_BUILD_GRPC_CLIENT` / `NEOGRAPH_BUILD_GRPC` | `OFF` / `ON` / `OFF` | `pybind11 3.1.0` Python 모듈, 의존성 없는 `sp_grpc` gRPC 클라이언트 및 선택적 `libgrpc++` gRPC 서버 빌드 |
 | `NEOGRAPH_FETCH_SCHEMAPROVIDER` / `_NEOJSON` / `_NEOMCP` | `ON` | 명시적 `*_SOURCE_DIR` / `find_package`가 없을 때 리비전 고정 archive 내려받기 |
 
 저장소는 `--work-dir`와 `--jobs`를 명시해 로컬 및 CI 검증 게이트를 그대로 재현할 수 있는 [scripts/verify_ci.py](scripts/verify_ci.py)도 제공합니다.
@@ -162,6 +162,7 @@ python3 scripts/verify_ci.py native-linux --work-dir build-ci --jobs auto
 | [Doxygen C++ API 레퍼런스](https://fox1245.github.io/NeoGraph/) | GitHub Pages에 호스팅되는 자동 생성 C++ 헤더 레퍼런스 |
 | [docs/README.md](docs/README.md) | 아키텍처, 프로토콜, 레퍼런스 및 운영 문서 전체 색인 |
 | [docs/concepts.md](docs/concepts.md) | Core 채널, 리듀서, 엣지, `Send`, `Command` 및 체크포인트 |
+| [docs/langgraph-migration.md](docs/langgraph-migration.md) | LangGraph-to-NeoGraph 마이그레이션 가이드 및 점진적 공개 에이전트 `Skill` |
 | [docs/program-guide.md](docs/program-guide.md) | QuickJS ES2023 Program, 전환, 리스, 포크 및 복구 |
 | [docs/python-binding.md](docs/python-binding.md) | Python `SchemaProvider`, 타입 메시지, `GraphEngine` 및 `LocalProgramHost` |
 | [docs/mcp.md](docs/mcp.md) | MCP 클라이언트·서버 설정, 협상 리비전 및 적합성 검증 |
@@ -171,6 +172,7 @@ python3 scripts/verify_ci.py native-linux --work-dir build-ci --jobs auto
 | [docs/ABI_POLICY.md](docs/ABI_POLICY.md) | ABI 호환성, 공유 라이브러리 세대 및 플랫폼 지원 범위 |
 | [docs/troubleshooting.md](docs/troubleshooting.md) | 오프라인 CMake 플래그, 플랫폼/WASM 범위 및 런타임 진단 |
 | [examples/README.md](examples/README.md) | C++ 예제 프로그램 모음 |
+| [examples/native_plugins/README.md](examples/native_plugins/README.md) | 네이티브 C ABI v1 동적 플러그인 템플릿 (C++, Rust `cdylib`) |
 | [bindings/python/examples/README.md](bindings/python/examples/README.md) | Python 타입 기반 provider, 그래프 및 쿡북 예제 |
 | [benchmarks/README.md](benchmarks/README.md) | 벤치마크 스위트, A/B 게이트 방법론 및 러너 보정 |
 | [CHANGELOG.md](CHANGELOG.md) | 릴리스 이력 및 변경 로그 |

@@ -1,4 +1,4 @@
-<!-- neograph-i18n: source=docs/ABI_POLICY.md locale=zh-CN source_sha256=8ecef231202ae4181bb9f3941315bc0cbad9a3479be046eec725eb17321d4f16 -->
+<!-- neograph-i18n: source=docs/ABI_POLICY.md locale=zh-CN source_sha256=d232c1aedada806ad952121b11b2fdc5e784cd97794eaeb9c88ac43a79a844f7 -->
 # 二进制兼容性策略
 
 **Languages:** [English](ABI_POLICY.md) | [한국어](ABI_POLICY.ko.md) | [日本語](ABI_POLICY.ja.md) | [简体中文](ABI_POLICY.zh-CN.md)
@@ -33,13 +33,13 @@ CheckpointStore 为了显式的适配器迁移而保留旧的布局。同步的�
 
 ## SDK 与 Python 的边界
 
-即使禁用了 LLM 节点，Core 仍然需要外部的 `SchemaProvider::runtime`。选定的 SDK 版本是 `0.4.7` alpha，公开的 SDK `main` 分支上由 `cmake/NeoGraphSchemaProvider.cmake` 固定的提交，接口修订版 `7`，共享库 ABI 修订版 `7`，并带有非内联的 capability 检查；这不表示接口已稳定。请把匹配的 SDK 组件一起安装。它的 `libsp_*.so.7` 代数，与 NeoGraph 的加载器代数、Python 的 `abi3` wheel 标签，都是各自独立的。
+即使禁用了 LLM 节点，Core 仍然需要外部的 `SchemaProvider::runtime`。选定的 SDK 版本是 `0.4.8` alpha，公开的 SDK `main` 分支上由 `cmake/NeoGraphSchemaProvider.cmake` 固定的提交，接口修订版 `7`，共享库 ABI 修订版 `7`，并带有非内联的 capability 检查；这不表示接口已稳定。请把匹配的 SDK 组件一起安装。它的 `libsp_*.so.7` 代数，与 NeoGraph 的加载器代数、Python 的 `abi3` wheel 标签，都是各自独立的。
 
 接口 7 让媒体带上类型：在消息、outcome 和事件中，`sp::Media` 取代了 `sp::Image`。它还把请求控制扩展为各 family 自己的类型，并给客户端增加了非聊天端点和实时会话。公共布局全面改变，NeoGraph 的握手要求接口 7 及其 `RequiredProvider` 的 capability。SDK 的使用方、NeoGraph 和 Python 扩展要一起重新构建；更早的头文件或库与接口 7 不能互换。阻塞式包装器仍然拒绝从 SDK 的事件循环和回调 worker 中重入。native archive v3 / `spna3` 保持不变。可移植 JSON 是版本独立的另一种格式：NeoGraph 以 v3 写出 provider 消息、provider outcome 和 runtime history record，并仍可读取它们的 v2 记录，且保留其字节。v3 的 provider outcome 增加了媒体部件、引用、带类型的工具结果内容、错误原因和实际响应的模型。规范的 outcome usage，只有在存在金额元数据时才增加可选的 `provider_cost`；只是缺失该字段的历史记录保留原有字节，不会伪造成本。
 
 Python 暴露了带类型的 provider 契约，包括已准备的句柄和不可变的 outcome；没有保留旧的 completion 兼容层。扩展和与之匹配的库要作为同一个 wheel 安装。不要单独替换捆绑在其中的某个 NeoGraph 或 SDK 库。图使用的 ChatMessage 便捷值，不能替代 native ProviderMessage 的托管。参见 [Python 绑定](python-binding.md)。
 
-wheel 捆绑了七个与之匹配的 SDK 运行时共享库（包括不依赖 curl 的 wire 层），但不含 SDK 的 C++ 头文件和 CMake 包。C++ 使用方需要另行安装 SDK。查找 SDK 源码的顺序是：优先使用显式指定的 `NEOGRAPH_SCHEMAPROVIDER_SOURCE_DIR`，其次是已安装的包，最后是公开的、固定了修订版本的归档。使用已安装的 SDK 做离线构建时，设置 `NEOGRAPH_FETCH_SCHEMAPROVIDER=OFF`，并通过 `CMAKE_PREFIX_PATH` 给出它的前缀。
+wheel 捆绑了八个与之匹配的 SDK 运行时共享库（`core`、`json`、`descriptor`、`codecs`、`wire`、`grpc`、`transport`、`runtime`，包括不依赖 curl 的 wire 层与无依赖 `sp_grpc` 客户端层），但不含 SDK 的 C++ 头文件和 CMake 包。C++ 使用方需要另行安装 SDK。查找 SDK 源码的顺序是：优先使用显式指定的 `NEOGRAPH_SCHEMAPROVIDER_SOURCE_DIR`，其次是已安装的包，最后是公开的、固定了修订版本的归档。使用已安装的 SDK 做离线构建时，设置 `NEOGRAPH_FETCH_SCHEMAPROVIDER=OFF`，并通过 `CMAKE_PREFIX_PATH` 给出它的前缀。
 
 ## 安装后的名称与平台限制
 
@@ -50,3 +50,12 @@ WASM 上的运行时集成尚未确立。wheel 标签只描述 Python/ABI/平台
 ## 安装验证
 
 `python scripts/verify_ci.py install --work-dir <fresh-output> --jobs 2` 运行对已安装使用方的检查。选用对应的、该平台支持的使用方配置时，加上 `--shared`、`--core-only` 或 `--program --quickjs`。这个驱动脚本可以在源码检出或解压后的 sdist 中运行，不需要 Git 或 Bash。
+
+## 动态插件 C ABI (`NEOGRAPH_PLUGIN_ABI_V1`)
+
+通过 `neograph::NativePlugin::load()` 或 Python `load_native_plugin()` 加载的动态库（`.so`、`.dylib`、`.dll`）统一通过 `<neograph/plugin_abi.h>` 中定义的纯 C v1 入口 `neograph_plugin_entry_v1` 接入：
+
+- 所有结构体均采用 64 位自然对齐的 C99/C11 布局，并携带 `abi_version` 与 `struct_size`。宿主会拒绝不支持的 ABI 版本或截断的结构体；v1 描述符数组（`nodes`、`tools`、`program_controls`）使用固定的 v1 结构体步长。
+- 不允许任何 C++ 异常或外部 panic 跨越 C ABI 边界。借用视图（`neograph_plugin_byte_span_v1`）仅在同步回调期间有效；插件返回的自有输出缓冲区（`neograph_plugin_owned_bytes_v1`）会先由 NeoGraph 复制，随后最多调用一次插件分配器域中的 `release` 回调释放。
+- 当配置了 `expected_sha256` 或 `require_sha256` 时，NeoGraph 会先规范化路径并在调用 `dlopen`（`RTLD_LOCAL`）或 `LoadLibraryExW` 之前校验 SHA-256 摘要。
+- NeoGraph 会在节点工厂、已编译节点实例、工具适配器、在途工作线程调用以及 `Program` 原生控制绑定之间持有共享模块租约，仅在所有租约全部结束后才调用 `plugin_destroy` 并卸载 OS 动态库。在 WebAssembly 宿主上，`NATIVE_PLUGINS_AVAILABLE = false` 且加载调用会以 `NativePluginUnavailable` 拒绝。

@@ -1,4 +1,4 @@
-<!-- neograph-i18n: source=CHANGELOG.md locale=zh-CN source_sha256=139dbe704054ac1f4c74b15e227d754e261554f85ded6c48357ee13b94cd57f9 -->
+<!-- neograph-i18n: source=CHANGELOG.md locale=zh-CN source_sha256=1bba920976937d9d20814714061c8292081622776eb1ef3b9205f915ec990613 -->
 # 变更日志
 
 **Languages:** [English](CHANGELOG.md) | [한국어](CHANGELOG.ko.md) | [日本語](CHANGELOG.ja.md) | [简体中文](CHANGELOG.zh-CN.md)
@@ -13,7 +13,20 @@ NeoGraph 的所有显著变更均记录在本文件中。
 
 ## [未发布]
 
+## [0.18.0] - 2026-12-12
+
 ### 已添加
+- **无依赖 `SchemaProvider::grpc` 客户端（`SchemaProvider` `0.4.8`）与 Python `neograph_engine.grpc` 绑定。**
+  - 将固定的 `SchemaProvider` SDK 从 `0.4.7` 升级至 `0.4.8`（`cmake/NeoGraphSchemaProvider.cmake` 提交 `3fd5fa6b4f7f1d232979df3fe67da7a19c5d6147`，接口修订版 `7` / 共享 ABI `7`，新增 `sp_grpc`）。Python wheel 现已捆绑全部八个与之匹配的 SDK 运行时共享库（`core`、`json`、`descriptor`、`codecs`、`wire`、`grpc`、`transport`、`runtime`）。
+  - 新增无需 `libgrpc++` 或 `libprotobuf` 运行时依赖、基于 `SchemaProvider::grpc` 与嵌入式 NeoGraph schema bundle（`proto/neograph.grpc-bundle.json`、`scripts/embed_grpc_bundle.py`）且默认可用的 `neograph::grpc_client` CMake 目标（`neograph::grpc` 命名空间：`GrpcGraphClient`、`GrpcRemoteTool`、`GrpcTool`、`GrpcCheckpointStore`、`GrpcClientOptions`、`GrpcToolConfig`、`GrpcToolJsonOptions`、`GrpcWireMode`），同时将可选的 `libgrpc++` 入站服务端（`make_graph_service`、`run_server`、`make_tool_service`、`run_tool_server`、`make_checkpoint_service`、`run_checkpoint_server`）保留在 `NEOGRAPH_BUILD_GRPC=ON` 开关之后。
+  - 在分发的 wheel 与 `NEOGRAPH_BUILD_PYBIND=ON` 源码构建中公开了 Python `neograph_engine.grpc` 子模块（以及 `neograph_engine` 顶层重导出）。
+- **面向 Core、Program 与 Python 的统一纯 C 动态原生插件加载器（`NEOGRAPH_PLUGIN_ABI_V1`）。**
+  - 新增 [`<neograph/plugin_abi.h>`](include/neograph/plugin_abi.h)（`neograph_plugin_entry_v1`、`NEOGRAPH_PLUGIN_ABI_V1`、带有 `abi_version` 与 `struct_size` 的 64 位自然对齐 C99/C11 v1 结构体）、`<neograph/plugin.h>`（`neograph::NativePlugin`、`neograph::NativePluginTool`、`NativePluginOptions`、`NativePluginInfo`、`NativePluginNodeInfo`、`NativePluginToolInfo`、`NativePluginUnavailable`、`NATIVE_PLUGINS_AVAILABLE`）以及 `<neograph/program/native_plugin.h>`（面向 `TrustedNative` Program 的 `load_plugin_native_control`、`make_plugin_native_manifest`）。宿主会在 `RTLD_LOCAL` `dlopen` / `LoadLibraryExW` 之前规范化文件路径并校验可选或必选 SHA-256 摘要，在工厂、已编译节点、工具、运行中 worker 调用以及 Program 绑定之间保持共享模块租约，并传播协作式 `CancelToken` 取消信号。
+  - 公开了 Python 接口 `load_native_plugin`、`NativePlugin`、`NativePluginTool`、`NativePluginOptions`、`NativePluginInfo`、`NativePluginNodeInfo`、`NativePluginToolInfo`、`NativePluginUnavailable`、`NATIVE_PLUGINS_AVAILABLE`、`NATIVE_PLUGIN_ABI_VERSION` 与 `NATIVE_PLUGIN_ENTRY_SYMBOL`（WebAssembly 上 `NATIVE_PLUGINS_AVAILABLE` 为 `False`，并在调用时以 `NativePluginUnavailable` fail closed）。
+  - 新增 C++20（[`examples/native_plugins/cpp_plugin/plugin.cpp`](examples/native_plugins/cpp_plugin/plugin.cpp)）与零依赖 Rust `cdylib`（[`examples/native_plugins/rust_plugin/src/lib.rs`](examples/native_plugins/rust_plugin/src/lib.rs)）模板，以及四语版 [`examples/native_plugins/README.md`](examples/native_plugins/README.md) 与 [`docs/ABI_POLICY.md`](docs/ABI_POLICY.md) C ABI v1 契约文档。
+- **官方 LangGraph-to-NeoGraph 迁移 `Skill` 与四语版迁移指南。**
+  - 新增渐进式披露（Progressive Disclosure）智能体 `Skill` [`skills/langgraph-to-neograph-migration/SKILL.md`](skills/langgraph-to-neograph-migration/SKILL.md)，包含四个模块化参考手册（`concept-mapping`、`python-migration`、`native-and-program-migration`、`gotchas-and-parity-checklist`，均提供英/韩/日/简中四语版本），并通过 `pyproject.toml` 打包进 Python 源码分发包（sdist）。
+  - 新增 [`docs/langgraph-migration.md`](docs/langgraph-migration.md)（含韩文、日文与简体中文翻译），并在 [`docs/README.md`](docs/README.md) 与 [`README.md`](README.md) 中建立索引。
 - **四个引擎不变量接口的 Python 绑定对齐支持。**
   - **Program 副作用协调（Reconciliation）：** `LocalProgramHost.reconcile(...)` 与 `reconcile_async(...)`、`ProgramEffectIdempotency`、`ProgramEffectReconciliation`（`None_`、`Completed`、`Failed`、`Unknown`），以及 `ProgramPendingEffect` 属性（`idempotency`、`reconciliation`、`reconciled_result`、`core_node`、`core_interrupt_value`）。
   - **PostgreSQL 的 Program 持久化：** 在使用 `NEOGRAPH_BUILD_POSTGRES=ON` 构建时提供 `PostgresProgramStore`（`PostgreSQLProgramStore`）、`PostgresProgramTransitionStore`（`PostgreSQLProgramTransitionStore`）以及 `LocalProgramHost(..., postgres_connection_string=...)`（与 `sqlite_directory` 互斥）。
