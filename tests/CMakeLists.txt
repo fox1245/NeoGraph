@@ -987,6 +987,14 @@ function(neograph_discover_tests target)
             AND "${_ng_test_prefix}" STREQUAL ""
             AND NOT _ng_has_resource_lock)
             set(_ng_shard_count 4)
+            # A sharded program must not pass the sharding variables on to a copy of itself that
+            # a crash or restart test starts with its own --gtest_filter.
+            get_property(_ng_shard_isolated TARGET ${target} PROPERTY NEOGRAPH_SHARD_ENV_ISOLATION)
+            if(NOT _ng_shard_isolated)
+                target_sources(${target} PRIVATE
+                    ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/gtest_shard_env_isolation.cpp)
+                set_property(TARGET ${target} PROPERTY NEOGRAPH_SHARD_ENV_ISOLATION TRUE)
+            endif()
         endif()
 
         set(_ng_base_name "${_ng_test_prefix}${target}")
