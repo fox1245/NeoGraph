@@ -1,5 +1,5 @@
 name: CI
-# Fast PR and master gate: Linux runs sharded Release CTest + Python tests, Windows and macOS
+# Fast PR and master gate: Linux runs binary-mode Release CTest + Python tests, Windows and macOS
 # run PR-scoped CTest suites (full CTest on master push/dispatch), and linux-shared proves the
 # installed package is consumable. Heavier checks live in ci-extended.yml; packaging in wheels.yml.
 
@@ -99,19 +99,12 @@ jobs:
             echo "reason=event:${{ github.event_name }}" >> "$GITHUB_OUTPUT"
           fi
 
-  build-and-test-ctest:
-    name: build-and-test (${{ matrix.shard.id }})
+  build-and-test-linux:
+    name: build-and-test (linux)
     needs: changes
     if: needs.changes.outputs.run_native == 'true'
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
-    strategy:
-      fail-fast: false
-      matrix:
-        shard:
-          - {id: '1-3', spec: '1/3'}
-          - {id: '2-3', spec: '2/3'}
-          - {id: '3-3', spec: '3/3'}
+    timeout-minutes: 120
     services:
       postgres:
         image: postgres:16-alpine
@@ -148,17 +141,18 @@ jobs:
           export CCACHE_DIR="$HOME/.ccache"
           mkdir -p "$CCACHE_DIR"
           echo "CCACHE_DIR=$CCACHE_DIR" >> "$GITHUB_ENV"
+          echo "CCACHE_SLOPPINESS=pch_defines,time_macros,include_file_ctime,include_file_mtime" >> "$GITHUB_ENV"
           ccache --max-size=2G
           ccache --zero-stats
-      - name: Verify full Release CTest shard
+      - name: Verify Release CTest suite
         env:
           NEOGRAPH_TEST_POSTGRES_URL: postgresql://postgres:test@localhost:5432/neograph_test
-        run: python scripts/verify_ci.py native-linux --work-dir build-native --jobs auto --ccache --shard "ctest-${{ matrix.shard.spec }}"
+        run: python scripts/verify_ci.py native-linux --work-dir build-native --jobs auto --ccache --shard ctest ${{ github.event_name == 'pull_request' && '--scope pr' || '' }}
       - name: ccache stats
         if: always() && steps.ccache-config.outcome == 'success'
         run: ccache --show-stats
       - name: Save ccache
-        if: always() && matrix.shard.spec == '1/3' && steps.ccache-config.outcome == 'success' && steps.ccache-restore.outputs.cache-hit != 'true'
+        if: always() && steps.ccache-config.outcome == 'success' && steps.ccache-restore.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
           path: ~/.ccache
@@ -167,7 +161,7 @@ jobs:
         if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: ctest-logs-${{ matrix.shard.id }}
+          name: ctest-logs-linux
           path: build-native/build/Testing/Temporary/LastTest.log
           if-no-files-found: ignore
 
@@ -206,9 +200,9 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: ~/.ccache
-          key: ccache-${{ runner.os }}-py-${{ github.sha }}
+          key: ccache-py-${{ runner.os }}-${{ github.sha }}
           restore-keys: |
-            ccache-${{ runner.os }}-py-
+            ccache-py-${{ runner.os }}-
             ccache-${{ runner.os }}-
       - name: Configure ccache
         id: ccache-config
@@ -216,6 +210,7 @@ jobs:
           export CCACHE_DIR="$HOME/.ccache"
           mkdir -p "$CCACHE_DIR"
           echo "CCACHE_DIR=$CCACHE_DIR" >> "$GITHUB_ENV"
+          echo "CCACHE_SLOPPINESS=pch_defines,time_macros,include_file_ctime,include_file_mtime" >> "$GITHUB_ENV"
           ccache --max-size=2G
           ccache --zero-stats
       - name: Verify Python suite and both protocol persistence paths
@@ -230,13 +225,13 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: ~/.ccache
-          key: ccache-${{ runner.os }}-py-${{ github.sha }}
+          key: ccache-py-${{ runner.os }}-${{ github.sha }}
 
   build-macos:
     needs: changes
     if: needs.changes.outputs.run_native == 'true'
     runs-on: macos-26
-    timeout-minutes: 60
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -262,6 +257,7 @@ jobs:
           export CCACHE_DIR="$HOME/.ccache"
           mkdir -p "$CCACHE_DIR"
           echo "CCACHE_DIR=$CCACHE_DIR" >> "$GITHUB_ENV"
+          echo "CCACHE_SLOPPINESS=pch_defines,time_macros,include_file_ctime,include_file_mtime" >> "$GITHUB_ENV"
           ccache --max-size=2G
           ccache --zero-stats
       - name: Verify macOS all-backend build (PG build-only)
@@ -287,7 +283,7 @@ jobs:
     needs: changes
     if: needs.changes.outputs.run_native == 'true'
     runs-on: windows-2022
-    timeout-minutes: 60
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5

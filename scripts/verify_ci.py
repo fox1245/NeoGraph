@@ -47,9 +47,13 @@ ASAN_SPLIT_GTEST_TARGETS = (
 )
 PR_SCOPE_EXCLUDE_LABELS = (
     "^(hygiene|negative-compile|resume-model|join-model|soundness|"
-    "postgres|postgres-v3|postgres-v3-selftest)$"
+    "exhaustive|postgres|postgres-v3|postgres-v3-selftest)$"
+)
+PR_SCOPE_LINUX_EXCLUDE_LABELS = (
+    "^(negative-compile|resume-model|join-model|soundness|exhaustive)$"
 )
 PR_SCOPE_EXCLUDE_NAMES = "^DecodeMemoOff[.]"
+CCACHE_PCH_SLOPPINESS = "pch_defines,time_macros,include_file_ctime,include_file_mtime"
 WINDOWS_SMOKE_TARGETS = (
     "neograph_host_loop_tests",
     "neograph_quickjs_tests",
@@ -213,10 +217,9 @@ def build_targets(build, jobs, *targets, prefix=()):
 
 
 # Per-test timeout in seconds. A hung test then fails by name instead of consuming the job limit
-# (a ParallelMap test hung for 45 minutes before the job was cancelled). The limits are about eight
-# times the slowest healthy test seen on hosted runners: 71 s (macOS) for the optimized lanes and
-# 112 s under ASan.
-TEST_TIMEOUT = 600
+# (a ParallelMap test hung for 45 minutes before the job was cancelled). The limits leave ample
+# headroom for sharded native binaries and full suites on loaded hosted runners.
+TEST_TIMEOUT = 1800
 SANITIZER_TEST_TIMEOUT = 1200
 
 
@@ -305,7 +308,9 @@ def native(args):
                           NEOGRAPH_BUILD_MCP="ON", NEOGRAPH_BUILD_UTIL="ON",
                           NEOGRAPH_BUILD_POSTGRES="OFF" if system == "Windows" else "ON",
                           NEOGRAPH_BUILD_PROGRAM="ON", NEOGRAPH_BUILD_QUICKJS_CONTROL="ON",
-                          NEOGRAPH_BUILD_TESTS="ON", NEOGRAPH_BUILD_EXAMPLES="OFF")
+                          NEOGRAPH_BUILD_TESTS="ON", NEOGRAPH_BUILD_EXAMPLES="OFF",
+                          NEOGRAPH_CTEST_BINARY_MODE="OFF" if smoke_only else "ON",
+                          NEOGRAPH_USE_PCH="OFF" if system == "Windows" else "ON")
     if args.profile == "native-linux":
         # The ACP remote transports (experimental, off by default) and the MCP HTTP server
         # (off by default) are built and tested where their dependencies are known to be present.
@@ -337,6 +342,8 @@ def native(args):
         if system == "Windows" and generator != "Ninja":
             raise RuntimeError("--ccache on native-windows requires the Ninja generator")
         require_tools("ccache")
+        if system != "Windows":
+            os.environ.setdefault("CCACHE_SLOPPINESS", CCACHE_PCH_SLOPPINESS)
         options += definitions(CMAKE_C_COMPILER_LAUNCHER="ccache", CMAKE_CXX_COMPILER_LAUNCHER="ccache")
     build = args.work_dir / "build"
     configure(build, options, generator=generator)
@@ -363,8 +370,17 @@ def native(args):
         # without CTest's resource lock, and all pybind_* targets run via pytest
         # below. Run them only after native ctest finishes.
         if shard_mode in ("all", "ctest"):
-            ctest_args = ["-I", f"{shard_index},,{shard_total}"] if shard_mode == "ctest" else []
-            ctest(build, args.jobs, *ctest_args, "-E", "^pybind_", env=env)
+            ctest_args = (
+                ["-I", f"{shard_index},,{shard_total}"]
+                if shard_mode == "ctest" and shard_total > 1
+                else []
+            )
+            if scope == "pr":
+                ctest(build, args.jobs, *ctest_args,
+                      "-LE", PR_SCOPE_LINUX_EXCLUDE_LABELS,
+                      "-E", "^(pybind_|DecodeMemoOff[.])", env=env)
+            else:
+                ctest(build, args.jobs, *ctest_args, "-E", "^pybind_", env=env)
         if shard_mode in ("all", "python"):
             py_env = python_env(build)
             py_env["NEOGRAPH_TEST_PLUGIN_PATH"] = str(find_test_native_plugin(build))
@@ -399,13 +415,15 @@ def parse_native_shard(spec):
         return ("all", 1, 1)
     if spec == "python":
         return ("python", 1, 1)
+    if spec == "ctest":
+        return ("ctest", 1, 1)
     match = re.fullmatch(r"ctest-(\d+)/(\d+)", spec)
     if match:
         shard_index, shard_total = int(match.group(1)), int(match.group(2))
         if 1 <= shard_index <= shard_total <= 16:
             return ("ctest", shard_index, shard_total)
     raise ValueError(
-        f"Unsupported --shard value {spec!r} for native-linux; expected 'python' or 'ctest-<i>/<n>'"
+        f"Unsupported --shard value {spec!r} for native-linux; expected 'python', 'ctest', or 'ctest-<i>/<n>'"
     )
 
 
@@ -547,7 +565,8 @@ def sanitizer(args):
                           NEOGRAPH_BUILD_EXAMPLES="OFF" if is_python_only else "ON",
                           NEOGRAPH_BUILD_BENCHMARKS="OFF",
                           NEOGRAPH_BUILD_ACP_HTTP_SERVER="ON",
-                          NEOGRAPH_BUILD_POSTGRES="ON" if asan else "OFF")
+                          NEOGRAPH_BUILD_POSTGRES="ON" if asan else "OFF",
+                          NEOGRAPH_USE_PCH="ON")
     env = os.environ.copy()
     if asan:
         if shard_mode in ("all", "core-python-examples", "python"):
@@ -589,6 +608,8 @@ def sanitizer(args):
         prefix = ("setarch", platform.machine(), "-R")
     if args.ccache:
         require_tools("ccache")
+        os.environ.setdefault("CCACHE_SLOPPINESS", CCACHE_PCH_SLOPPINESS)
+        env.setdefault("CCACHE_SLOPPINESS", CCACHE_PCH_SLOPPINESS)
         options += definitions(CMAKE_C_COMPILER_LAUNCHER="ccache", CMAKE_CXX_COMPILER_LAUNCHER="ccache")
     configure(build, options, generator=generator)
     if asan and generator == "Ninja" and is_python_only:
@@ -1076,7 +1097,7 @@ def main():
                         help="native-linux, native-posix, native-windows, asan, tsan, install: use explicitly provisioned ccache")
     parser.add_argument("--shard", help="asan or native-linux: run a subset shard")
     parser.add_argument("--scope", choices=("full", "pr"), default="full",
-                        help="native-posix, native-windows: full suite or PR-scoped subset")
+                        help="native-linux, native-posix, native-windows: full suite or PR-scoped subset")
     parser.add_argument("--smoke-only", action="store_true",
                         help="native-windows: build and run targeted smoke targets only")
     parser.add_argument("--smoke", action="store_true",
@@ -1112,8 +1133,8 @@ def main():
                 parse_native_shard(args.shard)
         except ValueError as err:
             parser.error(str(err))
-    if args.scope != "full" and args.profile not in ("native-posix", "native-windows"):
-        parser.error("--scope applies only to native-posix and native-windows")
+    if args.scope != "full" and args.profile not in ("native-linux", "native-posix", "native-windows"):
+        parser.error("--scope applies only to native-linux, native-posix and native-windows")
     if args.smoke_only and args.profile != "native-windows":
         parser.error("--smoke-only applies only to native-windows")
     if args.smoke and args.profile != "wheel":

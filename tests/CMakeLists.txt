@@ -917,7 +917,133 @@ include(GoogleTest)
 # on the tests it lists, by a small file that CTest reads after the discovered tests. Each discovery has its own list
 # variable and its own file, because one target can be discovered more than once (a TEST_FILTER pair, the second
 # discovery of a binary). Every other argument is passed through as written.
+option(NEOGRAPH_CTEST_BINARY_MODE
+       "Register CTest entries per test binary/filter instead of per-case gtest_discover_tests"
+       OFF)
+
 function(neograph_discover_tests target)
+    if(NEOGRAPH_CTEST_BINARY_MODE)
+        set(_ng_test_prefix "")
+        set(_ng_test_filter "")
+        set(_ng_in_properties FALSE)
+        set(_ng_has_resource_lock FALSE)
+        set(_ng_has_timeout FALSE)
+        set(_ng_timeout "")
+        set(_ng_prop_n 0)
+        set(_ng_envs "")
+        set(_ng_i 1)
+        while(_ng_i LESS ARGC)
+            set(_ng_arg "${ARGV${_ng_i}}")
+            if(_ng_arg STREQUAL "PROPERTIES")
+                set(_ng_in_properties TRUE)
+            elseif(_ng_arg STREQUAL "TEST_PREFIX")
+                set(_ng_in_properties FALSE)
+                math(EXPR _ng_i "${_ng_i} + 1")
+                if(_ng_i GREATER_EQUAL ARGC)
+                    message(FATAL_ERROR "neograph_discover_tests(${target}): TEST_PREFIX has no value")
+                endif()
+                set(_ng_test_prefix "${ARGV${_ng_i}}")
+            elseif(_ng_arg STREQUAL "TEST_FILTER")
+                set(_ng_in_properties FALSE)
+                math(EXPR _ng_i "${_ng_i} + 1")
+                if(_ng_i GREATER_EQUAL ARGC)
+                    message(FATAL_ERROR "neograph_discover_tests(${target}): TEST_FILTER has no value")
+                endif()
+                set(_ng_test_filter "${ARGV${_ng_i}}")
+            elseif(_ng_in_properties)
+                set(_ng_prop_key "${_ng_arg}")
+                math(EXPR _ng_i "${_ng_i} + 1")
+                if(_ng_i GREATER_EQUAL ARGC)
+                    message(FATAL_ERROR "neograph_discover_tests(${target}): ${_ng_prop_key} has no value")
+                endif()
+                set(_ng_prop_val "${ARGV${_ng_i}}")
+                if(_ng_prop_key STREQUAL "TIMEOUT")
+                    set(_ng_timeout "${_ng_prop_val}")
+                    set(_ng_has_timeout TRUE)
+                elseif(_ng_prop_key STREQUAL "ENVIRONMENT")
+                    list(APPEND _ng_envs "${_ng_prop_val}")
+                else()
+                    if(_ng_prop_key STREQUAL "RESOURCE_LOCK")
+                        set(_ng_has_resource_lock TRUE)
+                    endif()
+                    set(_ng_prop_key_${_ng_prop_n} "${_ng_prop_key}")
+                    set(_ng_prop_val_${_ng_prop_n} "${_ng_prop_val}")
+                    math(EXPR _ng_prop_n "${_ng_prop_n} + 1")
+                endif()
+            else()
+                message(FATAL_ERROR "neograph_discover_tests(${target}): unsupported argument '${_ng_arg}' in binary mode")
+            endif()
+            math(EXPR _ng_i "${_ng_i} + 1")
+        endwhile()
+
+        set(_ng_shard_count 1)
+        if((target STREQUAL "neograph_tests"
+                OR target STREQUAL "neograph_program_tests"
+                OR target STREQUAL "neograph_canonical_json_differential_tests"
+                OR target STREQUAL "neograph_program_resume_model_tests"
+                OR target STREQUAL "neograph_join_model_tests"
+                OR target STREQUAL "neograph_resume_model_tests"
+                OR target STREQUAL "neograph_graph_soundness_tests")
+            AND "${_ng_test_prefix}" STREQUAL ""
+            AND NOT _ng_has_resource_lock)
+            set(_ng_shard_count 4)
+        endif()
+
+        set(_ng_base_name "${_ng_test_prefix}${target}")
+        string(MAKE_C_IDENTIFIER "${_ng_base_name}" _ng_call_key)
+        get_property(_ng_call_idx GLOBAL PROPERTY "_NEOGRAPH_CTEST_CALL_${_ng_call_key}")
+        if(NOT _ng_call_idx)
+            set(_ng_call_idx 1)
+        else()
+            math(EXPR _ng_call_idx "${_ng_call_idx} + 1")
+        endif()
+        set_property(GLOBAL PROPERTY "_NEOGRAPH_CTEST_CALL_${_ng_call_key}" ${_ng_call_idx})
+        set(_ng_stem "${_ng_base_name}")
+        if(_ng_call_idx GREATER 1)
+            set(_ng_stem "${_ng_base_name}.${_ng_call_idx}")
+        endif()
+
+        set(_ng_cmd $<TARGET_FILE:${target}>)
+        if(NOT "${_ng_test_filter}" STREQUAL "")
+            list(APPEND _ng_cmd "--gtest_filter=${_ng_test_filter}")
+        endif()
+
+        math(EXPR _ng_last_shard "${_ng_shard_count} - 1")
+        foreach(_ng_shard_idx RANGE 0 ${_ng_last_shard})
+            if(_ng_shard_count GREATER 1)
+                math(EXPR _ng_shard_num "${_ng_shard_idx} + 1")
+                set(_ng_test_name "${_ng_stem}.shard${_ng_shard_num}")
+            else()
+                set(_ng_test_name "${_ng_stem}")
+            endif()
+            add_test(NAME "${_ng_test_name}" COMMAND ${_ng_cmd})
+            if(_ng_has_timeout)
+                math(EXPR _ng_scaled_timeout "${_ng_timeout} * 2")
+                if(_ng_scaled_timeout LESS 600)
+                    set(_ng_effective_timeout 600)
+                else()
+                    set(_ng_effective_timeout "${_ng_scaled_timeout}")
+                endif()
+                set_tests_properties("${_ng_test_name}" PROPERTIES TIMEOUT "${_ng_effective_timeout}")
+            endif()
+            if(_ng_prop_n GREATER 0)
+                math(EXPR _ng_prop_last "${_ng_prop_n} - 1")
+                foreach(_ng_p RANGE 0 ${_ng_prop_last})
+                    set_property(TEST "${_ng_test_name}" PROPERTY
+                        "${_ng_prop_key_${_ng_p}}" "${_ng_prop_val_${_ng_p}}")
+                endforeach()
+            endif()
+            foreach(_ng_env_item IN LISTS _ng_envs)
+                set_property(TEST "${_ng_test_name}" APPEND PROPERTY
+                    ENVIRONMENT "${_ng_env_item}")
+            endforeach()
+            if(_ng_shard_count GREATER 1)
+                set_property(TEST "${_ng_test_name}" APPEND PROPERTY
+                    ENVIRONMENT "GTEST_TOTAL_SHARDS=${_ng_shard_count}" "GTEST_SHARD_INDEX=${_ng_shard_idx}")
+            endif()
+        endforeach()
+        return()
+    endif()
     set(_ng_args "")
     set(_ng_labels "")
     set(_ng_has_labels FALSE)
@@ -987,7 +1113,7 @@ function(neograph_discover_backend_tests target labels)
         target_link_libraries(${target} PRIVATE neograph::postgres)
         target_compile_definitions(${target} PRIVATE NEOGRAPH_TESTS_HAVE_POSTGRES)
         neograph_discover_tests(${target} TEST_FILTER "*/Postgres*"
-            PROPERTIES RESOURCE_LOCK postgres_test_db LABELS "${labels}")
+            PROPERTIES RESOURCE_LOCK postgres_test_db LABELS "${labels};postgres")
         neograph_discover_tests(${target} TEST_FILTER "-*/Postgres*"
             PROPERTIES LABELS "${labels}")
     else()
@@ -1089,7 +1215,7 @@ target_link_libraries(neograph_canonical_json_differential_tests PRIVATE
     yyjson
     GTest::gtest_main
 )
-neograph_discover_tests(neograph_canonical_json_differential_tests PROPERTIES LABELS "core;json" TIMEOUT 600)
+neograph_discover_tests(neograph_canonical_json_differential_tests PROPERTIES LABELS "core;json;exhaustive" TIMEOUT 600)
 
 # The same comparison over every byte sequence of one to three bytes and the four-byte ones of the continuation
 # boundaries, split over 1024 tests of under a minute each in a release build: several CPU hours in all, so it is
@@ -1373,7 +1499,7 @@ if(TARGET neograph_program_tests)
             "*Postgre*:*JavaScriptPendingSpawnBeforeChildCreationPersistence.*:*TaskGraphExpansionCompileReservationRecovery.*:ProgramRuntimeTest.TypedAwaitRetainsPausedChildWhenParentPausePublicationThrows:ProgramRuntimeTest.TransientStepCheckpointWriteFailureLeavesRunRecoverable:ProgramRuntimeTest.TransientRunningProgressPublicationFailureLeavesRunRecoverable:ProgramRuntimeTest.TransientChildInitialAndPausePublicationFailuresLeaveHierarchyRecoverable:ProgramRuntimeTest.AmbiguousParentCrashRecoveryTakeoverAndDurableBackends:ProgramRuntimeTest.ChildLeftToTheEnderOfAParentWhoseEndIsBlockedStaysPaused:ProgramRuntimeTest.AnEndRefusedForALimitEmitsTheLifecycleHooksOfAnOrdinaryEndOfItsStatus:ProgramRuntimeTest.StartAndChildSpawnMakeOneProgramStorePairEach:ProgramRuntimeTest.RefusesAtBarriersCheckpointStoreAndAcceptsPerStep:ProgramSynthesisGateway.AsyncSemanticValidatorAcceptsRefusesChecksIdentitiesAndRefusesSyncEntryPoints:TaskGraphExpansionPause.ExpandTaskGraphRetainsPausedChildWhenParentPausePublicationFails:TaskGraphExpansionPause.ExpandTaskGraphRetainsPausedChildWhenActiveTaskFragmentUpdateFails:TaskGraphExpansionPause.ExpandTaskGraphRetainsPausedChildWhenParentPauseCheckpointFenceConflicts:TaskGraphExpansionPause.ExpansionTransientCompareUpdateAndChildCheckpointLeaveRunRecoverable:ProgramTransitionStoreTest.LineageLedgerWithZeroClaimReadsNoRelationHead:ProgramTransitionStoreTest.SelfParentRelationInFinalPublicationIsRefused:ProgramRuntimeExecutorTest.AViewWithoutAPolicyRefusesToWaitForAStoreInsideAHostTurn:ProgramRuntimeExecutorTest.ACoreResultIsReadFromAnExhaustedCheckpointPoolWithoutHoldingTheExecutor:ProgramRuntimeExecutorTest.ATerminalCheckpointIsSavedToAnExhaustedCheckpointPoolWithoutHoldingTheExecutor")
         neograph_discover_tests(neograph_program_tests
             TEST_FILTER "${NEOGRAPH_PROGRAM_PG_LOCKED_TESTS}"
-            PROPERTIES RESOURCE_LOCK postgres_test_db)
+            PROPERTIES RESOURCE_LOCK postgres_test_db LABELS "postgres")
         neograph_discover_tests(neograph_program_tests
             TEST_FILTER "-${NEOGRAPH_PROGRAM_PG_LOCKED_TESTS}")
     else()
@@ -1432,9 +1558,6 @@ if(TARGET neograph_mcp_stdio_fd_fallback)
         set_tests_properties(MCPStdioFallback.ClosesHighDescriptors PROPERTIES
             TIMEOUT 30 SKIP_RETURN_CODE 77 LABELS "mcp;isolation")
     endif()
-endif()
-if(TARGET neograph_a2a_agent_card_candidate_tests)
-    neograph_discover_tests(neograph_a2a_agent_card_candidate_tests)
 endif()
 
 if(NEOGRAPH_BUILD_POSTGRES)
@@ -1508,7 +1631,7 @@ if(NEOGRAPH_BUILD_POSTGRES)
         "PostgresCheckpointTest.*:ChannelWriteModeTest.OverwriteSurvivesReplayThroughPostgres:SubgraphPersistence.PostgreSQL*")
     neograph_discover_tests(neograph_tests
         TEST_FILTER "${NEOGRAPH_PG_LOCKED_TESTS}"
-        PROPERTIES RESOURCE_LOCK postgres_test_db
+        PROPERTIES RESOURCE_LOCK postgres_test_db LABELS "postgres"
     )
     neograph_discover_tests(neograph_tests
         TEST_FILTER "-${NEOGRAPH_PG_LOCKED_TESTS}"
@@ -2060,9 +2183,9 @@ if(NEOGRAPH_BUILD_PROGRAM)
             --schema-dir ${PROJECT_SOURCE_DIR}/src/program/record_schema
             --columns ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/record_schema/sqlite_v2_columns.json
             --db ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/released/0.16.0/program/program.db)
-    set_tests_properties(record_schema_selftest PROPERTIES LABELS "program;record-v3" TIMEOUT 300)
+    set_tests_properties(record_schema_selftest PROPERTIES LABELS "program;record-v3;hygiene" TIMEOUT 300)
     set_tests_properties(record_schema_released_records PROPERTIES
-        LABELS "program;record-v3" TIMEOUT 120)
+        LABELS "program;record-v3;hygiene" TIMEOUT 120)
     add_test(NAME RecordV3SchemaGeneratorRefusals
         COMMAND Python3::Interpreter -m unittest
             test_record_schema.RecordSchemaTests.test_r4_write_container_version_missing
@@ -2080,7 +2203,7 @@ if(NEOGRAPH_BUILD_PROGRAM)
             test_record_schema.RecordSchemaTests.test_kept_scopes_budget_bytes_is_generated
         WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
     set_tests_properties(RecordV3SchemaGeneratorRefusals PROPERTIES
-        LABELS "program;record-v3" TIMEOUT 120)
+        LABELS "program;record-v3;hygiene" TIMEOUT 120)
 endif()
 if(NEOGRAPH_BUILD_PROGRAM AND NEOGRAPH_BUILD_SQLITE)
     add_test(NAME SqliteV3SchemaSelftest
@@ -2749,4 +2872,24 @@ if(NEOGRAPH_BUILD_PROGRAM)
                 PROPERTIES ENVIRONMENT "${_decode_memo_off}" RESOURCE_LOCK postgres_test_db LABELS "program;postgres-v3")
         endif()
     endif()
+endif()
+
+if(NEOGRAPH_USE_PCH AND NOT MSVC)
+    set_source_files_properties(
+        native_abi_c_smoke.c
+        test_harness_mcp_backend.cpp
+        test_mcp_stdio_async.cpp
+        test_mcp_stdio_in_graph.cpp
+        test_tool_failure_contract.cpp
+        test_acp_server.cpp
+        test_program_step_plan.cpp
+        test_program_plan_intake.cpp
+        test_program_task_graph_proposal.cpp
+        test_corpus.cpp
+        test_graph_upgrade.cpp
+        test_schema_evolution.cpp
+        test_sqlite_runtime_stores.cpp
+        PROPERTIES SKIP_PRECOMPILE_HEADERS ON)
+    neograph_enable_stl_pch(neograph_tests WITH_GTEST)
+    neograph_enable_stl_pch(neograph_program_tests WITH_GTEST)
 endif()

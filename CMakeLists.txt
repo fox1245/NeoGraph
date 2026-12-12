@@ -181,6 +181,9 @@ option(NEOGRAPH_BUILD_GRPC     "Build neograph::grpc (gRPC GraphEngine service �
 # Optional NeoGraph HTTP/2 pool. SchemaProvider's independent transport always
 # requires libcurl, regardless of this option.
 option(NEOGRAPH_USE_LIBCURL    "Build libcurl HTTP/2 backend (CurlH2Pool)" ON)
+option(NEOGRAPH_USE_PCH
+       "Use STL/GTest precompiled headers on GCC/Clang to accelerate builds"
+       OFF)
 
 # BUILD_SHARED_LIBS selects the engine linkage mode. NEOGRAPH_STATIC_BUILD
 # disables DLL import/export annotations for static consumers.
@@ -709,6 +712,35 @@ else()
     find_package(Python3 REQUIRED COMPONENTS Interpreter)
 endif()
 
+# Precompile standard-library headers (and GoogleTest when requested) on
+# GCC/Clang when NEOGRAPH_USE_PCH is enabled. MSVC is skipped because ccache
+# does not support /Yu precompiled headers; on GCC, -fpch-preprocess lets ccache
+# hash preprocessed source when pch_defines/time_macros sloppiness is enabled,
+# and on Clang/AppleClang, -fno-pch-timestamp makes rebuilt .pch files deterministic.
+function(neograph_enable_stl_pch target)
+    cmake_parse_arguments(_ng_pch "WITH_GTEST" "" "" ${ARGN})
+    if(NOT NEOGRAPH_USE_PCH OR MSVC OR NOT TARGET "${target}")
+        return()
+    endif()
+    set(_ng_pch_headers)
+    foreach(_ng_hdr IN ITEMS
+        algorithm array atomic chrono condition_variable cstdint
+        filesystem functional future map memory mutex optional
+        queue set span sstream stdexcept string string_view
+        thread tuple type_traits unordered_map unordered_set
+        utility variant vector
+    )
+        list(APPEND _ng_pch_headers "$<$<COMPILE_LANGUAGE:CXX>:<${_ng_hdr}>>")
+    endforeach()
+    target_precompile_headers(${target} PRIVATE ${_ng_pch_headers})
+    if(_ng_pch_WITH_GTEST)
+        target_precompile_headers(${target} PRIVATE "$<$<COMPILE_LANGUAGE:CXX>:<gtest/gtest.h>>")
+    endif()
+    target_compile_options(${target} PRIVATE
+        $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CXX_COMPILER_ID:GNU>>:-fpch-preprocess>
+        "$<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CXX_COMPILER_ID:Clang,AppleClang>>:SHELL:-Xclang -fno-pch-timestamp>")
+endfunction()
+
 
 # ===========================================================================
 # neograph::core — Graph engine + foundation types
@@ -774,7 +806,8 @@ set(NEOGRAPH_CORE_SOURCES
 )
 add_library(neograph_core ${NEOGRAPH_CORE_SOURCES})
 set_source_files_properties(src/core/json.cpp PROPERTIES
-    COMPILE_OPTIONS "$<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-fvisibility=hidden;-fvisibility-inlines-hidden>")
+    COMPILE_OPTIONS "$<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-fvisibility=hidden;-fvisibility-inlines-hidden>"
+    SKIP_PRECOMPILE_HEADERS ON)
 # postgres_checkpoint.cpp is built into a separate target below
 # (neograph_postgres) so projects without libpq can still link
 # neograph::core.
@@ -860,6 +893,7 @@ if(NEOGRAPH_BUILD_WASM)
 endif()
 
 add_library(neograph::core ALIAS neograph_core)
+neograph_enable_stl_pch(neograph_core)
 
 # ===========================================================================
 # neograph::program — optional Program durable values
@@ -987,8 +1021,10 @@ if(NEOGRAPH_BUILD_PROGRAM)
         VERBATIM)
     set_source_files_properties("${_ng_record_schema_cpp}" PROPERTIES
         GENERATED TRUE
-        INCLUDE_DIRECTORIES "${PROJECT_SOURCE_DIR}/src/program")
+        INCLUDE_DIRECTORIES "${PROJECT_SOURCE_DIR}/src/program"
+        SKIP_PRECOMPILE_HEADERS ON)
     target_sources(neograph_program PRIVATE src/program/record_v3_schema.cpp "${_ng_record_schema_cpp}")
+    neograph_enable_stl_pch(neograph_program)
 
     # The Program stores of a JavaScript host: the adapters from a JavaScript object to the five store interfaces
     # (wasm/js_stores.*) and the in-memory stores as the reference JavaScript store (wasm/memory_stores.*), with their
