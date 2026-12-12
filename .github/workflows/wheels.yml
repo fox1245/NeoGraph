@@ -1,7 +1,7 @@
 name: Wheels
 # Packaging gate: builds the sdist and the wheels, repairs them, and runs the Python suite against
 # the installed wheel.
-#   - pull requests and master pushes that touch packaging inputs: one CPython (3.12) per platform,
+#   - pull requests that touch packaging inputs: one CPython (3.12) per platform,
 #     which proves the packaging path without rebuilding every interpreter;
 #   - release tags, the weekly canary and manual runs: every supported CPython, then (tags only)
 #     protected PyPI publication.
@@ -20,26 +20,21 @@ on:
   push:
     tags:
       - 'v*'
-    branches:
-      - master
-    paths:
-      - 'pyproject.toml'
-      - 'CMakeLists.txt'
-      - 'cmake/**'
-      - 'bindings/python/**'
-      - 'scripts/verify_ci.py'
-      - 'scripts/check_install_consumer.py'
-      - 'scripts/check_ci_relevance.py'
-      - '.github/workflows/wheels.yml'
   pull_request:
     paths:
       - 'pyproject.toml'
-      - 'CMakeLists.txt'
       - 'cmake/**'
-      - 'bindings/python/**'
-      - 'scripts/verify_ci.py'
-      - 'scripts/check_install_consumer.py'
+      - 'deps/**'
+      - 'proto/**'
+      - 'bindings/python/CMakeLists.txt'
+      - 'bindings/python/src/**'
+      - 'bindings/python/neograph_engine/**'
+      - 'bindings/python/tests/test_smoke.py'
+      - 'bindings/python/tests/test_grpc_client.py'
+      - 'bindings/python/tests/test_native_plugin.py'
       - 'scripts/check_ci_relevance.py'
+      - 'scripts/verify_ci.py'
+      - 'scripts/embed_grpc_bundle.py'
       - '.github/workflows/wheels.yml'
 
 permissions:
@@ -50,12 +45,13 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  build_sdist:
-    name: Source distribution
+  changes:
+    name: Classify packaging relevance
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 5
     outputs:
       run_wheels: ${{ steps.classify.outputs.run_wheels }}
+      run_native_archive: ${{ steps.classify.outputs.run_native_archive }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -68,11 +64,22 @@ jobs:
         run: |
           if [ "${{ github.event_name }}" = "pull_request" ]; then
             python scripts/check_ci_relevance.py --base HEAD^1 --head HEAD --github-output "$GITHUB_OUTPUT"
-          elif [ "${{ github.event_name }}" = "push" ] && [ "${{ startsWith(github.ref, 'refs/tags/') }}" != "true" ] && [ -n "${{ github.event.before }}" ] && [ "${{ github.event.before }}" != "0000000000000000000000000000000000000000" ]; then
-            python scripts/check_ci_relevance.py --base "${{ github.event.before }}" --head HEAD --github-output "$GITHUB_OUTPUT"
           else
             echo "run_wheels=true" >> "$GITHUB_OUTPUT"
+            echo "run_native_archive=true" >> "$GITHUB_OUTPUT"
           fi
+
+  build_sdist:
+    name: Source distribution
+    needs: changes
+    if: needs.changes.outputs.run_wheels == 'true' || needs.changes.outputs.run_native_archive == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
       - name: Provision source packaging tools
         run: python -m pip install build twine "scikit-build-core>=1.0" pybind11==3.1.0 "ninja>=1.10"
       - name: Build, enforce release version and check sdist
@@ -95,8 +102,8 @@ jobs:
   # times in sequence inside one job.
   build_wheels:
     name: ${{ matrix.platform.os }} / ${{ matrix.platform.arch }} / ${{ matrix.python }}
-    needs: build_sdist
-    if: needs.build_sdist.outputs.run_wheels == 'true'
+    needs: [changes, build_sdist]
+    if: needs.changes.outputs.run_wheels == 'true'
     runs-on: ${{ matrix.platform.os }}
     timeout-minutes: 120
     strategy:
@@ -179,15 +186,15 @@ jobs:
       - name: Build, repair and exercise the installed wheel
         env:
           CIBW_CACHE_PATH: ${{ runner.temp }}/cibuildwheel-cache
-        run: python source-dist/source/scripts/verify_ci.py wheel --work-dir build-wheels --jobs auto --arch ${{ matrix.platform.arch }} --python ${{ matrix.python }}
+        run: python source-dist/source/scripts/verify_ci.py wheel --work-dir build-wheels --jobs auto --arch ${{ matrix.platform.arch }} --python ${{ matrix.python }} ${{ (github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && !inputs.full)) && '--smoke' || '' }}
       - name: Save cibuildwheel downloads
-        if: always() && steps.cibw-restore.outputs.cache-hit != 'true'
+        if: always() && steps.cibw-restore.outcome == 'success' && steps.cibw-restore.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
           path: ${{ runner.temp }}/cibuildwheel-cache
           key: cibuildwheel-4.3.4-${{ runner.os }}-${{ matrix.platform.arch }}-${{ matrix.python }}
       - name: Save vcpkg binary archives (Windows)
-        if: always() && runner.os == 'Windows' && steps.vcpkg-restore.outputs.cache-hit != 'true'
+        if: always() && runner.os == 'Windows' && steps.vcpkg-cache.outcome == 'success' && steps.vcpkg-restore.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
           path: ${{ steps.vcpkg-cache.outputs.archives }}
@@ -202,8 +209,8 @@ jobs:
 
   runtime_portability:
     name: Native archive / ${{ matrix.os }}
-    needs: build_sdist
-    if: needs.build_sdist.outputs.run_wheels == 'true'
+    needs: [changes, build_sdist]
+    if: needs.changes.outputs.run_native_archive == 'true'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     strategy:

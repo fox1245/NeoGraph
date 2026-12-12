@@ -1,9 +1,7 @@
 name: CI
-# The minimum every push and pull request must pass: Linux, Windows and macOS each build and run
-# the full ctest suite, and two installed-consumer checks prove the package is consumable.
-# Anything heavier (sanitizers, fuzzing, benchmarks, ARM64, the full consumer matrix) lives in
-# ci-extended.yml and runs nightly and on demand; packaging lives in wheels.yml.
-# Documentation-only changes skip this workflow.
+# Fast PR and master gate: Linux runs binary-mode Release CTest + Python tests, Windows and macOS
+# run PR-scoped CTest suites (full CTest on master push/dispatch), and linux-shared proves the
+# installed package is consumable. Heavier checks live in ci-extended.yml; packaging in wheels.yml.
 
 on:
   push:
@@ -11,6 +9,8 @@ on:
     paths-ignore:
       - '**/*.md'
       - 'docs/**'
+      - 'skills/**'
+      - 'tests/live/report.json'
       - 'Doxyfile'
       - 'LICENSE'
       - 'THIRD_PARTY_LICENSES'
@@ -37,6 +37,8 @@ on:
     paths-ignore:
       - '**/*.md'
       - 'docs/**'
+      - 'skills/**'
+      - 'tests/live/report.json'
       - 'Doxyfile'
       - 'LICENSE'
       - 'THIRD_PARTY_LICENSES'
@@ -97,7 +99,8 @@ jobs:
             echo "reason=event:${{ github.event_name }}" >> "$GITHUB_OUTPUT"
           fi
 
-  build-and-test:
+  build-and-test-linux:
+    name: build-and-test (linux)
     needs: changes
     if: needs.changes.outputs.run_native == 'true'
     runs-on: ubuntu-24.04
@@ -120,42 +123,109 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - name: Install build and test dependencies
+      - name: Install build dependencies
         run: |
-          bash scripts/ci_apt_install.sh cmake build-essential libpq-dev postgresql-client \
-            libsqlite3-dev libssl-dev libcurl4-openssl-dev pkg-config ccache
-          python -m pip install -U pytest pydantic certifi "a2a-sdk[http-server]>=1.1,<2" \
-            "agent-client-protocol==0.12.1" uvicorn
+          bash scripts/ci_apt_install.sh cmake ninja-build lld build-essential libpq-dev \
+            postgresql-client libsqlite3-dev libssl-dev libcurl4-openssl-dev pkg-config ccache
       - name: Restore ccache
-        uses: actions/cache@v4
+        id: ccache-restore
+        uses: actions/cache/restore@v4
         with:
           path: ~/.ccache
           key: ccache-${{ runner.os }}-${{ github.sha }}
           restore-keys: |
             ccache-${{ runner.os }}-
-      # ccache must write to the directory that is cached. Without CCACHE_DIR it did not use
-      # ~/.ccache, so actions/cache reported "Path Validation Error ... no cache is being
-      # saved" and every run compiled cold.
       - name: Configure ccache
+        id: ccache-config
         run: |
-          echo "CCACHE_DIR=$HOME/.ccache" >> $GITHUB_ENV
-          echo "PATH=/usr/lib/ccache:$PATH" >> $GITHUB_ENV
-          ccache --max-size=500M
+          export CCACHE_DIR="$HOME/.ccache"
+          mkdir -p "$CCACHE_DIR"
+          echo "CCACHE_DIR=$CCACHE_DIR" >> "$GITHUB_ENV"
+          echo "CCACHE_SLOPPINESS=pch_defines,time_macros,include_file_ctime,include_file_mtime" >> "$GITHUB_ENV"
+          ccache --max-size=2G
           ccache --zero-stats
-      - name: Verify full Release and both protocol persistence paths
+      - name: Verify Release CTest suite
         env:
           NEOGRAPH_TEST_POSTGRES_URL: postgresql://postgres:test@localhost:5432/neograph_test
-        run: python scripts/verify_ci.py native-linux --work-dir build-native --jobs auto --ccache
+        run: python scripts/verify_ci.py native-linux --work-dir build-native --jobs auto --ccache --shard ctest ${{ github.event_name == 'pull_request' && '--scope pr' || '' }}
       - name: ccache stats
-        if: always()
+        if: always() && steps.ccache-config.outcome == 'success'
         run: ccache --show-stats
+      - name: Save ccache
+        if: always() && steps.ccache-config.outcome == 'success' && steps.ccache-restore.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.ccache
+          key: ccache-${{ runner.os }}-${{ github.sha }}
       - name: Upload test logs on failure
         if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: ctest-logs
+          name: ctest-logs-linux
           path: build-native/build/Testing/Temporary/LastTest.log
           if-no-files-found: ignore
+
+  build-and-test-python:
+    name: build-and-test (python)
+    needs: changes
+    if: needs.changes.outputs.run_native == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: test
+          POSTGRES_DB: neograph_test
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install build and test dependencies
+        run: |
+          bash scripts/ci_apt_install.sh cmake ninja-build lld build-essential libpq-dev \
+            postgresql-client libsqlite3-dev libssl-dev libcurl4-openssl-dev pkg-config ccache
+          python -m pip install -U pytest pydantic certifi "a2a-sdk[http-server]>=1.1,<2" \
+            "agent-client-protocol==0.12.1" uvicorn
+      - name: Restore ccache
+        id: ccache-restore
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.ccache
+          key: ccache-py-${{ runner.os }}-${{ github.sha }}
+          restore-keys: |
+            ccache-py-${{ runner.os }}-
+            ccache-${{ runner.os }}-
+      - name: Configure ccache
+        id: ccache-config
+        run: |
+          export CCACHE_DIR="$HOME/.ccache"
+          mkdir -p "$CCACHE_DIR"
+          echo "CCACHE_DIR=$CCACHE_DIR" >> "$GITHUB_ENV"
+          echo "CCACHE_SLOPPINESS=pch_defines,time_macros,include_file_ctime,include_file_mtime" >> "$GITHUB_ENV"
+          ccache --max-size=2G
+          ccache --zero-stats
+      - name: Verify Python suite and both protocol persistence paths
+        env:
+          NEOGRAPH_TEST_POSTGRES_URL: postgresql://postgres:test@localhost:5432/neograph_test
+        run: python scripts/verify_ci.py native-linux --work-dir build-native --jobs auto --ccache --shard python
+      - name: ccache stats
+        if: always() && steps.ccache-config.outcome == 'success'
+        run: ccache --show-stats
+      - name: Save ccache
+        if: always() && steps.ccache-config.outcome == 'success' && steps.ccache-restore.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.ccache
+          key: ccache-py-${{ runner.os }}-${{ github.sha }}
 
   build-macos:
     needs: changes
@@ -169,28 +239,38 @@ jobs:
           python-version: '3.12'
       - name: Install build dependencies
         run: |
-          brew update
-          brew install cmake libpq openssl@3 sqlite curl ccache
+          HOMEBREW_NO_AUTO_UPDATE=1 brew install cmake ninja libpq openssl@3 sqlite curl ccache
           echo "CMAKE_PREFIX_PATH=$(brew --prefix libpq):$(brew --prefix sqlite):$(brew --prefix openssl@3):$(brew --prefix curl)" >> $GITHUB_ENV
-      # The compiler is most of this lane (about 20 of 24 minutes): a restored cache makes a pull
-      # request recompile only what it changed. Same scheme as the Linux lane above.
+      # The compiler is most of this lane: a restored cache makes a pull request recompile only
+      # what it changed.
       - name: Restore ccache
-        uses: actions/cache@v4
+        id: ccache-restore
+        uses: actions/cache/restore@v4
         with:
           path: ~/.ccache
           key: ccache-${{ runner.os }}-${{ github.sha }}
           restore-keys: |
             ccache-${{ runner.os }}-
       - name: Configure ccache
+        id: ccache-config
         run: |
-          echo "CCACHE_DIR=$HOME/.ccache" >> $GITHUB_ENV
-          ccache --max-size=500M
+          export CCACHE_DIR="$HOME/.ccache"
+          mkdir -p "$CCACHE_DIR"
+          echo "CCACHE_DIR=$CCACHE_DIR" >> "$GITHUB_ENV"
+          echo "CCACHE_SLOPPINESS=pch_defines,time_macros,include_file_ctime,include_file_mtime" >> "$GITHUB_ENV"
+          ccache --max-size=2G
           ccache --zero-stats
       - name: Verify macOS all-backend build (PG build-only)
-        run: python scripts/verify_ci.py native-posix --work-dir build-native --jobs auto --ccache
+        run: python scripts/verify_ci.py native-posix --work-dir build-native --jobs auto --ccache ${{ github.event_name == 'pull_request' && '--scope pr' || '' }}
       - name: ccache stats
-        if: always()
+        if: always() && steps.ccache-config.outcome == 'success'
         run: ccache --show-stats
+      - name: Save ccache
+        if: always() && steps.ccache-config.outcome == 'success' && steps.ccache-restore.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.ccache
+          key: ccache-${{ runner.os }}-${{ github.sha }}
       - name: Upload test logs on failure
         if: failure()
         uses: actions/upload-artifact@v4
@@ -220,28 +300,36 @@ jobs:
           choco install ccache -y --no-progress
           if ($LASTEXITCODE -ne 0) { throw 'choco install ccache failed' }
       - name: Restore ccache
-        uses: actions/cache@v4
+        id: ccache-restore
+        uses: actions/cache/restore@v4
         with:
           path: ~/.ccache
           key: ccache-${{ runner.os }}-${{ github.sha }}
           restore-keys: |
             ccache-${{ runner.os }}-
       - name: Configure ccache
+        id: ccache-config
         shell: pwsh
         run: |
           $ccacheDir = Join-Path $env:USERPROFILE '.ccache'
           New-Item -ItemType Directory -Force -Path $ccacheDir | Out-Null
           "CCACHE_DIR=$ccacheDir" | Out-File -Append -Encoding ascii $env:GITHUB_ENV
           $env:CCACHE_DIR = $ccacheDir
-          ccache --max-size=500M
+          ccache --max-size=2G
           ccache --set-config=depend_mode=true
           ccache --zero-stats
-      - name: Verify DB-free native MSVC (Ninja), C ABI and full ctest
-        run: python scripts/verify_ci.py native-windows --work-dir build-native --jobs auto --ccache
+      - name: Verify DB-free native MSVC (Ninja), C ABI and ctest
+        run: python scripts/verify_ci.py native-windows --work-dir build-native --jobs auto --ccache ${{ github.event_name == 'pull_request' && '--scope pr' || '' }}
       - name: ccache stats
-        if: always()
+        if: always() && steps.ccache-config.outcome == 'success'
         shell: pwsh
         run: ccache --show-stats
+      - name: Save ccache
+        if: always() && steps.ccache-config.outcome == 'success' && steps.ccache-restore.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.ccache
+          key: ccache-${{ runner.os }}-${{ github.sha }}
       - name: Upload test logs on failure
         if: failure()
         uses: actions/upload-artifact@v4
@@ -250,13 +338,12 @@ jobs:
           path: build-native/build/Testing/Temporary/LastTest.log
           if-no-files-found: ignore
 
-  # A shared and a static consumer of the lightest installed packages. The other variants
-  # (Program, QuickJS, macOS, Windows) run in ci-extended.yml.
+  # A shared consumer of the default package. The static and other variants (Core-only,
+  # Program, QuickJS, macOS, Windows) run in ci-extended.yml.
   install-consumable:
     needs: changes
     if: needs.changes.outputs.run_native == 'true'
     uses: ./.github/workflows/install-consumable.yml
     with:
       matrix: >-
-        [{"name":"linux-shared","os":"ubuntu-24.04","args":"--shared"},
-         {"name":"linux-core-static","os":"ubuntu-24.04","args":"--core-only"}]
+        [{"name":"linux-shared","os":"ubuntu-24.04","args":"--shared"}]

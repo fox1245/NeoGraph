@@ -3,9 +3,8 @@ name: CI extended
 # MSVC ASan), the libFuzzer canary, benchmark, benchmark A/B and QuickJS performance gates, native
 # ARM64, the gRPC contract, and the rest of the installed-consumer matrix.
 #
-# It runs every night, on demand (Actions -> CI extended -> Run workflow), and when this file, the
-# reusable consumer workflow or the benchmark gate files change. Run it on the release candidate
-# before tagging a release.
+# It runs every night and on demand (Actions -> CI extended -> Run workflow). Run it on
+# the release candidate before tagging a release.
 
 on:
   schedule:
@@ -19,15 +18,6 @@ on:
           to measure the runner's noise (A/A)
         required: false
         default: ''
-  pull_request:
-    paths:
-      - '.github/workflows/ci-extended.yml'
-      - '.github/workflows/install-consumable.yml'
-      - '.github/workflows/windows-asan.yml'
-      - '.github/actions/**'
-      - 'benchmarks/ci_ab_gates.json'
-      - 'scripts/run_ci_ab_gates.py'
-      - 'scripts/check_ci_benchmarks.py'
 
 # A newer push or dispatch cancels the run in progress for the same ref. The
 # nightly schedule does not: it queues behind a dispatched run instead of
@@ -83,11 +73,11 @@ jobs:
           path: build-native/build/Testing/Temporary/LastTest.log
           if-no-files-found: ignore
 
-  # The per-push Windows lane uses Ninja; this keeps the Visual Studio generator that most MSVC
-  # users configure with under test. Its build is serial per project, so it takes about 35 minutes.
+  # The per-push Windows lane uses Ninja; this keeps the Visual Studio generator under test
+  # on a targeted smoke slice (the full ctest suite is covered by Ninja in ci.yml).
   build-windows-vs:
     runs-on: windows-2022
-    timeout-minutes: 120
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -95,8 +85,8 @@ jobs:
           python-version: '3.12'
       - name: Install SDK transport dependencies
         uses: ./.github/actions/windows-transport-deps
-      - name: Verify native Visual Studio generator, C ABI and full ctest
-        run: python scripts/verify_ci.py native-windows --work-dir build-native --jobs auto --generator "Visual Studio 17 2022"
+      - name: Verify native Visual Studio generator, C ABI and smoke tests
+        run: python scripts/verify_ci.py native-windows --work-dir build-native --jobs auto --generator "Visual Studio 17 2022" --smoke-only
       - name: Upload test logs on failure
         if: failure()
         uses: actions/upload-artifact@v4
@@ -211,16 +201,17 @@ jobs:
           if-no-files-found: error
           retention-days: 90
 
-  # Sharded into 7 parallel runners (core/Python/examples plus 6 GTest shards) so
-  # serialized PostgreSQL suites and static ASan binaries stay ~25-38 minutes per shard.
+  # Sharded into 8 parallel runners (core/examples, Python bindings, and 6 GTest shards) so
+  # serialized PostgreSQL suites, pytest ASan, and static ASan binaries stay well inside runner limits.
   sanitizer-test:
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
         shard:
-          - core-python-examples
+          - core-examples
+          - python
           - gtest-1/6
           - gtest-2/6
           - gtest-3/6
@@ -260,18 +251,35 @@ jobs:
             libpq-dev postgresql-client libsqlite3-dev pkg-config ccache
           python -m pip install --quiet pytest pydantic certifi
       - name: Restore ccache
+        id: ccache-restore
+        if: matrix.shard != 'python'
         uses: actions/cache/restore@v4
         with:
           path: ~/.ccache
           key: ccache-asan-${{ runner.os }}-${{ github.sha }}
           restore-keys: |
             ccache-asan-${{ runner.os }}-
+      - name: Restore ccache (python)
+        id: ccache-restore-py
+        if: matrix.shard == 'python'
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.ccache
+          key: ccache-asan-py-${{ runner.os }}-${{ github.sha }}
+          restore-keys: |
+            ccache-asan-py-${{ runner.os }}-
+            ccache-asan-${{ runner.os }}-
       # The same setup as ci.yml's Linux job; each sanitizer has its own cache, since
       # its flags change every object. Saved even when a test fails: the build is valid.
       - name: Configure ccache
+        id: ccache-config
         run: |
-          echo "CCACHE_DIR=$HOME/.ccache" >> $GITHUB_ENV
-          ccache --max-size=2G
+          export CCACHE_DIR="$HOME/.ccache"
+          mkdir -p "$CCACHE_DIR"
+          echo "CCACHE_DIR=$CCACHE_DIR" >> "$GITHUB_ENV"
+          echo "CCACHE_SLOPPINESS=pch_defines,time_macros,include_file_ctime,include_file_mtime" >> "$GITHUB_ENV"
+          max_size=$([ "${{ matrix.shard }}" = "python" ] && echo 1G || echo 2G)
+          ccache --max-size="$max_size"
           ccache --zero-stats
       - name: Verify full ASan UBSan LSan native, examples and Python
         env:
@@ -284,14 +292,20 @@ jobs:
         if: always()
         run: rm -rf build-asan
       - name: ccache stats
-        if: always()
+        if: always() && steps.ccache-config.outcome == 'success'
         run: ccache --show-stats
       - name: Save ccache
-        if: always() && matrix.shard == 'core-python-examples'
+        if: always() && matrix.shard == 'core-examples' && steps.ccache-config.outcome == 'success' && steps.ccache-restore.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
           path: ~/.ccache
           key: ccache-asan-${{ runner.os }}-${{ github.sha }}
+      - name: Save ccache (python)
+        if: always() && matrix.shard == 'python' && steps.ccache-config.outcome == 'success' && steps.ccache-restore-py.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.ccache
+          key: ccache-asan-py-${{ runner.os }}-${{ github.sha }}
 
   tsan-test:
     runs-on: ubuntu-24.04
@@ -305,6 +319,7 @@ jobs:
         run: |
           bash scripts/ci_apt_install.sh cmake build-essential libssl-dev libcurl4-openssl-dev libsqlite3-dev pkg-config util-linux ccache
       - name: Restore ccache
+        id: ccache-restore
         uses: actions/cache/restore@v4
         with:
           path: ~/.ccache
@@ -314,17 +329,21 @@ jobs:
       # The same setup as ci.yml's Linux job; each sanitizer has its own cache, since
       # its flags change every object. Saved even when a test fails: the build is valid.
       - name: Configure ccache
+        id: ccache-config
         run: |
-          echo "CCACHE_DIR=$HOME/.ccache" >> $GITHUB_ENV
+          export CCACHE_DIR="$HOME/.ccache"
+          mkdir -p "$CCACHE_DIR"
+          echo "CCACHE_DIR=$CCACHE_DIR" >> "$GITHUB_ENV"
+          echo "CCACHE_SLOPPINESS=pch_defines,time_macros,include_file_ctime,include_file_mtime" >> "$GITHUB_ENV"
           ccache --max-size=2G
           ccache --zero-stats
       - name: Verify native TSan suite and real examples
         run: python scripts/verify_ci.py tsan --work-dir build-tsan --jobs auto --ccache
       - name: ccache stats
-        if: always()
+        if: always() && steps.ccache-config.outcome == 'success'
         run: ccache --show-stats
       - name: Save ccache
-        if: always()
+        if: always() && steps.ccache-config.outcome == 'success' && steps.ccache-restore.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
           path: ~/.ccache
@@ -349,6 +368,7 @@ jobs:
     with:
       matrix: >-
         [{"name":"linux-static","os":"ubuntu-24.04","args":""},
+         {"name":"linux-core-static","os":"ubuntu-24.04","args":"--core-only"},
          {"name":"linux-core-shared","os":"ubuntu-24.04","args":"--core-only --shared"},
          {"name":"linux-program-static","os":"ubuntu-24.04","args":"--program --quickjs"},
          {"name":"linux-program-shared","os":"ubuntu-24.04","args":"--program --quickjs --shared"},

@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import platform
 import re
+import shutil
 
 from verify_ci import ROOT, binary, build_targets, configure, definitions, minimal_options, require_tools, run, toolchain_options
 
@@ -144,19 +145,37 @@ def check_install(args):
     options += minimal_options() if args.core_only or args.program else definitions(NEOGRAPH_BUILD_PROGRAM="OFF")
     if args.program:
         options += definitions(NEOGRAPH_BUILD_PROGRAM="ON", NEOGRAPH_BUILD_QUICKJS_CONTROL="ON" if args.quickjs else "OFF")
-    if platform.system() == "Windows":
+    system = platform.system()
+    if system == "Windows":
         options += definitions(NEOGRAPH_BUILD_POSTGRES="OFF", NEOGRAPH_BUILD_SQLITE="OFF", NEOGRAPH_USE_LIBCURL="OFF")
         if os.environ.get("OPENSSL_ROOT_DIR"):
             options += definitions(OPENSSL_ROOT_DIR=os.environ["OPENSSL_ROOT_DIR"])
-    configure(build, options)
+    generator = "Ninja" if system in ("Linux", "Darwin") and shutil.which("ninja") else None
+    if system == "Windows" and generator is None:
+        options += ["-A", "x64"]
+    accel_options = []
+    if system == "Linux" and shutil.which("ld.lld"):
+        accel_options += definitions(CMAKE_EXE_LINKER_FLAGS="-fuse-ld=lld",
+                                     CMAKE_SHARED_LINKER_FLAGS="-fuse-ld=lld",
+                                     CMAKE_MODULE_LINKER_FLAGS="-fuse-ld=lld")
+    if getattr(args, "ccache", False):
+        if system == "Windows":
+            raise RuntimeError("--ccache on install requires Linux or macOS")
+        require_tools("ccache")
+        accel_options += definitions(CMAKE_C_COMPILER_LAUNCHER="ccache",
+                                     CMAKE_CXX_COMPILER_LAUNCHER="ccache")
+    options += accel_options
+    configure(build, options, generator=generator)
     build_targets(build, args.jobs, "install")
     fixture = ROOT / "tests/integration/find_package_program"
     if args.core_only:
         configure(args.work_dir / "program-disabled-consumer",
-                  definitions(CMAKE_PREFIX_PATH=prefix, NEOGRAPH_EXPECT_PROGRAM_COMPONENT="OFF"), source=fixture)
+                  definitions(CMAKE_PREFIX_PATH=prefix, NEOGRAPH_EXPECT_PROGRAM_COMPONENT="OFF"),
+                  generator=generator, source=fixture)
         # A rejection is only evidence if it is the package's Program rejection,
         # not an unrelated compiler/dependency/configuration failure.
         command = ["cmake", "-S", fixture, "-B", args.work_dir / "program-disabled-required-consumer",
+                   *(["-G", generator] if generator else []),
                    *toolchain_options(), *definitions(CMAKE_PREFIX_PATH=prefix, NEOGRAPH_EXPECT_PROGRAM_COMPONENT="OFF",
                                 NEOGRAPH_TEST_REQUIRED_PROGRAM_REJECTION="ON")]
         import subprocess
@@ -173,9 +192,12 @@ def check_install(args):
     consumer = fixture if args.program else ROOT / "tests/integration/find_package"
     options = definitions(CMAKE_BUILD_TYPE="Release", CMAKE_PREFIX_PATH=prefix,
                           NEOGRAPH_EXPECTED_ABI_SOVERSION=major)
+    if system == "Windows" and generator is None:
+        options += ["-A", "x64"]
     if args.program:
         options += definitions(NEOGRAPH_EXPECT_QUICKJS_CONTROL="ON" if args.quickjs else "OFF")
-    configure(consumer_build, options, source=consumer)
+    options += accel_options
+    configure(consumer_build, options, generator=generator, source=consumer)
     build_targets(consumer_build, args.jobs)
     run_consumers(consumer_build, prefix, args)
     if args.shared:

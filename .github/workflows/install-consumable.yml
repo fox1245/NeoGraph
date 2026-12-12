@@ -32,16 +32,42 @@ jobs:
       - name: Install build dependencies (Linux)
         if: runner.os == 'Linux'
         run: |
-          bash scripts/ci_apt_install.sh cmake build-essential libpq-dev libsqlite3-dev \
-            libssl-dev libcurl4-openssl-dev pkg-config
+          bash scripts/ci_apt_install.sh cmake ninja-build lld build-essential libpq-dev libsqlite3-dev \
+            libssl-dev libcurl4-openssl-dev pkg-config ccache
       - name: Install build dependencies (macOS)
         if: runner.os == 'macOS'
         run: |
-          brew update
-          brew install cmake libpq openssl@3 sqlite curl
+          HOMEBREW_NO_AUTO_UPDATE=1 brew install cmake ninja libpq openssl@3 sqlite curl ccache
           echo "CMAKE_PREFIX_PATH=$(brew --prefix libpq):$(brew --prefix sqlite):$(brew --prefix openssl@3):$(brew --prefix curl)" >> $GITHUB_ENV
       - name: Install build dependencies (Windows)
         if: runner.os == 'Windows'
         uses: ./.github/actions/windows-transport-deps
+      - name: Restore ccache
+        if: runner.os != 'Windows'
+        id: ccache-restore
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.ccache
+          key: ccache-install-${{ matrix.name }}-${{ runner.os }}-${{ github.sha }}
+          restore-keys: |
+            ccache-install-${{ matrix.name }}-${{ runner.os }}-
+      - name: Configure ccache
+        id: ccache-config
+        if: runner.os != 'Windows'
+        run: |
+          export CCACHE_DIR="$HOME/.ccache"
+          mkdir -p "$CCACHE_DIR"
+          echo "CCACHE_DIR=$CCACHE_DIR" >> "$GITHUB_ENV"
+          ccache --max-size=1G
+          ccache --zero-stats
       - name: Verify installed prefix, ABI, symbol namespace and relocation
-        run: python scripts/verify_ci.py install --work-dir build-install --jobs auto ${{ matrix.args }}
+        run: python scripts/verify_ci.py install --work-dir build-install --jobs auto ${{ runner.os != 'Windows' && '--ccache' || '' }} ${{ matrix.args }}
+      - name: ccache stats
+        if: always() && runner.os != 'Windows' && steps.ccache-config.outcome == 'success'
+        run: ccache --show-stats
+      - name: Save ccache
+        if: always() && runner.os != 'Windows' && steps.ccache-config.outcome == 'success' && steps.ccache-restore.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.ccache
+          key: ccache-install-${{ matrix.name }}-${{ runner.os }}-${{ github.sha }}

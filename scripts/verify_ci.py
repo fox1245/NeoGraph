@@ -45,6 +45,26 @@ ASAN_SPLIT_GTEST_TARGETS = (
     "neograph_program_tests",
     "neograph_postgres_v3_store_tests",
 )
+PR_SCOPE_EXCLUDE_LABELS = (
+    "^(hygiene|negative-compile|resume-model|join-model|soundness|"
+    "exhaustive|postgres|postgres-v3|postgres-v3-selftest)$"
+)
+PR_SCOPE_LINUX_EXCLUDE_LABELS = (
+    "^(negative-compile|resume-model|join-model|soundness|exhaustive)$"
+)
+PR_SCOPE_EXCLUDE_NAMES = "^DecodeMemoOff[.]"
+CCACHE_PCH_SLOPPINESS = "pch_defines,time_macros,include_file_ctime,include_file_mtime"
+WINDOWS_SMOKE_TARGETS = (
+    "neograph_host_loop_tests",
+    "neograph_quickjs_tests",
+    "neograph_quickjs_c_smoke",
+    "neograph_plugin_tests",
+    "neograph_tests",
+)
+WINDOWS_SMOKE_TEST_REGEX = (
+    "^(HostLoop[.]|QuickJsRuntimeTest[.]|QuickJS[.]|"
+    "neograph[.]plugin$|GraphCompiler[.]|CanonicalJsonTest[.])"
+)
 
 
 TIMINGS = []
@@ -197,10 +217,9 @@ def build_targets(build, jobs, *targets, prefix=()):
 
 
 # Per-test timeout in seconds. A hung test then fails by name instead of consuming the job limit
-# (a ParallelMap test hung for 45 minutes before the job was cancelled). The limits are about eight
-# times the slowest healthy test seen on hosted runners: 71 s (macOS) for the optimized lanes and
-# 112 s under ASan.
-TEST_TIMEOUT = 600
+# (a ParallelMap test hung for 45 minutes before the job was cancelled). The limits leave ample
+# headroom for sharded native binaries and full suites on loaded hosted runners.
+TEST_TIMEOUT = 1800
 SANITIZER_TEST_TIMEOUT = 1200
 
 
@@ -258,11 +277,28 @@ def python_env(build):
     return env
 
 
+def find_test_native_plugin(build):
+    matches = sorted((build / "tests").glob("*neograph_test_native_plugin*.so"))
+    if len(matches) != 1:
+        raise RuntimeError(
+            f"Expected one neograph_test_native_plugin module under {build / 'tests'}, found {matches}"
+        )
+    return matches[0]
+
+
 def native(args):
     system = platform.system()
+    shard_mode, shard_index, shard_total = (
+        parse_native_shard(getattr(args, "shard", None))
+        if args.profile == "native-linux"
+        else ("all", 1, 1)
+    )
+    scope = getattr(args, "scope", "full")
+    smoke_only = bool(getattr(args, "smoke_only", False))
     if args.profile == "native-linux":
         require_platform("Linux")
-        require_python("pytest", "pydantic", "certifi", "a2a", "acp", "uvicorn", "httpx")
+        if shard_mode in ("all", "python"):
+            require_python("pytest", "pydantic", "certifi", "a2a", "acp", "uvicorn", "httpx")
         require_postgres()
     elif args.profile == "native-posix":
         require_platform("Linux", "Darwin")
@@ -272,11 +308,14 @@ def native(args):
                           NEOGRAPH_BUILD_MCP="ON", NEOGRAPH_BUILD_UTIL="ON",
                           NEOGRAPH_BUILD_POSTGRES="OFF" if system == "Windows" else "ON",
                           NEOGRAPH_BUILD_PROGRAM="ON", NEOGRAPH_BUILD_QUICKJS_CONTROL="ON",
-                          NEOGRAPH_BUILD_TESTS="ON", NEOGRAPH_BUILD_EXAMPLES="OFF")
+                          NEOGRAPH_BUILD_TESTS="ON", NEOGRAPH_BUILD_EXAMPLES="OFF",
+                          NEOGRAPH_CTEST_BINARY_MODE="OFF" if smoke_only else "ON",
+                          NEOGRAPH_USE_PCH="OFF" if system == "Windows" else "ON")
     if args.profile == "native-linux":
         # The ACP remote transports (experimental, off by default) and the MCP HTTP server
         # (off by default) are built and tested where their dependencies are known to be present.
-        options += definitions(NEOGRAPH_BUILD_PYBIND="ON", NEOGRAPH_BUILD_ACP_HTTP_SERVER="ON",
+        pybind_enabled = "OFF" if shard_mode == "ctest" else "ON"
+        options += definitions(NEOGRAPH_BUILD_PYBIND=pybind_enabled, NEOGRAPH_BUILD_ACP_HTTP_SERVER="ON",
                                NEOGRAPH_BUILD_MCP_HTTP_SERVER="ON")
     generator = None
     if system == "Windows":
@@ -289,34 +328,72 @@ def native(args):
         else:
             options += ["-A", "x64"]
         options += definitions(NEOGRAPH_BUILD_SQLITE="OFF", NEOGRAPH_USE_LIBCURL="OFF")
-    elif system == "Linux" and args.profile == "native-posix":
-        options += definitions(NEOGRAPH_BUILD_SQLITE="ON")
+    else:
+        if shutil.which("ninja"):
+            generator = "Ninja"
+        if system == "Linux":
+            if args.profile == "native-posix":
+                options += definitions(NEOGRAPH_BUILD_SQLITE="ON")
+            if shutil.which("ld.lld"):
+                options += definitions(CMAKE_EXE_LINKER_FLAGS="-fuse-ld=lld",
+                                       CMAKE_SHARED_LINKER_FLAGS="-fuse-ld=lld",
+                                       CMAKE_MODULE_LINKER_FLAGS="-fuse-ld=lld")
     if args.ccache:
         if system == "Windows" and generator != "Ninja":
             raise RuntimeError("--ccache on native-windows requires the Ninja generator")
         require_tools("ccache")
+        if system != "Windows":
+            os.environ.setdefault("CCACHE_SLOPPINESS", CCACHE_PCH_SLOPPINESS)
         options += definitions(CMAKE_C_COMPILER_LAUNCHER="ccache", CMAKE_CXX_COMPILER_LAUNCHER="ccache")
     build = args.work_dir / "build"
     configure(build, options, generator=generator)
-    build_targets(build, args.jobs)
+    if args.profile == "native-linux" and shard_mode == "python":
+        build_targets(build, args.jobs, "_neograph", "neograph_test_native_plugin")
+    elif system == "Windows" and smoke_only:
+        build_targets(build, args.jobs, *WINDOWS_SMOKE_TARGETS)
+    else:
+        build_targets(build, args.jobs)
     env = os.environ.copy()
     if args.profile == "native-posix":
         # This lane intentionally proves PG compilation/linking without a service.
         env.pop("NEOGRAPH_TEST_POSTGRES_URL", None)
     if system == "Windows":
         ctest(build, 1, "-R", "^QuickJS[.]CEmbeddingSmoke$", env=env)
-    if args.profile == "native-linux":
+        if smoke_only:
+            ctest(build, args.jobs, "-R", WINDOWS_SMOKE_TEST_REGEX, env=env)
+        elif scope == "pr":
+            ctest(build, args.jobs, "-LE", PR_SCOPE_EXCLUDE_LABELS, "-E", PR_SCOPE_EXCLUDE_NAMES, env=env)
+        else:
+            ctest(build, args.jobs, env=env)
+    elif args.profile == "native-linux":
         # Python's ACP PG fixture shares the destructive native test database
         # without CTest's resource lock, and all pybind_* targets run via pytest
         # below. Run them only after native ctest finishes.
-        ctest(build, args.jobs, "-E", "^pybind_", env=env)
-        env = python_env(build)
-        run([sys.executable, "-m", "pytest", "-q", "bindings/python/tests/"], env=env)
-        env.pop("NEOGRAPH_TEST_POSTGRES_URL", None)
-        run([sys.executable, "-m", "pytest", "-q",
-             "bindings/python/tests/test_protocol_sdk_e2e.py::test_acp_streaming_and_durable_session_load"], env=env)
+        if shard_mode in ("all", "ctest"):
+            ctest_args = (
+                ["-I", f"{shard_index},,{shard_total}"]
+                if shard_mode == "ctest" and shard_total > 1
+                else []
+            )
+            if scope == "pr":
+                ctest(build, args.jobs, *ctest_args,
+                      "-LE", PR_SCOPE_LINUX_EXCLUDE_LABELS,
+                      "-E", "^(pybind_|DecodeMemoOff[.])", env=env)
+            else:
+                ctest(build, args.jobs, *ctest_args, "-E", "^pybind_", env=env)
+        if shard_mode in ("all", "python"):
+            py_env = python_env(build)
+            py_env["NEOGRAPH_TEST_PLUGIN_PATH"] = str(find_test_native_plugin(build))
+            run([sys.executable, "-m", "pytest", "-q", "bindings/python/tests/"], env=py_env)
+            py_env.pop("NEOGRAPH_TEST_POSTGRES_URL", None)
+            run([sys.executable, "-m", "pytest", "-q",
+                 "bindings/python/tests/test_protocol_sdk_e2e.py::test_acp_streaming_and_durable_session_load"],
+                env=py_env)
     else:
-        ctest(build, args.jobs, env=env)
+        if scope == "pr":
+            ctest(build, args.jobs, "-LE", PR_SCOPE_EXCLUDE_LABELS, "-E", PR_SCOPE_EXCLUDE_NAMES, env=env)
+        else:
+            ctest(build, args.jobs, env=env)
 
 
 def log_disk_usage(stage, path):
@@ -332,20 +409,54 @@ def chunks(items, size):
         yield items[idx:idx + size]
 
 
+def parse_native_shard(spec):
+    """Parse an optional native-linux shard selector into `(mode, index, total)`."""
+    if spec is None:
+        return ("all", 1, 1)
+    if spec == "python":
+        return ("python", 1, 1)
+    if spec == "ctest":
+        return ("ctest", 1, 1)
+    match = re.fullmatch(r"ctest-(\d+)/(\d+)", spec)
+    if match:
+        shard_index, shard_total = int(match.group(1)), int(match.group(2))
+        if 1 <= shard_index <= shard_total <= 16:
+            return ("ctest", shard_index, shard_total)
+    raise ValueError(
+        f"Unsupported --shard value {spec!r} for native-linux; expected 'python', 'ctest', or 'ctest-<i>/<n>'"
+    )
+
+
 def parse_asan_shard(spec):
     """Parse an optional ASan shard selector into `(mode, index, total)`."""
     if spec is None:
         return ("all", 1, 1)
-    if spec == "core-python-examples":
-        return ("core-python-examples", 1, 1)
+    if spec in ("core-python-examples", "core-examples", "python"):
+        return (spec, 1, 1)
     match = re.fullmatch(r"gtest-(\d+)/(\d+)", spec)
     if match:
         shard_index, shard_total = int(match.group(1)), int(match.group(2))
         if 1 <= shard_index <= shard_total <= 16:
             return ("gtest", shard_index, shard_total)
     raise ValueError(
-        f"Unsupported --shard value {spec!r}; expected 'core-python-examples' or 'gtest-<i>/<n>'"
+        f"Unsupported --shard value {spec!r}; expected 'core-examples', 'python', "
+        "'core-python-examples', or 'gtest-<i>/<n>'"
     )
+
+
+def run_asan_pytest(build, env):
+    preload = []
+    for library in ("libasan.so", "libstdc++.so"):
+        location = run(["gcc", f"-print-file-name={library}"], capture=True).stdout.strip()
+        if not Path(location).is_file():
+            raise RuntimeError(f"Compiler did not resolve required preload library: {library}")
+        preload.append(location)
+    py_env = env.copy()
+    py_env["LD_PRELOAD"] = ":".join(preload)
+    py_env["PYTHONPATH"] = python_env(build)["PYTHONPATH"]
+    py_env.setdefault("NEOGRAPH_TEST_PLUGIN_PATH", str(find_test_native_plugin(build)))
+    py_env["ASAN_OPTIONS"] = "detect_leaks=1:halt_on_error=1:abort_on_error=0:print_suppressions=0"
+    run([sys.executable, "-m", "pytest", "bindings/python/tests/", "-q"], env=py_env)
 
 
 _NINJA_EXE_RE = re.compile(
@@ -448,13 +559,17 @@ def sanitizer(args):
     generator = "Ninja" if (asan and shutil.which("ninja")) else None
     if getattr(args, "shard", None) and not (asan and generator == "Ninja"):
         raise RuntimeError("--shard requires asan with the Ninja generator")
-    options = definitions(CMAKE_BUILD_TYPE="Debug", NEOGRAPH_BUILD_TESTS="ON",
-                          NEOGRAPH_BUILD_EXAMPLES="ON", NEOGRAPH_BUILD_BENCHMARKS="OFF",
+    is_python_only = asan and shard_mode == "python"
+    options = definitions(CMAKE_BUILD_TYPE="Debug",
+                          NEOGRAPH_BUILD_TESTS="ON",
+                          NEOGRAPH_BUILD_EXAMPLES="OFF" if is_python_only else "ON",
+                          NEOGRAPH_BUILD_BENCHMARKS="OFF",
                           NEOGRAPH_BUILD_ACP_HTTP_SERVER="ON",
-                          NEOGRAPH_BUILD_POSTGRES="ON" if asan else "OFF")
+                          NEOGRAPH_BUILD_POSTGRES="ON" if asan else "OFF",
+                          NEOGRAPH_USE_PCH="ON")
     env = os.environ.copy()
     if asan:
-        if shard_mode != "gtest":
+        if shard_mode in ("all", "core-python-examples", "python"):
             require_python("pytest", "pydantic", "certifi")
             require_tools("gcc")
         require_postgres()
@@ -467,9 +582,11 @@ def sanitizer(args):
             link_flags += " -fuse-ld=lld"
         # Line tables (-g1 -gsplit-dwarf), section GC, lld, and 2-way link pooling keep full
         # symbolized reports while avoiding GNU ld OOM and multi-binary debug duplication.
-        options += definitions(NEOGRAPH_BUILD_COOKBOOK_JARVIS="ON", NEOGRAPH_JARVIS_FORCE_MOCK="ON",
+        pybind_on = "ON" if shard_mode in ("all", "core-python-examples", "python") else "OFF"
+        jarvis_on = "OFF" if is_python_only else "ON"
+        options += definitions(NEOGRAPH_BUILD_COOKBOOK_JARVIS=jarvis_on, NEOGRAPH_JARVIS_FORCE_MOCK="ON",
                                NEOGRAPH_BUILD_PROGRAM="ON", NEOGRAPH_BUILD_QUICKJS_CONTROL="ON",
-                               NEOGRAPH_BUILD_PYBIND="ON", CMAKE_C_FLAGS=flags, CMAKE_CXX_FLAGS=flags,
+                               NEOGRAPH_BUILD_PYBIND=pybind_on, CMAKE_C_FLAGS=flags, CMAKE_CXX_FLAGS=flags,
                                CMAKE_C_FLAGS_DEBUG="-g1 -gsplit-dwarf",
                                CMAKE_CXX_FLAGS_DEBUG="-g1 -gsplit-dwarf",
                                CMAKE_EXE_LINKER_FLAGS=link_flags,
@@ -491,8 +608,15 @@ def sanitizer(args):
         prefix = ("setarch", platform.machine(), "-R")
     if args.ccache:
         require_tools("ccache")
+        os.environ.setdefault("CCACHE_SLOPPINESS", CCACHE_PCH_SLOPPINESS)
+        env.setdefault("CCACHE_SLOPPINESS", CCACHE_PCH_SLOPPINESS)
         options += definitions(CMAKE_C_COMPILER_LAUNCHER="ccache", CMAKE_CXX_COMPILER_LAUNCHER="ccache")
     configure(build, options, generator=generator)
+    if asan and generator == "Ninja" and is_python_only:
+        build_targets(build, args.jobs, "_neograph", "neograph_test_native_plugin", prefix=prefix)
+        env["NEOGRAPH_TEST_PLUGIN_PATH"] = str(find_test_native_plugin(build))
+        run_asan_pytest(build, env)
+        return
     if asan and generator == "Ninja":
         all_ninja_targets, exe_outputs = ninja_executable_targets(build)
         gtest_includes = parse_gtest_includes(build / "tests" / "CTestTestfile.cmake")
@@ -527,7 +651,8 @@ def sanitizer(args):
         if missing_examples:
             raise RuntimeError(f"Expected ASAN_EXAMPLES missing from Ninja targets: {sorted(missing_examples)}")
 
-        run_phase1_and_examples = shard_mode in ("all", "core-python-examples")
+        run_phase1_and_examples = shard_mode in ("all", "core-python-examples", "core-examples")
+        run_pytest = shard_mode in ("all", "core-python-examples")
         run_gtest = shard_mode in ("all", "gtest")
         ran_smoke_tests = set()
         ran_asan_examples = set()
@@ -537,22 +662,18 @@ def sanitizer(args):
         # binaries stay within runner disk limits and serialized Postgres tests stay parallelized.
         if run_phase1_and_examples:
             log_disk_usage("asan-phase1-start", build)
-            build_targets(build, args.jobs, *non_gtest_test_targets, "_neograph", *wave1_examples, prefix=prefix)
+            phase1_targets = [
+                *non_gtest_test_targets,
+                *(("_neograph", "neograph_test_native_plugin") if run_pytest else ()),
+                *wave1_examples,
+            ]
+            build_targets(build, args.jobs, *phase1_targets, prefix=prefix)
             log_disk_usage("asan-phase1-built", build)
             sanitizer_ctest(
                 build, args.jobs, "-E", "BIG_|valgrind|^pybind_|^(example|cookbook)[.]|_NOT_BUILT$",
                 env=env, prefix=prefix, timeout=SANITIZER_TEST_TIMEOUT)
-            preload = []
-            for library in ("libasan.so", "libstdc++.so"):
-                location = run(["gcc", f"-print-file-name={library}"], capture=True).stdout.strip()
-                if not Path(location).is_file():
-                    raise RuntimeError(f"Compiler did not resolve required preload library: {library}")
-                preload.append(location)
-            py_env = env.copy()
-            py_env["LD_PRELOAD"] = ":".join(preload)
-            py_env["PYTHONPATH"] = python_env(build)["PYTHONPATH"]
-            py_env["ASAN_OPTIONS"] = "detect_leaks=1:halt_on_error=1:abort_on_error=0:print_suppressions=0"
-            run([sys.executable, "-m", "pytest", "bindings/python/tests/", "-q"], env=py_env)
+            if run_pytest:
+                run_asan_pytest(build, env)
             w1_smoke = [name for target in wave1_examples for name in example_smoke_map.get(target, ())]
             if w1_smoke:
                 w1_regex = "^(" + "|".join(re.escape(name) for name in w1_smoke) + ")$"
@@ -663,16 +784,7 @@ def sanitizer(args):
         for example in ASAN_EXAMPLES if asan else TSAN_EXAMPLES:
             run([*prefix, binary(build, example)], env=env, timeout=90)
         if asan:
-            preload = []
-            for library in ("libasan.so", "libstdc++.so"):
-                location = run(["gcc", f"-print-file-name={library}"], capture=True).stdout.strip()
-                if not Path(location).is_file():
-                    raise RuntimeError(f"Compiler did not resolve required preload library: {library}")
-                preload.append(location)
-            env["LD_PRELOAD"] = ":".join(preload)
-            env["PYTHONPATH"] = python_env(build)["PYTHONPATH"]
-            env["ASAN_OPTIONS"] = "detect_leaks=1:halt_on_error=1:abort_on_error=0:print_suppressions=0"
-            run([sys.executable, "-m", "pytest", "bindings/python/tests/", "-q"], env=env)
+            run_asan_pytest(build, env)
 
 
 # The tests of the MSVC AddressSanitizer job. CoroutineLocalDestructionTest is the probe of the toolchain and runs first.
@@ -944,6 +1056,35 @@ def packaging(args):
             env["OPENSSL_CONF"] = (installed / "x64-windows/tools/openssl/openssl.cnf").as_posix()
             env["PATH"] = os.pathsep.join((str(installed / "x64-windows/tools/openssl"),
                                            str(installed / "x64-windows/bin"), env["PATH"]))
+        if getattr(args, "smoke", False):
+            smoke_runner = (
+                "import os, subprocess, sys; "
+                "env = os.environ.copy(); "
+                "env.pop('LD_LIBRARY_PATH', None); "
+                "env.pop('DYLD_LIBRARY_PATH', None); "
+                "env.pop('PYTHONPATH', None); "
+                "subprocess.run([sys.executable, '-m', 'pytest', '-q', *sys.argv[1:4]], env=env, check=True)"
+            )
+            smoke_tests = (
+                '"{package}/bindings/python/tests/test_smoke.py" '
+                '"{package}/bindings/python/tests/test_grpc_client.py" '
+                '"{package}/bindings/python/tests/test_native_plugin.py"'
+            )
+            if platform.system() == "Linux":
+                env["CIBW_TEST_COMMAND_LINUX"] = (
+                    f'python -c "{smoke_runner}; '
+                    "subprocess.run([sys.executable, '-I', sys.argv[4], '--package', sys.argv[5]], "
+                    'env=env, check=True)" '
+                    f'{smoke_tests} "{{package}}/cmake/test-wheel-lgpl-replacement.py" "{{package}}"'
+                )
+            elif platform.system() == "Darwin":
+                env["CIBW_TEST_COMMAND_MACOS"] = (
+                    f'python -c "{smoke_runner}; '
+                    "subprocess.run([sys.executable, '-I', sys.argv[4]], env=env, check=True)\" "
+                    f'{smoke_tests} "{{package}}/cmake/test-macos-wheel-relocation.py"'
+                )
+            elif platform.system() == "Windows":
+                env["CIBW_TEST_COMMAND_WINDOWS"] = f'python -c "{smoke_runner}" {smoke_tests}'
         run_cibuildwheel([sys.executable, "-m", "cibuildwheel", ROOT, "--output-dir", args.work_dir / "wheelhouse"], env=env)
 
 
@@ -953,8 +1094,14 @@ def main():
     parser.add_argument("--work-dir", required=True, type=Path, help="Fresh owned output directory; never cleaned automatically")
     parser.add_argument("--jobs", required=True, type=jobs_count, help="parallel build jobs: a number or auto")
     parser.add_argument("--ccache", action="store_true",
-                        help="native-linux, native-posix, native-windows, asan, tsan: use explicitly provisioned ccache")
-    parser.add_argument("--shard", help="asan: run a subset ('core-python-examples' or 'gtest-<i>/<n>')")
+                        help="native-linux, native-posix, native-windows, asan, tsan, install: use explicitly provisioned ccache")
+    parser.add_argument("--shard", help="asan or native-linux: run a subset shard")
+    parser.add_argument("--scope", choices=("full", "pr"), default="full",
+                        help="native-linux, native-posix, native-windows: full suite or PR-scoped subset")
+    parser.add_argument("--smoke-only", action="store_true",
+                        help="native-windows: build and run targeted smoke targets only")
+    parser.add_argument("--smoke", action="store_true",
+                        help="wheel: run smoke tests instead of the full Python suite")
     parser.add_argument("--shared", action="store_true", help="install: shared-library mode")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--core-only", action="store_true", help="install: Core-only consumer")
@@ -974,15 +1121,24 @@ def main():
         parser.error("--quickjs requires --program")
     if any((args.shared, args.core_only, args.program, args.quickjs)) and args.profile != "install":
         parser.error("consumer switches apply only to install")
-    if args.ccache and args.profile not in ("native-linux", "native-posix", "native-windows", "asan", "tsan"):
-        parser.error("--ccache applies only to native-linux, native-posix, native-windows, asan and tsan")
-    if args.shard and args.profile != "asan":
-        parser.error("--shard applies only to asan")
+    if args.ccache and args.profile not in ("native-linux", "native-posix", "native-windows", "asan", "tsan", "install"):
+        parser.error("--ccache applies only to native-linux, native-posix, native-windows, asan, tsan and install")
+    if args.shard and args.profile not in ("asan", "native-linux"):
+        parser.error("--shard applies only to asan and native-linux")
     if args.shard:
         try:
-            parse_asan_shard(args.shard)
+            if args.profile == "asan":
+                parse_asan_shard(args.shard)
+            else:
+                parse_native_shard(args.shard)
         except ValueError as err:
             parser.error(str(err))
+    if args.scope != "full" and args.profile not in ("native-linux", "native-posix", "native-windows"):
+        parser.error("--scope applies only to native-linux, native-posix and native-windows")
+    if args.smoke_only and args.profile != "native-windows":
+        parser.error("--smoke-only applies only to native-windows")
+    if args.smoke and args.profile != "wheel":
+        parser.error("--smoke applies only to wheel")
     if args.arch and args.profile != "wheel" or args.release_tag and args.profile != "sdist":
         parser.error("--arch applies to wheel; --release-tag applies to sdist")
     if args.generator and args.profile != "native-windows":
