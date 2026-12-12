@@ -111,7 +111,23 @@ def _resolve_test_plugin(tmp_path: Path):
     ext = ".dylib" if sys.platform == "darwin" else ".so"
     out = tmp_path / f"libmini_plugin{ext}"
     src.write_text(_MINIMAL_C_PLUGIN, encoding="utf-8")
-    subprocess.run([cc, "-shared", "-fPIC", str(src), "-o", str(out)], check=True)
+    compile_env = os.environ.copy()
+    for var in (
+        "LD_PRELOAD",
+        "DYLD_INSERT_LIBRARIES",
+        "ASAN_OPTIONS",
+        "LSAN_OPTIONS",
+        "UBSAN_OPTIONS",
+        "TSAN_OPTIONS",
+        "MSAN_OPTIONS",
+        "HWASAN_OPTIONS",
+    ):
+        compile_env.pop(var, None)
+    subprocess.run(
+        [cc, "-shared", "-fPIC", str(src), "-o", str(out)],
+        env=compile_env,
+        check=True,
+    )
     return out, False
 
 
