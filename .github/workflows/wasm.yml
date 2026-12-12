@@ -1,34 +1,39 @@
 name: WebAssembly
-# The graph engine for a WebAssembly host (#535): the single-thread Emscripten build of the graph smoke and of the
-# JavaScript module (model calls through the host's fetch), with a curl-free SchemaProvider and no OpenSSL, run under
-# Node 22 and 24: the smoke program, the wasm32 checks, the module against a local OpenAI-compatible server (no
-# network, no key) for graphs and for Programs, and the Workers example's fetch handler called in Node. The Program
-# stores of a JavaScript host: the store conformance suites run against the JavaScript adapters over the reference
-# store, and the adapters are checked against stores whose methods return Promises. Size gates for the smoke program and the
-# module. The pthread build is a second job. Both pin the Emscripten toolchain: 6.0.13, from the emsdk commit that
-# is that release.
+# The graph engine for a WebAssembly host (#535): the single-thread Emscripten builds (full SQLite
+# and slim SQLite-free) run in parallel alongside the pthread smoke build. Each job caches the pinned
+# Emscripten toolchain (6.0.13) and ccache; PRs exercise Node 24 LTS while nightly/manual runs verify
+# both Node 24 and Node 22.
 
 on:
-  push:
-    branches: [master]
-    paths:
-      - 'src/**'
-      - 'include/**'
-      - 'deps/**'
-      - 'wasm/**'
-      - 'cmake/**'
-      - 'CMakeLists.txt'
-      - '.github/workflows/wasm.yml'
   pull_request:
     branches: [master]
     paths:
-      - 'src/**'
-      - 'include/**'
-      - 'deps/**'
       - 'wasm/**'
+      - 'src/core/**'
+      - 'src/program/**'
+      - 'src/llm/**'
+      - 'src/observability/**'
+      - 'src/third_party/**'
+      - 'include/neograph/*.h'
+      - 'include/neograph/graph/**'
+      - 'include/neograph/program/**'
+      - 'include/neograph/llm/**'
+      - 'include/neograph/observability/**'
+      - 'include/neograph/research/**'
+      - 'schemas/**'
+      - 'deps/**'
       - 'cmake/**'
       - 'CMakeLists.txt'
+      - 'pyproject.toml'
+      - 'tests/test_program_transition_store.cpp'
+      - 'tests/test_program_catalog.cpp'
+      - 'tests/test_graph_migration_capsule.cpp'
+      - 'tests/fixtures/**'
+      - 'tests/test_wasm_size_gate.py'
+      - 'scripts/ci_apt_install.sh'
       - '.github/workflows/wasm.yml'
+  schedule:
+    - cron: '30 18 * * *'
   workflow_dispatch:
 
 permissions:
@@ -36,7 +41,7 @@ permissions:
 
 concurrency:
   group: wasm-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name != 'schedule' }}
 
 env:
   EMSCRIPTEN_VERSION: 6.0.13
@@ -44,32 +49,65 @@ env:
   EMSDK_COMMIT: 35659964bc2762fffec0d257997fb61475f765b7
 
 jobs:
-  single-thread:
-    name: single-thread (Node 22 and 24)
+  single-thread-full:
+    name: single-thread full (Node 24 / nightly 22)
     runs-on: ubuntu-24.04
-    # The job also builds the Program component, QuickJS and the two store test modules.
-    timeout-minutes: 45
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
+      - name: Install build tools
+        run: bash scripts/ci_apt_install.sh ccache
+      - name: Restore Emscripten SDK cache
+        id: emsdk-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: emsdk
+          key: emsdk-${{ env.EMSCRIPTEN_VERSION }}-${{ env.EMSDK_COMMIT }}-v1
       - name: Check out the pinned emsdk
+        if: steps.emsdk-cache.outputs.cache-hit != 'true'
         uses: actions/checkout@v4
         with:
           repository: emscripten-core/emsdk
           ref: ${{ env.EMSDK_COMMIT }}
           path: emsdk
       - name: Install Emscripten
+        if: steps.emsdk-cache.outputs.cache-hit != 'true'
         run: |
           ./emsdk/emsdk install "$EMSCRIPTEN_VERSION"
           ./emsdk/emsdk activate "$EMSCRIPTEN_VERSION"
+      - name: Save Emscripten SDK cache
+        if: steps.emsdk-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: emsdk
+          key: emsdk-${{ env.EMSCRIPTEN_VERSION }}-${{ env.EMSDK_COMMIT }}-v1
       - name: Record the toolchain
         run: |
           source emsdk/emsdk_env.sh
           emcc --version | head -n 1
           cmake --version | head -n 1
+      - name: Restore ccache
+        id: ccache-restore
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.ccache
+          key: ccache-wasm-full-${{ runner.os }}-${{ github.sha }}
+          restore-keys: |
+            ccache-wasm-full-${{ runner.os }}-
+      - name: Configure ccache
+        id: ccache-config
+        run: |
+          export CCACHE_DIR="$HOME/.ccache"
+          mkdir -p "$CCACHE_DIR"
+          echo "CCACHE_DIR=$CCACHE_DIR" >> "$GITHUB_ENV"
+          ccache --max-size=2G
+          ccache --set-config=compiler_check="string:${{ env.EMSCRIPTEN_VERSION }}-${{ env.EMSDK_COMMIT }}"
+          ccache --zero-stats
       - name: Configure the single-thread build
         run: |
           source emsdk/emsdk_env.sh
           emcmake cmake -S . -B build-wasm -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
             -DNEOGRAPH_BUILD_WASM=ON -DNEOGRAPH_BUILD_WASM_JS=ON -DNEOGRAPH_BUILD_PROGRAM=ON \
             -DNEOGRAPH_BUILD_QUICKJS_CONTROL=ON \
             -DNEOGRAPH_BUILD_ASYNC=OFF -DNEOGRAPH_BUILD_LLM=ON -DNEOGRAPH_BUILD_MCP=OFF \
@@ -98,84 +136,18 @@ jobs:
           time cmake --build build-wasm --target neograph_wasm_smoke neograph_wasm_checks neograph_js \
             neograph_wasm_store_conformance neograph_wasm_store_checks --parallel
           ls -l build-wasm/wasm
-      - name: Configure and build the slim JavaScript module (NEOGRAPH_BUILD_SQLITE=OFF)
-        run: |
-          source emsdk/emsdk_env.sh
-          emcmake cmake -S . -B build-wasm-slim -G Ninja -DCMAKE_BUILD_TYPE=Release \
-            -DNEOGRAPH_BUILD_WASM=OFF -DNEOGRAPH_BUILD_WASM_JS=ON -DNEOGRAPH_BUILD_PROGRAM=ON \
-            -DNEOGRAPH_BUILD_QUICKJS_CONTROL=ON \
-            -DNEOGRAPH_BUILD_ASYNC=OFF -DNEOGRAPH_BUILD_LLM=ON -DNEOGRAPH_BUILD_MCP=OFF \
-            -DNEOGRAPH_BUILD_MCP_CLIENT=OFF -DNEOGRAPH_BUILD_MCP_SERVER=OFF -DNEOGRAPH_BUILD_MCP_HTTP_SERVER=OFF \
-            -DNEOGRAPH_BUILD_A2A=OFF -DNEOGRAPH_BUILD_ACP=OFF -DNEOGRAPH_BUILD_GRPC=OFF \
-            -DNEOGRAPH_BUILD_POSTGRES=OFF -DNEOGRAPH_BUILD_SQLITE=OFF -DNEOGRAPH_BUILD_UTIL=OFF \
-            -DNEOGRAPH_BUILD_EXAMPLES=OFF -DNEOGRAPH_BUILD_TESTS=OFF -DNEOGRAPH_BUILD_BENCHMARKS=OFF \
-            -DNEOGRAPH_USE_LIBCURL=OFF -DNEOGRAPH_BUILD_WASM_STORE_TESTS=OFF
-          time cmake --build build-wasm-slim --target neograph_js --parallel
-          ls -l build-wasm-slim/wasm
-      - uses: actions/setup-node@v4
+      - name: ccache stats
+        if: always() && steps.ccache-config.outcome == 'success'
+        run: ccache --show-stats
+      - name: Save ccache
+        if: always() && steps.ccache-config.outcome == 'success' && steps.ccache-restore.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
         with:
-          node-version: '22'
-          # The newest patch release, not the one cached on the runner image.
-          check-latest: true
-      - name: Run the smoke program, the checks, the module tests and the Program store tests on Node 22
-        run: |
-          node --version
-          node build-wasm/wasm/smoke.js > smoke.out && cat smoke.out
-          grep -q '^doubled = 42$' smoke.out
-          grep -q '^trace = d' smoke.out
-          node build-wasm/wasm/checks.js > checks.out && cat checks.out
-          grep -q '^all checks passed$' checks.out
-          node wasm/test/llm_host_test.mjs build-wasm/wasm | tee module.out
-          tail -n 1 module.out | grep -q '^all checks passed$'
-          node wasm/test/workers_test.mjs build-wasm/wasm | tee workers.out
-          tail -n 1 workers.out | grep -q '^all checks passed$'
-          node wasm/test/program_test.mjs build-wasm/wasm | tee program.out
-          tail -n 1 program.out | grep -q '^all checks passed$'
-          node wasm/test/program_replacement_test.mjs build-wasm/wasm | tee program-replacement.out
-          tail -n 1 program-replacement.out | grep -q '^all checks passed$'
-          node wasm/test/program_stores_test.mjs build-wasm/wasm | tee program-stores.out
-          tail -n 1 program-stores.out | grep -q '^all checks passed$'
-          node wasm/test/store_conformance_test.mjs build-wasm/wasm | tee conformance.out
-          tail -n 1 conformance.out | grep -q '^all checks passed$'
-          node wasm/test/js_stores_test.mjs build-wasm/wasm | tee stores.out
-          tail -n 1 stores.out | grep -q '^all checks passed$'
-          for test_file in wasm/test/sqlite_*_test.mjs; do
-            node "$test_file" build-wasm/wasm | tee sqlite.out
-            tail -n 1 sqlite.out | grep -q '^all checks passed$'
-          done
-          [ -d /tmp/pglite-deps/node_modules/@electric-sql/pglite ] || npm install --prefix /tmp/pglite-deps --no-save --no-audit --no-fund @electric-sql/pglite@0.6.0
-          NEOGRAPH_PGLITE_PATH=/tmp/pglite-deps node wasm/test/pglite_stores_test.mjs build-wasm/wasm | tee pglite.out
-          tail -n 1 pglite.out | grep -q '^all checks passed$'
-          node wasm/test/graph_extensibility_test.mjs build-wasm/wasm | tee ext.out
-          tail -n 1 ext.out | grep -q '^all checks passed$'
-          node wasm/test/graph_checkpoint_resume_test.mjs build-wasm/wasm | tee cp-resume.out
-          tail -n 1 cp-resume.out | grep -q '^all checks passed$'
-          node wasm/test/program_parity_test.mjs build-wasm/wasm | tee parity.out
-          tail -n 1 parity.out | grep -q '^all checks passed$'
-          node wasm/test/npm_package_test.mjs build-wasm/wasm | tee pkg.out
-          tail -n 1 pkg.out | grep -q '^all checks passed$'
-          node wasm/test/llm_host_test.mjs build-wasm-slim/wasm | tee slim-module.out
-          tail -n 1 slim-module.out | grep -q '^all checks passed$'
-          node wasm/test/workers_test.mjs build-wasm-slim/wasm | tee slim-workers.out
-          tail -n 1 slim-workers.out | grep -q '^all checks passed$'
-          node wasm/test/program_test.mjs build-wasm-slim/wasm | tee slim-program.out
-          tail -n 1 slim-program.out | grep -q '^all checks passed$'
-          node wasm/test/slim_module_test.mjs build-wasm-slim/wasm | tee slim-checks.out
-          tail -n 1 slim-checks.out | grep -q '^all checks passed$'
-          NEOGRAPH_PGLITE_PATH=/tmp/pglite-deps node wasm/test/pglite_stores_test.mjs build-wasm-slim/wasm | tee slim-pglite.out
-          tail -n 1 slim-pglite.out | grep -q '^all checks passed$'
-          node wasm/test/graph_extensibility_test.mjs build-wasm-slim/wasm | tee slim-ext.out
-          tail -n 1 slim-ext.out | grep -q '^all checks passed$'
-          node wasm/test/graph_checkpoint_resume_test.mjs build-wasm-slim/wasm | tee slim-cp-resume.out
-          tail -n 1 slim-cp-resume.out | grep -q '^all checks passed$'
-          node wasm/test/program_parity_test.mjs build-wasm-slim/wasm | tee slim-parity.out
-          tail -n 1 slim-parity.out | grep -q '^all checks passed$'
-          node wasm/test/npm_package_test.mjs build-wasm-slim/wasm | tee slim-pkg.out
-          tail -n 1 slim-pkg.out | grep -q '^all checks passed$'
+          path: ~/.ccache
+          key: ccache-wasm-full-${{ runner.os }}-${{ github.sha }}
       - uses: actions/setup-node@v4
         with:
           node-version: '24'
-          # The newest patch release, not the one cached on the runner image.
           check-latest: true
       - name: Run the smoke program, the checks, the module tests and the Program store tests on Node 24
         run: |
@@ -214,6 +186,133 @@ jobs:
           tail -n 1 parity.out | grep -q '^all checks passed$'
           node wasm/test/npm_package_test.mjs build-wasm/wasm | tee pkg.out
           tail -n 1 pkg.out | grep -q '^all checks passed$'
+      - if: github.event_name != 'pull_request'
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          check-latest: true
+      - name: Run the smoke program, the checks, the module tests and the Program store tests on Node 22
+        if: github.event_name != 'pull_request'
+        run: |
+          node --version
+          node build-wasm/wasm/smoke.js > smoke.out && cat smoke.out
+          grep -q '^doubled = 42$' smoke.out
+          grep -q '^trace = d' smoke.out
+          node build-wasm/wasm/checks.js > checks.out && cat checks.out
+          grep -q '^all checks passed$' checks.out
+          node wasm/test/llm_host_test.mjs build-wasm/wasm | tee module.out
+          tail -n 1 module.out | grep -q '^all checks passed$'
+          node wasm/test/workers_test.mjs build-wasm/wasm | tee workers.out
+          tail -n 1 workers.out | grep -q '^all checks passed$'
+          node wasm/test/program_test.mjs build-wasm/wasm | tee program.out
+          tail -n 1 program.out | grep -q '^all checks passed$'
+          node wasm/test/program_replacement_test.mjs build-wasm/wasm | tee program-replacement.out
+          tail -n 1 program-replacement.out | grep -q '^all checks passed$'
+          node wasm/test/program_stores_test.mjs build-wasm/wasm | tee program-stores.out
+          tail -n 1 program-stores.out | grep -q '^all checks passed$'
+          node wasm/test/store_conformance_test.mjs build-wasm/wasm | tee conformance.out
+          tail -n 1 conformance.out | grep -q '^all checks passed$'
+          node wasm/test/js_stores_test.mjs build-wasm/wasm | tee stores.out
+          tail -n 1 stores.out | grep -q '^all checks passed$'
+          for test_file in wasm/test/sqlite_*_test.mjs; do
+            node "$test_file" build-wasm/wasm | tee sqlite.out
+            tail -n 1 sqlite.out | grep -q '^all checks passed$'
+          done
+          [ -d /tmp/pglite-deps/node_modules/@electric-sql/pglite ] || npm install --prefix /tmp/pglite-deps --no-save --no-audit --no-fund @electric-sql/pglite@0.6.0
+          NEOGRAPH_PGLITE_PATH=/tmp/pglite-deps node wasm/test/pglite_stores_test.mjs build-wasm/wasm | tee pglite.out
+          tail -n 1 pglite.out | grep -q '^all checks passed$'
+          node wasm/test/graph_extensibility_test.mjs build-wasm/wasm | tee ext.out
+          tail -n 1 ext.out | grep -q '^all checks passed$'
+          node wasm/test/graph_checkpoint_resume_test.mjs build-wasm/wasm | tee cp-resume.out
+          tail -n 1 cp-resume.out | grep -q '^all checks passed$'
+          node wasm/test/program_parity_test.mjs build-wasm/wasm | tee parity.out
+          tail -n 1 parity.out | grep -q '^all checks passed$'
+          node wasm/test/npm_package_test.mjs build-wasm/wasm | tee pkg.out
+          tail -n 1 pkg.out | grep -q '^all checks passed$'
+      - name: Size gate
+        run: |
+          python3 -m unittest tests/test_wasm_size_gate.py -v
+          python3 wasm/size_gate.py --label "Graph smoke, single-thread, Emscripten $EMSCRIPTEN_VERSION" \
+            --wasm build-wasm/wasm/smoke.wasm --js build-wasm/wasm/smoke.js \
+            --budgets wasm/size_budgets.json --target smoke
+          python3 wasm/size_gate.py --label "JavaScript module (SQLite ON), single-thread, Emscripten $EMSCRIPTEN_VERSION" \
+            --wasm build-wasm/wasm/neograph_module.wasm --js build-wasm/wasm/neograph_module.mjs \
+            --budgets wasm/size_budgets.json --target module
+
+  single-thread-slim:
+    name: single-thread slim (Node 24 / nightly 22)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build tools
+        run: bash scripts/ci_apt_install.sh ccache
+      - name: Restore Emscripten SDK cache
+        id: emsdk-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: emsdk
+          key: emsdk-${{ env.EMSCRIPTEN_VERSION }}-${{ env.EMSDK_COMMIT }}-v1
+      - name: Check out the pinned emsdk
+        if: steps.emsdk-cache.outputs.cache-hit != 'true'
+        uses: actions/checkout@v4
+        with:
+          repository: emscripten-core/emsdk
+          ref: ${{ env.EMSDK_COMMIT }}
+          path: emsdk
+      - name: Install Emscripten
+        if: steps.emsdk-cache.outputs.cache-hit != 'true'
+        run: |
+          ./emsdk/emsdk install "$EMSCRIPTEN_VERSION"
+          ./emsdk/emsdk activate "$EMSCRIPTEN_VERSION"
+      - name: Restore ccache
+        id: ccache-restore
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.ccache
+          key: ccache-wasm-slim-${{ runner.os }}-${{ github.sha }}
+          restore-keys: |
+            ccache-wasm-slim-${{ runner.os }}-
+      - name: Configure ccache
+        id: ccache-config
+        run: |
+          export CCACHE_DIR="$HOME/.ccache"
+          mkdir -p "$CCACHE_DIR"
+          echo "CCACHE_DIR=$CCACHE_DIR" >> "$GITHUB_ENV"
+          ccache --max-size=2G
+          ccache --set-config=compiler_check="string:${{ env.EMSCRIPTEN_VERSION }}-${{ env.EMSDK_COMMIT }}"
+          ccache --zero-stats
+      - name: Configure and build the slim JavaScript module (NEOGRAPH_BUILD_SQLITE=OFF)
+        run: |
+          source emsdk/emsdk_env.sh
+          emcmake cmake -S . -B build-wasm-slim -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+            -DNEOGRAPH_BUILD_WASM=OFF -DNEOGRAPH_BUILD_WASM_JS=ON -DNEOGRAPH_BUILD_PROGRAM=ON \
+            -DNEOGRAPH_BUILD_QUICKJS_CONTROL=ON \
+            -DNEOGRAPH_BUILD_ASYNC=OFF -DNEOGRAPH_BUILD_LLM=ON -DNEOGRAPH_BUILD_MCP=OFF \
+            -DNEOGRAPH_BUILD_MCP_CLIENT=OFF -DNEOGRAPH_BUILD_MCP_SERVER=OFF -DNEOGRAPH_BUILD_MCP_HTTP_SERVER=OFF \
+            -DNEOGRAPH_BUILD_A2A=OFF -DNEOGRAPH_BUILD_ACP=OFF -DNEOGRAPH_BUILD_GRPC=OFF \
+            -DNEOGRAPH_BUILD_POSTGRES=OFF -DNEOGRAPH_BUILD_SQLITE=OFF -DNEOGRAPH_BUILD_UTIL=OFF \
+            -DNEOGRAPH_BUILD_EXAMPLES=OFF -DNEOGRAPH_BUILD_TESTS=OFF -DNEOGRAPH_BUILD_BENCHMARKS=OFF \
+            -DNEOGRAPH_USE_LIBCURL=OFF -DNEOGRAPH_BUILD_WASM_STORE_TESTS=OFF
+          time cmake --build build-wasm-slim --target neograph_js --parallel
+          ls -l build-wasm-slim/wasm
+      - name: ccache stats
+        if: always() && steps.ccache-config.outcome == 'success'
+        run: ccache --show-stats
+      - name: Save ccache
+        if: always() && steps.ccache-config.outcome == 'success' && steps.ccache-restore.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.ccache
+          key: ccache-wasm-slim-${{ runner.os }}-${{ github.sha }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          check-latest: true
+      - name: Run the slim JavaScript module tests on Node 24
+        run: |
+          node --version
           node wasm/test/llm_host_test.mjs build-wasm-slim/wasm | tee slim-module.out
           tail -n 1 slim-module.out | grep -q '^all checks passed$'
           node wasm/test/workers_test.mjs build-wasm-slim/wasm | tee slim-workers.out
@@ -222,6 +321,35 @@ jobs:
           tail -n 1 slim-program.out | grep -q '^all checks passed$'
           node wasm/test/slim_module_test.mjs build-wasm-slim/wasm | tee slim-checks.out
           tail -n 1 slim-checks.out | grep -q '^all checks passed$'
+          [ -d /tmp/pglite-deps/node_modules/@electric-sql/pglite ] || npm install --prefix /tmp/pglite-deps --no-save --no-audit --no-fund @electric-sql/pglite@0.6.0
+          NEOGRAPH_PGLITE_PATH=/tmp/pglite-deps node wasm/test/pglite_stores_test.mjs build-wasm-slim/wasm | tee slim-pglite.out
+          tail -n 1 slim-pglite.out | grep -q '^all checks passed$'
+          node wasm/test/graph_extensibility_test.mjs build-wasm-slim/wasm | tee slim-ext.out
+          tail -n 1 slim-ext.out | grep -q '^all checks passed$'
+          node wasm/test/graph_checkpoint_resume_test.mjs build-wasm-slim/wasm | tee slim-cp-resume.out
+          tail -n 1 slim-cp-resume.out | grep -q '^all checks passed$'
+          node wasm/test/program_parity_test.mjs build-wasm-slim/wasm | tee slim-parity.out
+          tail -n 1 slim-parity.out | grep -q '^all checks passed$'
+          node wasm/test/npm_package_test.mjs build-wasm-slim/wasm | tee slim-pkg.out
+          tail -n 1 slim-pkg.out | grep -q '^all checks passed$'
+      - if: github.event_name != 'pull_request'
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          check-latest: true
+      - name: Run the slim JavaScript module tests on Node 22
+        if: github.event_name != 'pull_request'
+        run: |
+          node --version
+          node wasm/test/llm_host_test.mjs build-wasm-slim/wasm | tee slim-module.out
+          tail -n 1 slim-module.out | grep -q '^all checks passed$'
+          node wasm/test/workers_test.mjs build-wasm-slim/wasm | tee slim-workers.out
+          tail -n 1 slim-workers.out | grep -q '^all checks passed$'
+          node wasm/test/program_test.mjs build-wasm-slim/wasm | tee slim-program.out
+          tail -n 1 slim-program.out | grep -q '^all checks passed$'
+          node wasm/test/slim_module_test.mjs build-wasm-slim/wasm | tee slim-checks.out
+          tail -n 1 slim-checks.out | grep -q '^all checks passed$'
+          [ -d /tmp/pglite-deps/node_modules/@electric-sql/pglite ] || npm install --prefix /tmp/pglite-deps --no-save --no-audit --no-fund @electric-sql/pglite@0.6.0
           NEOGRAPH_PGLITE_PATH=/tmp/pglite-deps node wasm/test/pglite_stores_test.mjs build-wasm-slim/wasm | tee slim-pglite.out
           tail -n 1 slim-pglite.out | grep -q '^all checks passed$'
           node wasm/test/graph_extensibility_test.mjs build-wasm-slim/wasm | tee slim-ext.out
@@ -234,13 +362,6 @@ jobs:
           tail -n 1 slim-pkg.out | grep -q '^all checks passed$'
       - name: Size gate
         run: |
-          python3 -m unittest tests/test_wasm_size_gate.py -v
-          python3 wasm/size_gate.py --label "Graph smoke, single-thread, Emscripten $EMSCRIPTEN_VERSION" \
-            --wasm build-wasm/wasm/smoke.wasm --js build-wasm/wasm/smoke.js \
-            --budgets wasm/size_budgets.json --target smoke
-          python3 wasm/size_gate.py --label "JavaScript module (SQLite ON), single-thread, Emscripten $EMSCRIPTEN_VERSION" \
-            --wasm build-wasm/wasm/neograph_module.wasm --js build-wasm/wasm/neograph_module.mjs \
-            --budgets wasm/size_budgets.json --target module
           python3 wasm/size_gate.py --label "Slim JavaScript module (SQLite OFF), single-thread, Emscripten $EMSCRIPTEN_VERSION" \
             --wasm build-wasm-slim/wasm/neograph_module.wasm --js build-wasm-slim/wasm/neograph_module.mjs \
             --budgets wasm/size_budgets.json --target module_slim
@@ -251,20 +372,48 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
+      - name: Install build tools
+        run: bash scripts/ci_apt_install.sh ccache
+      - name: Restore Emscripten SDK cache
+        id: emsdk-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: emsdk
+          key: emsdk-${{ env.EMSCRIPTEN_VERSION }}-${{ env.EMSDK_COMMIT }}-v1
       - name: Check out the pinned emsdk
+        if: steps.emsdk-cache.outputs.cache-hit != 'true'
         uses: actions/checkout@v4
         with:
           repository: emscripten-core/emsdk
           ref: ${{ env.EMSDK_COMMIT }}
           path: emsdk
       - name: Install Emscripten
+        if: steps.emsdk-cache.outputs.cache-hit != 'true'
         run: |
           ./emsdk/emsdk install "$EMSCRIPTEN_VERSION"
           ./emsdk/emsdk activate "$EMSCRIPTEN_VERSION"
+      - name: Restore ccache
+        id: ccache-restore
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.ccache
+          key: ccache-wasm-pthread-${{ runner.os }}-${{ github.sha }}
+          restore-keys: |
+            ccache-wasm-pthread-${{ runner.os }}-
+      - name: Configure ccache
+        id: ccache-config
+        run: |
+          export CCACHE_DIR="$HOME/.ccache"
+          mkdir -p "$CCACHE_DIR"
+          echo "CCACHE_DIR=$CCACHE_DIR" >> "$GITHUB_ENV"
+          ccache --max-size=2G
+          ccache --set-config=compiler_check="string:${{ env.EMSCRIPTEN_VERSION }}-${{ env.EMSDK_COMMIT }}"
+          ccache --zero-stats
       - name: Configure the pthread build
         run: |
           source emsdk/emsdk_env.sh
           emcmake cmake -S . -B build-wasm-pthread -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
             -DNEOGRAPH_THREADS=ON -DNEOGRAPH_BUILD_WASM=ON \
             -DNEOGRAPH_BUILD_ASYNC=OFF -DNEOGRAPH_BUILD_LLM=OFF -DNEOGRAPH_BUILD_MCP=OFF \
             -DNEOGRAPH_BUILD_MCP_CLIENT=OFF -DNEOGRAPH_BUILD_MCP_SERVER=OFF -DNEOGRAPH_BUILD_MCP_HTTP_SERVER=OFF \
@@ -283,10 +432,18 @@ jobs:
         run: |
           source emsdk/emsdk_env.sh
           time cmake --build build-wasm-pthread --target neograph_wasm_smoke --parallel
+      - name: ccache stats
+        if: always() && steps.ccache-config.outcome == 'success'
+        run: ccache --show-stats
+      - name: Save ccache
+        if: always() && steps.ccache-config.outcome == 'success' && steps.ccache-restore.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.ccache
+          key: ccache-wasm-pthread-${{ runner.os }}-${{ github.sha }}
       - uses: actions/setup-node@v4
         with:
           node-version: '24'
-          # The newest patch release, not the one cached on the runner image.
           check-latest: true
       - name: Run the smoke program on Node 24
         run: |

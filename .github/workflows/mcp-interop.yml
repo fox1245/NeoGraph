@@ -9,20 +9,6 @@ name: MCP interop
 # pinned commit. The suites live in bindings/python/tests/interop/mcp.
 
 on:
-  push:
-    branches: [master]
-    paths:
-      - 'src/mcp/**'
-      - 'include/neograph/mcp/**'
-      - 'src/async/**'
-      - 'include/neograph/async/**'
-      - 'bindings/python/src/bind_mcp.cpp'
-      - 'bindings/python/tests/interop/mcp/**'
-      - 'bindings/python/tests/server_ports.py'
-      - 'tests/fixtures/mcp_interop_probe_server.cpp'
-      - 'examples/59_mcp_server.cpp'
-      - 'examples/60_harness_mcp_server.cpp'
-      - '.github/workflows/mcp-interop.yml'
   pull_request:
     paths:
       - 'src/mcp/**'
@@ -30,11 +16,17 @@ on:
       - 'src/async/**'
       - 'include/neograph/async/**'
       - 'bindings/python/src/bind_mcp.cpp'
+      - 'bindings/python/CMakeLists.txt'
+      - 'bindings/python/neograph_engine/**'
       - 'bindings/python/tests/interop/mcp/**'
       - 'bindings/python/tests/server_ports.py'
       - 'tests/fixtures/mcp_interop_probe_server.cpp'
       - 'examples/59_mcp_server.cpp'
       - 'examples/60_harness_mcp_server.cpp'
+      - 'examples/CMakeLists.txt'
+      - 'cmake/**'
+      - 'deps/**'
+      - 'scripts/ci_apt_install.sh'
       - '.github/workflows/mcp-interop.yml'
   schedule:
     - cron: '30 18 * * *'
@@ -68,8 +60,24 @@ jobs:
           node-version: '24.22.1'
       - name: Install build dependencies
         run: |
-          bash scripts/ci_apt_install.sh cmake ninja-build build-essential pkg-config \
-            libssl-dev libcurl4-openssl-dev libsqlite3-dev
+          bash scripts/ci_apt_install.sh cmake ninja-build lld build-essential pkg-config \
+            libssl-dev libcurl4-openssl-dev libsqlite3-dev ccache
+      - name: Restore ccache
+        id: ccache-restore
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.ccache
+          key: ccache-mcp-interop-${{ runner.os }}-${{ github.sha }}
+          restore-keys: |
+            ccache-mcp-interop-${{ runner.os }}-
+      - name: Configure ccache
+        id: ccache-config
+        run: |
+          export CCACHE_DIR="$HOME/.ccache"
+          mkdir -p "$CCACHE_DIR"
+          echo "CCACHE_DIR=$CCACHE_DIR" >> "$GITHUB_ENV"
+          ccache --max-size=2G
+          ccache --zero-stats
       - name: Install the pinned SDKs
         run: |
           python -m venv "$RUNNER_TEMP/venv-mcp"
@@ -95,6 +103,10 @@ jobs:
       - name: Build NeoGraph's MCP server, client and Python binding
         run: |
           cmake -S . -B "$BUILD" -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_EXE_LINKER_FLAGS=-fuse-ld=lld \
+            -DCMAKE_SHARED_LINKER_FLAGS=-fuse-ld=lld \
+            -DCMAKE_MODULE_LINKER_FLAGS=-fuse-ld=lld \
             -DNEOGRAPH_BUILD_MCP=ON -DNEOGRAPH_BUILD_MCP_CLIENT=ON -DNEOGRAPH_BUILD_MCP_SERVER=ON \
             -DNEOGRAPH_BUILD_MCP_HTTP_SERVER=ON -DNEOGRAPH_BUILD_LLM=ON -DNEOGRAPH_BUILD_PROGRAM=ON \
             -DNEOGRAPH_BUILD_SQLITE=ON -DNEOGRAPH_BUILD_POSTGRES=OFF -DNEOGRAPH_BUILD_PYBIND=ON \
@@ -102,6 +114,15 @@ jobs:
             -DPython3_EXECUTABLE="$RUNNER_TEMP/venv-mcp/bin/python"
           cmake --build "$BUILD" --parallel --target _neograph neograph_mcp_interop_probe \
             example_mcp_server example_harness_mcp_server
+      - name: ccache stats
+        if: always() && steps.ccache-config.outcome == 'success'
+        run: ccache --show-stats
+      - name: Save ccache
+        if: always() && steps.ccache-config.outcome == 'success' && steps.ccache-restore.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.ccache
+          key: ccache-mcp-interop-${{ runner.os }}-${{ github.sha }}
       - name: Official TypeScript clients against NeoGraph's server
         env:
           SDK_NODE_MODULES: ${{ runner.temp }}/mcp-node
