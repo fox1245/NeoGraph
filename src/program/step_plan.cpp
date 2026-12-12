@@ -47,7 +47,7 @@ std::string printable(std::string_view value, std::size_t limit = 64) {
     return result;
 }
 
-std::string quoted(std::string_view value) { return "'" + printable(value) + "'"; }
+std::string quote_text(std::string_view value) { return "'" + printable(value) + "'"; }
 
 std::string names_list(std::vector<std::string> names, std::size_t limit = 5) {
     std::sort(names.begin(), names.end());
@@ -560,11 +560,11 @@ private:
                      const std::string& allowed) {
         if (is_authority_word(key)) {
             violations_.add(pointer, "STEP_FORBIDDEN_FIELD",
-                            "The key " + quoted(key) + " names a setting the host controls.",
-                            "Leave " + quoted(key) + " out; the host decides it.",
+                            "The key " + quote_text(key) + " names a setting the host controls.",
+                            "Leave " + quote_text(key) + " out; the host decides it.",
                             json{{"given", printable(key)}});
         } else {
-            violations_.add(pointer, "STEP_UNKNOWN_FIELD", "The key " + quoted(key) + " is not part of the plan format.",
+            violations_.add(pointer, "STEP_UNKNOWN_FIELD", "The key " + quote_text(key) + " is not part of the plan format.",
                             "Use only these keys here: " + allowed + ".",
                             json{{"given", printable(key)}, {"allowed", allowed}});
         }
@@ -681,13 +681,13 @@ void Validator::validate_step(const json& step, std::size_t index) {
     } else {
         const auto id = step["id"].get<std::string>();
         if (!valid_step_id(id)) {
-            violations_.add(id_pointer, "STEP_ID_FORMAT", "The id " + quoted(id) + " has the wrong form.",
+            violations_.add(id_pointer, "STEP_ID_FORMAT", "The id " + quote_text(id) + " has the wrong form.",
                             "Use 1 to 32 characters: a lowercase letter, then lowercase letters, digits or '_'.",
                             json{{"given", printable(id)}});
         } else {
             const auto first = id_index_.find(id);
             if (first != id_index_.end() && first->second != index) {
-                violations_.add(id_pointer, "STEP_ID_DUPLICATE", "The id " + quoted(id) + " is used by an earlier step.",
+                violations_.add(id_pointer, "STEP_ID_DUPLICATE", "The id " + quote_text(id) + " is used by an earlier step.",
                                 "Give every step its own id.",
                                 json{{"given", id}, {"first", first->second}});
             } else {
@@ -716,7 +716,7 @@ void Validator::validate_step(const json& step, std::size_t index) {
             if (!close.empty()) hint += " Closest: " + close.front() + ".";
             json facts_json{{"given", printable(use)}, {"choices", names_json(template_ids_)}};
             violations_.add(use_pointer, "STEP_USE_UNKNOWN",
-                            "Template " + quoted(use) + " is not available.", std::move(hint),
+                            "Template " + quote_text(use) + " is not available.", std::move(hint),
                             std::move(facts_json));
         } else {
             facts.contract = found->second;
@@ -735,7 +735,7 @@ void Validator::validate_step(const json& step, std::size_t index) {
             if (!find_artifact(*facts.contract, out)) {
                 const auto names = artifact_names(*facts.contract);
                 violations_.add(out_pointer, "STEP_OUT_UNKNOWN",
-                                "Template " + quoted(facts.contract->template_id) + " has no output " + quoted(out) + ".",
+                                "Template " + quote_text(facts.contract->template_id) + " has no output " + quote_text(out) + ".",
                                 names.empty() ? "Leave 'out' out; this template declares no outputs."
                                               : "Use one of: " + names_list(names) + ".",
                                 json{{"given", printable(out)}, {"choices", names_json(names)}});
@@ -761,8 +761,8 @@ void Validator::validate_step(const json& step, std::size_t index) {
             for (const auto& required : info->second->required_params) {
                 violations_.add(child_pointer(child_pointer(pointer, "params"), required),
                                 "STEP_PARAM_MISSING",
-                                "Template " + quoted(facts.contract->template_id) + " needs the input " +
-                                    quoted(required) + ".",
+                                "Template " + quote_text(facts.contract->template_id) + " needs the input " +
+                                    quote_text(required) + ".",
                                 "Add \"" + required + "\" to 'params'.",
                                 json{{"name", required}});
             }
@@ -791,7 +791,7 @@ void Validator::validate_params(const json& params, std::size_t index, StepFacts
                 unknown_key(pointer, key, "");
             } else {
                 violations_.add(pointer, "STEP_PARAM_UNKNOWN",
-                                "Template " + quoted(facts.contract->template_id) + " has no input " + quoted(key) + ".",
+                                "Template " + quote_text(facts.contract->template_id) + " has no input " + quote_text(key) + ".",
                                 accepted.empty() ? "This template takes no inputs; leave 'params' out."
                                                  : "Use one of: " + names_list(accepted) + ".",
                                 json{{"given", printable(key)}, {"choices", names_json(accepted)}});
@@ -810,8 +810,8 @@ void Validator::validate_params(const json& params, std::size_t index, StepFacts
             for (const auto& required : info->second->required_params) {
                 if (present.count(required) != 0) continue;
                 violations_.add(child_pointer(base, required), "STEP_PARAM_MISSING",
-                                "Template " + quoted(facts.contract->template_id) + " needs the input " +
-                                    quoted(required) + ".",
+                                "Template " + quote_text(facts.contract->template_id) + " needs the input " +
+                                    quote_text(required) + ".",
                                 "Add \"" + required + "\" to 'params'.", json{{"name", required}});
             }
         }
@@ -877,7 +877,7 @@ void Validator::validate_reference(const json& value, const std::string& pointer
         } else {
             violations_.add(child_pointer(pointer, name), "STEP_REF_SYNTAX",
                             "A reference may only have 'from_step', 'output' and 'field'.",
-                            "Remove " + quoted(name) + " from the reference.",
+                            "Remove " + quote_text(name) + " from the reference.",
                             json{{"given", printable(name)}});
             malformed = true;
         }
@@ -891,7 +891,7 @@ void Validator::validate_reference(const json& value, const std::string& pointer
         std::vector<std::string> ids;
         for (const auto& [id, position] : id_index_)
             if (position < index) ids.push_back(id);
-        violations_.add(from_ptr, "STEP_REF_UNKNOWN_STEP", "There is no step " + quoted(from) + ".",
+        violations_.add(from_ptr, "STEP_REF_UNKNOWN_STEP", "There is no step " + quote_text(from) + ".",
                         ids.empty() ? "Take the value from an earlier step, or write a literal."
                                     : "Use the id of an earlier step: " + names_list(ids) + ".",
                         json{{"given", printable(from)}, {"choices", names_json(ids)}});
@@ -899,7 +899,7 @@ void Validator::validate_reference(const json& value, const std::string& pointer
     }
     if (producer->second >= index) {
         violations_.add(from_ptr, "STEP_REF_FORWARD",
-                        "Step " + quoted(from) + " does not come before this step.",
+                        "Step " + quote_text(from) + " does not come before this step.",
                         "Reference only steps listed earlier in 'steps'; reorder the steps or drop the reference.",
                         json{{"given", from}});
         return;
@@ -914,14 +914,14 @@ void Validator::validate_reference(const json& value, const std::string& pointer
         output = value["output"].get<std::string>();
         if (!find_artifact(contract, output)) {
             violations_.add(child_pointer(pointer, "output"), "STEP_REF_OUTPUT_UNKNOWN",
-                            "Step " + quoted(from) + " has no output " + quoted(output) + ".",
+                            "Step " + quote_text(from) + " has no output " + quote_text(output) + ".",
                             "Use one of: " + names_list(artifact_names(contract)) + ".",
                             json{{"given", printable(output)}, {"choices", names_json(artifact_names(contract))}});
             return;
         }
         if (!producer_facts.out.empty() && producer_facts.out != output) {
             violations_.add(child_pointer(pointer, "output"), "STEP_REF_OUT_MISMATCH",
-                            "Step " + quoted(from) + " produces " + quoted(producer_facts.out) + ", not " + quoted(output) + ".",
+                            "Step " + quote_text(from) + " produces " + quote_text(producer_facts.out) + ", not " + quote_text(output) + ".",
                             "Use \"output\": \"" + producer_facts.out + "\" or leave 'output' out.",
                             json{{"given", printable(output)}, {"expected", producer_facts.out}});
             return;
@@ -933,8 +933,8 @@ void Validator::validate_reference(const json& value, const std::string& pointer
     } else {
         violations_.add(pointer, "STEP_REF_OUTPUT_UNKNOWN",
                         contract.output_artifacts.empty()
-                            ? "Step " + quoted(from) + " has no output to take."
-                            : "Step " + quoted(from) + " has several outputs and the reference does not say which.",
+                            ? "Step " + quote_text(from) + " has no output to take."
+                            : "Step " + quote_text(from) + " has several outputs and the reference does not say which.",
                         contract.output_artifacts.empty()
                             ? "Take the value from another step."
                             : "Add \"output\" with one of: " + names_list(artifact_names(contract)) + ".",
@@ -950,7 +950,7 @@ void Validator::validate_reference(const json& value, const std::string& pointer
         const auto fields = field_names(*artifact);
         if (std::find(fields.begin(), fields.end(), field) == fields.end()) {
             violations_.add(child_pointer(pointer, "field"), "STEP_REF_FIELD_UNKNOWN",
-                            "Output " + quoted(output) + " of step " + quoted(from) + " has no field " + quoted(field) + ".",
+                            "Output " + quote_text(output) + " of step " + quote_text(from) + " has no field " + quote_text(field) + ".",
                             "Use one of: " + names_list(fields) + ".",
                             json{{"given", printable(field)}, {"choices", names_json(fields)}});
             return;
@@ -960,7 +960,7 @@ void Validator::validate_reference(const json& value, const std::string& pointer
     } else {
         const auto fields = field_names(*artifact);
         violations_.add(pointer, "STEP_REF_FIELD_AMBIGUOUS",
-                        "Output " + quoted(output) + " of step " + quoted(from) + " has several fields and the reference does not say which.",
+                        "Output " + quote_text(output) + " of step " + quote_text(from) + " has several fields and the reference does not say which.",
                         "Add \"field\" with one of: " + names_list(fields) + ".",
                         json{{"choices", names_json(fields)}});
         return;
@@ -994,18 +994,18 @@ void Validator::validate_after(const json& after, std::size_t index, StepFacts& 
         const auto id    = item.get<std::string>();
         const auto found = id_index_.find(id);
         if (found == id_index_.end()) {
-            violations_.add(item_pointer, "STEP_AFTER_UNKNOWN", "There is no step " + quoted(id) + ".",
+            violations_.add(item_pointer, "STEP_AFTER_UNKNOWN", "There is no step " + quote_text(id) + ".",
                             "Name an earlier step.", json{{"given", printable(id)}});
             continue;
         }
         if (found->second >= index) {
             violations_.add(item_pointer, "STEP_AFTER_FORWARD",
-                            "Step " + quoted(id) + " does not come before this step.",
+                            "Step " + quote_text(id) + " does not come before this step.",
                             "Name only steps listed earlier in 'steps'.", json{{"given", id}});
             continue;
         }
         if (!seen.insert(id).second) {
-            violations_.add(item_pointer, "STEP_AFTER_DUPLICATE", "Step " + quoted(id) + " is listed twice.",
+            violations_.add(item_pointer, "STEP_AFTER_DUPLICATE", "Step " + quote_text(id) + " is listed twice.",
                             "List each step once.", json{{"given", id}});
             continue;
         }
@@ -1025,7 +1025,7 @@ void Validator::validate_retry(const json& retry, std::size_t index, StepFacts& 
     for (const auto& [key, value] : retry.items()) {
         if (key == "max_attempts") continue;
         violations_.add(child_pointer(pointer, key), "STEP_RETRY_FIELD",
-                        "'retry' has no key " + quoted(key) + ".", "Use only \"max_attempts\".",
+                        "'retry' has no key " + quote_text(key) + ".", "Use only \"max_attempts\".",
                         json{{"given", printable(key)}});
         clean = false;
     }

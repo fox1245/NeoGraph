@@ -722,10 +722,12 @@ function(neograph_enable_stl_pch target)
     if(NOT NEOGRAPH_USE_PCH OR MSVC OR NOT TARGET "${target}")
         return()
     endif()
+    # <chrono> and <filesystem> are left out on purpose: in C++20 both pull in std::quoted, which
+    # argument-dependent lookup then prefers over a file-local quoted(std::string_view) helper.
     set(_ng_pch_headers)
     foreach(_ng_hdr IN ITEMS
-        algorithm array atomic chrono condition_variable cstdint
-        filesystem functional future map memory mutex optional
+        algorithm array atomic condition_variable cstdint
+        functional future map memory mutex optional
         queue set span sstream stdexcept string string_view
         thread tuple type_traits unordered_map unordered_set
         utility variant vector
