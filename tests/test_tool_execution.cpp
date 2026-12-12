@@ -129,7 +129,7 @@ public:
         ++calls_;
         auto executor = co_await asio::this_coro::executor;
         asio::steady_timer timer(executor);
-        timer.expires_after(100ms);
+        timer.expires_after(5s);
         co_await timer.async_wait(asio::use_awaitable);
         co_return "late";
     }
@@ -834,7 +834,9 @@ TEST(ToolExecutionController, NativeAsyncExecutionTimeoutIsTyped) {
     EXPECT_EQ(result.status, ToolTerminalStatus::TimedOut);
     EXPECT_FALSE(result.succeeded());
     EXPECT_EQ(tool.calls(), 1);
-    EXPECT_LT(elapsed, 90ms);
+    // The tool would run for 5 s, so finishing well under that shows the 10 ms deadline cut it; the bound leaves
+    // room for slow, loaded CI runners.
+    EXPECT_LT(elapsed, 2s);
 }
 
 TEST(ToolExecutionController, SingleFlightSharesOneInFlightResultPerKey) {

@@ -2191,7 +2191,8 @@ if(NEOGRAPH_BUILD_PROGRAM)
             --schema-dir ${PROJECT_SOURCE_DIR}/src/program/record_schema
             --columns ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/record_schema/sqlite_v2_columns.json
             --db ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/released/0.16.0/program/program.db)
-    set_tests_properties(record_schema_selftest PROPERTIES LABELS "program;record-v3;hygiene" TIMEOUT 300)
+    # The self-test runs about four minutes on Linux and longer on Windows under parallel CTest.
+    set_tests_properties(record_schema_selftest PROPERTIES LABELS "program;record-v3;hygiene" TIMEOUT 900)
     set_tests_properties(record_schema_released_records PROPERTIES
         LABELS "program;record-v3;hygiene" TIMEOUT 120)
     add_test(NAME RecordV3SchemaGeneratorRefusals

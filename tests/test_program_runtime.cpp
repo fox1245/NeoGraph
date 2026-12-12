@@ -35909,12 +35909,37 @@ TEST(ProgramRuntimeTest, JavaScriptTakeoverMidCoreCallDeliversOnlyDurablePrefix)
     ASSERT_TRUE(head.has_value());
     const auto durable_sequence = head->event_sequence();
 
-    auto remote_view    = std::make_shared<IsolatedProcessTransitionStore>(backend);
+    // The recovering attempt's own end is stored only after the original attempt has answered, so the original
+    // attempt always ends taken over and never observes the recovering attempt's end as its own.
+    struct Answered {
+        std::mutex              mutex;
+        std::condition_variable cv;
+        bool                    value = false;
+        void                    set() {
+            {
+                std::lock_guard lock(mutex);
+                value = true;
+            }
+            cv.notify_all();
+        }
+    } answered;
+    auto remote_view = std::make_shared<IsolatedProcessTransitionStore>(backend);
+    remote_view->before_publication = [&answered, run = source.run_id()](const ProgramTransitionPublication& publication) {
+        if (publication.run_record.run_id() != run || !publication.run_record.terminal_result()) return;
+        std::unique_lock lock(answered.mutex);
+        answered.cv.wait_for(lock, kEventBound, [&] { return answered.value; });
+    };
     auto remote_runtime = fixture.make_runtime_with_transitions(remote_view);
-    auto recovered      = remote_runtime->reconnect("tenant:runtime", source.run_id());
+    // A test that stops early releases the recovering attempt's end before the runtime is destroyed.
+    struct ReleaseAtExit {
+        Answered& answered;
+        ~ReleaseAtExit() { answered.set(); }
+    } release_at_exit{answered};
+    auto recovered = remote_runtime->reconnect("tenant:runtime", source.run_id());
     EXPECT_TRUE(source.cancel());
     const auto stale = source.wait();
-    ASSERT_TRUE(stale.failure().has_value());
+    answered.set();
+    ASSERT_TRUE(stale.failure().has_value()) << "status=" << to_string(stale.status());
     EXPECT_EQ(stale.failure()->code, "P_RUN_TAKEN_OVER");
     (void)recovered.cancel();
     (void)recovered.wait();
