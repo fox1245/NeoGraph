@@ -3010,7 +3010,7 @@ if(NEOGRAPH_BUILD_BENCHMARKS)
     # backend so the executable can report host fallback explicitly.
     find_package(OpenMP QUIET COMPONENTS CXX)
     set(NEOGRAPH_OPENMP_OFFLOAD_ARCH "" CACHE STRING
-        "GPU architecture for bench_openmp_offload (for example gfx1201)")
+        "GPU architecture for bench_openmp_offload (for example <gfx_target>)")
     if(OpenMP_CXX_FOUND)
         add_executable(bench_openmp_offload
             benchmarks/bench_openmp_offload.cpp)

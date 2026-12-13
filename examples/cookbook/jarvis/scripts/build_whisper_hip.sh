@@ -4,24 +4,53 @@
 # Why: the default bundled whisper.cpp is CPU-only, so whisper-large-v3-turbo on CPU takes
 # ~32s (11s jfk clip), too slow for live mic input. With a ROCm build on GPU: ~7s(4.5×).
 #
-# Requires: ROCm (≥7.2 for the default gfx1201 target), hipcc/amdclang++, rocBLAS/hipBLAS.
+# Requires: ROCm (≥7.2 for newer AMD GPU targets), hipcc/amdclang++, rocBLAS/hipBLAS.
 #       On WSL2: /dev/dxg + librocdxg + HSA_ENABLE_DXG_DETECTION=1 (set by run_jarvis.sh).
-# Verify: rocminfo must list your target GPU architecture (default: gfx1201; pass another gfx target as $1 for other GPUs).
+# Verify: rocminfo must list your target GPU architecture (auto-detected when omitted, or pass <gfx_target> as $1).
 #
-# Usage: bash scripts/build_whisper_hip.sh [gfx_target]   # default: gfx1201 (override for other AMD GPUs)
+# Usage: bash scripts/build_whisper_hip.sh [gfx_target]
 set -euo pipefail
-GPU_TARGET="${1:-gfx1201}"
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 SRC="$ROOT/third_party/whisper.cpp"
 DEST="$ROOT/third_party/whisper_install"
 
 # Auto-detect ROCm path
 ROCM=""
-for r in /opt/rocm-7.2.1 /opt/rocm; do
-    [ -x "$r/bin/hipcc" ] && { ROCM="$r"; break; }
-done
+if [ -x /opt/rocm/bin/hipcc ]; then
+    ROCM="/opt/rocm"
+else
+    while IFS= read -r r; do
+        if [ -x "$r/bin/hipcc" ]; then
+            ROCM="$r"
+            break
+        fi
+    done < <(printf '%s\n' /opt/rocm-* | sort -Vr)
+fi
 [ -z "$ROCM" ] && { echo "ROCm 미발견 (/opt/rocm*)"; exit 1; }
 export PATH="$ROCM/bin:$PATH" ROCM_PATH="$ROCM" HIP_PATH="$ROCM"
+
+if [ -e /dev/dxg ]; then
+    export HSA_ENABLE_DXG_DETECTION="${HSA_ENABLE_DXG_DETECTION:-1}"
+fi
+
+GPU_TARGET="${1:-}"
+if [ -z "$GPU_TARGET" ] && command -v rocminfo >/dev/null 2>&1; then
+    GPU_TARGET="$( (rocminfo 2>/dev/null || true) | awk '
+        !found && /^[[:space:]]*Name:[[:space:]]*gfx[0-9a-f]+([[:space:]]|$)/ {
+            for (i = 1; i <= NF; i++) {
+                if ($i ~ /^gfx[0-9a-f]+$/ && $i != "gfx000") {
+                    print $i
+                    found = 1
+                    break
+                }
+            }
+        }
+    ' )"
+fi
+if [ -z "$GPU_TARGET" ]; then
+    echo "Usage: bash scripts/build_whisper_hip.sh <gfx_target> (could not auto-detect AMD gfx target via rocminfo)" >&2
+    exit 1
+fi
 
 [ -d "$SRC" ] || { echo "whisper.cpp 소스 없음: $SRC — download.sh 먼저"; exit 1; }
 
