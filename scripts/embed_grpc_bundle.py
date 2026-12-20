@@ -64,7 +64,8 @@ def main(argv: list[str] | None = None) -> int:
     rendered = format_header(data, digest)
     if out_path.is_file() and out_path.read_text(encoding="utf-8") == rendered:
         return 0
-    out_path.write_text(rendered, encoding="utf-8", newline="\n")
+    with out_path.open("w", encoding="utf-8", newline="\n") as fh:
+        fh.write(rendered)
     return 0
 
 
