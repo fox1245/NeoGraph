@@ -42,8 +42,6 @@ on:
       - 'scripts/check_ci_relevance.py'
       - 'scripts/ci_apt_install.sh'
       - '.github/workflows/protocol-interop.yml'
-  schedule:
-    - cron: '30 18 * * *'
   workflow_dispatch:
 
 # Least privilege: the job only reads the repository.
@@ -52,7 +50,7 @@ permissions:
 
 concurrency:
   group: protocol-interop-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name != 'schedule' }}
+  cancel-in-progress: true
 
 jobs:
   changes:

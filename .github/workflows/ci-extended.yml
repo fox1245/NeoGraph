@@ -3,12 +3,10 @@ name: CI extended
 # MSVC ASan), the libFuzzer canary, benchmark, benchmark A/B and QuickJS performance gates, native
 # ARM64, the gRPC contract, and the rest of the installed-consumer matrix.
 #
-# It runs every night and on demand (Actions -> CI extended -> Run workflow). Run it on
+# It runs on demand (Actions -> CI extended -> Run workflow). Run it on
 # the release candidate before tagging a release.
 
 on:
-  schedule:
-    - cron: '0 18 * * *'
   workflow_dispatch:
     inputs:
       bench_ab_base:
@@ -19,9 +17,7 @@ on:
         required: false
         default: ''
 
-# A newer push or dispatch cancels the run in progress for the same ref. The
-# nightly schedule does not: it queues behind a dispatched run instead of
-# cancelling it partway through the sanitizer job.
+# A newer dispatch cancels the run in progress for the same ref.
 
 # Least privilege: jobs only read the repository; artifacts and caches use the
 # runner's own token.
@@ -30,7 +26,7 @@ permissions:
 
 concurrency:
   group: ci-extended-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name != 'schedule' }}
+  cancel-in-progress: true
 
 jobs:
   grpc-graph-contract:

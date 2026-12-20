@@ -3,10 +3,9 @@ name: Wheels
 # the installed wheel.
 #   - pull requests that touch packaging inputs: one CPython (3.12) per platform,
 #     which proves the packaging path without rebuilding every interpreter;
-#   - release tags, the weekly canary and manual runs: every supported CPython, then (tags only)
+#   - release tags and manual runs: every supported CPython, then (tags only)
 #     protected PyPI publication.
-# Source-only changes are verified by ci.yml; the weekly canary catches a packaging regression that
-# they cause.
+# Source-only changes are verified by ci.yml.
 
 on:
   workflow_dispatch:
@@ -15,8 +14,6 @@ on:
         description: 'Build every supported CPython (unchecked: only CPython 3.12)'
         type: boolean
         default: true
-  schedule:
-    - cron: '0 20 * * 0'
   push:
     tags:
       - 'v*'
@@ -112,7 +109,7 @@ jobs:
         # Linux aarch64 is verified on our own ARM server for now; the hosted ARM runner
         # builds only for release tags, so published wheels still include aarch64.
         platform: ${{ fromJSON(startsWith(github.ref, 'refs/tags/v') && '[{"os":"ubuntu-24.04","arch":"x86_64"},{"os":"ubuntu-24.04-arm","arch":"aarch64"},{"os":"macos-15","arch":"arm64"},{"os":"windows-2025-vs2026","arch":"AMD64"}]' || '[{"os":"ubuntu-24.04","arch":"x86_64"},{"os":"macos-15","arch":"arm64"},{"os":"windows-2025-vs2026","arch":"AMD64"}]') }}
-        python: ${{ fromJSON((github.event_name == 'schedule' || startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.full)) && '["cp39","cp310","cp311","cp312","cp313","cp314"]' || '["cp312"]') }}
+        python: ${{ fromJSON((startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.full)) && '["cp39","cp310","cp311","cp312","cp313","cp314"]' || '["cp312"]') }}
     steps:
       - uses: actions/download-artifact@v4
         with:

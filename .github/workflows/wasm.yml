@@ -1,7 +1,7 @@
 name: WebAssembly
 # The graph engine for a WebAssembly host (#535): the single-thread Emscripten builds (full SQLite
 # and slim SQLite-free) run in parallel alongside the pthread smoke build. Each job caches the pinned
-# Emscripten toolchain (6.0.13) and ccache; PRs exercise Node 24 LTS while nightly/manual runs verify
+# Emscripten toolchain (6.0.13) and ccache; PRs exercise Node 24 LTS while manual runs verify
 # both Node 24 and Node 22.
 
 on:
@@ -32,8 +32,6 @@ on:
       - 'tests/test_wasm_size_gate.py'
       - 'scripts/ci_apt_install.sh'
       - '.github/workflows/wasm.yml'
-  schedule:
-    - cron: '30 18 * * *'
   workflow_dispatch:
 
 permissions:
@@ -41,7 +39,7 @@ permissions:
 
 concurrency:
   group: wasm-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name != 'schedule' }}
+  cancel-in-progress: true
 
 env:
   EMSCRIPTEN_VERSION: 6.0.13

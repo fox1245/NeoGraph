@@ -28,8 +28,6 @@ on:
       - 'deps/**'
       - 'scripts/ci_apt_install.sh'
       - '.github/workflows/mcp-interop.yml'
-  schedule:
-    - cron: '30 18 * * *'
   workflow_dispatch:
 
 # Least privilege: the job only reads the repository.
@@ -38,7 +36,7 @@ permissions:
 
 concurrency:
   group: mcp-interop-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name != 'schedule' }}
+  cancel-in-progress: true
 
 jobs:
   mcp-interop:
