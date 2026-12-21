@@ -192,6 +192,23 @@ neograph::test::FixtureModel priced_model(std::string family, const std::string&
     return fixture;
 }
 
+// A fixture model whose entry-and-rows charge exceeds every embedded SDK policy entry, so
+// adding it strictly widens catalogue_pricing_charge_bound(catalogue).
+neograph::test::FixtureModel wide_priced_model() {
+    auto wide    = priced_model("openai.chat", "vendor/wide-rows", kInputLimit);
+    wide.pricing = prices_of(std::string(kModel));
+    for (const auto* unit :
+         {"cache_write", "cache_write_12h", "reasoning", "input_audio", "output_audio", "output_image"})
+        wide.pricing[unit] = "0.000001";
+    for (const auto* unit : {"input", "output", "cache_read", "cache_write", "cache_write_12h"}) {
+        for (const auto* suffix :
+             {"/fast", "+128000", "/fast+128000", "+272000", "/fast+272000", "+512000", "/fast+512000"}) {
+            wide.pricing[std::string(unit) + suffix] = "0.000001";
+        }
+    }
+    return wide;
+}
+
 // Where the openai.chat family is in a descriptor policy document.
 std::size_t chat_family_index(const json& policy) {
     const json families = policy["families"];
@@ -1822,10 +1839,7 @@ TEST(ProgramProviderBinding, ARecordSettledFromAnyEntryOfItsCatalogueIsChargedNo
     namespace money = program::detail;
     // The fixture catalogue, and that catalogue with another model of the same family and origins whose entry lists more
     // price rows than the admitted model's, which a response may name as the model that served the call.
-    auto wide    = priced_model("openai.chat", "vendor/wide-rows", kInputLimit);
-    wide.pricing = prices_of(std::string(kModel));
-    for (const auto* unit : {"cache_write", "reasoning", "input_audio", "output_audio", "output_image"})
-        wide.pricing[unit] = "0.000001";
+    const auto wide = wide_priced_model();
     const auto widened = std::make_shared<sp::runtime::Client>(neograph::test::descriptor(
         "openai.chat", std::string(kOpenRouter),
         neograph::test::policy_with_models(json::parse(sp::config_defaults::descriptor_policy_json),
@@ -1921,9 +1935,7 @@ TEST(ProgramProviderBinding, ARecordSettledFromAnyEntryOfItsCatalogueIsChargedNo
 // catalogues of their own, used in turn on one thread, compute each catalogue's bound at most once, not once per call.
 TEST(ProgramProviderBinding, TwoCataloguesUsedInTurnOnOneThreadAreEachBoundedAtMostOnce) {
     namespace money = program::detail;
-    auto wide    = priced_model("openai.chat", "vendor/wide-rows", kInputLimit);
-    wide.pricing = prices_of(std::string(kModel));
-    for (const auto* unit : {"cache_write", "reasoning", "input_audio"}) wide.pricing[unit] = "0.000001";
+    const auto wide = wide_priced_model();
     const auto widened = std::make_shared<sp::runtime::Client>(neograph::test::descriptor(
         "openai.chat", std::string(kOpenRouter),
         neograph::test::policy_with_models(json::parse(sp::config_defaults::descriptor_policy_json),
