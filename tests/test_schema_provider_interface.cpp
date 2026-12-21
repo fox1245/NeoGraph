@@ -217,15 +217,18 @@ TEST(SchemaProviderInterface, LinkedAbiGateAdmitsRealPreparedDispatch) {
     }
     // The bits of the headers' later layouts: the transport's connection cache, the model-control facts and typed tool
     // choice of a chat request, the realtime defaults and response bound, the voice id of a chat request, the priced
-    // extensions, the endpoint tier and pin, the cached audio price, the decision assets, the provider file shape and
-    // routing-gateway per-endpoint rows. A library built before any of them has smaller structs than these headers
-    // read, so NeoGraph requires every one and refuses it.
+    // extensions, the endpoint tier and pin, the cached audio price, the decision assets, the provider file shape,
+    // routing-gateway per-endpoint rows, response trailers, persistent responses lifecycle and live interactions
+    // full-duplex support. A library built before any of them has smaller structs than these headers read, so NeoGraph
+    // requires every one and refuses it.
     for (const auto bit : {sp::capability::TransportConnectionCache, sp::capability::ModelControlFacts,
                            sp::capability::TypedToolChoice, sp::capability::RealtimeRuntimeDefaults,
                            sp::capability::ChatVoiceId, sp::capability::PricedExtensions,
                            sp::capability::EndpointTierAndPin, sp::capability::RealtimeResponseBound,
                            sp::capability::CachedAudioPrice, sp::capability::DecisionAssets,
-                           sp::capability::ProviderFileShape, sp::capability::GatewayEndpointRows}) {
+                           sp::capability::ProviderFileShape, sp::capability::GatewayEndpointRows,
+                           sp::capability::ResponseTrailers, sp::capability::ResponsesPersistentAndLifecycle,
+                           sp::capability::LiveInteractionsDuplex}) {
         EXPECT_NE(sp::runtime::interface_contract().capabilities & bit, 0U);
         EXPECT_NE(sp::capability::RequiredProvider & bit, 0U);
     }

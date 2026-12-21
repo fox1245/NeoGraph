@@ -5,7 +5,7 @@ option(NEOGRAPH_FETCH_SCHEMAPROVIDER
 
 # Pin the SDK source, not a moving branch or release tag.
 set(NEOGRAPH_SCHEMAPROVIDER_REVISION
-    "3fd5fa6b4f7f1d232979df3fe67da7a19c5d6147")
+    "5159b9538a2911b77f899e21bdb76f4674a808d0")
 
 # What NeoGraph needs of the SDK: the runtime, the libcurl transport wherever the SDK can have one, and
 # sp_grpc when the schema-driven gRPC client is enabled. The transport runs its own I/O threads, so a
@@ -45,7 +45,7 @@ set(SP_WITH_SODIUM OFF CACHE STRING "Build SchemaProvider without libsodium (Neo
 unset(_neograph_sp_transport)
 
 if(NOT NEOGRAPH_SCHEMAPROVIDER_SOURCE_DIR)
-    find_package(SchemaProvider 0.4.8 EXACT CONFIG QUIET COMPONENTS ${_neograph_sp_required_components})
+    find_package(SchemaProvider 0.4.9 EXACT CONFIG QUIET COMPONENTS ${_neograph_sp_required_components})
     if(NOT SchemaProvider_FOUND)
         if(NOT NEOGRAPH_FETCH_SCHEMAPROVIDER)
             message(FATAL_ERROR
