@@ -1377,7 +1377,7 @@ static ParseReport parse_report_impl(const json&          definition,
             return;
         }
         ConditionalEdge       parsed;
-        std::set<std::string> consumed = {"from", "condition", "routes"};
+        std::set<std::string> consumed = {"from", "condition", "routes", "config"};
         if (inline_form) consumed.insert("type");
         bool valid_type = true;
         if (inline_form && edge.contains("type") && edge["type"].is_string() && strict &&
@@ -1422,8 +1422,17 @@ static ParseReport parse_report_impl(const json&          definition,
                 }
             }
         }
+        bool valid_config = true;
+        if (edge.contains("config")) {
+            if (!edge["config"].is_object()) {
+                field_type(pointer + "/config", path + ".config", "object", edge["config"]);
+                valid_config = false;
+            } else {
+                parsed.config = edge["config"];
+            }
+        }
         if (strict) enforce_consumed(edge, consumed, path, pointer, diagnostics);
-        if (valid_type && valid_from && valid_condition && valid_routes) {
+        if (valid_type && valid_from && valid_condition && valid_routes && valid_config) {
             topology.conditional_edges.push_back(std::move(parsed));
         }
     };
@@ -1676,6 +1685,19 @@ ParseReport GraphCompiler::parse_local_report(const json&          definition,
                     {"GC_REGISTRY_MISS", pointer + "/condition",
                      "Local graph registry has no condition '" + condition + "'",
                      json{{"kind", "condition"}, {"name", condition}}});
+            } else if (registry.has_local_condition_factory(condition)) {
+                if (!edge.contains("config") || !edge["config"].is_object()) {
+                    report.diagnostics.push_back(
+                        {"GC_EDGE",
+                         edge.contains("config") ? pointer + "/config" : pointer,
+                         "Condition '" + condition + "' requires a 'config' object",
+                         json{{"kind", "condition"}, {"name", condition}}});
+                }
+            } else if (edge.contains("config")) {
+                report.diagnostics.push_back(
+                    {"GC_EDGE", pointer + "/config",
+                     "Condition '" + condition + "' does not accept a 'config' object",
+                     json{{"kind", "condition"}, {"name", condition}}});
             }
         };
         if (definition[field].is_array()) {
@@ -1735,6 +1757,11 @@ CompiledGraph GraphCompiler::link(TopologySpec         topology,
         }
         cg.node_defs[name] = std::move(stored);
     }
+    for (const auto& edge : cg.conditional_edges) {
+        if (edge.config.has_value() || registry.has_condition_factory(edge.condition)) {
+            (void)registry.create_condition(edge.condition, edge.config);
+        }
+    }
     return cg;
 }
 
@@ -1773,6 +1800,11 @@ CompiledGraph GraphCompiler::link_local(TopologySpec         topology,
             if (key != "barrier") stored[key] = value;
         }
         cg.node_defs[name] = std::move(stored);
+    }
+    for (const auto& edge : cg.conditional_edges) {
+        if (edge.config.has_value() || registry.has_local_condition_factory(edge.condition)) {
+            (void)registry.create_local_condition(edge.condition, edge.config);
+        }
     }
     return cg;
 }
@@ -1843,6 +1875,7 @@ json TopologySpec::to_json() const {
             json e         = json::object();
             e["from"]      = ce.from;
             e["condition"] = ce.condition;
+            if (ce.config.has_value()) e["config"] = *ce.config;
             if (!ce.routes.empty()) {
                 json routes = json::object();
                 for (const auto& [k, v] : ce.routes) {
@@ -2323,14 +2356,14 @@ json GraphCompiler::upgrade_to_latest(const json& definition) {
                     continue;
                 }
                 const bool cond = e.contains("condition") || e.value("type", "") == "conditional";
-                edges.push_back(cond ? quarantine(e, {"from", "condition", "routes", "type"})
+                edges.push_back(cond ? quarantine(e, {"from", "condition", "config", "routes", "type"})
                                      : quarantine(e, {"from", "to"}));
             }
             up["edges"] = std::move(edges);
         } else if (k == "conditional_edges" && v.is_array()) {
             json ces = json::array();
             for (const auto& e : v) {
-                ces.push_back(e.is_object() ? quarantine(e, {"from", "condition", "routes"}) : e);
+                ces.push_back(e.is_object() ? quarantine(e, {"from", "condition", "config", "routes"}) : e);
             }
             up["conditional_edges"] = std::move(ces);
         } else if (k == "retry_policy" && v.is_object()) {

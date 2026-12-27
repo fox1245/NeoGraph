@@ -237,9 +237,9 @@ void validate_core_edge(const json&      edge,
     }
     if (conditional) {
         if (allow_inline_type) {
-            detail::reject_unknown_fields(edge, name, {"from", "condition", "routes", "type"});
+            detail::reject_unknown_fields(edge, name, {"from", "condition", "routes", "config", "type"});
         } else {
-            detail::reject_unknown_fields(edge, name, {"from", "condition", "routes"});
+            detail::reject_unknown_fields(edge, name, {"from", "condition", "routes", "config"});
         }
     } else {
         detail::reject_unknown_fields(edge, name, {"from", "to"});
@@ -254,6 +254,9 @@ void validate_core_edge(const json&      edge,
         }
         if (edge.contains("routes")) {
             validate_routes(edge["routes"], std::string(name) + " routes");
+        }
+        if (edge.contains("config") && !edge["config"].is_object()) {
+            throw std::invalid_argument(std::string(name) + " config must be an object");
         }
     } else {
         require_nonempty_utf8(require_string(edge, "to"), name);
@@ -670,6 +673,60 @@ void normalize_data(ProgramBundleData& data) {
                 "Successful Program bundle cannot contain error diagnostics");
         }
     }
+
+    for (auto& artifact : data.sealed_wasm_artifacts) {
+        require_nonempty_utf8(artifact.target_path, "Sealed WASM artifact target_path");
+        detail::validate_json_pointer(artifact.target_path);
+        if (to_string(artifact.role) == "unknown") {
+            throw std::invalid_argument("Sealed WASM artifact role is unsupported");
+        }
+        require_sha256(artifact.wasm_sha256, "Sealed WASM artifact wasm_sha256");
+        require_nonempty_utf8(artifact.entry_export, "Sealed WASM artifact entry_export");
+        if (artifact.abi_version != WasmResourceLimits::ABI_VERSION_V1) {
+            throw std::invalid_argument("Sealed WASM artifact abi_version must be 1");
+        }
+        validate_wasm_resource_limits(artifact.resource_limits);
+        if (artifact.wasm_byte_length == 0 ||
+            artifact.wasm_byte_length > artifact.resource_limits.max_module_bytes) {
+            throw std::invalid_argument(
+                "Sealed WASM artifact wasm_byte_length is out of bounds");
+        }
+        for (const auto& cap : artifact.host_capabilities) {
+            require_nonempty_utf8(cap, "Sealed WASM artifact host_capability");
+        }
+        std::sort(artifact.host_capabilities.begin(), artifact.host_capabilities.end());
+        if (std::adjacent_find(artifact.host_capabilities.begin(),
+                               artifact.host_capabilities.end()) !=
+            artifact.host_capabilities.end()) {
+            throw std::invalid_argument(
+                "Sealed WASM artifact contains duplicate host_capabilities");
+        }
+        const bool uses_host_bridge =
+            !artifact.host_capabilities.empty() || artifact.allow_artifact_handles;
+        if (artifact.host_call_limits) {
+            validate_wasm_host_call_limits(*artifact.host_call_limits);
+            if (!uses_host_bridge) {
+                throw std::invalid_argument(
+                    "Sealed WASM artifact host_call_limits requires host_capabilities or "
+                    "allow_artifact_handles");
+            }
+        } else if (uses_host_bridge) {
+            throw std::invalid_argument(
+                "Sealed WASM artifact using host bridge requires host_call_limits");
+        }
+    }
+    std::sort(data.sealed_wasm_artifacts.begin(), data.sealed_wasm_artifacts.end(),
+              [](const SealedWasmArtifact& lhs, const SealedWasmArtifact& rhs) {
+                  return std::tie(lhs.target_path, lhs.role) <
+                         std::tie(rhs.target_path, rhs.role);
+              });
+    if (std::adjacent_find(data.sealed_wasm_artifacts.begin(), data.sealed_wasm_artifacts.end(),
+                           [](const SealedWasmArtifact& lhs, const SealedWasmArtifact& rhs) {
+                               return lhs.target_path == rhs.target_path && lhs.role == rhs.role;
+                           }) != data.sealed_wasm_artifacts.end()) {
+        throw std::invalid_argument(
+            "Program bundle contains duplicate sealed WASM artifact targets");
+    }
 }
 
 json encode_contract(const ContractRecord& contract) {
@@ -803,6 +860,140 @@ BudgetRequirement parse_budget(const json& value) {
                              require_uint64(value, "maximum")};
 }
 
+json encode_wasm_limits(const WasmResourceLimits& limits) {
+    return json{{"max_module_bytes", limits.max_module_bytes},
+                {"max_linear_memory_bytes", limits.max_linear_memory_bytes},
+                {"max_stack_bytes", limits.max_stack_bytes},
+                {"max_instruction_fuel", limits.max_instruction_fuel},
+                {"max_input_bytes", limits.max_input_bytes},
+                {"max_output_bytes", limits.max_output_bytes}};
+}
+
+WasmResourceLimits parse_wasm_limits(const json& value) {
+    require_object(value, "WASM resource_limits");
+    detail::reject_unknown_fields(
+        value, "WASM resource_limits",
+        {"max_module_bytes", "max_linear_memory_bytes", "max_stack_bytes",
+         "max_instruction_fuel", "max_input_bytes", "max_output_bytes"});
+    WasmResourceLimits limits;
+    const auto         mod_bytes = require_uint64(value, "max_module_bytes");
+    const auto         mem_bytes = require_uint64(value, "max_linear_memory_bytes");
+    const auto         stk_bytes = require_uint64(value, "max_stack_bytes");
+    const auto         fuel      = require_uint64(value, "max_instruction_fuel");
+    const auto         in_bytes  = require_uint64(value, "max_input_bytes");
+    const auto         out_bytes = require_uint64(value, "max_output_bytes");
+    if (mod_bytes > WasmResourceLimits::kMaxPayloadBytes ||
+        mem_bytes > (4ull * 1024ull * 1024ull * 1024ull) ||
+        stk_bytes > std::numeric_limits<std::uint32_t>::max() ||
+        in_bytes > WasmResourceLimits::kMaxPayloadBytes ||
+        out_bytes > WasmResourceLimits::kMaxPayloadBytes) {
+        throw std::invalid_argument("WASM resource_limits field exceeds representable maximum");
+    }
+    limits.max_module_bytes        = static_cast<std::size_t>(mod_bytes);
+    limits.max_linear_memory_bytes = static_cast<std::size_t>(mem_bytes);
+    limits.max_stack_bytes         = static_cast<std::size_t>(stk_bytes);
+    limits.max_instruction_fuel    = fuel;
+    limits.max_input_bytes         = static_cast<std::size_t>(in_bytes);
+    limits.max_output_bytes        = static_cast<std::size_t>(out_bytes);
+    validate_wasm_resource_limits(limits);
+    return limits;
+}
+
+json encode_wasm_host_call_limits(const WasmHostCallLimits& limits) {
+    return json{{"max_host_calls_per_invocation", limits.max_host_calls_per_invocation},
+                {"max_host_arg_bytes", limits.max_host_arg_bytes},
+                {"max_host_result_bytes", limits.max_host_result_bytes},
+                {"max_slice_read_bytes", limits.max_slice_read_bytes},
+                {"fuel_cost_per_host_call", limits.fuel_cost_per_host_call}};
+}
+
+WasmHostCallLimits parse_wasm_host_call_limits(const json& value) {
+    require_object(value, "WASM host_call_limits");
+    detail::reject_unknown_fields(
+        value, "WASM host_call_limits",
+        {"max_host_calls_per_invocation", "max_host_arg_bytes", "max_host_result_bytes",
+         "max_slice_read_bytes", "fuel_cost_per_host_call"});
+    WasmHostCallLimits limits;
+    const auto         calls = require_uint64(value, "max_host_calls_per_invocation");
+    const auto         arg_b = require_uint64(value, "max_host_arg_bytes");
+    const auto         res_b = require_uint64(value, "max_host_result_bytes");
+    const auto         slc_b = require_uint64(value, "max_slice_read_bytes");
+    const auto         fuel  = require_uint64(value, "fuel_cost_per_host_call");
+    if (calls > WasmHostCallLimits::kMaxHostCallsHardCap ||
+        arg_b > WasmHostCallLimits::kMaxHostArgBytesHardCap ||
+        res_b > WasmHostCallLimits::kMaxHostResultBytesHardCap ||
+        slc_b > WasmHostCallLimits::kMaxSliceReadBytesHardCap ||
+        fuel > WasmHostCallLimits::kMaxFuelCostPerCallHardCap) {
+        throw std::invalid_argument(
+            "WASM host_call_limits field exceeds representable maximum");
+    }
+    limits.max_host_calls_per_invocation = static_cast<std::uint32_t>(calls);
+    limits.max_host_arg_bytes            = static_cast<std::size_t>(arg_b);
+    limits.max_host_result_bytes         = static_cast<std::size_t>(res_b);
+    limits.max_slice_read_bytes          = static_cast<std::size_t>(slc_b);
+    limits.fuel_cost_per_host_call       = fuel;
+    validate_wasm_host_call_limits(limits);
+    return limits;
+}
+
+json encode_wasm_artifact(const SealedWasmArtifact& artifact) {
+    json value{{"target_path", artifact.target_path},
+               {"role", std::string(to_string(artifact.role))},
+               {"wasm_sha256", artifact.wasm_sha256},
+               {"entry_export", artifact.entry_export},
+               {"abi_version", artifact.abi_version},
+               {"resource_limits", encode_wasm_limits(artifact.resource_limits)},
+               {"wasm_byte_length", artifact.wasm_byte_length}};
+    if (!artifact.host_capabilities.empty()) {
+        value["host_capabilities"] = artifact.host_capabilities;
+    }
+    if (artifact.allow_artifact_handles) {
+        value["allow_artifact_handles"] = true;
+    }
+    if (artifact.host_call_limits) {
+        value["host_call_limits"] = encode_wasm_host_call_limits(*artifact.host_call_limits);
+    }
+    return value;
+}
+
+SealedWasmArtifact parse_wasm_artifact(const json& value) {
+    require_object(value, "Sealed WASM artifact");
+    detail::reject_unknown_fields(value, "Sealed WASM artifact",
+                                  {"target_path", "role", "wasm_sha256", "entry_export",
+                                   "abi_version", "resource_limits", "wasm_byte_length",
+                                   "host_capabilities", "allow_artifact_handles",
+                                   "host_call_limits"});
+    SealedWasmArtifact artifact;
+    artifact.target_path      = require_string(value, "target_path");
+    artifact.role             = wasm_artifact_role_from_string(require_string(value, "role"));
+    artifact.wasm_sha256      = require_string(value, "wasm_sha256");
+    artifact.entry_export     = require_string(value, "entry_export");
+    artifact.abi_version      = require_uint32(value, "abi_version");
+    artifact.resource_limits  = parse_wasm_limits(require_value(value, "resource_limits"));
+    artifact.wasm_byte_length = require_uint64(value, "wasm_byte_length");
+    if (value.contains("host_capabilities")) {
+        const auto& caps = value.at("host_capabilities");
+        if (!caps.is_array() || caps.empty()) {
+            throw std::invalid_argument(
+                "Sealed WASM artifact host_capabilities must be omitted when empty");
+        }
+        require_unique_string_array(caps, "Sealed WASM artifact host_capabilities", true);
+        artifact.host_capabilities = caps.get<std::vector<std::string>>();
+    }
+    if (value.contains("allow_artifact_handles")) {
+        const auto& allow = value.at("allow_artifact_handles");
+        if (!allow.is_boolean() || !allow.get<bool>()) {
+            throw std::invalid_argument(
+                "Sealed WASM artifact allow_artifact_handles must be true when present");
+        }
+        artifact.allow_artifact_handles = true;
+    }
+    if (value.contains("host_call_limits")) {
+        artifact.host_call_limits = parse_wasm_host_call_limits(value.at("host_call_limits"));
+    }
+    return artifact;
+}
+
 json bundle_body(const ProgramBundleData& data) {
     json value                      = json::object();
     value["source_kind"]            = std::string(to_string(data.source_kind));
@@ -874,6 +1065,13 @@ json bundle_body(const ProgramBundleData& data) {
         diagnostics.push_back(std::move(encoded));
     }
     value["diagnostics"] = std::move(diagnostics);
+    if (!data.sealed_wasm_artifacts.empty()) {
+        json artifacts = json::array();
+        for (const auto& artifact : data.sealed_wasm_artifacts) {
+            artifacts.push_back(encode_wasm_artifact(artifact));
+        }
+        value["sealed_wasm_artifacts"] = std::move(artifacts);
+    }
     return value;
 }
 
@@ -964,6 +1162,14 @@ ProgramBundleData parse_body(const json& value) {
         Diagnostic diagnostic;
         from_json(item, diagnostic);
         data.diagnostics.push_back(std::move(diagnostic));
+    }
+    if (value.contains("sealed_wasm_artifacts")) {
+        data.sealed_wasm_artifacts = parse_array<SealedWasmArtifact>(
+            value, "sealed_wasm_artifacts", parse_wasm_artifact);
+        if (data.sealed_wasm_artifacts.empty()) {
+            throw std::invalid_argument(
+                "Program bundle sealed_wasm_artifacts must be omitted when empty");
+        }
     }
     normalize_data(data);
     return data;
@@ -1378,7 +1584,8 @@ ProgramBundle detail::ProgramBundleAccess::parse_json(const json& value) {
                                    "executable_registry_identities",
                                    "declared_budget_requirements",
                                    "source_map",
-                                   "diagnostics"});
+                                   "diagnostics",
+                                   "sealed_wasm_artifacts"});
     if (require_uint32(value, "storage_schema_version") != ProgramBundle::STORAGE_SCHEMA_VERSION) {
         throw std::invalid_argument("Stored ProgramBundle schema version is unsupported");
     }
@@ -1480,6 +1687,9 @@ const std::vector<BudgetRequirement>& ProgramBundle::declared_budget_requirement
 }
 const std::vector<SourceMapEntry>& ProgramBundle::source_map() const noexcept {
     return impl_->data.source_map;
+}
+const std::vector<SealedWasmArtifact>& ProgramBundle::sealed_wasm_artifacts() const noexcept {
+    return impl_->data.sealed_wasm_artifacts;
 }
 std::vector<Diagnostic> ProgramBundle::diagnostics() const {
     auto copy = impl_->data.diagnostics;

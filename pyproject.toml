@@ -5,7 +5,7 @@ build-backend = "scikit_build_core.build"
 
 [project]
 name = "neograph-engine"
-version = "0.18.0"
+version = "0.18.1"
 description = "C++ graph agent engine with Python bindings"
 readme = "README.md"
 requires-python = ">=3.9"
@@ -89,7 +89,7 @@ sdist.include = [
     "bindings/python/CMakeLists.txt", "bindings/python/src/**",
     "bindings/python/neograph_engine/*.py", "bindings/python/tests/*.py",
     "bindings/python/examples/*.py", "bindings/python/examples/README.md",
-    "tests/**", "examples/**",
+    "tests/**", "examples/**", "sdk/wasm_guest_rust/**",
     "benchmarks/**/*.cpp", "benchmarks/*.cmake",
     "benchmarks/quickjs_performance_preregistration.json", "benchmarks/ci_ab_gates.json",
     "skills/neograph-harness-authoring/SKILL.md",

@@ -1,4 +1,4 @@
-<!-- neograph-i18n: source=docs/ABI_POLICY.md locale=zh-CN source_sha256=d232c1aedada806ad952121b11b2fdc5e784cd97794eaeb9c88ac43a79a844f7 -->
+<!-- neograph-i18n: source=docs/ABI_POLICY.md locale=zh-CN source_sha256=66c425fd5e60ec5b3150221d2d3c1f19b83703f5410a9b1be93b2ca4fa0623cc -->
 # 二进制兼容性策略
 
 **Languages:** [English](ABI_POLICY.md) | [한국어](ABI_POLICY.ko.md) | [日本語](ABI_POLICY.ja.md) | [简体中文](ABI_POLICY.zh-CN.md)
@@ -16,6 +16,8 @@ CMake 从 `pyproject.toml` 读取 NeoGraph 的版本，把已编译的公共库�
 `SOVERSION 0` 只是给 v1 之前的包一个加载器名称，并不意味着各版本的内存布局可以互换。加载器无法拒绝所有不兼容的 `0.x` 替换。请阅读目标版本的发布说明，原子地替换头文件和库，并在每个已公布的边界处重新构建。不要把 v1 之前的某个库单独热替换到已有的进程里。
 
 ## 必须重新构建的边界
+
+- 0.18.1 更改了 GraphRegistry、RunResources、ProgramInvocation、编译器和包类型的 C++ 布局。即使关闭 WASM，也需一并重建 C++ 调用方及扩展。保留原有的 C 入口 v1 结构体大小。
 
 - 从 `0.9.0` 之前到 `0.9.0+`：GraphNode 移除了八个旧的执行虚函数。自定义节点要实现 `run(NodeInput)`；SyncGraphNode 是新增的适配器。
 - 此后、v1 之前的有界资源、UsageAccumulator 预留和 issue #216 相关的变更：公共类型的内存布局增加了核算、准入(admission)、缓存和运行时拦截的状态。请针对匹配的头文件重新构建。
@@ -59,3 +61,5 @@ WASM 上的运行时集成尚未确立。wheel 标签只描述 Python/ABI/平台
 - 不允许任何 C++ 异常或外部 panic 跨越 C ABI 边界。借用视图（`neograph_plugin_byte_span_v1`）仅在同步回调期间有效；插件返回的自有输出缓冲区（`neograph_plugin_owned_bytes_v1`）会先由 NeoGraph 复制，随后最多调用一次插件分配器域中的 `release` 回调释放。
 - 当配置了 `expected_sha256` 或 `require_sha256` 时，NeoGraph 会先规范化路径并在调用 `dlopen`（`RTLD_LOCAL`）或 `LoadLibraryExW` 之前校验 SHA-256 摘要。
 - NeoGraph 会在节点工厂、已编译节点实例、工具适配器、在途工作线程调用以及 `Program` 原生控制绑定之间持有共享模块租约，仅在所有租约全部结束后才调用 `plugin_destroy` 并卸载 OS 动态库。在 WebAssembly 宿主上，`NATIVE_PLUGINS_AVAILABLE = false` 且加载调用会以 `NativePluginUnavailable` 拒绝。
+
+导出 [plugin_abi.h](../include/neograph/plugin_abi.h) 中的 neograph_plugin_entry_v1 以及可选的 neograph_plugin_query_resources_v1。后者提供借用的清单 JSON、UTF-8 技能、原始 WASM 字节与能力包。主机复制数据，保留模块引用并通过原分配器对应的函数释放返回缓冲区。原有插件仍能通过 NativePlugin 加载。

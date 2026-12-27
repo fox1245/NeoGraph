@@ -1,4 +1,4 @@
-<!-- neograph-i18n: source=CHANGELOG.md locale=ja source_sha256=1bba920976937d9d20814714061c8292081622776eb1ef3b9205f915ec990613 -->
+<!-- neograph-i18n: source=CHANGELOG.md locale=ja source_sha256=97f15aab800331e76c674a546e75c62e1da545da50387e28b389283fc3c9179a -->
 # 変更履歴
 
 **Languages:** [English](CHANGELOG.md) | [한국어](CHANGELOG.ko.md) | [日本語](CHANGELOG.ja.md) | [简体中文](CHANGELOG.zh-CN.md)
@@ -12,6 +12,12 @@ NeoGraph に対するすべての重要な変更は、このファイルに記�
 ---
 
 ## [未リリース]
+
+## [0.18.1] - 2026-12-27
+
+- WAMR ノードと条件、C/C++ および Rust ゲスト SDK、実行単位のアーティファクトハンドルを追加した。
+- 任意のネイティブリソース照会でプラグインにスキルと WASM を結び付ける。同じトポロジーで Ego Lite と Blender を切り替えられる。 [CustomNodeLoader](examples/custom_nodes/swappable_plugins/README.md)
+- 0.18.1 では GraphRegistry、RunResources、ProgramInvocation、コンパイラとバンドルの C++ レイアウトを変更した。WASM が無効でも C++ 利用側と拡張を同時に再ビルドする。既存の C エントリの v1 構造体サイズは維持する。
 
 ## [0.18.0] - 2026-12-12
 

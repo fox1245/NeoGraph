@@ -1,0 +1,15 @@
+{
+  "schema_version": 1,
+  "id": "neograph.blender",
+  "version": "1.0.0",
+  "description": "Model, inspect and render two colored solids on white. Exports a PNG and an editable Blender scene.",
+  "capability": "demo.blender",
+  "requires": ["python3", "docker", "neograph-blender:0.18.1"],
+  "tools": [
+    {"name": "blender.inspect_scene", "description": "Inspect the existing scene manifest."},
+    {"name": "blender.build", "description": "Replace the scene with left and right solids."},
+    {"name": "blender.preview", "description": "Open scene.blend and render a 384 px preview."},
+    {"name": "blender.render_final", "description": "Render a 768 px PNG after a verified preview."}
+  ],
+  "outputs": ["output.png", "scene.blend"]
+}

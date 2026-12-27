@@ -5629,6 +5629,24 @@ std::shared_ptr<HookRuntime> RunControl::hook_runtime() const {
     return hook_runtime_;
 }
 
+void RunControl::set_artifact_arena(std::shared_ptr<WasmArtifactArena> arena) noexcept {
+    std::lock_guard lock(mutex_);
+    artifact_arena_ = std::move(arena);
+}
+
+std::shared_ptr<WasmArtifactArena> RunControl::resolve_artifact_arena(bool create_if_missing) {
+    std::lock_guard lock(mutex_);
+    if (!artifact_arena_ && create_if_missing && !completion_claimed_) {
+        // wait() may return before the last handle to RunControl goes away.
+        // Release only runtime-owned artifacts before publishing the result.
+        // Terminal cleanups run outside mutex_, including native release callbacks.
+        auto arena = std::make_shared<WasmArtifactArena>();
+        terminal_cleanups_.emplace_back([arena] { arena->clear(); });
+        artifact_arena_ = std::move(arena);
+    }
+    return artifact_arena_;
+}
+
 void RunControl::set_core_tool_grant_resolver(ProgramCoreToolGrantResolver resolver) {
     std::lock_guard lock(mutex_);
     core_tool_grant_resolver_ = std::move(resolver);
@@ -12629,6 +12647,7 @@ asio::awaitable<ProgramHandle> ProgramRuntime::Impl::start_pinned_core(
         std::move(persisted), canonical, core_thread_id, 0, std::move(invocation.events),
         scheduler, config.checkpoints, config.state_store,
         transitions, execution_lease);
+    if (invocation.artifact_arena) control->set_artifact_arena(invocation.artifact_arena);
     control->set_hook_runtime(config.hook_runtime);
     control->set_core_tool_grant_resolver(config.core_tool_grant_resolver);
     control->set_core_tool_grant_awaitable_resolver(config.core_tool_grant_awaitable_resolver);
@@ -13170,6 +13189,7 @@ asio::awaitable<ProgramHandle> ProgramRuntime::Impl::start_child_core_impl(
             std::move(persisted), canonical, core_thread_id, 0, std::move(invocation.events),
             scheduler, config.checkpoints,
             config.state_store, transitions, std::nullopt, "", child_fence);
+        if (invocation.artifact_arena) control->set_artifact_arena(invocation.artifact_arena);
         control->set_hook_runtime(config.hook_runtime);
         control->set_core_tool_grant_resolver(config.core_tool_grant_resolver);
         control->set_core_tool_grant_awaitable_resolver(config.core_tool_grant_awaitable_resolver);
@@ -13948,6 +13968,7 @@ asio::awaitable<ProgramHandle> ProgramRuntime::fork_core(std::string            
         std::move(target_pinned), binding_fingerprint, std::move(persisted), canonical,
         target_thread_id, 0, std::move(invocation.events), impl_->scheduler,
          impl_->config.checkpoints, impl_->config.state_store, impl_->transitions);
+    if (invocation.artifact_arena) control->set_artifact_arena(invocation.artifact_arena);
     // #405: the fork's first attempt repeats the provider calls the paused
     // invocation made; a journaling broker replays them from the source.
     control->fork_provider_replay = detail::RunControl::ForkProviderReplay{
@@ -14414,6 +14435,7 @@ asio::awaitable<ProgramHandle> ProgramRuntime::replace_core(std::string         
         impl_->scheduler, impl_->config.checkpoints, impl_->config.state_store,
         impl_->transitions, std::nullopt, source_record->logical_run_id());
     replacement_control = control;
+    if (invocation.artifact_arena) control->set_artifact_arena(invocation.artifact_arena);
     control->set_hook_runtime(impl_->config.hook_runtime);
     control->set_core_tool_grant_resolver(impl_->config.core_tool_grant_resolver);
     control->set_core_tool_grant_awaitable_resolver(impl_->config.core_tool_grant_awaitable_resolver);

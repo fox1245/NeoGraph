@@ -713,6 +713,27 @@ ScopedInvocationRuntime::~ScopedInvocationRuntime() {
 
 namespace neograph::graph {
 
+namespace {
+thread_local std::shared_ptr<void> g_active_condition_artifact_arena;
+}  // namespace
+
+std::shared_ptr<void> active_condition_artifact_arena() noexcept {
+    return g_active_condition_artifact_arena;
+}
+
+namespace detail {
+
+ScopedConditionArtifactArena::ScopedConditionArtifactArena(std::shared_ptr<void> arena) noexcept
+    : previous_(std::move(g_active_condition_artifact_arena)) {
+    g_active_condition_artifact_arena = std::move(arena);
+}
+
+ScopedConditionArtifactArena::~ScopedConditionArtifactArena() {
+    g_active_condition_artifact_arena = std::move(previous_);
+}
+
+}  // namespace detail
+
 ToolExecutionContext make_tool_execution_context(const RunContext& ctx) {
     ToolExecutionContext execution;
     execution.cancel_token = ctx.cancel_token;

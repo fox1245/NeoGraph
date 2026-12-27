@@ -172,6 +172,9 @@ if(NEOGRAPH_BUILD_PROGRAM)
         test_program_step_plan.cpp
         test_program_plan_intake.cpp
         test_program_budget_overrun.cpp
+        test_program_wasm_nodes.cpp
+        test_program_wasm_host_bridge.cpp
+        test_program_wasm_guest_sdk.cpp
         test_coroutine_local_destruction.cpp
     )
     target_include_directories(neograph_program_tests PRIVATE
@@ -190,6 +193,13 @@ if(NEOGRAPH_BUILD_PROGRAM)
     endif()
     # test_program_runtime.cpp exceeds COFF's default section count; the
     # top-level CMakeLists.txt passes /bigobj to every MSVC target.
+    if(NEOGRAPH_BUILD_WASM_NODES)
+        set_property(SOURCE test_program_wasm_guest_sdk.cpp APPEND PROPERTY
+            COMPILE_DEFINITIONS NEOGRAPH_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
+        target_compile_definitions(neograph_program_tests PRIVATE
+            NEOGRAPH_PROGRAM_TESTS_HAVE_WASM_NODES=1
+        )
+    endif()
     if(NEOGRAPH_BUILD_QUICKJS_CONTROL)
         target_compile_definitions(neograph_program_tests PRIVATE
             NEOGRAPH_PROGRAM_TESTS_HAVE_QUICKJS
@@ -777,6 +787,12 @@ if(NOT NEOGRAPH_WASM_HOST)
         neograph_test_native_plugin
         neograph_test_bad_native_plugin)
     add_test(NAME neograph.plugin COMMAND neograph_plugin_tests)
+    if(TARGET neograph_program_tests)
+        target_compile_definitions(neograph_program_tests PRIVATE
+            NEOGRAPH_TEST_NATIVE_PLUGIN_PATH="$<TARGET_FILE:neograph_test_native_plugin>")
+        add_dependencies(neograph_program_tests
+            neograph_test_native_plugin)
+    endif()
 endif()
 
 # Smoke tests for the async::async_get helper added with the A2A client

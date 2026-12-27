@@ -1,4 +1,4 @@
-<!-- neograph-i18n: source=CHANGELOG.md locale=zh-CN source_sha256=1bba920976937d9d20814714061c8292081622776eb1ef3b9205f915ec990613 -->
+<!-- neograph-i18n: source=CHANGELOG.md locale=zh-CN source_sha256=97f15aab800331e76c674a546e75c62e1da545da50387e28b389283fc3c9179a -->
 # 变更日志
 
 **Languages:** [English](CHANGELOG.md) | [한국어](CHANGELOG.ko.md) | [日本語](CHANGELOG.ja.md) | [简体中文](CHANGELOG.zh-CN.md)
@@ -12,6 +12,12 @@ NeoGraph 的所有显著变更均记录在本文件中。
 ---
 
 ## [未发布]
+
+## [0.18.1] - 2026-12-27
+
+- 增加可选 WAMR 节点、条件、C/C++ 和 Rust 客户端 SDK 以及运行期间的产物句柄。
+- 通过可选的原生资源查询将技能和 WASM 模块绑定到插件。同一拓扑可以切换 Ego Lite 和 Blender 适配器。 [CustomNodeLoader](examples/custom_nodes/swappable_plugins/README.md)
+- 0.18.1 更改了 GraphRegistry、RunResources、ProgramInvocation、编译器和包类型的 C++ 布局。即使关闭 WASM，也需一并重建 C++ 调用方及扩展。保留原有的 C 入口 v1 结构体大小。
 
 ## [0.18.0] - 2026-12-12
 

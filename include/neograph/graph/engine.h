@@ -206,6 +206,8 @@ struct RunResources {
     std::shared_ptr<::neograph::HookRuntime> hook_runtime;
     /// Host-internal marker for observation-only recorded replays; callers leave this null.
     std::shared_ptr<const detail::RecordedReplayAuthority> recorded_replay_authority;
+    /// Optional host-owned run-scoped artifact arena shared across WASM nodes/conditions.
+    std::shared_ptr<void> artifact_arena;
 };
 
 /// One edge in a nested checkpoint lookup. Task IDs are the engine's stable
@@ -1295,6 +1297,7 @@ private:
         std::string loaded_checkpoint_id;
         std::uint64_t loaded_checkpoint_token = 0;
         std::shared_ptr<const detail::RecordedReplayAuthority> recorded_replay_authority;
+        std::shared_ptr<void> artifact_arena;
     };
 
     GraphEngine() = default;

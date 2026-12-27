@@ -46,7 +46,10 @@ struct Scheduler::AdjacencyIndex {
             entry.edge_index = i;
             if (registry) {
                 try {
-                    entry.cached_fn   = registry->condition(ce.condition);
+                    entry.cached_fn =
+                        (registry->has_condition_factory(ce.condition) || ce.config.has_value())
+                            ? registry->create_condition(ce.condition, ce.config)
+                            : registry->condition(ce.condition);
                     entry.cached_spec = registry->condition_spec(ce.condition);
                     entry.has_cached  = static_cast<bool>(entry.cached_fn);
                 } catch (...) {
@@ -122,10 +125,19 @@ std::vector<std::string> Scheduler::resolve_next_nodes(
             cit != adjacency_->conditionals_by_source.end()) {
             const auto& indexed = cit->second;
             const auto& ce      = conditional_edges_[indexed.edge_index];
-            ConditionFn cond_fn = indexed.has_cached
-                                      ? indexed.cached_fn
-                                      : (registry_ ? registry_->condition(ce.condition)
-                                                   : ConditionRegistry::instance().get(ce.condition));
+            ConditionFn cond_fn;
+            if (indexed.has_cached) {
+                cond_fn = indexed.cached_fn;
+            } else if (registry_) {
+                cond_fn = (registry_->has_condition_factory(ce.condition) || ce.config.has_value())
+                              ? registry_->create_condition(ce.condition, ce.config)
+                              : registry_->condition(ce.condition);
+            } else if (ce.config.has_value()) {
+                throw std::runtime_error("Configured condition '" + ce.condition +
+                                         "' requires an engine registry");
+            } else {
+                cond_fn = ConditionRegistry::instance().get(ce.condition);
+            }
             std::string result = cond_fn(state);
             const std::optional<ConditionSpec> spec = indexed.has_cached
                 ? indexed.cached_spec

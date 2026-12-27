@@ -1,0 +1,9 @@
+[package]
+name = "neograph-wasm-guest"
+version = "0.1.0"
+edition = "2021"
+license = "LGPL-2.1-only"
+description = "Freestanding zero-WASI Rust guest SDK for NeoGraph WASM nodes and conditions."
+
+[lib]
+crate-type = ["rlib"]

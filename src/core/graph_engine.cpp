@@ -1317,6 +1317,7 @@ asio::awaitable<RunResult> GraphEngine::run_async(
     runtime_resources.tool_effect_grant = std::move(resources.tool_effect_grant);
     runtime_resources.hook_runtime = std::move(resources.hook_runtime);
     runtime_resources.recorded_replay_authority = std::move(resources.recorded_replay_authority);
+    runtime_resources.artifact_arena = std::move(resources.artifact_arena);
     co_return co_await run_async_with_runtime(
         std::move(config), nullptr, std::move(metadata),
         std::move(runtime_resources));
@@ -1427,6 +1428,7 @@ GraphEngine::run_stream_async(RunConfig config,
     runtime_resources.tool_effect_grant = std::move(resources.tool_effect_grant);
     runtime_resources.hook_runtime = std::move(resources.hook_runtime);
     runtime_resources.recorded_replay_authority = std::move(resources.recorded_replay_authority);
+    runtime_resources.artifact_arena = std::move(resources.artifact_arena);
     co_return co_await run_async_with_runtime(
         std::move(config), std::move(cb), std::move(metadata),
         std::move(runtime_resources));
@@ -1458,6 +1460,7 @@ asio::awaitable<RunResult> GraphEngine::run_until_safe_point_async(
     runtime_resources.tool_effect_grant = std::move(resources.tool_effect_grant);
     runtime_resources.hook_runtime = std::move(resources.hook_runtime);
     runtime_resources.recorded_replay_authority = std::move(resources.recorded_replay_authority);
+    runtime_resources.artifact_arena = std::move(resources.artifact_arena);
     runtime_resources.safe_point_request = std::move(request);
     co_return co_await run_async_with_runtime(
         std::move(config), std::move(cb), std::move(metadata),
@@ -1535,6 +1538,7 @@ asio::awaitable<RunResult> GraphEngine::resume_async(
     runtime_resources.tool_effect_grant = std::move(resources.tool_effect_grant);
     runtime_resources.hook_runtime = std::move(resources.hook_runtime);
     runtime_resources.recorded_replay_authority = std::move(resources.recorded_replay_authority);
+    runtime_resources.artifact_arena = std::move(resources.artifact_arena);
     co_return co_await resume_async_with_runtime(
         std::move(config), std::move(resume_value), std::move(cb),
         std::move(metadata), std::move(runtime_resources));
@@ -1581,6 +1585,7 @@ asio::awaitable<RunResult> GraphEngine::resume_from_async(
     runtime_resources.tool_effect_grant = std::move(resources.tool_effect_grant);
     runtime_resources.hook_runtime = std::move(resources.hook_runtime);
     runtime_resources.recorded_replay_authority = std::move(resources.recorded_replay_authority);
+    runtime_resources.artifact_arena = std::move(resources.artifact_arena);
     co_return co_await resume_async_with_runtime(
         std::move(config), std::move(resume_value), std::move(cb),
         std::move(metadata), std::move(runtime_resources),
@@ -1620,6 +1625,7 @@ asio::awaitable<RunResult> GraphEngine::resume_from_until_safe_point_async(
     runtime_resources.tool_effect_grant = std::move(resources.tool_effect_grant);
     runtime_resources.hook_runtime = std::move(resources.hook_runtime);
     runtime_resources.recorded_replay_authority = std::move(resources.recorded_replay_authority);
+    runtime_resources.artifact_arena = std::move(resources.artifact_arena);
     runtime_resources.safe_point_request = std::move(request);
     co_return co_await resume_async_with_runtime(
         std::move(config), std::move(resume_value), std::move(cb),
@@ -1837,6 +1843,7 @@ asio::awaitable<GraphEngine::SubgraphRunResult> GraphEngine::run_subgraph_async(
     }
     resources.parent_tool_gate = parent.tool_gate;
     resources.tool_execution_controller = parent.tool_execution_controller;
+    resources.artifact_arena = parent.artifact_arena;
     if (parent_runtime) {
         resources.provider_call_broker = parent_runtime->provider_call_broker;
         resources.tool_effect_broker = parent_runtime->tool_effect_broker;
@@ -2062,6 +2069,7 @@ GraphEngine::execute_graph_async(
     ctx.tool_gate = compose_tool_gates(std::move(parent_tool_gate), tool_gate_);
     ctx.tool_execution_controller = resources && resources->tool_execution_controller
         ? resources->tool_execution_controller : tool_execution_controller_;
+    ctx.artifact_arena = resources ? resources->artifact_arena : nullptr;
     ctx.tool_execution_identity.owner_scope = metadata.owner_scope;
     ctx.tool_execution_identity.root_run_id = metadata.run_id;
     ctx.tool_execution_identity.thread_id = config.thread_id;
@@ -2646,9 +2654,12 @@ GraphEngine::execute_graph_async(
                 }
             }
 
-            auto plan = handled.empty()
-                ? scheduler_->plan_next_step(unified_routings, state, barrier_state)
-                : scheduler_->plan_next_step(unified_routings, state, barrier_state, handled);
+            auto plan = [&] {
+                detail::ScopedConditionArtifactArena condition_artifact_arena(ctx.artifact_arena);
+                return handled.empty()
+                    ? scheduler_->plan_next_step(unified_routings, state, barrier_state)
+                    : scheduler_->plan_next_step(unified_routings, state, barrier_state, handled);
+            }();
             if (failure_exit) {
                 // An abort ends the run after this super-step, explicitly.
                 plan.ready.clear();

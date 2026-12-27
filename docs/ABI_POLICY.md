@@ -16,6 +16,8 @@ CMake reads the NeoGraph version from `pyproject.toml` and sets compiled public 
 
 ## Mandatory rebuild boundaries
 
+- 0.18.1 changes C++ layouts in GraphRegistry, RunResources, ProgramInvocation and the compiler and bundle types. Rebuild C++ consumers and extensions together, even when WASM is disabled. The original C entry descriptor keeps its v1 size.
+
 - Pre-`0.9.0` to `0.9.0+`: GraphNode removed eight legacy execution virtuals. Custom nodes implement `run(NodeInput)`; SyncGraphNode is an additive adapter.
 - Later pre-v1 bounded-resource, UsageAccumulator-reservation and issue #216 changes: public layouts gained accounting, admission, cache and runtime-interposition state. Rebuild against matching headers.
 - Typed-provider cutover: rebuild every C++ consumer and custom provider, with matching NeoGraph and SchemaProvider SDK headers/libraries. `CompletionParams`, `ChatCompletion`, `CompletionProvider`, `OpenAIProvider`, `RateLimitedProvider`, `SchemaPrimitiveRegistry`, the old descriptor interpreter and Responses WebSocket path were removed without aliases.
@@ -58,3 +60,5 @@ Custom dynamic libraries (`.so`, `.dylib`, `.dll`) loaded via `neograph::NativeP
 - No C++ exception or foreign panic may cross the C ABI boundary. Borrowed `neograph_plugin_byte_span_v1` inputs are valid only during the synchronous call; returned `neograph_plugin_owned_bytes_v1` buffers are copied by NeoGraph before invoking the plugin's allocator-domain `release` callback at most once.
 - When `expected_sha256` or `require_sha256` is configured, NeoGraph canonicalizes the file path and verifies the SHA-256 digest before `dlopen` (`RTLD_LOCAL`) or `LoadLibraryExW`.
 - NeoGraph retains a shared module lease across every registered node factory, compiled node instance, tool adapter, in-flight worker invocation, and `Program` native control binding, calling `plugin_destroy` and unloading the OS library only after all leases quiesce. WebAssembly hosts set `NATIVE_PLUGINS_AVAILABLE = false` and refuse with `NativePluginUnavailable`.
+
+Export neograph_plugin_entry_v1 and optionally neograph_plugin_query_resources_v1 from [plugin_abi.h](../include/neograph/plugin_abi.h). The latter returns borrowed manifest JSON, UTF-8 skill text, raw WASM bytes and capability packs. Copying the spans and keeping a module lease lets the host release returned buffers through their own allocator. Existing entry-only plugins remain usable via NativePlugin.

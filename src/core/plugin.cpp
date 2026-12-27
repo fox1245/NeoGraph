@@ -91,6 +91,24 @@ constexpr std::size_t kMinProgramControlDescriptorSize =
 constexpr std::size_t kMinPluginDescriptorSize =
     offsetof(neograph_plugin_descriptor_v1, program_control_count) +
     sizeof(((neograph_plugin_descriptor_v1*)nullptr)->program_control_count);
+constexpr std::size_t kPluginDescriptorWasmHostPacksSize =
+    offsetof(neograph_plugin_resources_v1, wasm_host_pack_count) +
+    sizeof(((neograph_plugin_resources_v1*)nullptr)->wasm_host_pack_count);
+constexpr std::size_t kMinArtifactViewSize =
+    offsetof(neograph_plugin_artifact_view_v1, opaque_handle) +
+    sizeof(((neograph_plugin_artifact_view_v1*)nullptr)->opaque_handle);
+constexpr std::size_t kMinOwnedArtifactSize =
+    offsetof(neograph_plugin_owned_artifact_v1, release) +
+    sizeof(((neograph_plugin_owned_artifact_v1*)nullptr)->release);
+constexpr std::size_t kMinWasmHostArenaSize =
+    offsetof(neograph_plugin_wasm_host_arena_v1, adopt_artifact) +
+    sizeof(((neograph_plugin_wasm_host_arena_v1*)nullptr)->adopt_artifact);
+constexpr std::size_t kMinWasmHostOpRequestSize =
+    offsetof(neograph_plugin_wasm_host_op_request_v1, cancellation) +
+    sizeof(((neograph_plugin_wasm_host_op_request_v1*)nullptr)->cancellation);
+constexpr std::size_t kMinWasmHostPackDescriptorSize =
+    offsetof(neograph_plugin_wasm_host_pack_descriptor_v1, destroy) +
+    sizeof(((neograph_plugin_wasm_host_pack_descriptor_v1*)nullptr)->destroy);
 
 #if !defined(__wasm32__) && !defined(__EMSCRIPTEN__) && !defined(__wasi__)
 static_assert(kMinCancellationSize == sizeof(neograph_plugin_cancellation_v1));
@@ -101,6 +119,13 @@ static_assert(kMinToolDescriptorSize == sizeof(neograph_plugin_tool_descriptor_v
 static_assert(kMinProgramControlDescriptorSize ==
               sizeof(neograph_plugin_program_control_descriptor_v1));
 static_assert(kMinPluginDescriptorSize == sizeof(neograph_plugin_descriptor_v1));
+static_assert(kPluginDescriptorWasmHostPacksSize == sizeof(neograph_plugin_resources_v1));
+static_assert(kMinArtifactViewSize == sizeof(neograph_plugin_artifact_view_v1));
+static_assert(kMinOwnedArtifactSize == sizeof(neograph_plugin_owned_artifact_v1));
+static_assert(kMinWasmHostArenaSize == sizeof(neograph_plugin_wasm_host_arena_v1));
+static_assert(kMinWasmHostOpRequestSize == sizeof(neograph_plugin_wasm_host_op_request_v1));
+static_assert(kMinWasmHostPackDescriptorSize ==
+              sizeof(neograph_plugin_wasm_host_pack_descriptor_v1));
 #endif
 
 bool is_valid_utf8_no_nul(std::string_view text) noexcept {
@@ -681,7 +706,7 @@ void* open_native_library(const std::filesystem::path& canonical_path) {
 #endif
 }
 
-void* resolve_native_symbol(void* handle, const std::string& symbol);
+void* resolve_native_symbol(void* handle, const std::string& symbol, bool optional = false);
 void  close_native_library(void* handle) noexcept;
 
 void* verify_and_open_native_library(const std::filesystem::path& canonical,
@@ -807,10 +832,11 @@ void* verify_and_open_native_library(const std::filesystem::path& canonical,
 #endif
 }
 
-void* resolve_native_symbol(void* handle, const std::string& symbol) {
+void* resolve_native_symbol(void* handle, const std::string& symbol, bool optional) {
 #if defined(_WIN32)
     FARPROC proc = GetProcAddress(static_cast<HMODULE>(handle), symbol.c_str());
     if (!proc) {
+        if (optional) return nullptr;
         const DWORD err = GetLastError();
         throw std::runtime_error("Native plugin is missing required symbol '" + symbol +
                                  "' (Win32 error=" + std::to_string(err) + ")");
@@ -821,6 +847,7 @@ void* resolve_native_symbol(void* handle, const std::string& symbol) {
     void*       sym = dlsym(handle, symbol.c_str());
     const char* err = dlerror();
     if (!sym || err != nullptr) {
+        if (optional) return nullptr;
         throw std::runtime_error("Native plugin is missing required symbol '" + symbol + "': " +
                                  (err ? err : "null symbol"));
     }
@@ -828,6 +855,7 @@ void* resolve_native_symbol(void* handle, const std::string& symbol) {
 #else
     (void)handle;
     (void)symbol;
+    (void)optional;
     throw NativePluginUnavailable();
 #endif
 }
@@ -868,6 +896,14 @@ struct ProgramControlEntryRecord {
     neograph_plugin_program_control_create_v1  create_binding = nullptr;
 };
 
+struct WasmHostPackEntryRecord {
+    std::string                                pack_name;
+    std::string                                capability_name;
+    void*                                      userdata  = nullptr;
+    neograph_plugin_wasm_host_op_invoke_v1     invoke_op = nullptr;
+    neograph_plugin_wasm_host_pack_destroy_v1  destroy   = nullptr;
+};
+
 }  // namespace
 
 namespace detail {
@@ -880,15 +916,24 @@ struct LoadedPluginModule {
     std::size_t                            max_input_bytes = 0;
     std::size_t                            max_output_bytes = 0;
     NativePluginInfo                       info;
+    NativePluginResources                  resources;
     std::vector<NodeEntryRecord>           nodes;
     std::vector<ToolEntryRecord>           tools;
     std::vector<ProgramControlEntryRecord> program_controls;
+    std::vector<WasmHostPackEntryRecord>   wasm_host_packs;
 
     ~LoadedPluginModule() noexcept {
         for (const auto& tool : tools) {
             if (!tool.destroy) continue;
             try {
                 tool.destroy(tool.userdata);
+            } catch (...) {
+            }
+        }
+        for (const auto& pack : wasm_host_packs) {
+            if (!pack.destroy) continue;
+            try {
+                pack.destroy(pack.userdata);
             } catch (...) {
             }
         }
@@ -1675,7 +1720,106 @@ NativePlugin NativePlugin::load(const std::filesystem::path& path, NativePluginO
         });
     }
 
+    const auto query = reinterpret_cast<neograph_plugin_resources_fn_v1>(
+        resolve_native_symbol(mod->library_handle, NEOGRAPH_PLUGIN_RESOURCES_SYMBOL, true));
+    if (query) {
+        neograph_plugin_resources_v1 ext{};
+        if (query(NEOGRAPH_PLUGIN_ABI_V1, desc.plugin_userdata, &ext) != NEOGRAPH_PLUGIN_OK ||
+            ext.abi_version != NEOGRAPH_PLUGIN_ABI_V1 ||
+            ext.struct_size < kPluginDescriptorWasmHostPacksSize) {
+            throw std::runtime_error("Native plugin resource query failed or returned invalid v1 layout");
+        }
+        if (ext.wasm_host_pack_count > kMaxDescriptorItems) {
+            throw std::runtime_error("Native plugin wasm_host_pack_count exceeds safety limit");
+        }
+        if (ext.wasm_host_pack_count > 0 && !ext.wasm_host_packs) {
+            throw std::runtime_error(
+                "Native plugin descriptor wasm_host_pack_count > 0 with null array pointer");
+        }
+        for (std::size_t i = 0; i < ext.wasm_host_pack_count; ++i) {
+            const auto& p = ext.wasm_host_packs[i];
+            if (p.abi_version == NEOGRAPH_PLUGIN_ABI_V1 &&
+                p.struct_size >= kMinWasmHostPackDescriptorSize && p.destroy) {
+                WasmHostPackEntryRecord cleanup;
+                cleanup.userdata = p.userdata;
+                cleanup.destroy  = p.destroy;
+                mod->wasm_host_packs.push_back(std::move(cleanup));
+            }
+        }
+
+        std::size_t remaining = options.max_output_bytes;
+        for (const auto& span : {ext.manifest_json, ext.skill_markdown, ext.wasm_module}) {
+            if (span.size > remaining || (span.data == nullptr) != (span.size == 0)) {
+                throw std::runtime_error("Invalid or oversized native plugin resources");
+            }
+            remaining -= span.size;
+        }
+        if (ext.manifest_json.size) {
+            auto text = decode_span_utf8(ext.manifest_json, "manifest_json", false);
+            mod->resources.manifest = parse_json_strict_plugin(text, "Plugin manifest");
+            if (!mod->resources.manifest.is_object()) {
+                throw std::runtime_error("Plugin manifest must be a JSON object");
+            }
+        }
+        mod->resources.skill_markdown =
+            decode_span_utf8(ext.skill_markdown, "skill_markdown", true);
+        if (ext.wasm_module.size) {
+            mod->resources.wasm_module.assign(
+                reinterpret_cast<const char*>(ext.wasm_module.data), ext.wasm_module.size);
+        }
+        std::unordered_set<std::string>       seen_packs;
+        std::unordered_set<std::string>       seen_caps;
+        std::vector<WasmHostPackEntryRecord>  validated_packs;
+        validated_packs.reserve(ext.wasm_host_pack_count);
+        mod->info.wasm_host_packs.reserve(ext.wasm_host_pack_count);
+        for (std::size_t i = 0; i < ext.wasm_host_pack_count; ++i) {
+            const auto& p = ext.wasm_host_packs[i];
+            if (p.abi_version != NEOGRAPH_PLUGIN_ABI_V1) {
+                throw std::runtime_error(
+                    "Native plugin wasm_host_pack descriptor has unsupported abi_version");
+            }
+            if (p.struct_size < kMinWasmHostPackDescriptorSize) {
+                throw std::runtime_error(
+                    "Native plugin wasm_host_pack descriptor struct_size is truncated");
+            }
+            if (p.flags != 0 || p.reserved != 0) {
+                throw std::runtime_error(
+                    "Native plugin wasm_host_pack descriptor has unsupported flags/reserved bits");
+            }
+            if (!p.invoke_op) {
+                throw std::runtime_error(
+                    "Native plugin wasm_host_pack descriptor requires invoke_op callback");
+            }
+            std::string pack_name =
+                decode_span_utf8(p.pack_name_utf8, "wasm_host_pack.pack_name_utf8", false);
+            std::string cap_name =
+                decode_span_utf8(p.capability_name_utf8, "wasm_host_pack.capability_name_utf8", false);
+            if (!seen_packs.insert(pack_name).second) {
+                throw std::runtime_error("Native plugin exports duplicate wasm_host_pack: " +
+                                         pack_name);
+            }
+            if (!seen_caps.insert(cap_name).second) {
+                throw std::runtime_error(
+                    "Native plugin exports duplicate wasm_host_pack capability: " + cap_name);
+            }
+            mod->info.wasm_host_packs.push_back(NativePluginWasmHostPackInfo{pack_name, cap_name});
+            validated_packs.push_back(WasmHostPackEntryRecord{
+                std::move(pack_name),
+                std::move(cap_name),
+                p.userdata,
+                p.invoke_op,
+                p.destroy,
+            });
+        }
+        mod->wasm_host_packs = std::move(validated_packs);
+    }
+
     return NativePlugin(std::move(mod));
+}
+
+const NativePluginResources& NativePlugin::resources() const {
+    if (!impl_) throw std::logic_error("NativePlugin handle is empty");
+    return impl_->resources;
 }
 
 void NativePlugin::register_nodes(graph::GraphRegistry& registry) const {
@@ -1785,6 +1929,29 @@ neograph::detail::NativePluginProgramControlBinding NativePluginProgramAccess::r
     throw std::invalid_argument("Native plugin '" + plugin.info().name +
                                 "' does not export program control '" +
                                 std::string(control_name) + "'");
+}
+
+neograph::detail::NativePluginWasmHostPackBinding
+NativePluginProgramAccess::resolve_wasm_host_pack(const neograph::NativePlugin& plugin,
+                                                  std::string_view              pack_name) {
+    if (!plugin.valid()) {
+        throw std::logic_error("NativePlugin handle is empty");
+    }
+    for (const auto& entry : plugin.impl_->wasm_host_packs) {
+        if (entry.pack_name != pack_name) continue;
+        return neograph::detail::NativePluginWasmHostPackBinding{
+            plugin.impl_,
+            entry.pack_name,
+            entry.capability_name,
+            plugin.impl_->info.sha256_digest,
+            entry.userdata,
+            entry.invoke_op,
+            plugin.impl_->max_output_bytes,
+        };
+    }
+    throw std::invalid_argument("Native plugin '" + plugin.info().name +
+                                "' does not export wasm_host_pack '" +
+                                std::string(pack_name) + "'");
 }
 
 }  // namespace program::detail

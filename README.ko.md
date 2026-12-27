@@ -1,8 +1,8 @@
-<!-- neograph-i18n: source=README.md locale=ko source_sha256=bef94f96d3bbb7c97adc1c41a10aac677ac33c7d68e01126cb1da260dbb2627d -->
+<!-- neograph-i18n: source=README.md locale=ko source_sha256=0adfa05d7999dd2417f22427e6fc6499c3d19356a657dfd086970c8c468448c7 -->
 # NeoGraph
 
 [![CI](https://github.com/fox1245/NeoGraph/actions/workflows/ci.yml/badge.svg)](https://github.com/fox1245/NeoGraph/actions/workflows/ci.yml)
-[![Docs](https://img.shields.io/badge/docs-Doxygen%200.18.0-blue)](https://fox1245.github.io/NeoGraph/)
+[![Docs](https://img.shields.io/badge/docs-Doxygen%200.18.1-blue)](https://fox1245.github.io/NeoGraph/)
 [![PyPI](https://img.shields.io/pypi/v/neograph-engine)](https://pypi.org/project/neograph-engine/)
 [![Python](https://img.shields.io/badge/python-3.9%E2%80%933.14-blue)](pyproject.toml)
 [![C++20](https://img.shields.io/badge/C%2B%2B-20-blue)](CMakeLists.txt)
@@ -10,7 +10,7 @@
 
 **Languages:** [English](README.md) | [한국어](README.ko.md) | [日本語](README.ja.md) | [简体中文](README.zh-CN.md)
 
-NeoGraph `0.18.0`은 상태 유지 그래프 워크플로 엔진과 내구성 있는 에이전트 프로그램 런타임을 제공하는 C++20 라이브러리("C++용 LangGraph")이며, 선택적 Python(`3.9–3.14`) 및 Emscripten WebAssembly 바인딩을 지원합니다. 전체 C++ 헤더 문서는 자동 생성된 [API 레퍼런스](https://fox1245.github.io/NeoGraph/)에서 확인할 수 있습니다.
+NeoGraph `0.18.1`은 상태 유지 그래프 워크플로 엔진과 내구성 있는 에이전트 프로그램 런타임을 제공하는 C++20 라이브러리("C++용 LangGraph")이며, 선택적 Python(`3.9–3.14`) 및 Emscripten WebAssembly 바인딩을 지원합니다. 전체 C++ 헤더 문서는 자동 생성된 [API 레퍼런스](https://fox1245.github.io/NeoGraph/)에서 확인할 수 있습니다.
 
 ## 개요
 
@@ -169,6 +169,7 @@ python3 scripts/verify_ci.py native-linux --work-dir build-ci --jobs auto
 | [docs/a2a.md](docs/a2a.md) | Agent-to-Agent(A2A) 클라이언트, 서버 및 협업 가이드 |
 | [docs/acp.md](docs/acp.md) | Agent Client Protocol(ACP) 서버 및 HTTP 전송 |
 | [docs/ASYNC_GUIDE.md](docs/ASYNC_GUIDE.md) | C++20 코루틴 및 독립형 Asio 실행 내부 구조 |
+| [CustomNodeLoader](examples/custom_nodes/swappable_plugins/README.md) | 커스텀 노드 SDK와 플러그인 교체 가이드 |
 | [docs/ABI_POLICY.md](docs/ABI_POLICY.md) | ABI 호환성, 공유 라이브러리 세대 및 플랫폼 지원 범위 |
 | [docs/troubleshooting.md](docs/troubleshooting.md) | 오프라인 CMake 플래그, 플랫폼/WASM 범위 및 런타임 진단 |
 | [examples/README.md](examples/README.md) | C++ 예제 프로그램 모음 |

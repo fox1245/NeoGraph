@@ -6,6 +6,7 @@
 #include "javascript.h"
 #include "../core/json_walk.h"
 #include "registry_access.h"
+#include "wasm_runtime.h"
 
 #include <algorithm>
 #include <array>
@@ -493,7 +494,8 @@ std::vector<std::string> known_core_keys(const std::vector<std::string>& parent,
         return {"reducer", "initial", "retention", "retention_limit", "persistence"};
     if (parent.size() == 2 && parent[0] == "nodes") return {"type", "barrier"};
     if (parent.size() == 3 && parent[0] == "nodes" && parent[2] == "barrier") return {"wait_for"};
-    if (parent.size() == 2 && parent[0] == "conditional_edges") return {"from", "condition", "routes"};
+    if (parent.size() == 2 && parent[0] == "conditional_edges")
+        return {"from", "condition", "routes", "config"};
     if (parent.size() == 2 && parent[0] == "edges") {
         const auto edge = definition.is_object() && definition.contains("edges") &&
                                   definition["edges"].is_array()
@@ -505,7 +507,7 @@ std::vector<std::string> known_core_keys(const std::vector<std::string>& parent,
             index = index * 10 + static_cast<std::size_t>(digit - '0');
         }
         if (index < edge.size() && is_inline_conditional(edge[index]))
-            return {"from", "condition", "routes", "type"};
+            return {"from", "condition", "routes", "config", "type"};
         return {"from", "to"};
     }
     if (parent.size() == 1 && parent[0] == "retry_policy")
@@ -2334,6 +2336,53 @@ ClosureResult resolve_closure(const RegistrySnapshot&    registry,
             work.push_back({requirement, pointer, node_manifest->identity});
         }
     }
+    for (std::size_t index = 0; index < topology.conditional_edges.size(); ++index) {
+        const auto& edge = topology.conditional_edges[index];
+        if (!edge.config.has_value()) continue;
+        const auto pointer =
+            core_pointer(authored_conditional_pointer(core_definition, index) + "/config");
+        const ExecutableManifest* cond_manifest = nullptr;
+        try {
+            cond_manifest = &detail::RegistrySnapshotAccess::require_manifest(
+                registry, ExecutableKind::Condition, edge.condition);
+        } catch (const std::out_of_range&) {
+            continue;
+        }
+        std::vector<ExecutableIdentity> requirements;
+        try {
+            requirements = detail::RegistrySnapshotAccess::resolve_condition_requirements(
+                registry, edge.condition, *edge.config);
+        } catch (const std::exception& error) {
+            diagnostics.add(CompilePhase::Resolve, "P_REGISTRY_REQUIREMENT_RESOLVER",
+                            DiagnosticSeverity::Error, pointer,
+                            "Condition executable requirement resolution failed",
+                            json{{"condition", edge.condition}, {"exception", error.what()}});
+            continue;
+        } catch (...) {
+            diagnostics.add(CompilePhase::Resolve, "P_REGISTRY_REQUIREMENT_RESOLVER",
+                            DiagnosticSeverity::Error, pointer,
+                            "Condition executable requirement resolution failed",
+                            json{{"condition", edge.condition},
+                                 {"exception", "non-standard exception"}});
+            continue;
+        }
+        std::sort(requirements.begin(), requirements.end(), identity_less);
+        requirements.erase(std::unique(requirements.begin(), requirements.end()),
+                           requirements.end());
+        for (const auto& requirement : requirements) {
+            if (requirement.kind != ExecutableKind::Provider &&
+                requirement.kind != ExecutableKind::Tool &&
+                requirement.kind != ExecutableKind::Imported) {
+                diagnostics.add(
+                    CompilePhase::Resolve, "P_REGISTRY_REQUIREMENT_KIND", DiagnosticSeverity::Error,
+                    pointer, "Condition config resolver returned an unsupported executable kind",
+                    json{{"condition", edge.condition},
+                         {"requirement", identity_json(requirement)}});
+                continue;
+            }
+            work.push_back({requirement, pointer, cond_manifest->identity});
+        }
+    }
     if (diagnostics.has_errors()) return {};
     std::map<std::pair<std::string, std::string>, ExecutableIdentity> visited;
     std::set<std::string>                                             capabilities;
@@ -3015,6 +3064,24 @@ struct ProgramCompiler::Impl {
             auto closure = resolve_closure(registry, topology, parsed.core_definition, diagnostics);
             if (diagnostics.has_errors()) diagnostics.throw_error();
             auto                 sealed_json = topology.to_json();
+            std::vector<detail::WasmArtifactDiagnostic> wasm_diagnostics;
+            auto sealed_wasm = detail::extract_and_validate_wasm_artifacts(
+                sealed_json, config.wasm,
+                detail::RegistrySnapshotAccess::find_wasm_limits(
+                    registry, ExecutableKind::Node, CORE_WASM_NODE_NAME),
+                detail::RegistrySnapshotAccess::find_wasm_limits(
+                    registry, ExecutableKind::Condition, CORE_WASM_CONDITION_NAME),
+                wasm_diagnostics, config.wasm_host,
+                detail::RegistrySnapshotAccess::find_wasm_host_call_limits(
+                    registry, ExecutableKind::Node, CORE_WASM_NODE_NAME),
+                detail::RegistrySnapshotAccess::find_wasm_host_call_limits(
+                    registry, ExecutableKind::Condition, CORE_WASM_CONDITION_NAME),
+                detail::RegistrySnapshotAccess::wasm_host_pack_table(registry).get());
+            for (const auto& wd : wasm_diagnostics) {
+                diagnostics.add(CompilePhase::CoreValidate, wd.code, DiagnosticSeverity::Error,
+                                wd.pointer, wd.message, wd.witness);
+            }
+            if (diagnostics.has_errors()) diagnostics.throw_error();
             SealedCoreDefinition sealed{parsed.root_name, sealed_core_definition_hash(sealed_json),
                                         std::move(sealed_json)};
             const auto compiled_plan = core_compiled_plan_identity(
@@ -3078,6 +3145,7 @@ struct ProgramCompiler::Impl {
             // ProgramBundle::compile_diagnostics().
             auto warnings                       = diagnostics.release_warnings();
             data.diagnostics                    = std::move(warnings.sealed);
+            data.sealed_wasm_artifacts          = std::move(sealed_wasm);
             return detail::ProgramBundleAccess::compiled(std::move(data),
                                                          std::move(warnings.returned));
         } catch (const ProgramCompileError&) {
@@ -3126,6 +3194,8 @@ ProgramCompiler::ProgramCompiler(RegistrySnapshot registry, ProgramCompilerConfi
         throw std::invalid_argument("JavaScript compiler stack limit is below the minimum of " +
                                     std::to_string(JavaScriptCompileLimits::kMinStackBytes) + " bytes");
     }
+    validate_wasm_resource_limits(impl_->config.wasm);
+    validate_wasm_host_call_limits(impl_->config.wasm_host);
 }
 
 ProgramCompiler::ProgramCompiler(ProgramCompiler&&) noexcept            = default;
@@ -3227,6 +3297,7 @@ ProgramBundle ProgramCompiler::compile(const ProgramSource&    source,
     data.declared_budget_requirements   = compiled.declared_budget_requirements();
     data.source_map                     = compiled.source_map();
     data.diagnostics                    = compiled.diagnostics();
+    data.sealed_wasm_artifacts          = compiled.sealed_wasm_artifacts();
     return ProgramBundle(std::move(data));
 }
 

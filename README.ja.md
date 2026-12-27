@@ -1,8 +1,8 @@
-<!-- neograph-i18n: source=README.md locale=ja source_sha256=bef94f96d3bbb7c97adc1c41a10aac677ac33c7d68e01126cb1da260dbb2627d -->
+<!-- neograph-i18n: source=README.md locale=ja source_sha256=0adfa05d7999dd2417f22427e6fc6499c3d19356a657dfd086970c8c468448c7 -->
 # NeoGraph
 
 [![CI](https://github.com/fox1245/NeoGraph/actions/workflows/ci.yml/badge.svg)](https://github.com/fox1245/NeoGraph/actions/workflows/ci.yml)
-[![Docs](https://img.shields.io/badge/docs-Doxygen%200.18.0-blue)](https://fox1245.github.io/NeoGraph/)
+[![Docs](https://img.shields.io/badge/docs-Doxygen%200.18.1-blue)](https://fox1245.github.io/NeoGraph/)
 [![PyPI](https://img.shields.io/pypi/v/neograph-engine)](https://pypi.org/project/neograph-engine/)
 [![Python](https://img.shields.io/badge/python-3.9%E2%80%933.14-blue)](pyproject.toml)
 [![C++20](https://img.shields.io/badge/C%2B%2B-20-blue)](CMakeLists.txt)
@@ -10,7 +10,7 @@
 
 **Languages:** [English](README.md) | [한국어](README.ko.md) | [日本語](README.ja.md) | [简体中文](README.zh-CN.md)
 
-NeoGraph `0.18.0` は、ステートフルなグラフワークフローエンジンと永続的なエージェントプログラムランタイムを提供するC++20ライブラリ（「C++向けLangGraph」）であり、オプションでPython（`3.9–3.14`）およびEmscripten WebAssemblyバインディングを利用できます。C++ヘッダー全体の詳細は、自動生成された [APIリファレンス](https://fox1245.github.io/NeoGraph/) を参照してください。
+NeoGraph `0.18.1` は、ステートフルなグラフワークフローエンジンと永続的なエージェントプログラムランタイムを提供するC++20ライブラリ（「C++向けLangGraph」）であり、オプションでPython（`3.9–3.14`）およびEmscripten WebAssemblyバインディングを利用できます。C++ヘッダー全体の詳細は、自動生成された [APIリファレンス](https://fox1245.github.io/NeoGraph/) を参照してください。
 
 ## 概要
 
@@ -169,6 +169,7 @@ python3 scripts/verify_ci.py native-linux --work-dir build-ci --jobs auto
 | [docs/a2a.md](docs/a2a.md) | Agent-to-Agent（A2A）クライアント、サーバー、協調ガイド |
 | [docs/acp.md](docs/acp.md) | Agent Client Protocol（ACP）サーバーとHTTPトランスポート |
 | [docs/ASYNC_GUIDE.md](docs/ASYNC_GUIDE.md) | C++20コルーチンとスタンドアロンAsio実行の内部仕様 |
+| [CustomNodeLoader](examples/custom_nodes/swappable_plugins/README.md) | カスタムノード SDK とプラグインの切り替え |
 | [docs/ABI_POLICY.md](docs/ABI_POLICY.md) | ABI互換性、共有ライブラリ世代、プラットフォーム対応範囲 |
 | [docs/troubleshooting.md](docs/troubleshooting.md) | オフラインCMakeフラグ、プラットフォーム/WASM範囲、ランタイム診断 |
 | [examples/README.md](examples/README.md) | C++サンプルプログラム一覧 |

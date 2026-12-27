@@ -13,6 +13,12 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.18.1] - 2026-12-27
+
+- Optional WAMR custom nodes and conditions, a C/C++ and Rust guest SDK, and run-scoped artifact handles.
+- An optional native resource query binds a skill and a WASM module to a plugin. A shared topology runs the Ego Lite and Blender adapters. [CustomNodeLoader](examples/custom_nodes/swappable_plugins/README.md)
+- 0.18.1 changes C++ layouts in GraphRegistry, RunResources, ProgramInvocation and the compiler and bundle types. Rebuild C++ consumers and extensions together, even when WASM is disabled. The original C entry descriptor keeps its v1 size.
+
 ## [0.18.0] - 2026-12-12
 
 ### Added

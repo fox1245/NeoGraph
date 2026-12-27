@@ -45,9 +45,43 @@ typedef char plugin_program_control_descriptor_layout_must_be_complete
          ? 1
          : -1];
 
+typedef char plugin_artifact_view_layout_must_be_complete
+    [offsetof(neograph_plugin_artifact_view_v1, opaque_handle) + sizeof(const void*) ==
+             sizeof(neograph_plugin_artifact_view_v1)
+         ? 1
+         : -1];
+
+typedef char plugin_owned_artifact_layout_must_be_complete
+    [offsetof(neograph_plugin_owned_artifact_v1, release) +
+                 sizeof(neograph_plugin_artifact_release_v1) ==
+             sizeof(neograph_plugin_owned_artifact_v1)
+         ? 1
+         : -1];
+
+typedef char plugin_wasm_host_arena_layout_must_be_complete
+    [offsetof(neograph_plugin_wasm_host_arena_v1, adopt_artifact) +
+                 sizeof(int32_t (*)(void*, const neograph_plugin_owned_artifact_v1*, uint64_t*)) ==
+             sizeof(neograph_plugin_wasm_host_arena_v1)
+         ? 1
+         : -1];
+
+typedef char plugin_wasm_host_op_request_layout_must_be_complete
+    [offsetof(neograph_plugin_wasm_host_op_request_v1, cancellation) +
+                 sizeof(const neograph_plugin_cancellation_v1*) ==
+             sizeof(neograph_plugin_wasm_host_op_request_v1)
+         ? 1
+         : -1];
+
+typedef char plugin_wasm_host_pack_descriptor_layout_must_be_complete
+    [offsetof(neograph_plugin_wasm_host_pack_descriptor_v1, destroy) +
+                 sizeof(neograph_plugin_wasm_host_pack_destroy_v1) ==
+             sizeof(neograph_plugin_wasm_host_pack_descriptor_v1)
+         ? 1
+         : -1];
+
 typedef char plugin_descriptor_layout_must_be_complete
-    [offsetof(neograph_plugin_descriptor_v1, program_control_count) + sizeof(size_t) ==
-             sizeof(neograph_plugin_descriptor_v1)
+    [offsetof(neograph_plugin_resources_v1, wasm_host_pack_count) + sizeof(size_t) ==
+             sizeof(neograph_plugin_resources_v1)
          ? 1
          : -1];
 #endif

@@ -1,7 +1,7 @@
 # NeoGraph
 
 [![CI](https://github.com/fox1245/NeoGraph/actions/workflows/ci.yml/badge.svg)](https://github.com/fox1245/NeoGraph/actions/workflows/ci.yml)
-[![Docs](https://img.shields.io/badge/docs-Doxygen%200.18.0-blue)](https://fox1245.github.io/NeoGraph/)
+[![Docs](https://img.shields.io/badge/docs-Doxygen%200.18.1-blue)](https://fox1245.github.io/NeoGraph/)
 [![PyPI](https://img.shields.io/pypi/v/neograph-engine)](https://pypi.org/project/neograph-engine/)
 [![Python](https://img.shields.io/badge/python-3.9%E2%80%933.14-blue)](pyproject.toml)
 [![C++20](https://img.shields.io/badge/C%2B%2B-20-blue)](CMakeLists.txt)
@@ -9,7 +9,7 @@
 
 **Languages:** [English](README.md) | [한국어](README.ko.md) | [日本語](README.ja.md) | [简体中文](README.zh-CN.md)
 
-NeoGraph `0.18.0` is a C++20 stateful graph workflow engine and durable agent program runtime ("LangGraph for C++"), with optional Python (`3.9–3.14`) and Emscripten WebAssembly bindings. See the generated [API reference](https://fox1245.github.io/NeoGraph/) for complete C++ header documentation.
+NeoGraph `0.18.1` is a C++20 stateful graph workflow engine and durable agent program runtime ("LangGraph for C++"), with optional Python (`3.9–3.14`) and Emscripten WebAssembly bindings. See the generated [API reference](https://fox1245.github.io/NeoGraph/) for complete C++ header documentation.
 
 ## Overview
 
@@ -165,6 +165,7 @@ python3 scripts/verify_ci.py native-linux --work-dir build-ci --jobs auto
 | [docs/a2a.md](docs/a2a.md) | Agent-to-Agent (A2A) client, server, and collaboration guide |
 | [docs/acp.md](docs/acp.md) | Agent Client Protocol (ACP) server and HTTP transport |
 | [docs/ASYNC_GUIDE.md](docs/ASYNC_GUIDE.md) | C++20 coroutine and standalone Asio execution internals |
+| [CustomNodeLoader](examples/custom_nodes/swappable_plugins/README.md) | Custom node SDK and plugin swap guide |
 | [docs/ABI_POLICY.md](docs/ABI_POLICY.md) | ABI compatibility, shared library generation, and platform scope |
 | [docs/troubleshooting.md](docs/troubleshooting.md) | Offline CMake flags, platform/WASM scope, and runtime diagnostics |
 | [examples/README.md](examples/README.md) | C++ example programs |

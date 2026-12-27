@@ -1,6 +1,9 @@
 #include <neograph/program/native_plugin.h>
 
+#include "../core/canonical_json.h"
 #include "../core/text_safety.h"
+
+#include <neograph/graph/cancel.h>
 
 #if NEOGRAPH_BUILD_THREADS
 #include "../core/process_owned.h"
@@ -12,10 +15,14 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
+#include <deque>
 #include <memory>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <utility>
+#include <vector>
 
 namespace neograph::program {
 namespace detail {
@@ -215,6 +222,362 @@ ExecutableManifest make_plugin_native_manifest(const NativePlugin&      plugin,
     manifest.declared_effects      = std::move(declared_effects);
     manifest.execution_guarantee   = execution_guarantee;
     return manifest;
+}
+
+namespace {
+
+constexpr std::size_t kMinArtifactViewSize =
+    offsetof(neograph_plugin_artifact_view_v1, opaque_handle) +
+    sizeof(((neograph_plugin_artifact_view_v1*)nullptr)->opaque_handle);
+constexpr std::size_t kMinOwnedArtifactSize =
+    offsetof(neograph_plugin_owned_artifact_v1, release) +
+    sizeof(((neograph_plugin_owned_artifact_v1*)nullptr)->release);
+
+struct WasmArenaBridgeState {
+    WasmArtifactArena*                              arena = nullptr;
+    std::shared_ptr<const void>                     module_lease;
+    std::vector<WasmArtifactArena::PinnedArtifact>  pinned;
+    std::deque<std::string>                         pinned_strings;
+};
+
+int32_t c_bridge_is_cancelled(void* cancel_userdata) noexcept {
+    if (!cancel_userdata) return 0;
+    try {
+        const auto* token = static_cast<const graph::CancelToken*>(cancel_userdata);
+        return token->is_cancelled() ? 1 : 0;
+    } catch (...) {
+        return 1;
+    }
+}
+
+int32_t c_bridge_resolve_artifact(void*                             userdata,
+                                    uint64_t                          handle_id,
+                                    neograph_plugin_artifact_view_v1* out_view) noexcept {
+    if (!userdata || !out_view) return NEOGRAPH_PLUGIN_ERR_INVALID_ARGUMENT;
+    if (out_view->abi_version != NEOGRAPH_PLUGIN_ABI_V1 ||
+        out_view->struct_size < kMinArtifactViewSize) {
+        return NEOGRAPH_PLUGIN_ERR_INVALID_ARGUMENT;
+    }
+    try {
+        auto* bridge = static_cast<WasmArenaBridgeState*>(userdata);
+        if (!bridge->arena) return NEOGRAPH_PLUGIN_ERR_INVALID_ARGUMENT;
+        auto pinned = bridge->arena->pin(WasmArtifactHandle{handle_id});
+        if (!pinned) return NEOGRAPH_PLUGIN_ERR_NOT_FOUND;
+
+        bridge->pinned_strings.push_back(pinned->descriptor.media_type);
+        const std::string& media_ref = bridge->pinned_strings.back();
+        bridge->pinned_strings.push_back(pinned->descriptor.metadata.dump());
+        const std::string& meta_ref = bridge->pinned_strings.back();
+
+        out_view->handle_id = pinned->descriptor.handle.id;
+        out_view->kind      = static_cast<std::uint32_t>(pinned->descriptor.kind);
+        out_view->flags =
+            (pinned->descriptor.host_readable ? NEOGRAPH_PLUGIN_ARTIFACT_FLAG_HOST_READ
+                                              : NEOGRAPH_PLUGIN_ARTIFACT_FLAG_NONE) |
+            (pinned->descriptor.device_only ? NEOGRAPH_PLUGIN_ARTIFACT_FLAG_DEVICE_ONLY
+                                            : NEOGRAPH_PLUGIN_ARTIFACT_FLAG_NONE);
+        out_view->media_type_utf8 = neograph_plugin_byte_span_v1{
+            media_ref.empty() ? nullptr : reinterpret_cast<const std::uint8_t*>(media_ref.data()),
+            media_ref.size(),
+        };
+        out_view->metadata_json = neograph_plugin_byte_span_v1{
+            meta_ref.empty() ? nullptr : reinterpret_cast<const std::uint8_t*>(meta_ref.data()),
+            meta_ref.size(),
+        };
+        out_view->data          = pinned->data;
+        out_view->byte_length   = pinned->descriptor.byte_length;
+        out_view->opaque_handle = pinned->opaque_handle;
+
+        bridge->pinned.push_back(std::move(*pinned));
+        return NEOGRAPH_PLUGIN_OK;
+    } catch (...) {
+        return NEOGRAPH_PLUGIN_ERR_EXECUTION_FAILED;
+    }
+}
+
+int32_t c_bridge_adopt_artifact(void*                                    userdata,
+                                  const neograph_plugin_owned_artifact_v1* artifact,
+                                  uint64_t*                                out_handle_id) noexcept {
+    if (out_handle_id) *out_handle_id = 0;
+    if (!userdata || !artifact || !out_handle_id) return NEOGRAPH_PLUGIN_ERR_INVALID_ARGUMENT;
+    if (artifact->abi_version != NEOGRAPH_PLUGIN_ABI_V1 ||
+        artifact->struct_size < kMinOwnedArtifactSize) {
+        return NEOGRAPH_PLUGIN_ERR_INVALID_ARGUMENT;
+    }
+    try {
+        auto* bridge = static_cast<WasmArenaBridgeState*>(userdata);
+        if (!bridge->arena) return NEOGRAPH_PLUGIN_ERR_INVALID_ARGUMENT;
+
+        WasmArtifactKind kind = WasmArtifactKind::Buffer;
+        switch (artifact->kind) {
+            case NEOGRAPH_PLUGIN_ARTIFACT_KIND_BUFFER:
+                kind = WasmArtifactKind::Buffer;
+                break;
+            case NEOGRAPH_PLUGIN_ARTIFACT_KIND_IMAGE:
+                kind = WasmArtifactKind::Image;
+                break;
+            case NEOGRAPH_PLUGIN_ARTIFACT_KIND_TENSOR:
+                kind = WasmArtifactKind::Tensor;
+                break;
+            default:
+                return NEOGRAPH_PLUGIN_ERR_INVALID_ARGUMENT;
+        }
+
+        const std::uint32_t known_flags =
+            NEOGRAPH_PLUGIN_ARTIFACT_FLAG_HOST_READ | NEOGRAPH_PLUGIN_ARTIFACT_FLAG_DEVICE_ONLY;
+        if ((artifact->flags & ~known_flags) != 0) {
+            return NEOGRAPH_PLUGIN_ERR_INVALID_ARGUMENT;
+        }
+        const bool host_readable =
+            (artifact->flags & NEOGRAPH_PLUGIN_ARTIFACT_FLAG_HOST_READ) != 0;
+        const bool device_only =
+            (artifact->flags & NEOGRAPH_PLUGIN_ARTIFACT_FLAG_DEVICE_ONLY) != 0;
+        if (host_readable && device_only) {
+            return NEOGRAPH_PLUGIN_ERR_INVALID_ARGUMENT;
+        }
+        if (device_only) {
+            if (artifact->data != nullptr || artifact->opaque_handle == nullptr) {
+                return NEOGRAPH_PLUGIN_ERR_INVALID_ARGUMENT;
+            }
+        } else {
+            if (artifact->opaque_handle != nullptr ||
+                (artifact->byte_length > 0 && artifact->data == nullptr)) {
+                return NEOGRAPH_PLUGIN_ERR_INVALID_ARGUMENT;
+            }
+        }
+        if ((artifact->data != nullptr || artifact->opaque_handle != nullptr) &&
+            artifact->release == nullptr) {
+            return NEOGRAPH_PLUGIN_ERR_INVALID_ARGUMENT;
+        }
+
+        if (!artifact->media_type_utf8.data || artifact->media_type_utf8.size == 0 ||
+            artifact->media_type_utf8.size > 256u) {
+            return NEOGRAPH_PLUGIN_ERR_INVALID_ARGUMENT;
+        }
+        std::string media_type(reinterpret_cast<const char*>(artifact->media_type_utf8.data),
+                               artifact->media_type_utf8.size);
+        if (media_type.find('\0') != std::string::npos) {
+            return NEOGRAPH_PLUGIN_ERR_INVALID_ARGUMENT;
+        }
+        try {
+            neograph::detail::validate_utf8(media_type);
+        } catch (...) {
+            return NEOGRAPH_PLUGIN_ERR_INVALID_ARGUMENT;
+        }
+
+        json metadata = json::object();
+        if (artifact->metadata_json.size > 0) {
+            if (!artifact->metadata_json.data || artifact->metadata_json.size > 65536u) {
+                return NEOGRAPH_PLUGIN_ERR_INVALID_ARGUMENT;
+            }
+            const std::string_view meta_sv(
+                reinterpret_cast<const char*>(artifact->metadata_json.data),
+                artifact->metadata_json.size);
+            if (meta_sv.find('\0') != std::string::npos) {
+                return NEOGRAPH_PLUGIN_ERR_INVALID_ARGUMENT;
+            }
+            try {
+                metadata = neograph::detail::parse_json_strict(meta_sv);
+            } catch (...) {
+                return NEOGRAPH_PLUGIN_ERR_INVALID_ARGUMENT;
+            }
+            if (!metadata.is_object()) {
+                return NEOGRAPH_PLUGIN_ERR_INVALID_ARGUMENT;
+            }
+        } else if (artifact->metadata_json.data != nullptr) {
+            return NEOGRAPH_PLUGIN_ERR_INVALID_ARGUMENT;
+        }
+
+        auto  release_fn       = artifact->release;
+        void* release_userdata = artifact->release_userdata;
+        const void* ptr        = device_only ? artifact->opaque_handle : artifact->data;
+        const std::size_t len  = artifact->byte_length;
+        auto              releaser = [release_fn, release_userdata, ptr, len]() noexcept {
+            if (!release_fn) return;
+            try {
+                release_fn(release_userdata, ptr, len);
+            } catch (...) {
+            }
+        };
+
+        const auto handle = bridge->arena->adopt_external(
+            artifact->data, artifact->byte_length, artifact->opaque_handle, kind,
+            std::move(media_type), std::move(metadata), host_readable, device_only,
+            bridge->module_lease, std::move(releaser));
+        *out_handle_id = handle.id;
+        return NEOGRAPH_PLUGIN_OK;
+    } catch (const std::length_error&) {
+        return NEOGRAPH_PLUGIN_ERR_LIMIT_EXCEEDED;
+    } catch (const std::invalid_argument&) {
+        return NEOGRAPH_PLUGIN_ERR_INVALID_ARGUMENT;
+    } catch (...) {
+        return NEOGRAPH_PLUGIN_ERR_EXECUTION_FAILED;
+    }
+}
+
+void release_plugin_owned_bytes(neograph_plugin_owned_bytes_v1& value) noexcept {
+    if (value.data && value.release) {
+        try {
+            value.release(value.release_userdata, value.data, value.size);
+        } catch (...) {
+        }
+    }
+    value = {};
+}
+
+}  // namespace
+
+WasmHostCapabilityPack load_plugin_wasm_host_pack(const NativePlugin& plugin,
+                                                   std::string_view    pack_name) {
+    auto resolved = detail::NativePluginProgramAccess::resolve_wasm_host_pack(plugin, pack_name);
+    auto module_lease = resolved.module_lease;
+    const std::string pack_name_str    = resolved.pack_name;
+    const std::string cap_name_str     = resolved.capability_name;
+    const std::string digest_str       = resolved.plugin_sha256_digest;
+    void*             userdata         = resolved.userdata;
+    auto              invoke_op        = resolved.invoke_op;
+    const std::size_t max_output_bytes = resolved.max_output_bytes;
+
+    WasmHostOpInvokeFn invoke_fn =
+        [module_lease, pack_name_str, userdata, invoke_op, max_output_bytes](
+            std::string_view op_name, const json& args_json, WasmArtifactArena& arena,
+            const graph::CancelToken* cancel_token,
+            std::size_t               max_result_bytes) -> WasmHostOpResult {
+        if (cancel_token && cancel_token->is_cancelled()) {
+            return WasmHostOpResult{false, json::object(), "WASM host operation cancelled", true};
+        }
+
+        const std::string op_name_str(op_name);
+        const std::string args_str = args_json.is_null() ? std::string("{}") : args_json.dump();
+
+        WasmArenaBridgeState bridge;
+        bridge.arena        = &arena;
+        bridge.module_lease = module_lease;
+
+        neograph_plugin_wasm_host_arena_v1 c_arena{
+            NEOGRAPH_PLUGIN_ABI_V1,
+            sizeof(neograph_plugin_wasm_host_arena_v1),
+            &bridge,
+            &c_bridge_resolve_artifact,
+            &c_bridge_adopt_artifact,
+        };
+        neograph_plugin_cancellation_v1 c_cancel{
+            NEOGRAPH_PLUGIN_ABI_V1,
+            sizeof(neograph_plugin_cancellation_v1),
+            const_cast<void*>(static_cast<const void*>(cancel_token)),
+            &c_bridge_is_cancelled,
+        };
+        neograph_plugin_wasm_host_op_request_v1 req{
+            NEOGRAPH_PLUGIN_ABI_V1,
+            sizeof(neograph_plugin_wasm_host_op_request_v1),
+            neograph_plugin_byte_span_v1{
+                op_name_str.empty()
+                    ? nullptr
+                    : reinterpret_cast<const std::uint8_t*>(op_name_str.data()),
+                op_name_str.size(),
+            },
+            neograph_plugin_byte_span_v1{
+                args_str.empty() ? nullptr
+                                 : reinterpret_cast<const std::uint8_t*>(args_str.data()),
+                args_str.size(),
+            },
+            &c_arena,
+            cancel_token ? &c_cancel : nullptr,
+        };
+
+        neograph_plugin_owned_bytes_v1 out_result{};
+        neograph_plugin_owned_bytes_v1 out_error{};
+        std::int32_t                   rc = NEOGRAPH_PLUGIN_ERR_EXECUTION_FAILED;
+        try {
+            rc = invoke_op(userdata, &req, &out_result, &out_error);
+        } catch (const std::exception& err) {
+            release_plugin_owned_bytes(out_result);
+            (void)consume_plugin_error(out_error, max_output_bytes);
+            return WasmHostOpResult{
+                false, json::object(),
+                "Native plugin wasm_host_pack '" + pack_name_str +
+                    "' threw across C ABI boundary: " + err.what(),
+                false};
+        } catch (...) {
+            release_plugin_owned_bytes(out_result);
+            (void)consume_plugin_error(out_error, max_output_bytes);
+            return WasmHostOpResult{
+                false, json::object(),
+                "Native plugin wasm_host_pack '" + pack_name_str +
+                    "' threw unknown exception across C ABI boundary",
+                false};
+        }
+
+        const std::string err_text = consume_plugin_error(out_error, max_output_bytes);
+        if (rc == NEOGRAPH_PLUGIN_ERR_CANCELLED) {
+            release_plugin_owned_bytes(out_result);
+            return WasmHostOpResult{
+                false, json::object(),
+                err_text.empty() ? "WASM host operation cancelled" : err_text, true};
+        }
+        if (rc != NEOGRAPH_PLUGIN_OK) {
+            release_plugin_owned_bytes(out_result);
+            std::string msg = "Native plugin wasm_host_pack '" + pack_name_str + "' op '" +
+                              op_name_str + "' failed (status=" + std::to_string(rc) + ")";
+            if (!err_text.empty()) msg += ": " + err_text;
+            return WasmHostOpResult{false, json::object(), std::move(msg), false};
+        }
+        if (!valid_owned_error(out_result)) {
+            release_plugin_owned_bytes(out_result);
+            return WasmHostOpResult{false, json::object(),
+                                    "Plugin host op returned malformed owned result buffer", false};
+        }
+        const std::size_t cap = std::min(max_result_bytes, max_output_bytes);
+        if (out_result.size > cap) {
+            release_plugin_owned_bytes(out_result);
+            return WasmHostOpResult{false, json::object(),
+                                    "Plugin host op result exceeds max_host_result_bytes", false};
+        }
+        json parsed = json::object();
+        if (out_result.size > 0) {
+            try {
+                const std::string_view sv(reinterpret_cast<const char*>(out_result.data),
+                                          out_result.size);
+                neograph::detail::validate_utf8(sv);
+                parsed = neograph::detail::parse_json_strict(sv);
+            } catch (const std::exception& err) {
+                release_plugin_owned_bytes(out_result);
+                return WasmHostOpResult{
+                    false, json::object(),
+                    std::string("Plugin host op returned invalid JSON result: ") + err.what(),
+                    false};
+            }
+        }
+        release_plugin_owned_bytes(out_result);
+        return WasmHostOpResult{true, std::move(parsed), {}, false};
+    };
+
+    return WasmHostCapabilityPack::create(pack_name_str, cap_name_str, digest_str,
+                                          std::move(invoke_fn), std::move(module_lease));
+}
+
+ExecutableManifest make_plugin_wasm_host_pack_manifest(
+    const NativePlugin&      plugin,
+    std::string_view         pack_name,
+    std::string              semantic_version,
+    std::string              attestation_id,
+    std::vector<std::string> extra_required_capabilities,
+    std::vector<std::string> declared_effects,
+    ExecutionGuarantee       execution_guarantee) {
+    const auto resolved =
+        detail::NativePluginProgramAccess::resolve_wasm_host_pack(plugin, pack_name);
+    std::vector<std::string> caps;
+    std::set<std::string>    seen;
+    caps.push_back(resolved.capability_name);
+    seen.insert(resolved.capability_name);
+    for (auto& cap : extra_required_capabilities) {
+        if (!cap.empty() && seen.insert(cap).second) {
+            caps.push_back(std::move(cap));
+        }
+    }
+    return make_plugin_native_manifest(plugin, resolved.pack_name, std::move(semantic_version),
+                                       std::move(attestation_id), std::move(caps),
+                                       std::move(declared_effects), execution_guarantee);
 }
 
 }  // namespace neograph::program

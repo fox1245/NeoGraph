@@ -152,6 +152,9 @@ option(NEOGRAPH_BUILD_WASM_STORE_TESTS
 option(NEOGRAPH_BUILD_QUICKJS_CONTROL
        "Build the experimental embedded QuickJS control runtime"
        OFF)
+option(NEOGRAPH_BUILD_WASM_NODES
+       "Build optional zero-WASI WAMR sandbox for core.wasm_node and core.wasm_condition"
+       OFF)
 option(NEOGRAPH_BUILD_LLM      "Build neograph::llm (LLM providers)"     ON)
 option(NEOGRAPH_BUILD_MCP      "Build MCP components (compatibility umbrella)" ON)
 set(_neograph_mcp_component_default ${NEOGRAPH_BUILD_MCP})
@@ -298,6 +301,17 @@ if(NEOGRAPH_BUILD_WASM_JS)
     if(NOT NEOGRAPH_BUILD_LLM)
         message(FATAL_ERROR "NEOGRAPH_BUILD_WASM_JS=ON needs NEOGRAPH_BUILD_LLM=ON")
     endif()
+endif()
+
+if(NEOGRAPH_BUILD_WASM_NODES)
+    if(NEOGRAPH_WASM_HOST)
+        message(FATAL_ERROR
+            "NEOGRAPH_BUILD_WASM_NODES=ON is not supported on a WebAssembly host (NEOGRAPH_WASM_HOST)")
+    endif()
+    if(NOT NEOGRAPH_BUILD_PROGRAM)
+        message(FATAL_ERROR "NEOGRAPH_BUILD_WASM_NODES=ON requires NEOGRAPH_BUILD_PROGRAM=ON")
+    endif()
+    include(cmake/NeoGraphWamr.cmake)
 endif()
 
 # Exceptions. The engine reports failures by throwing and catching, so a build without them does not work.
@@ -970,6 +984,8 @@ if(NEOGRAPH_BUILD_PROGRAM)
         src/program/record_v3_tuple.cpp
         src/program/record_v3_typed.cpp
         src/program/native_plugin.cpp
+        src/program/wasm_runtime.cpp
+        src/program/custom_node_loader.cpp
     )
     target_include_directories(neograph_program
         PUBLIC
@@ -1004,6 +1020,10 @@ if(NEOGRAPH_BUILD_PROGRAM)
     if(NEOGRAPH_BUILD_QUICKJS_CONTROL)
         target_compile_definitions(neograph_program PRIVATE NEOGRAPH_PROGRAM_HAS_QUICKJS=1)
         _neograph_attach_quickjs_runtime(neograph_program)
+    endif()
+    if(NEOGRAPH_BUILD_WASM_NODES)
+        target_compile_definitions(neograph_program PRIVATE NEOGRAPH_PROGRAM_HAS_WASM_NODES=1)
+        target_link_libraries(neograph_program PRIVATE vmlib)
     endif()
     add_library(neograph::program ALIAS neograph_program)
 
@@ -3149,6 +3169,15 @@ endif()
 
 # Example smoke tests (label examples-offline), the example index check, and the
 # per-area example targets in examples/cmake/*.cmake.
+option(NEOGRAPH_BUILD_SWAPPABLE_PLUGINS
+    "Build the standalone Ego Lite / Blender WASM plugin demo" OFF)
+if(NEOGRAPH_BUILD_SWAPPABLE_PLUGINS)
+    if(NOT NEOGRAPH_BUILD_WASM_NODES OR NOT NEOGRAPH_BUILD_LLM OR NOT NEOGRAPH_BUILD_SQLITE)
+        message(FATAL_ERROR "Swappable plugins require WASM_NODES, LLM and SQLITE")
+    endif()
+    add_subdirectory(examples/custom_nodes/swappable_plugins)
+endif()
+
 if(NEOGRAPH_BUILD_EXAMPLES OR NEOGRAPH_BUILD_TESTS)
     add_subdirectory(examples)
 endif()
@@ -3196,6 +3225,13 @@ if(NEOGRAPH_INSTALL_HEADERS)
 
     install(DIRECTORY schemas/
         DESTINATION ${CMAKE_INSTALL_DATADIR}/neograph/schemas)
+    if(NEOGRAPH_BUILD_WASM_NODES)
+        install(DIRECTORY sdk/wasm_guest_rust/
+            DESTINATION ${CMAKE_INSTALL_DATADIR}/neograph/sdk/wasm_guest_rust
+            FILES_MATCHING PATTERN "Cargo.toml" PATTERN "*.rs" PATTERN "target" EXCLUDE)
+        install(FILES deps/wamr/LICENSE
+            DESTINATION ${CMAKE_INSTALL_DATADIR}/neograph/licenses RENAME WAMR.txt)
+    endif()
 
     # ── Vendored headers that leak through the public API (issue #92) ──
     #
@@ -3285,6 +3321,13 @@ if(NEOGRAPH_INSTALL_EXPORT)
     # which surface in $<LINK_ONLY:...>. Export them with their own target names
     # under lib/neograph/deps without installing third-party headers.
     set(_neograph_neomcp_export_deps "")
+    if(NOT BUILD_SHARED_LIBS AND NEOGRAPH_BUILD_WASM_NODES AND TARGET vmlib)
+        if(NOT vmlib IN_LIST NEOGRAPH_EXPORT_TARGETS)
+            set_property(TARGET vmlib PROPERTY PUBLIC_HEADER "")
+            set_target_properties(vmlib PROPERTIES EXPORT_NAME vmlib)
+            list(APPEND _neograph_neomcp_export_deps vmlib)
+        endif()
+    endif()
     if(NOT BUILD_SHARED_LIBS AND NEOGRAPH_HAS_NEOMCP AND NEOGRAPH_NEOMCP_INTERNAL_TARGETS)
         foreach(_dep IN LISTS NEOGRAPH_NEOMCP_INTERNAL_TARGETS)
             if(TARGET ${_dep} AND NOT ${_dep} IN_LIST NEOGRAPH_EXPORT_TARGETS)

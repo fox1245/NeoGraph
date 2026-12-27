@@ -736,6 +736,7 @@ struct ConditionalEdge {
     std::string from;                                ///< Source node name.
     std::string condition;                           ///< Condition function name in ConditionRegistry.
     std::map<std::string, std::string> routes;       ///< Mapping of condition result to destination node.
+    std::optional<json> config;                      ///< Optional config passed to a condition factory.
 };
 
 /// Reserved route key selected when an open/unspecified condition returns no
@@ -917,6 +918,7 @@ struct NodeResult {
  * @return A string key that is matched against ConditionalEdge::routes.
  */
 using ConditionFn = std::function<std::string(const GraphState&)>;
+using ConditionFactoryFn = std::function<ConditionFn(const json& config)>;
 
 /// Special node name representing the graph entry point.
 constexpr const char* START_NODE = "__start__";

@@ -1,4 +1,4 @@
-<!-- neograph-i18n: source=docs/ABI_POLICY.md locale=ko source_sha256=d232c1aedada806ad952121b11b2fdc5e784cd97794eaeb9c88ac43a79a844f7 -->
+<!-- neograph-i18n: source=docs/ABI_POLICY.md locale=ko source_sha256=66c425fd5e60ec5b3150221d2d3c1f19b83703f5410a9b1be93b2ca4fa0623cc -->
 # 바이너리 호환 정책
 
 **Languages:** [English](ABI_POLICY.md) | [한국어](ABI_POLICY.ko.md) | [日本語](ABI_POLICY.ja.md) | [简体中文](ABI_POLICY.zh-CN.md)
@@ -16,6 +16,8 @@ CMake는 `pyproject.toml`에서 NeoGraph 버전을 읽어, 컴파일되는 공�
 `SOVERSION 0`은 v1 이전 패키지에 로더가 인식하는 이름을 줄 뿐, 레이아웃을 서로 바꿔 쓸 수 있다는 뜻이 아닙니다. 로더가 호환되지 않는 `0.x` 교체를 모두 걸러 낼 수는 없습니다. 대상 릴리스 노트를 읽고, 헤더와 라이브러리를 한꺼번에 교체하고, 공지된 경계마다 다시 빌드해야 합니다. 이미 실행 중인 프로세스에서 v1 이전 라이브러리를 하나씩 핫스왑해서는 안 됩니다.
 
 ## 필수 재빌드 경계
+
+- 0.18.1에서 GraphRegistry, RunResources, ProgramInvocation과 컴파일러 및 번들 타입의 C++ 레이아웃이 바뀌었다. WASM을 꺼도 C++ 사용자 코드와 확장을 함께 다시 빌드한다. 기존 C 진입점의 v1 구조체 크기는 유지한다.
 
 - `0.9.0` 이전에서 `0.9.0+`로: GraphNode에서 기존 실행용 virtual 함수 여덟 개가 제거되었습니다. 사용자 정의 노드는 `run(NodeInput)`을 구현해야 하며, SyncGraphNode는 추가로 제공되는 어댑터입니다.
 - 그 뒤 v1 이전에 이루어진 bounded-resource, UsageAccumulator 예약, 이슈 #216 변경: 공개 레이아웃에 회계(accounting), 승인(admission), 캐시, runtime-interposition 상태가 추가되었습니다. 일치하는 헤더로 다시 빌드해야 합니다.
@@ -59,3 +61,5 @@ WASM 런타임 통합은 확인되지 않았습니다. wheel 태그는 Python/AB
 - C++ 예외나 외부 패닉은 C ABI 경계를 넘을 수 없습니다. 차용 스팬(`neograph_plugin_byte_span_v1`)은 동기 콜백 호출 동안만 유효하며, 플러그인이 반환한 소유 버퍼(`neograph_plugin_owned_bytes_v1`)는 NeoGraph가 바이트를 복사한 뒤 플러그인 할당자 도메인의 `release` 콜백을 최대 1회 호출해 해제합니다.
 - `expected_sha256` 또는 `require_sha256`가 설정된 경우, NeoGraph는 파일 경로를 정규화하고 OS 라이브러리 로드(`dlopen`/`RTLD_LOCAL` 또는 `LoadLibraryExW`) 이전에 SHA-256 다이제스트를 검증합니다.
 - NeoGraph는 등록된 노드 팩토리, 컴파일된 노드 인스턴스, 도구 어댑터, 실행 중인 워커 작업, `Program` 네이티브 제어 바인딩 전체에 걸쳐 공유 모듈 임대를 유지하며, 모든 임대가 종료된 뒤에만 `plugin_destroy` 및 OS 라이브러리 언로드를 수행합니다. WebAssembly 호스트에서는 `NATIVE_PLUGINS_AVAILABLE = false`를 노출하고 `NativePluginUnavailable` 예외로 거부합니다.
+
+[plugin_abi.h](../include/neograph/plugin_abi.h)의 neograph_plugin_entry_v1을 내보낸다. 선택 함수 neograph_plugin_query_resources_v1은 매니페스트 JSON, UTF-8 스킬 본문, WASM 원본 바이트와 기능 팩을 빌려준다. 호스트는 데이터를 복사하고 모듈 참조를 유지하며 반환 버퍼를 플러그인의 해제 함수로 정리한다. 기존 진입점만 구현한 플러그인도 NativePlugin으로 로드할 수 있다.
