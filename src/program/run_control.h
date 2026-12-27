@@ -631,6 +631,8 @@ public:
     /// The host's lifecycle runtime, which also emits the tool Hooks of the
     /// run's Core tool calls; null when the host configured none.
     std::shared_ptr<HookRuntime> hook_runtime() const;
+    void set_artifact_arena(std::shared_ptr<WasmArtifactArena> arena) noexcept;
+    std::shared_ptr<WasmArtifactArena> resolve_artifact_arena(bool create_if_missing);
     void set_core_tool_grant_resolver(ProgramCoreToolGrantResolver resolver);
     void set_core_tool_grant_awaitable_resolver(ProgramCoreToolGrantAwaitableResolver resolver);
     /// The grant for one Core operation. Awaits the host's store when the resolver is the awaitable one.
@@ -1030,6 +1032,7 @@ private:
     std::optional<CoreCheckpointIdentity>  latest_checkpoint_;
     std::optional<json>                    settled_branches_;
     std::shared_ptr<ProgramEventSink>      sink_;
+    std::shared_ptr<WasmArtifactArena>     artifact_arena_;
     CompletionCallback                     completion_callback_;
     InterruptedPublishedCallback           interrupted_published_callback_;
     mutable std::vector<AsyncWaiter>       waiters_;

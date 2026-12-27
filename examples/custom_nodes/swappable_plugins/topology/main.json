@@ -1,0 +1,24 @@
+{
+  "schema_version": 1,
+  "name": "swappable",
+  "channels": {
+    "goal": {"reducer": "overwrite", "initial": ""},
+    "identity": {"reducer": "overwrite", "initial": {}},
+    "delegate": {"reducer": "overwrite", "initial": false},
+    "result": {"reducer": "overwrite", "initial": {}}
+  },
+  "nodes": {
+    "orchestrator": {"type": "demo.orchestrator"},
+    "delegate": {"type": "core.custom_node_loader", "plugin_slot": "active"},
+    "evaluate": {"type": "demo.evaluate"}
+  },
+  "edges": [
+    {"from": "__start__", "to": "orchestrator"},
+    {"from": "delegate", "to": "evaluate"},
+    {"from": "evaluate", "to": "__end__"}
+  ],
+  "conditional_edges": [
+    {"from": "orchestrator", "condition": "can_delegate",
+     "routes": {"yes": "delegate", "no": "evaluate"}}
+  ]
+}

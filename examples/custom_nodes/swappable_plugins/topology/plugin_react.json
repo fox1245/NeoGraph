@@ -1,0 +1,26 @@
+{
+  "schema_version": 1,
+  "name": "plugin_react",
+  "channels": {
+    "goal": {"reducer": "overwrite", "initial": ""},
+    "spent": {"reducer": "overwrite", "initial": 0},
+    "turn": {"reducer": "overwrite", "initial": 0},
+    "action": {"reducer": "overwrite", "initial": 0},
+    "arguments": {"reducer": "overwrite", "initial": {}},
+    "observation": {"reducer": "overwrite", "initial": {}},
+    "status": {"reducer": "overwrite", "initial": "running"}
+  },
+  "nodes": {
+    "decide": {"type": "demo.decide"},
+    "act": {"type": "core.wasm_node"},
+    "verify": {"type": "demo.verify"}
+  },
+  "edges": [
+    {"from": "__start__", "to": "decide"},
+    {"from": "act", "to": "verify"}
+  ],
+  "conditional_edges": [
+    {"from": "decide", "condition": "continue", "routes": {"yes": "act", "no": "__end__"}},
+    {"from": "verify", "condition": "continue", "routes": {"yes": "decide", "no": "__end__"}}
+  ]
+}

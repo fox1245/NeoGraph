@@ -8,6 +8,7 @@
 #include <neograph/graph/registry.h>
 #include <neograph/json.h>
 #include <neograph/program/native.h>
+#include <neograph/program/wasm.h>
 
 #include <cstdint>
 #include <functional>
@@ -85,6 +86,8 @@ public:
     std::optional<ExecutableManifest> find(ExecutableKind kind, std::string_view name) const;
     json                              manifest() const;
     std::optional<NativeControlBinding> find_native(std::string_view name) const;
+    std::optional<WasmHostCapabilityPack> find_wasm_host_pack(
+        std::string_view capability_name) const;
     std::string                       serialize_canonical() const;
 
 private:
@@ -147,6 +150,26 @@ public:
     RegistrySnapshotBuilder& add_core_endpoint_node(
         ExecutableManifest manifest,
         ExecutableRequirementResolver requirement_resolver);
+    RegistrySnapshotBuilder& add_core_wasm_node(
+        ExecutableManifest manifest,
+        WasmResourceLimits limits = {});
+    RegistrySnapshotBuilder& add_core_wasm_node(
+        ExecutableManifest manifest,
+        WasmResourceLimits limits,
+        WasmHostCallLimits host_limits);
+    RegistrySnapshotBuilder& add_core_wasm_condition(
+        ExecutableManifest manifest,
+        WasmResourceLimits limits = {});
+    RegistrySnapshotBuilder& add_core_wasm_condition(
+        ExecutableManifest manifest,
+        WasmResourceLimits limits,
+        WasmHostCallLimits host_limits);
+    RegistrySnapshotBuilder& add_wasm_host_pack(
+        ExecutableManifest     manifest,
+        WasmHostCapabilityPack pack) &;
+    RegistrySnapshotBuilder&& add_wasm_host_pack(
+        ExecutableManifest     manifest,
+        WasmHostCapabilityPack pack) &&;
     RegistrySnapshotBuilder& add_reducer(ExecutableManifest manifest, graph::ReducerFn reducer);
     RegistrySnapshotBuilder& add_condition(ExecutableManifest                  manifest,
                                            graph::ConditionFn                  condition,

@@ -1,0 +1,85 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><title>NeoGraph | Shape studio</title>
+<style>
+body{font:15px system-ui;color:#202e3c;margin:0}form{background:#f6f8fb;display:flex;gap:24px;align-items:center;justify-content:center;padding:14px}
+label{display:flex;gap:8px;align-items:center}select,button{font:inherit;border:1px solid #ccd3dd;background:white;border-radius:7px;padding:6px 10px}button{background:#243446;color:white}
+canvas{display:block;margin:auto;width:min(100vw,calc((100vh - 90px) * 1.5))}
+</style>
+<form><b>Shape studio</b><button type="button" id="apply">Apply</button></form>
+<canvas width="900" height="600"></canvas>
+<script>
+const colors={red:'#dc3545',blue:'#2365de',green:'#169454',orange:'#ed8320',purple:'#7d42ce'}
+const ctx=document.querySelector('canvas').getContext('2d'),apply=document.getElementById('apply')
+for(const side of ['left','right']){
+ const label=document.createElement('label')
+ label.textContent=side==='left'?'Left':'Right'
+ for(const [key,values] of [['shape',['cube','sphere','cylinder']],['color',Object.keys(colors)]]){
+  const box=document.createElement('select')
+  box.id=side+'-'+key
+  box.setAttribute('aria-label',side+' '+key)
+  values.forEach(v=>box.add(new Option(v,v)))
+  label.append(box)
+ }
+ apply.before(label)
+}
+function draw({shape,color},x){
+ const base=colors[color]
+ ctx.save()
+ ctx.translate(x,300)
+ ctx.beginPath()
+ ctx.fillStyle='#00000012'
+ ctx.ellipse(3,121,124,18,0,0,2*Math.PI)
+ ctx.fill()
+ const shade=(points,fill)=>{
+  ctx.beginPath()
+  for(const p of points)ctx.lineTo(...p)
+  ctx.closePath()
+  ctx.fillStyle=fill
+  ctx.fill()
+ }
+ if(shape==='sphere'){
+  const g=ctx.createRadialGradient(-46,-60,0,-20,-26,151)
+  g.addColorStop(0,'#fff')
+  g.addColorStop(.48,base)
+  g.addColorStop(1,'#1d2032')
+  ctx.fillStyle=g
+  ctx.beginPath()
+  ctx.arc(0,0,124,0,Math.PI*2)
+  ctx.fill()
+ }else if(shape==='cube'){
+  shade([[-126,-80],[-57,-126],[126,-126],[126,74],[57,120],[-126,120]],base)
+  shade([[-126,-80],[-57,-126],[126,-126],[57,-80]],'#ffffff55')
+  shade([[57,-80],[126,-126],[126,74],[57,120]],'#00000044')
+ }else{
+  const g=ctx.createLinearGradient(-105,0,105,0)
+  g.addColorStop(0,base)
+  g.addColorStop(.22,base+'99')
+  g.addColorStop(.72,base)
+  g.addColorStop(1,'#292638')
+  ctx.fillStyle=g
+  ctx.beginPath()
+  ctx.ellipse(0,90,105,32,0,0,Math.PI)
+  ctx.lineTo(-105,-90)
+  ctx.lineTo(105,-90)
+  ctx.fill()
+  ctx.fillStyle=base
+  ctx.beginPath()
+  ctx.ellipse(0,-90,105,32,0,0,Math.PI*2)
+  ctx.fill()
+  ctx.fillStyle='#ffffff44'
+  ctx.fill()
+ }
+ ctx.restore()
+}
+apply.onclick=()=>{
+ ctx.fillStyle='white'
+ ctx.fillRect(0,0,900,600)
+ window.scene={}
+ for(const side of ['left','right']){
+  const read=k=>document.getElementById(side+'-'+k).value
+  const obj=window.scene[side]={shape:read('shape'),color:read('color')}
+  draw(obj,side==='left'?243:657)
+ }
+}
+apply.click()
+</script></html>

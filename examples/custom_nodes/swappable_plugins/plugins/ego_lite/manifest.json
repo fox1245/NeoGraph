@@ -1,0 +1,15 @@
+{
+  "schema_version": 1,
+  "id": "neograph.ego_lite",
+  "version": "1.0.0",
+  "description": "Use Ego Lite to arrange two colored solids in a local browser editor and capture the result.",
+  "capability": "demo.browser",
+  "requires": ["python3", "ego-browser"],
+  "tools": [
+    {"name": "browser.observe", "description": "Open the bundled editor and read its controls."},
+    {"name": "browser.arrange", "description": "Choose the two shapes and colors using the editor's controls."},
+    {"name": "browser.screenshot", "description": "Inspect a screenshot and compare the current editor state."},
+    {"name": "browser.export", "description": "Save the verified PNG and release the task space."}
+  ],
+  "outputs": ["output.png"]
+}

@@ -3675,6 +3675,22 @@ asio::awaitable<void> execute_run_attempt(std::shared_ptr<RunControl> control,
                             control->owner_scope, control->run_id, control->fence);
                     }
                     graph::RunResources resources{operation_checkpoints, control->state_store};
+                    {
+                        bool needs_arena = false;
+                        if (control->materialized) {
+                            const auto& wasm_artifacts =
+                                control->materialized->bundle.sealed_wasm_artifacts();
+                            needs_arena = std::any_of(
+                                wasm_artifacts.begin(), wasm_artifacts.end(),
+                                [](const SealedWasmArtifact& artifact) {
+                                    return artifact.allow_artifact_handles ||
+                                           !artifact.host_capabilities.empty();
+                                });
+                        }
+                        if (auto arena = control->resolve_artifact_arena(needs_arena)) {
+                            resources.artifact_arena = std::move(arena);
+                        }
+                    }
                     if (control->recorded_replay) {
                         resources.recorded_replay_authority =
                             ::neograph::detail::recorded_replay_authority_token();

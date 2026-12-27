@@ -153,6 +153,9 @@ struct RunContext {
     /// Stable host/Program identity copied to each dispatched tool call.
     ToolExecutionIdentity tool_execution_identity;
 
+    /// Optional host-owned run-scoped artifact arena passed to custom WASM nodes.
+    std::shared_ptr<void> artifact_arena;
+
     /// Whether `model_token_budget` is a ceiling for this run (see model_token_ceiling_enforced()).
     bool model_tokens_enforced() const noexcept {
         return model_token_ceiling_enforced(model_token_budget, model_token_budget_bounded);
@@ -169,6 +172,21 @@ struct RunContext {
  * boundary.
  */
 NEOGRAPH_API ToolExecutionContext make_tool_execution_context(const RunContext& ctx);
+NEOGRAPH_API std::shared_ptr<void> active_condition_artifact_arena() noexcept;
+
+namespace detail {
+class NEOGRAPH_API ScopedConditionArtifactArena final {
+public:
+    explicit ScopedConditionArtifactArena(std::shared_ptr<void> arena) noexcept;
+    ~ScopedConditionArtifactArena();
+
+    ScopedConditionArtifactArena(const ScopedConditionArtifactArena&)            = delete;
+    ScopedConditionArtifactArena& operator=(const ScopedConditionArtifactArena&) = delete;
+
+private:
+    std::shared_ptr<void> previous_;
+};
+}  // namespace detail
 NEOGRAPH_API std::shared_ptr<ProviderCallBroker> provider_call_broker(const RunContext& ctx);
 inline ProviderCallIdentity make_provider_call_identity(const RunContext& ctx,
     const std::string& node, std::uint64_t ordinal = 0) {

@@ -1,8 +1,8 @@
-<!-- neograph-i18n: source=README.md locale=zh-CN source_sha256=bef94f96d3bbb7c97adc1c41a10aac677ac33c7d68e01126cb1da260dbb2627d -->
+<!-- neograph-i18n: source=README.md locale=zh-CN source_sha256=0adfa05d7999dd2417f22427e6fc6499c3d19356a657dfd086970c8c468448c7 -->
 # NeoGraph
 
 [![CI](https://github.com/fox1245/NeoGraph/actions/workflows/ci.yml/badge.svg)](https://github.com/fox1245/NeoGraph/actions/workflows/ci.yml)
-[![Docs](https://img.shields.io/badge/docs-Doxygen%200.18.0-blue)](https://fox1245.github.io/NeoGraph/)
+[![Docs](https://img.shields.io/badge/docs-Doxygen%200.18.1-blue)](https://fox1245.github.io/NeoGraph/)
 [![PyPI](https://img.shields.io/pypi/v/neograph-engine)](https://pypi.org/project/neograph-engine/)
 [![Python](https://img.shields.io/badge/python-3.9%E2%80%933.14-blue)](pyproject.toml)
 [![C++20](https://img.shields.io/badge/C%2B%2B-20-blue)](CMakeLists.txt)
@@ -10,7 +10,7 @@
 
 **Languages:** [English](README.md) | [한국어](README.ko.md) | [日本語](README.ja.md) | [简体中文](README.zh-CN.md)
 
-NeoGraph `0.18.0` 是一个 C++20 有状态图工作流引擎与持久化智能体程序运行时（“C++ 版 LangGraph”），并附带可选的 Python（`3.9–3.14`）与 Emscripten WebAssembly 绑定。完整的 C++ 头文件参考请参阅自动生成的 [API 参考](https://fox1245.github.io/NeoGraph/)。
+NeoGraph `0.18.1` 是一个 C++20 有状态图工作流引擎与持久化智能体程序运行时（“C++ 版 LangGraph”），并附带可选的 Python（`3.9–3.14`）与 Emscripten WebAssembly 绑定。完整的 C++ 头文件参考请参阅自动生成的 [API 参考](https://fox1245.github.io/NeoGraph/)。
 
 ## 概述
 
@@ -169,6 +169,7 @@ python3 scripts/verify_ci.py native-linux --work-dir build-ci --jobs auto
 | [docs/a2a.md](docs/a2a.md) | Agent-to-Agent（A2A）客户端、服务端与协作指南 |
 | [docs/acp.md](docs/acp.md) | Agent Client Protocol（ACP）服务端与 HTTP 传输 |
 | [docs/ASYNC_GUIDE.md](docs/ASYNC_GUIDE.md) | C++20 协程与独立 Asio 执行内部机制 |
+| [CustomNodeLoader](examples/custom_nodes/swappable_plugins/README.md) | 自定义节点 SDK 和插件切换指南 |
 | [docs/ABI_POLICY.md](docs/ABI_POLICY.md) | ABI 兼容性、共享库代际与平台支持范围 |
 | [docs/troubleshooting.md](docs/troubleshooting.md) | 离线 CMake 参数、平台/WASM 范围与运行时诊断 |
 | [examples/README.md](examples/README.md) | C++ 示例程序 |

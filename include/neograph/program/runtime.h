@@ -47,6 +47,8 @@ struct ProgramInvocation {
     std::uint32_t                     child_depth = 0;
     /// Set only by the canonical RunInvocation entry point; never persisted as a projection.
     std::optional<RunInvocation>      canonical_request;
+    /// Optional host-owned run-scoped artifact arena shared with WASM custom nodes/conditions.
+    std::shared_ptr<WasmArtifactArena> artifact_arena;
 };
 
 struct ProgramResume {

@@ -11,6 +11,7 @@
 #include <neograph/program/schema.h>
 #include <neograph/program/registry.h>
 #include <neograph/program/result.h>
+#include <neograph/program/wasm.h>
 
 #include <cstddef>
 #include <cstdint>
@@ -86,6 +87,10 @@ struct ProgramCompilerConfig {
     // Applied only to SourceKind::JavaScript. Limits are host policy, not
     // source-authored semantics; changing them requires a new build identity.
     JavaScriptCompileLimits javascript;
+    // Resource ceilings applied to core.wasm_node and core.wasm_condition artifacts.
+    WasmResourceLimits      wasm;
+    // Host-import call ceilings applied to WASM nodes/conditions using neograph_host imports.
+    WasmHostCallLimits      wasm_host;
     /**
      * Exact JavaScript frontend identity. These defaults describe the
      * vendored QuickJS target; changing any value is a semantic compiler

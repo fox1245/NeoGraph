@@ -7,6 +7,7 @@
 #include <neograph/program/coordinate.h>
 #include <neograph/program/plan.h>
 #include <neograph/program/source.h>
+#include <neograph/program/wasm.h>
 
 #include <cstdint>
 #include <memory>
@@ -156,6 +157,8 @@ struct ProgramBundleData {
     std::vector<Diagnostic>         diagnostics;
     /** Present for JavaScript bundles; omitted for non-JavaScript sources. */
     JavaScriptRuntimeIdentity        javascript_runtime;
+    /** Sealed WebAssembly custom node/condition artifacts; empty for non-WASM bundles. */
+    std::vector<SealedWasmArtifact>  sealed_wasm_artifacts;
 };
 
 class NEOGRAPH_PROGRAM_API ProgramBundle {
@@ -189,6 +192,7 @@ public:
     const std::vector<ExecutableIdentity>& executable_registry_identities() const noexcept;
     const std::vector<BudgetRequirement>&  declared_budget_requirements() const noexcept;
     const std::vector<SourceMapEntry>&     source_map() const noexcept;
+    const std::vector<SealedWasmArtifact>& sealed_wasm_artifacts() const noexcept;
     /** Sealed diagnostics; part of id() and serialize_canonical(). */
     std::vector<Diagnostic>                diagnostics() const;
     /**

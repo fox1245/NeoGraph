@@ -638,6 +638,89 @@ TEST(NativePluginTest, ProgramBridgeAsyncCompletionSurvivesImmediateHostTeardown
     }
     std::this_thread::sleep_for(80ms);
 }
+
+TEST(NativePluginTest, WasmHostPacksZeroCopyDeviceHandlesAndModuleLeaseSafety) {
+    using namespace neograph::program;
+
+    std::optional<WasmArtifactArena> arena(std::in_place);
+    std::uint64_t                    img_handle_id = 0;
+    std::uint64_t                    dev_handle_id = 0;
+    {
+        auto plugin = NativePlugin::load(good_plugin_path());
+        EXPECT_EQ(plugin.resources().manifest.at("schema_version"), 1);
+        EXPECT_EQ(plugin.resources().skill_markdown, "Inspect the fixture.");
+        ASSERT_EQ(plugin.info().wasm_host_packs.size(), 2u);
+        EXPECT_EQ(plugin.info().wasm_host_packs[0].pack_name, "vision.imgproc");
+        EXPECT_EQ(plugin.info().wasm_host_packs[0].capability_name, "vision.imgproc");
+        EXPECT_EQ(plugin.info().wasm_host_packs[1].pack_name, "vision.restricted");
+        EXPECT_EQ(plugin.info().wasm_host_packs[1].capability_name, "vision.restricted");
+
+        auto pack = load_plugin_wasm_host_pack(plugin, "vision.imgproc");
+        auto manifest = make_plugin_wasm_host_pack_manifest(
+            plugin, "vision.imgproc", "1.0.0", "test-vision-pack", {}, {"vision.compute"},
+            ExecutionGuarantee::Recorded);
+        EXPECT_EQ(manifest.identity.name, "vision.imgproc");
+        EXPECT_EQ(manifest.identity.implementation_digest, plugin.sha256_digest());
+        EXPECT_EQ(manifest.effect_mode, EffectMode::TrustedNative);
+        EXPECT_NE(std::find(manifest.required_capabilities.begin(),
+                            manifest.required_capabilities.end(), "vision.imgproc"),
+                  manifest.required_capabilities.end());
+
+        auto created =
+            pack.invoke("create_image", json{{"width", 8}, {"height", 4}, {"seed", 200}}, *arena,
+                        nullptr, 4096);
+        ASSERT_TRUE(created.ok) << created.error_message;
+        img_handle_id = created.result_json.at("handle").get<std::uint64_t>();
+        EXPECT_EQ(created.result_json.at("byte_length").get<std::uint64_t>(), 32u);
+
+        auto desc = arena->describe(WasmArtifactHandle{img_handle_id});
+        ASSERT_TRUE(desc.has_value());
+        EXPECT_EQ(desc->kind, WasmArtifactKind::Image);
+        EXPECT_EQ(desc->media_type, "image/x-raw-u8");
+        EXPECT_TRUE(desc->host_readable);
+        EXPECT_FALSE(desc->device_only);
+
+        auto counted = pack.invoke(
+            "threshold_count", json{{"handle", img_handle_id}, {"threshold", 210}}, *arena, nullptr,
+            4096);
+        ASSERT_TRUE(counted.ok) << counted.error_message;
+        EXPECT_TRUE(counted.result_json.at("same_ptr").get<bool>());
+        EXPECT_EQ(counted.result_json.at("ptr").get<std::uint64_t>(),
+                  created.result_json.at("ptr").get<std::uint64_t>());
+
+        auto dev = pack.invoke("create_device_tensor", json{{"base", 1}}, *arena, nullptr, 4096);
+        ASSERT_TRUE(dev.ok) << dev.error_message;
+        dev_handle_id = dev.result_json.at("handle").get<std::uint64_t>();
+        auto dev_desc = arena->describe(WasmArtifactHandle{dev_handle_id});
+        ASSERT_TRUE(dev_desc.has_value());
+        EXPECT_EQ(dev_desc->kind, WasmArtifactKind::Tensor);
+        EXPECT_TRUE(dev_desc->device_only);
+        EXPECT_FALSE(dev_desc->host_readable);
+        EXPECT_FALSE(arena->read_slice(WasmArtifactHandle{dev_handle_id}, 0, 4).has_value());
+
+        auto summed = pack.invoke("sum_device_tensor", json{{"handle", dev_handle_id}}, *arena,
+                                  nullptr, 4096);
+        ASSERT_TRUE(summed.ok) << summed.error_message;
+        EXPECT_DOUBLE_EQ(summed.result_json.at("sum").get<double>(), 10.0);
+
+        const std::size_t live_before_bad = arena->live_count();
+        auto bad_meta = pack.invoke("adopt_bad_metadata", json::object(), *arena, nullptr, 4096);
+        ASSERT_TRUE(bad_meta.ok) << bad_meta.error_message;
+        EXPECT_EQ(bad_meta.result_json.at("rc").get<std::int32_t>(),
+                  NEOGRAPH_PLUGIN_ERR_INVALID_ARGUMENT);
+        EXPECT_EQ(arena->live_count(), live_before_bad);
+    }
+
+    // Both `NativePlugin` and `WasmHostCapabilityPack` have been destroyed, yet `arena` still
+    // owns adopted artifacts whose `release` callbacks live in the `.so`. Module `dlclose` must
+    // remain deferred until `arena` releases every handle cleanly.
+    ASSERT_TRUE(arena->describe(WasmArtifactHandle{img_handle_id}).has_value());
+    ASSERT_TRUE(arena->describe(WasmArtifactHandle{dev_handle_id}).has_value());
+    EXPECT_TRUE(arena->release(WasmArtifactHandle{img_handle_id}));
+    EXPECT_TRUE(arena->release(WasmArtifactHandle{dev_handle_id}));
+    EXPECT_EQ(arena->live_count(), 0u);
+    arena.reset();
+}
 #endif
 
 }  // namespace

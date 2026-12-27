@@ -68,9 +68,19 @@ extern "C" {
 #define NEOGRAPH_PLUGIN_ERR_INTERRUPT INT32_C(5)
 #define NEOGRAPH_PLUGIN_ERR_OUTPUT_TOO_LARGE INT32_C(6)
 #define NEOGRAPH_PLUGIN_ERR_AUTHOR_FAILURE INT32_C(7)
+#define NEOGRAPH_PLUGIN_ERR_NOT_FOUND INT32_C(8)
+#define NEOGRAPH_PLUGIN_ERR_LIMIT_EXCEEDED INT32_C(9)
 
 #define NEOGRAPH_PLUGIN_NODE_FLAG_NONE UINT32_C(0)
 #define NEOGRAPH_PLUGIN_NODE_FLAG_INLINE UINT32_C(1)
+
+#define NEOGRAPH_PLUGIN_ARTIFACT_KIND_BUFFER UINT32_C(1)
+#define NEOGRAPH_PLUGIN_ARTIFACT_KIND_IMAGE UINT32_C(2)
+#define NEOGRAPH_PLUGIN_ARTIFACT_KIND_TENSOR UINT32_C(3)
+
+#define NEOGRAPH_PLUGIN_ARTIFACT_FLAG_NONE UINT32_C(0)
+#define NEOGRAPH_PLUGIN_ARTIFACT_FLAG_HOST_READ UINT32_C(1)
+#define NEOGRAPH_PLUGIN_ARTIFACT_FLAG_DEVICE_ONLY UINT32_C(2)
 
 /** Borrowed, non-owning byte view. `data` may be null only when `size` is zero. */
 typedef struct neograph_plugin_byte_span_v1 {
@@ -198,6 +208,106 @@ typedef struct neograph_plugin_program_control_descriptor_v1 {
     void*                                      userdata;
     neograph_plugin_program_control_create_v1  create_binding;
 } neograph_plugin_program_control_descriptor_v1;
+
+/** Borrowed view of an existing host/device artifact in the active run arena. */
+typedef struct neograph_plugin_artifact_view_v1 {
+    uint32_t                     abi_version;
+    uint32_t                     struct_size;
+    uint64_t                     handle_id;
+    uint32_t                     kind;
+    uint32_t                     flags;
+    neograph_plugin_byte_span_v1 media_type_utf8;
+    neograph_plugin_byte_span_v1 metadata_json;
+    const void*                  data;
+    size_t                       byte_length;
+    const void*                  opaque_handle;
+} neograph_plugin_artifact_view_v1;
+
+/** Releases one adopted artifact buffer or opaque device handle when the arena drops it. */
+typedef void (*neograph_plugin_artifact_release_v1)(void*       release_userdata,
+                                                    const void* data_or_handle,
+                                                    size_t      byte_length);
+
+/** Plugin-allocated host buffer or opaque device handle handed to `adopt_artifact` for zero-copy adoption. */
+typedef struct neograph_plugin_owned_artifact_v1 {
+    uint32_t                            abi_version;
+    uint32_t                            struct_size;
+    uint32_t                            kind;
+    uint32_t                            flags;
+    neograph_plugin_byte_span_v1        media_type_utf8;
+    neograph_plugin_byte_span_v1        metadata_json;
+    const void*                         data;
+    size_t                              byte_length;
+    const void*                         opaque_handle;
+    void*                               release_userdata;
+    neograph_plugin_artifact_release_v1 release;
+} neograph_plugin_owned_artifact_v1;
+
+/** Borrowed host callback table allowing a native WASM host pack to resolve/adopt zero-copy handles. */
+typedef struct neograph_plugin_wasm_host_arena_v1 {
+    uint32_t abi_version;
+    uint32_t struct_size;
+    void*    userdata;
+    int32_t (*resolve_artifact)(void*                             userdata,
+                                uint64_t                          handle_id,
+                                neograph_plugin_artifact_view_v1* out_view);
+    int32_t (*adopt_artifact)(void*                                    userdata,
+                              const neograph_plugin_owned_artifact_v1* artifact,
+                              uint64_t*                                out_handle_id);
+} neograph_plugin_wasm_host_arena_v1;
+
+/** Immutable per-call request passed into `neograph_plugin_wasm_host_op_invoke_v1`. */
+typedef struct neograph_plugin_wasm_host_op_request_v1 {
+    uint32_t                                     abi_version;
+    uint32_t                                     struct_size;
+    neograph_plugin_byte_span_v1                 op_name_utf8;
+    neograph_plugin_byte_span_v1                 args_json;
+    const neograph_plugin_wasm_host_arena_v1*    arena;
+    const neograph_plugin_cancellation_v1*       cancellation;
+} neograph_plugin_wasm_host_op_request_v1;
+
+/** Invokes one capability-gated native operation on behalf of a WASM node/condition. */
+typedef int32_t (*neograph_plugin_wasm_host_op_invoke_v1)(
+    void*                                           userdata,
+    const neograph_plugin_wasm_host_op_request_v1*  request,
+    neograph_plugin_owned_bytes_v1*                 out_result_json,
+    neograph_plugin_owned_bytes_v1*                 out_error_utf8);
+
+/** Optional destructor for WASM host capability pack `userdata` called before `plugin_destroy`. */
+typedef void (*neograph_plugin_wasm_host_pack_destroy_v1)(void* userdata);
+
+/** Descriptor for one capability-gated WASM Host Import pack exported by a NativePlugin. */
+typedef struct neograph_plugin_wasm_host_pack_descriptor_v1 {
+    uint32_t                                  abi_version;
+    uint32_t                                  struct_size;
+    neograph_plugin_byte_span_v1              pack_name_utf8;
+    neograph_plugin_byte_span_v1              capability_name_utf8;
+    uint32_t                                  flags;
+    uint32_t                                  reserved;
+    void*                                     userdata;
+    neograph_plugin_wasm_host_op_invoke_v1    invoke_op;
+    neograph_plugin_wasm_host_pack_destroy_v1 destroy;
+} neograph_plugin_wasm_host_pack_descriptor_v1;
+
+/**
+ * Optional, separately queried extension. Keep the caller-allocated entry_v1
+ * descriptor exactly the size understood by pre-0.18.1 hosts. Resource spans
+ * are borrowed until plugin_destroy, never freed by the host. Empty = {NULL,0}.
+ * A successful query transfers pack cleanup responsibility to the host.
+ */
+#define NEOGRAPH_PLUGIN_RESOURCES_SYMBOL "neograph_plugin_query_resources_v1"
+typedef struct neograph_plugin_resources_v1 {
+    uint32_t                                           abi_version;
+    uint32_t                                           struct_size;
+    neograph_plugin_byte_span_v1                       manifest_json;
+    neograph_plugin_byte_span_v1                       skill_markdown;
+    neograph_plugin_byte_span_v1                       wasm_module;
+    const neograph_plugin_wasm_host_pack_descriptor_v1* wasm_host_packs;
+    size_t                                             wasm_host_pack_count;
+} neograph_plugin_resources_v1;
+
+typedef int32_t (*neograph_plugin_resources_fn_v1)(
+    uint32_t abi_version, void* plugin_userdata, neograph_plugin_resources_v1* out_resources);
 
 /** Optional module destructor called after all node instances, tools, and Program bindings end. */
 typedef void (*neograph_plugin_destroy_v1)(void* plugin_userdata);

@@ -1,4 +1,4 @@
-<!-- neograph-i18n: source=docs/ABI_POLICY.md locale=ja source_sha256=d232c1aedada806ad952121b11b2fdc5e784cd97794eaeb9c88ac43a79a844f7 -->
+<!-- neograph-i18n: source=docs/ABI_POLICY.md locale=ja source_sha256=66c425fd5e60ec5b3150221d2d3c1f19b83703f5410a9b1be93b2ca4fa0623cc -->
 # バイナリ互換性ポリシー
 
 **Languages:** [English](ABI_POLICY.md) | [한국어](ABI_POLICY.ko.md) | [日本語](ABI_POLICY.ja.md) | [简体中文](ABI_POLICY.zh-CN.md)
@@ -16,6 +16,8 @@ CMakeは、NeoGraphのバージョンを `pyproject.toml` から読み取り、�
 `SOVERSION 0` がv1より前のパッケージに与えるのは、ローダー用の名前であり、互換性のあるレイアウトではありません。ローダーは、互換性のない `0.x` への置き換えをすべて拒否できるわけではありません。更新先のリリースノートを読み、ヘッダーとライブラリはまとめて置き換え、告知されたすべての境界で再ビルドしてください。v1より前のライブラリを、動作中のプロセスの中で1つだけ差し替える（ホットスワップする）ことはしないでください。
 
 ## 再ビルドが必須になる境界
+
+- 0.18.1 では GraphRegistry、RunResources、ProgramInvocation、コンパイラとバンドルの C++ レイアウトを変更した。WASM が無効でも C++ 利用側と拡張を同時に再ビルドする。既存の C エントリの v1 構造体サイズは維持する。
 
 - `0.9.0` より前から `0.9.0+` へ：GraphNodeから、従来の実行用の仮想関数8個が削除されました。カスタムノードは `run(NodeInput)` を実装します。SyncGraphNodeは、追加のアダプターです。
 - その後のv1より前の、リソース上限、UsageAccumulatorの予約、issue #216に関する変更：公開レイアウトに、会計、admission、キャッシュ、ランタイムのインターポジションの状態が加わりました。対応するヘッダーで再ビルドしてください。
@@ -59,3 +61,5 @@ WASMでのランタイム統合は確立されていません。wheelタグが�
 - C++ 例外や他言語のパニックは C ABI 境界を越えてはなりません。借用スパン（`neograph_plugin_byte_span_v1`）は同期コールバック呼び出し中のみ有効で、プラグインが返す所有バッファ（`neograph_plugin_owned_bytes_v1`）は NeoGraph が内容をコピーした後にプラグイン側アロケータドメインの `release` を最大 1 回呼び出して解放します。
 - `expected_sha256` または `require_sha256` が指定されている場合、NeoGraph はパスを正規化し、`dlopen`（`RTLD_LOCAL`）や `LoadLibraryExW` の前に SHA-256 ダイジェストを検証します。
 - NeoGraph は登録済みノードファクトリ、コンパイル済みノードインスタンス、ツールアダプタ、実行中ワーカー処理、`Program` ネイティブ制御バインディング全体で共有モジュールリースを保持し、全リースが静止した後にのみ `plugin_destroy` と OS アンロードを実行します。WebAssembly ホストでは `NATIVE_PLUGINS_AVAILABLE = false` となり、`NativePluginUnavailable` で拒否されます。
+
+[plugin_abi.h](../include/neograph/plugin_abi.h) の neograph_plugin_entry_v1 と任意の neograph_plugin_query_resources_v1 を公開する。後者はマニフェスト JSON、UTF-8 スキル、WASM バイト列と機能パックを貸し出す。ホストはデータをコピーし、モジュール参照を維持して返却バッファを専用の解放関数で処理する。従来のプラグインは NativePlugin で利用できる。

@@ -5,6 +5,7 @@
 #include "../core/endpoint_nodes.h"
 #include "canonical_json.h"
 #include "registry_access.h"
+#include "wasm_runtime.h"
 
 #include <algorithm>
 #include <iterator>
@@ -151,6 +152,9 @@ struct SnapshotEntry {
     ExecutableRequirementResolver       requirement_resolver;
     std::optional<NativeControlBinding> native_binding;
     std::optional<std::uint32_t>        native_import_slot;
+    std::optional<WasmResourceLimits>   wasm_limits;
+    std::optional<WasmHostCallLimits>   wasm_host_limits;
+    std::optional<WasmHostCapabilityPack> wasm_host_pack;
 };
 
 bool entry_less(const SnapshotEntry& lhs, const SnapshotEntry& rhs) noexcept {
@@ -243,13 +247,34 @@ ExecutionGuarantee native_execution_guarantee(const NativeControlMetadata& metad
     throw std::invalid_argument("Native control binding replay behavior is unsupported");
 }
 
+ExecutableRequirementResolver make_wasm_host_requirement_resolver(
+    std::shared_ptr<const detail::WasmHostPackTable> pack_table) {
+    return [pack_table = std::move(pack_table)](const json& config) {
+        std::vector<ExecutableIdentity> out;
+        if (!pack_table || !config.is_object() || !config.contains("host_capabilities") ||
+            !config["host_capabilities"].is_array()) {
+            return out;
+        }
+        for (const auto& item : config["host_capabilities"]) {
+            if (!item.is_string()) continue;
+            const auto cap = item.get<std::string>();
+            const auto it  = pack_table->by_capability.find(cap);
+            if (it != pack_table->by_capability.end()) {
+                out.push_back(it->second.identity);
+            }
+        }
+        return out;
+    };
+}
+
 }  // namespace
 
 struct RegistrySnapshot::Impl {
-    graph::GraphRegistry       registry;
-    std::vector<SnapshotEntry> entries;
-    std::string                fingerprint;
-    json                       manifest;
+    graph::GraphRegistry                    registry;
+    std::vector<SnapshotEntry>              entries;
+    std::string                             fingerprint;
+    json                                    manifest;
+    std::shared_ptr<const detail::WasmHostPackTable> wasm_host_pack_table;
 };
 
 struct RegistrySnapshotBuilder::Impl {
@@ -258,9 +283,11 @@ struct RegistrySnapshotBuilder::Impl {
         ExecutableIdentity target;
     };
 
-    graph::GraphRegistry          registry;
-    std::vector<SnapshotEntry>    entries;
-    std::vector<ImportedBinding>  imported_targets;
+    graph::GraphRegistry                    registry;
+    std::vector<SnapshotEntry>              entries;
+    std::vector<ImportedBinding>            imported_targets;
+    std::shared_ptr<detail::WasmHostPackTable> wasm_host_pack_table =
+        std::make_shared<detail::WasmHostPackTable>();
 };
 
 RegistrySnapshot::RegistrySnapshot(std::shared_ptr<const Impl> impl) : impl_(std::move(impl)) {}
@@ -291,6 +318,14 @@ std::optional<NativeControlBinding> RegistrySnapshot::find_native(std::string_vi
     return entry->native_binding;
 }
 
+std::optional<WasmHostCapabilityPack> RegistrySnapshot::find_wasm_host_pack(
+    std::string_view capability_name) const {
+    if (!impl_ || !impl_->wasm_host_pack_table) return std::nullopt;
+    const auto it = impl_->wasm_host_pack_table->by_capability.find(std::string(capability_name));
+    if (it == impl_->wasm_host_pack_table->by_capability.end()) return std::nullopt;
+    return it->second.pack;
+}
+
 const ExecutableManifest* detail::RegistrySnapshotAccess::find_manifest(
     const RegistrySnapshot& snapshot, ExecutableKind kind, std::string_view name) noexcept {
     if (!snapshot.impl_) return nullptr;
@@ -303,6 +338,26 @@ const json* detail::RegistrySnapshotAccess::find_metadata(
     if (!snapshot.impl_) return nullptr;
     const auto* entry = find_entry(snapshot.impl_->entries, kind, name);
     return entry ? &entry->metadata : nullptr;
+}
+
+std::optional<WasmResourceLimits> detail::RegistrySnapshotAccess::find_wasm_limits(
+    const RegistrySnapshot& snapshot, ExecutableKind kind, std::string_view name) noexcept {
+    if (!snapshot.impl_) return std::nullopt;
+    const auto* entry = find_entry(snapshot.impl_->entries, kind, name);
+    return entry ? entry->wasm_limits : std::nullopt;
+}
+
+std::optional<WasmHostCallLimits> detail::RegistrySnapshotAccess::find_wasm_host_call_limits(
+    const RegistrySnapshot& snapshot, ExecutableKind kind, std::string_view name) noexcept {
+    if (!snapshot.impl_) return std::nullopt;
+    const auto* entry = find_entry(snapshot.impl_->entries, kind, name);
+    return entry ? entry->wasm_host_limits : std::nullopt;
+}
+
+std::shared_ptr<const detail::WasmHostPackTable>
+detail::RegistrySnapshotAccess::wasm_host_pack_table(const RegistrySnapshot& snapshot) noexcept {
+    if (!snapshot.impl_) return {};
+    return snapshot.impl_->wasm_host_pack_table;
 }
 
 const ExecutableManifest& detail::RegistrySnapshotAccess::require_manifest(
@@ -324,6 +379,19 @@ std::vector<ExecutableIdentity> detail::RegistrySnapshotAccess::resolve_node_req
     }
     if (!entry->requirement_resolver) return {};
     const auto owned_config = detail::owned_json_copy(node_config);
+    return entry->requirement_resolver(owned_config);
+}
+
+std::vector<ExecutableIdentity> detail::RegistrySnapshotAccess::resolve_condition_requirements(
+    const RegistrySnapshot& snapshot,
+    std::string_view        name,
+    const json&             condition_config) {
+    const auto* entry = find_entry(snapshot.impl_->entries, ExecutableKind::Condition, name);
+    if (!entry) {
+        throw std::out_of_range("Condition manifest is absent from the RegistrySnapshot");
+    }
+    if (!entry->requirement_resolver) return {};
+    const auto owned_config = detail::owned_json_copy(condition_config);
     return entry->requirement_resolver(owned_config);
 }
 std::vector<detail::RegistryNativeControlBinding> detail::RegistrySnapshotAccess::native_bindings(
@@ -461,6 +529,84 @@ RegistrySnapshotBuilder& RegistrySnapshotBuilder::add_core_endpoint_node(
         },
         graph::NodeFactory::instance().config_schema(type), json(nullptr),
         std::move(requirement_resolver), true);
+}
+
+RegistrySnapshotBuilder& RegistrySnapshotBuilder::add_core_wasm_node(
+    ExecutableManifest manifest, WasmResourceLimits limits) {
+    return add_core_wasm_node(std::move(manifest), limits, WasmHostCallLimits{});
+}
+
+RegistrySnapshotBuilder& RegistrySnapshotBuilder::add_core_wasm_node(
+    ExecutableManifest manifest, WasmResourceLimits limits, WasmHostCallLimits host_limits) {
+    if (manifest.identity.kind != ExecutableKind::Node ||
+        manifest.identity.name != CORE_WASM_NODE_NAME ||
+        manifest.effect_mode != EffectMode::Brokered) {
+        throw std::invalid_argument(
+            "Core wasm_node must be a Brokered Node named 'core.wasm_node'");
+    }
+    validate_wasm_resource_limits(limits);
+    validate_wasm_host_call_limits(host_limits);
+    std::shared_ptr<const detail::WasmHostPackTable> pack_table = impl_->wasm_host_pack_table;
+    auto resolver = make_wasm_host_requirement_resolver(pack_table);
+    add_node_impl(
+        std::move(manifest),
+        [limits, host_limits, pack_table = std::move(pack_table)](
+            const std::string& name, const json& config, const graph::NodeContext&) {
+            return detail::create_wasm_graph_node(name, config, limits, host_limits, pack_table);
+        },
+        detail::wasm_node_config_schema(), json(nullptr), std::move(resolver), false);
+    impl_->entries.back().metadata["wasm_resource_limits"] =
+        detail::wasm_resource_limits_json(limits);
+    impl_->entries.back().metadata["wasm_runtime"] = std::string(wasm_runtime_identity());
+    if (host_limits != WasmHostCallLimits{}) {
+        impl_->entries.back().metadata["wasm_host_call_limits"] =
+            detail::wasm_host_call_limits_json(host_limits);
+    }
+    impl_->entries.back().wasm_limits      = limits;
+    impl_->entries.back().wasm_host_limits = host_limits;
+    return *this;
+}
+
+RegistrySnapshotBuilder& RegistrySnapshotBuilder::add_core_wasm_condition(
+    ExecutableManifest manifest, WasmResourceLimits limits) {
+    return add_core_wasm_condition(std::move(manifest), limits, WasmHostCallLimits{});
+}
+
+RegistrySnapshotBuilder& RegistrySnapshotBuilder::add_core_wasm_condition(
+    ExecutableManifest manifest, WasmResourceLimits limits, WasmHostCallLimits host_limits) {
+    if (manifest.identity.kind != ExecutableKind::Condition ||
+        manifest.identity.name != CORE_WASM_CONDITION_NAME ||
+        manifest.effect_mode != EffectMode::Brokered) {
+        throw std::invalid_argument(
+            "Core wasm_condition must be a Brokered Condition named 'core.wasm_condition'");
+    }
+    validate_manifest(manifest);
+    validate_wasm_resource_limits(limits);
+    validate_wasm_host_call_limits(host_limits);
+    std::shared_ptr<const detail::WasmHostPackTable> pack_table = impl_->wasm_host_pack_table;
+    auto resolver = make_wasm_host_requirement_resolver(pack_table);
+    impl_->registry.register_condition_factory(
+        manifest.identity.name,
+        [limits, host_limits, pack_table = std::move(pack_table)](const json& config) {
+            return detail::make_wasm_condition_fn(config, limits, host_limits, pack_table);
+        },
+        graph::ConditionSpec{{}, true});
+    json metadata{{"labels", json::array()},
+                  {"open", true},
+                  {"wasm_resource_limits", detail::wasm_resource_limits_json(limits)},
+                  {"wasm_runtime", std::string(wasm_runtime_identity())}};
+    if (host_limits != WasmHostCallLimits{}) {
+        metadata["wasm_host_call_limits"] = detail::wasm_host_call_limits_json(host_limits);
+    }
+    impl_->entries.push_back(SnapshotEntry{std::move(manifest),
+                                           detail::owned_json_copy(metadata),
+                                           std::move(resolver),
+                                           std::nullopt,
+                                           std::nullopt,
+                                           limits,
+                                           host_limits,
+                                           std::nullopt});
+    return *this;
 }
 
 RegistrySnapshotBuilder& RegistrySnapshotBuilder::add_node_impl(
@@ -653,6 +799,49 @@ RegistrySnapshotBuilder&& RegistrySnapshotBuilder::add_native(std::uint32_t     
     return std::move(*this);
 }
 
+RegistrySnapshotBuilder& RegistrySnapshotBuilder::add_wasm_host_pack(
+    ExecutableManifest manifest, WasmHostCapabilityPack pack) & {
+    require_kind(manifest, ExecutableKind::Imported);
+    validate_manifest(manifest);
+    if (!pack.valid()) {
+        throw std::invalid_argument("WASM host capability pack must not be empty");
+    }
+    if (manifest.identity.name != pack.pack_name()) {
+        throw std::invalid_argument(
+            "WASM host pack manifest identity.name must match pack.pack_name()");
+    }
+    if (manifest.identity.implementation_digest != pack.implementation_digest()) {
+        throw std::invalid_argument(
+            "WASM host pack manifest implementation_digest must match pack.implementation_digest()");
+    }
+    if (std::find(manifest.required_capabilities.begin(), manifest.required_capabilities.end(),
+                  pack.capability_name()) == manifest.required_capabilities.end()) {
+        throw std::invalid_argument(
+            "WASM host pack manifest required_capabilities must include pack.capability_name()");
+    }
+    json metadata{
+        {"kind", "wasm_host_pack"},
+        {"pack_name", pack.pack_name()},
+        {"capability_name", pack.capability_name()},
+        {"implementation_digest", pack.implementation_digest()},
+    };
+    impl_->entries.push_back(SnapshotEntry{std::move(manifest),
+                                           detail::owned_json_copy(metadata),
+                                           {},
+                                           std::nullopt,
+                                           std::nullopt,
+                                           std::nullopt,
+                                           std::nullopt,
+                                           std::move(pack)});
+    return *this;
+}
+
+RegistrySnapshotBuilder&& RegistrySnapshotBuilder::add_wasm_host_pack(
+    ExecutableManifest manifest, WasmHostCapabilityPack pack) && {
+    this->add_wasm_host_pack(std::move(manifest), std::move(pack));
+    return std::move(*this);
+}
+
 RegistrySnapshot RegistrySnapshotBuilder::build() && {
     if (!impl_) throw std::logic_error("RegistrySnapshotBuilder was already consumed");
     std::sort(impl_->entries.begin(), impl_->entries.end(), entry_less);
@@ -667,8 +856,20 @@ RegistrySnapshot RegistrySnapshotBuilder::build() && {
                                     duplicate->manifest.identity.name);
     }
     std::vector<std::uint32_t> native_slots;
+    impl_->wasm_host_pack_table->by_capability.clear();
     for (const auto& entry : impl_->entries) {
         if (entry.native_import_slot) native_slots.push_back(*entry.native_import_slot);
+        if (entry.wasm_host_pack) {
+            const auto [it, inserted] = impl_->wasm_host_pack_table->by_capability.emplace(
+                entry.wasm_host_pack->capability_name(),
+                detail::WasmHostPackBindingEntry{entry.manifest.identity,
+                                                 *entry.wasm_host_pack});
+            if (!inserted) {
+                throw std::invalid_argument(
+                    "Duplicate WASM host pack capability registration: " +
+                    entry.wasm_host_pack->capability_name());
+            }
+        }
     }
     std::sort(native_slots.begin(), native_slots.end());
     if (std::adjacent_find(native_slots.begin(), native_slots.end()) != native_slots.end()) {
@@ -711,11 +912,12 @@ RegistrySnapshot RegistrySnapshotBuilder::build() && {
         detail::sha256_identity("registry-snapshot-v1", detail::canonical_json_bytes(body));
     body["fingerprint"] = fingerprint;
 
-    auto result         = std::make_shared<RegistrySnapshot::Impl>();
-    result->registry    = std::move(impl_->registry);
-    result->entries     = std::move(impl_->entries);
-    result->fingerprint = fingerprint;
-    result->manifest    = detail::owned_json_copy(body);
+    auto result                  = std::make_shared<RegistrySnapshot::Impl>();
+    result->registry             = std::move(impl_->registry);
+    result->entries              = std::move(impl_->entries);
+    result->fingerprint          = fingerprint;
+    result->manifest             = detail::owned_json_copy(body);
+    result->wasm_host_pack_table = std::move(impl_->wasm_host_pack_table);
     impl_.reset();
     return RegistrySnapshot(std::move(result));
 }

@@ -39,6 +39,16 @@ struct NativePluginProgramControlBinding {
     void*                                     userdata         = nullptr;
     std::size_t                               max_output_bytes = 0;
 };
+
+struct NativePluginWasmHostPackBinding {
+    std::shared_ptr<const void>             module_lease;
+    std::string                             pack_name;
+    std::string                             capability_name;
+    std::string                             plugin_sha256_digest;
+    void*                                   userdata         = nullptr;
+    neograph_plugin_wasm_host_op_invoke_v1  invoke_op        = nullptr;
+    std::size_t                             max_output_bytes = 0;
+};
 }  // namespace detail
 }  // namespace neograph
 
@@ -46,6 +56,8 @@ namespace neograph::program::detail {
 struct NEOGRAPH_API NativePluginProgramAccess {
     static neograph::detail::NativePluginProgramControlBinding resolve_control(
         const neograph::NativePlugin& plugin, std::string_view control_name);
+    static neograph::detail::NativePluginWasmHostPackBinding resolve_wasm_host_pack(
+        const neograph::NativePlugin& plugin, std::string_view pack_name);
 };
 }  // namespace neograph::program::detail
 
@@ -105,17 +117,31 @@ struct NativePluginToolInfo {
     bool        strict = false;
 };
 
+/** Metadata describing one WASM host capability pack exported by a loaded native plugin. */
+struct NativePluginWasmHostPackInfo {
+    std::string pack_name;
+    std::string capability_name;
+};
+
+/** Host-owned copies, independent of the dynamic library's lifetime. */
+struct NativePluginResources {
+    json        manifest = json::object();
+    std::string skill_markdown;
+    std::string wasm_module;  // Unencoded binary, may contain NULs.
+};
+
 /** Immutable identity and export manifest of a loaded native plugin module. */
 struct NativePluginInfo {
-    std::string                       name;
-    std::string                       version;
-    std::string                       path;
-    std::string                       sha256_hex;
-    std::string                       sha256_digest;
-    std::uint32_t                     abi_version = 0;
-    std::vector<NativePluginNodeInfo> nodes;
-    std::vector<NativePluginToolInfo> tools;
-    std::vector<std::string>          program_controls;
+    std::string                               name;
+    std::string                               version;
+    std::string                               path;
+    std::string                               sha256_hex;
+    std::string                               sha256_digest;
+    std::uint32_t                             abi_version = 0;
+    std::vector<NativePluginNodeInfo>         nodes;
+    std::vector<NativePluginToolInfo>         tools;
+    std::vector<std::string>                  program_controls;
+    std::vector<NativePluginWasmHostPackInfo> wasm_host_packs;
 };
 
 /**
@@ -172,6 +198,8 @@ public:
 
     bool valid() const noexcept;
     const NativePluginInfo& info() const;
+    /** Empty resources when this module only implements the original entry point. */
+    const NativePluginResources& resources() const;
     const std::string& sha256_hex() const;
     const std::string& sha256_digest() const;
 

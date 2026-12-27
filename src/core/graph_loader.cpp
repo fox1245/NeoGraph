@@ -417,6 +417,7 @@ json NodeFactory::export_schema() const {
                         "to": { "type": "string" },
                         "type": { "type": "string", "enum": ["conditional"] },
                         "condition": { "type": "string", "description": "Condition name (see 'conditions'); makes this a branch." },
+                        "config": { "type": "object", "description": "Optional configuration object passed to a condition factory." },
                         "routes": { "type": "object", "additionalProperties": { "type": "string" }, "description": "Route key -> target node name. The reserved 'default' key handles unknown outputs from open conditions; without it, an unknown label is a runtime error." }
                     },
                     "required": ["from"]
@@ -430,6 +431,7 @@ json NodeFactory::export_schema() const {
                     "properties": {
                         "from": { "type": "string" },
                         "condition": { "type": "string", "description": "Condition name (see 'conditions')." },
+                        "config": { "type": "object", "description": "Optional configuration object passed to a condition factory." },
                         "routes": { "type": "object", "additionalProperties": { "type": "string" }, "description": "Route key -> target node name. The reserved 'default' key handles unknown outputs from open conditions; without it, an unknown label is a runtime error." }
                     },
                     "required": ["from", "condition"]
@@ -526,6 +528,7 @@ GraphRegistry::GraphRegistry(const GraphRegistry& other) {
     fallback_ = other.fallback_;
     reducers_ = other.reducers_;
     conditions_ = other.conditions_;
+    condition_factories_ = other.condition_factories_;
     condition_specs_ = other.condition_specs_;
     node_factories_ = other.node_factories_;
     node_schemas_ = other.node_schemas_;
@@ -549,6 +552,7 @@ GraphRegistry& GraphRegistry::operator=(GraphRegistry&& other) {
     std::swap(fallback_, other.fallback_);
     reducers_.swap(other.reducers_);
     conditions_.swap(other.conditions_);
+    condition_factories_.swap(other.condition_factories_);
     condition_specs_.swap(other.condition_specs_);
     node_factories_.swap(other.node_factories_);
     node_schemas_.swap(other.node_schemas_);
@@ -594,6 +598,14 @@ std::shared_ptr<const GraphRegistry> GraphRegistry::snapshot() const {
         for (const auto& [name, fn] : reducers_) copy->reducers_[name] = fn;
         for (const auto& [name, fn] : conditions_) {
             copy->conditions_[name] = fn;
+            copy->condition_factories_.erase(name);
+            copy->condition_specs_.erase(name);
+            if (auto it = condition_specs_.find(name); it != condition_specs_.end())
+                copy->condition_specs_[name] = it->second;
+        }
+        for (const auto& [name, factory] : condition_factories_) {
+            copy->condition_factories_[name] = factory;
+            copy->conditions_.erase(name);
             copy->condition_specs_.erase(name);
             if (auto it = condition_specs_.find(name); it != condition_specs_.end())
                 copy->condition_specs_[name] = it->second;
@@ -622,6 +634,7 @@ void GraphRegistry::register_reducer(const std::string& name, ReducerFn fn) {
 void GraphRegistry::register_condition(const std::string& name, ConditionFn fn) {
     std::lock_guard lock(mutex_);
     conditions_[name] = std::move(fn);
+    condition_factories_.erase(name);
     condition_specs_.erase(name);
 }
 
@@ -630,7 +643,24 @@ void GraphRegistry::register_condition(const std::string& name,
                                        ConditionSpec      spec) {
     std::lock_guard lock(mutex_);
     conditions_[name]      = std::move(fn);
+    condition_factories_.erase(name);
     condition_specs_[name] = std::move(spec);
+}
+
+void GraphRegistry::register_condition_factory(const std::string& name, ConditionFactoryFn factory) {
+    std::lock_guard lock(mutex_);
+    condition_factories_[name] = std::move(factory);
+    conditions_.erase(name);
+    condition_specs_.erase(name);
+}
+
+void GraphRegistry::register_condition_factory(const std::string& name,
+                                               ConditionFactoryFn factory,
+                                               ConditionSpec      spec) {
+    std::lock_guard lock(mutex_);
+    condition_factories_[name] = std::move(factory);
+    conditions_.erase(name);
+    condition_specs_[name]     = std::move(spec);
 }
 
 void GraphRegistry::register_type(const std::string& type, NodeFactoryFn fn) {
@@ -672,6 +702,9 @@ ConditionFn GraphRegistry::condition(const std::string& name) const {
     {
         std::lock_guard lock(mutex_);
         if (auto it = conditions_.find(name); it != conditions_.end()) return it->second;
+        if (condition_factories_.contains(name)) {
+            throw std::invalid_argument("Condition '" + name + "' requires configuration");
+        }
     }
     if (fallback_ == Fallback::GlobalFallback)
         return ConditionRegistry::instance().get(name);
@@ -679,10 +712,43 @@ ConditionFn GraphRegistry::condition(const std::string& name) const {
     throw std::runtime_error("Unknown condition: '" + name + "' in engine registry");
 }
 
+ConditionFn GraphRegistry::create_condition(const std::string&         name,
+                                            const std::optional<json>& config) const {
+    ConditionFactoryFn factory;
+    ConditionFn        plain;
+    {
+        std::lock_guard lock(mutex_);
+        if (auto it = condition_factories_.find(name); it != condition_factories_.end()) {
+            factory = it->second;
+        } else if (auto cit = conditions_.find(name); cit != conditions_.end()) {
+            plain = cit->second;
+        }
+    }
+    if (factory) {
+        if (!config.has_value() || !config->is_object()) {
+            throw std::invalid_argument("Condition '" + name + "' requires a 'config' object");
+        }
+        return factory(*config);
+    }
+    if (plain) {
+        if (config.has_value()) {
+            throw std::invalid_argument("Condition '" + name + "' does not accept 'config'");
+        }
+        return plain;
+    }
+    if (builtins().has_local_condition_factory(name)) {
+        return builtins().create_local_condition(name, config);
+    }
+    if (config.has_value()) {
+        throw std::invalid_argument("Condition '" + name + "' does not accept 'config'");
+    }
+    return condition(name);
+}
+
 std::optional<ConditionSpec> GraphRegistry::condition_spec(const std::string& name) const {
     {
         std::lock_guard lock(mutex_);
-        if (conditions_.contains(name)) {
+        if (conditions_.contains(name) || condition_factories_.contains(name)) {
             auto it = condition_specs_.find(name);
             return it == condition_specs_.end() ? std::nullopt
                                                 : std::optional<ConditionSpec>(it->second);
@@ -692,6 +758,15 @@ std::optional<ConditionSpec> GraphRegistry::condition_spec(const std::string& na
         return ConditionRegistry::instance().condition_spec(name);
     return builtins().contains_condition(name) ? builtins().local_condition_spec(name)
                                                : std::nullopt;
+}
+
+bool GraphRegistry::has_condition_factory(const std::string& name) const {
+    {
+        std::lock_guard lock(mutex_);
+        if (condition_factories_.contains(name)) return true;
+        if (conditions_.contains(name)) return false;
+    }
+    return builtins().has_local_condition_factory(name);
 }
 
 std::unique_ptr<GraphNode> GraphRegistry::create(const std::string& type,
@@ -751,18 +826,52 @@ ConditionFn GraphRegistry::local_condition(const std::string& name) const {
     std::lock_guard lock(mutex_);
     const auto it = conditions_.find(name);
     if (it == conditions_.end()) {
+        if (condition_factories_.contains(name)) {
+            throw std::invalid_argument("Condition '" + name + "' requires configuration");
+        }
         throw std::out_of_range("Local graph registry has no condition '" + name + "'");
     }
     return it->second;
 }
 
+ConditionFn GraphRegistry::create_local_condition(const std::string&         name,
+                                                  const std::optional<json>& config) const {
+    ConditionFactoryFn factory;
+    ConditionFn        plain;
+    {
+        std::lock_guard lock(mutex_);
+        if (auto it = condition_factories_.find(name); it != condition_factories_.end()) {
+            factory = it->second;
+        } else if (auto cit = conditions_.find(name); cit != conditions_.end()) {
+            plain = cit->second;
+        } else {
+            throw std::out_of_range("Local graph registry has no condition '" + name + "'");
+        }
+    }
+    if (factory) {
+        if (!config.has_value() || !config->is_object()) {
+            throw std::invalid_argument("Condition '" + name + "' requires a 'config' object");
+        }
+        return factory(*config);
+    }
+    if (config.has_value()) {
+        throw std::invalid_argument("Condition '" + name + "' does not accept 'config'");
+    }
+    return plain;
+}
+
 std::optional<ConditionSpec> GraphRegistry::local_condition_spec(const std::string& name) const {
     std::lock_guard lock(mutex_);
-    if (!conditions_.contains(name)) {
+    if (!conditions_.contains(name) && !condition_factories_.contains(name)) {
         throw std::out_of_range("Local graph registry has no condition '" + name + "'");
     }
     const auto it = condition_specs_.find(name);
     return it == condition_specs_.end() ? std::nullopt : std::optional<ConditionSpec>(it->second);
+}
+
+bool GraphRegistry::has_local_condition_factory(const std::string& name) const {
+    std::lock_guard lock(mutex_);
+    return condition_factories_.count(name) != 0;
 }
 
 std::unique_ptr<GraphNode> GraphRegistry::create_local(const std::string& type,
@@ -808,7 +917,7 @@ bool GraphRegistry::contains_reducer(const std::string& name) const {
 
 bool GraphRegistry::contains_condition(const std::string& name) const {
     std::lock_guard lock(mutex_);
-    return conditions_.count(name) != 0;
+    return conditions_.count(name) != 0 || condition_factories_.count(name) != 0;
 }
 
 bool GraphRegistry::contains_type(const std::string& type) const {
@@ -846,10 +955,19 @@ json GraphRegistry::export_schema() const {
         condition_specs[name] = {{"labels", std::move(labels)}, {"open", spec.open}};
     }
 
+    std::vector<std::string> condition_names = registry_names(conditions_);
+    for (const auto& [name, factory] : condition_factories_) {
+        (void)factory;
+        condition_names.push_back(name);
+    }
+    std::sort(condition_names.begin(), condition_names.end());
+    condition_names.erase(std::unique(condition_names.begin(), condition_names.end()),
+                          condition_names.end());
+
     doc["node_types"]      = std::move(node_types);
     doc["node_effects"]    = std::move(node_effects);
     doc["reducers"]        = registry_names(reducers_);
-    doc["conditions"]      = registry_names(conditions_);
+    doc["conditions"]      = std::move(condition_names);
     doc["condition_specs"] = std::move(condition_specs);
     return doc;
 }

@@ -1447,7 +1447,11 @@ JSValue graph_conditional_edge_impl(JSContext*    context,
                                     int           argc,
                                     JSValueConst* argv) {
     auto* builder = require_open_builder(context, this_value);
-    if (!builder || !require_arity(context, argc, 3, "conditionalEdge")) return JS_EXCEPTION;
+    if (!builder) return JS_EXCEPTION;
+    if (argc != 3 && argc != 4) {
+        return graph_error(context, "P_JS_GRAPH_ARITY",
+                           "NeoGraph graph conditionalEdge requires 3 or 4 arguments");
+    }
     std::string from;
     std::string condition;
     json        routes;
@@ -1461,6 +1465,17 @@ JSValue graph_conditional_edge_impl(JSContext*    context,
                            "NeoGraph graph conditional edge routes must be an object");
     }
     json conditional{{"from", from}, {"condition", condition}, {"routes", std::move(routes)}};
+    if (argc == 4 && !JS_IsUndefined(argv[3])) {
+        json config;
+        if (!read_json(context, argv[3], config, "conditional edge config")) {
+            return JS_EXCEPTION;
+        }
+        if (!config.is_object()) {
+            return graph_error(context, "P_JS_GRAPH_ARGUMENT",
+                               "NeoGraph graph conditional edge config must be an object");
+        }
+        conditional["config"] = std::move(config);
+    }
     std::size_t index = 0;
     if (!builder->definition.contains("conditional_edges")) {
         json       edges    = json::array({conditional});

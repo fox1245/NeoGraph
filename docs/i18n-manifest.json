@@ -5,6 +5,9 @@
   "strict": true,
   "excluded": {
     "THIRD_PARTY_LICENSES.md": "Legal notices remain in their authoritative original form.",
+    "examples/custom_nodes/swappable_plugins/plugins/blender/SKILL.md": "Embedded runtime input, bound to the plugin digest.",
+    "examples/custom_nodes/swappable_plugins/plugins/ego_lite/SKILL.md": "Embedded runtime input, bound to the plugin digest.",
+    "examples/custom_nodes/swappable_plugins/tests/probe/SKILL.md": "Embedded runtime input, bound to the plugin digest.",
     "skills/neograph-harness-authoring/SKILL.md": "Agent execution contract, not user documentation.",
     "skills/langgraph-to-neograph-migration/SKILL.md": "Agent execution contract, not user documentation."
   },

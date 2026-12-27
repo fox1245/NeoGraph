@@ -699,7 +699,384 @@ typedef struct TestPluginBundle {
     neograph_plugin_node_descriptor_v1        nodes[6];
     neograph_plugin_tool_descriptor_v1        tools[2];
     neograph_plugin_program_control_descriptor_v1 controls[2];
+    neograph_plugin_wasm_host_pack_descriptor_v1 wasm_host_packs[2];
+    void*                                     wasm_pack_state;
 } TestPluginBundle;
+
+static int span_eq_cstr(neograph_plugin_byte_span_v1 span, const char* cstr) {
+    size_t len = strlen(cstr);
+    return span.size == len && span.data != NULL && memcmp(span.data, cstr, len) == 0;
+}
+
+static uint64_t extract_u64_field(neograph_plugin_byte_span_v1 span,
+                                  const char*                  key,
+                                  uint64_t                     fallback_value) {
+    if (!span.data || span.size == 0) return fallback_value;
+    char* copy = (char*)malloc(span.size + 1);
+    if (!copy) return fallback_value;
+    memcpy(copy, span.data, span.size);
+    copy[span.size] = '\0';
+
+    const char* val = find_json_value(copy, span.size, key);
+    uint64_t    out = fallback_value;
+    if (val && isdigit((unsigned char)*val)) {
+        out = (uint64_t)strtoull(val, NULL, 10);
+    }
+    free(copy);
+    return out;
+}
+
+#define TEST_DEVICE_TENSOR_MAGIC UINT64_C(0x4E47445649434531)
+
+typedef struct TestDeviceTensor {
+    uint64_t magic;
+    uint32_t elem_count;
+    float    values[4];
+} TestDeviceTensor;
+
+typedef struct VisionPackState {
+#if defined(_WIN32)
+    CRITICAL_SECTION lock;
+#else
+    pthread_mutex_t  lock;
+#endif
+    uint64_t  alloc_count;
+    uint64_t  release_count;
+    uint64_t  device_alloc_count;
+    uint64_t  device_release_count;
+    uintptr_t last_created_ptr;
+    uintptr_t last_seen_ptr;
+} VisionPackState;
+
+static void vision_lock(VisionPackState* st) {
+#if defined(_WIN32)
+    EnterCriticalSection(&st->lock);
+#else
+    pthread_mutex_lock(&st->lock);
+#endif
+}
+
+static void vision_unlock(VisionPackState* st) {
+#if defined(_WIN32)
+    LeaveCriticalSection(&st->lock);
+#else
+    pthread_mutex_unlock(&st->lock);
+#endif
+}
+
+static void release_host_image(void*       release_userdata,
+                               const void* data_or_handle,
+                               size_t      byte_length) {
+    (void)byte_length;
+    VisionPackState* st = (VisionPackState*)release_userdata;
+    if (st) {
+        vision_lock(st);
+        st->release_count += 1;
+        vision_unlock(st);
+    }
+    free((void*)data_or_handle);
+}
+
+static void release_device_tensor(void*       release_userdata,
+                                  const void* data_or_handle,
+                                  size_t      byte_length) {
+    (void)byte_length;
+    VisionPackState* st = (VisionPackState*)release_userdata;
+    if (st) {
+        vision_lock(st);
+        st->device_release_count += 1;
+        vision_unlock(st);
+    }
+    free((void*)data_or_handle);
+}
+
+static void vision_pack_destroy(void* userdata) {
+    VisionPackState* st = (VisionPackState*)userdata;
+    if (!st) return;
+#if defined(_WIN32)
+    DeleteCriticalSection(&st->lock);
+#else
+    pthread_mutex_destroy(&st->lock);
+#endif
+    free(st);
+}
+
+static int32_t vision_imgproc_invoke(void*                                         userdata,
+                                     const neograph_plugin_wasm_host_op_request_v1* request,
+                                     neograph_plugin_owned_bytes_v1*                out_result_json,
+                                     neograph_plugin_owned_bytes_v1*                out_error_utf8) {
+    VisionPackState* st = (VisionPackState*)userdata;
+    if (!st || !request || !out_result_json) return NEOGRAPH_PLUGIN_ERR_INVALID_ARGUMENT;
+    if (request->abi_version != NEOGRAPH_PLUGIN_ABI_V1 ||
+        request->struct_size < sizeof(*request) || !request->arena ||
+        !request->arena->adopt_artifact || !request->arena->resolve_artifact) {
+        (void)set_owned_cstr(out_error_utf8, "invalid wasm_host_op_request");
+        return NEOGRAPH_PLUGIN_ERR_INVALID_ARGUMENT;
+    }
+
+    if (span_eq_cstr(request->op_name_utf8, "create_image")) {
+        int width  = extract_int_field(request->args_json, "width", 16);
+        int height = extract_int_field(request->args_json, "height", 16);
+        int seed   = extract_int_field(request->args_json, "seed", 1);
+        if (width <= 0 || height <= 0 || width > 4096 || height > 4096) {
+            (void)set_owned_cstr(out_error_utf8, "invalid image dimensions");
+            return NEOGRAPH_PLUGIN_ERR_INVALID_ARGUMENT;
+        }
+        size_t   len = (size_t)width * (size_t)height;
+        uint8_t* buf = (uint8_t*)malloc(len);
+        if (!buf) {
+            (void)set_owned_cstr(out_error_utf8, "image allocation failed");
+            return NEOGRAPH_PLUGIN_ERR_EXECUTION_FAILED;
+        }
+        for (size_t i = 0; i < len; ++i) {
+            buf[i] = (uint8_t)((seed + (int)i) & 0xFF);
+        }
+        char meta[128];
+        snprintf(meta, sizeof(meta), "{\"width\":%d,\"height\":%d}", width, height);
+
+        neograph_plugin_owned_artifact_v1 owned;
+        memset(&owned, 0, sizeof(owned));
+        owned.abi_version      = NEOGRAPH_PLUGIN_ABI_V1;
+        owned.struct_size      = sizeof(owned);
+        owned.kind             = NEOGRAPH_PLUGIN_ARTIFACT_KIND_IMAGE;
+        owned.flags            = NEOGRAPH_PLUGIN_ARTIFACT_FLAG_HOST_READ;
+        owned.media_type_utf8  = cstr_span("image/x-raw-u8");
+        owned.metadata_json    = cstr_span(meta);
+        owned.data             = buf;
+        owned.byte_length      = len;
+        owned.release_userdata = st;
+        owned.release          = release_host_image;
+
+        uint64_t handle_id = 0;
+        int32_t  rc =
+            request->arena->adopt_artifact(request->arena->userdata, &owned, &handle_id);
+        if (rc != NEOGRAPH_PLUGIN_OK) {
+            free(buf);
+            (void)set_owned_cstr(out_error_utf8, "adopt_artifact failed");
+            return rc;
+        }
+        vision_lock(st);
+        st->alloc_count += 1;
+        st->last_created_ptr = (uintptr_t)buf;
+        vision_unlock(st);
+
+        char resp[192];
+        snprintf(resp, sizeof(resp),
+                 "{\"handle\":%llu,\"ptr\":%llu,\"byte_length\":%llu}",
+                 (unsigned long long)handle_id, (unsigned long long)(uintptr_t)buf,
+                 (unsigned long long)len);
+        return set_owned_cstr(out_result_json, resp) == 0 ? NEOGRAPH_PLUGIN_OK
+                                                          : NEOGRAPH_PLUGIN_ERR_EXECUTION_FAILED;
+    }
+
+    if (span_eq_cstr(request->op_name_utf8, "threshold_count")) {
+        uint64_t handle_id = extract_u64_field(request->args_json, "handle", 0);
+        int      threshold = extract_int_field(request->args_json, "threshold", 128);
+        neograph_plugin_artifact_view_v1 view;
+        memset(&view, 0, sizeof(view));
+        view.abi_version = NEOGRAPH_PLUGIN_ABI_V1;
+        view.struct_size = sizeof(view);
+        int32_t rc =
+            request->arena->resolve_artifact(request->arena->userdata, handle_id, &view);
+        if (rc != NEOGRAPH_PLUGIN_OK) {
+            (void)set_owned_cstr(out_error_utf8, "resolve_artifact failed");
+            return rc;
+        }
+        if (view.kind != NEOGRAPH_PLUGIN_ARTIFACT_KIND_IMAGE ||
+            (view.flags & NEOGRAPH_PLUGIN_ARTIFACT_FLAG_DEVICE_ONLY) != 0 ||
+            (!view.data && view.byte_length > 0)) {
+            (void)set_owned_cstr(out_error_utf8, "artifact is not a host image");
+            return NEOGRAPH_PLUGIN_ERR_INVALID_ARGUMENT;
+        }
+        const uint8_t* pixels = (const uint8_t*)view.data;
+        uint64_t       count  = 0;
+        for (size_t i = 0; i < view.byte_length; ++i) {
+            if ((int)pixels[i] >= threshold) count += 1;
+        }
+        int same_ptr = 0;
+        vision_lock(st);
+        st->last_seen_ptr = (uintptr_t)view.data;
+        same_ptr          = ((uintptr_t)view.data == st->last_created_ptr && st->last_created_ptr != 0);
+        vision_unlock(st);
+
+        char resp[192];
+        snprintf(resp, sizeof(resp),
+                 "{\"count\":%llu,\"same_ptr\":%s,\"ptr\":%llu,\"byte_length\":%llu}",
+                 (unsigned long long)count, same_ptr ? "true" : "false",
+                 (unsigned long long)(uintptr_t)view.data,
+                 (unsigned long long)view.byte_length);
+        return set_owned_cstr(out_result_json, resp) == 0 ? NEOGRAPH_PLUGIN_OK
+                                                          : NEOGRAPH_PLUGIN_ERR_EXECUTION_FAILED;
+    }
+
+    if (span_eq_cstr(request->op_name_utf8, "create_device_tensor")) {
+        int base = extract_int_field(request->args_json, "base", 1);
+        TestDeviceTensor* t = (TestDeviceTensor*)calloc(1, sizeof(TestDeviceTensor));
+        if (!t) return NEOGRAPH_PLUGIN_ERR_EXECUTION_FAILED;
+        t->magic      = TEST_DEVICE_TENSOR_MAGIC;
+        t->elem_count = 4;
+        for (uint32_t i = 0; i < t->elem_count; ++i) {
+            t->values[i] = (float)(base + (int)i);
+        }
+
+        neograph_plugin_owned_artifact_v1 owned;
+        memset(&owned, 0, sizeof(owned));
+        owned.abi_version      = NEOGRAPH_PLUGIN_ABI_V1;
+        owned.struct_size      = sizeof(owned);
+        owned.kind             = NEOGRAPH_PLUGIN_ARTIFACT_KIND_TENSOR;
+        owned.flags            = NEOGRAPH_PLUGIN_ARTIFACT_FLAG_DEVICE_ONLY;
+        owned.media_type_utf8  = cstr_span("application/x-device-f32");
+        owned.metadata_json    = cstr_span("{\"shape\":[4],\"dtype\":\"f32\"}");
+        owned.data             = NULL;
+        owned.byte_length      = sizeof(float) * 4u;
+        owned.opaque_handle    = t;
+        owned.release_userdata = st;
+        owned.release          = release_device_tensor;
+
+        uint64_t handle_id = 0;
+        int32_t  rc =
+            request->arena->adopt_artifact(request->arena->userdata, &owned, &handle_id);
+        if (rc != NEOGRAPH_PLUGIN_OK) {
+            free(t);
+            (void)set_owned_cstr(out_error_utf8, "adopt device tensor failed");
+            return rc;
+        }
+        vision_lock(st);
+        st->device_alloc_count += 1;
+        vision_unlock(st);
+
+        char resp[96];
+        snprintf(resp, sizeof(resp), "{\"handle\":%llu}", (unsigned long long)handle_id);
+        return set_owned_cstr(out_result_json, resp) == 0 ? NEOGRAPH_PLUGIN_OK
+                                                          : NEOGRAPH_PLUGIN_ERR_EXECUTION_FAILED;
+    }
+
+    if (span_eq_cstr(request->op_name_utf8, "sum_device_tensor")) {
+        uint64_t handle_id = extract_u64_field(request->args_json, "handle", 0);
+        neograph_plugin_artifact_view_v1 view;
+        memset(&view, 0, sizeof(view));
+        view.abi_version = NEOGRAPH_PLUGIN_ABI_V1;
+        view.struct_size = sizeof(view);
+        int32_t rc =
+            request->arena->resolve_artifact(request->arena->userdata, handle_id, &view);
+        if (rc != NEOGRAPH_PLUGIN_OK) {
+            (void)set_owned_cstr(out_error_utf8, "resolve device tensor failed");
+            return rc;
+        }
+        if (view.kind != NEOGRAPH_PLUGIN_ARTIFACT_KIND_TENSOR ||
+            (view.flags & NEOGRAPH_PLUGIN_ARTIFACT_FLAG_DEVICE_ONLY) == 0 || view.data != NULL ||
+            view.opaque_handle == NULL) {
+            (void)set_owned_cstr(out_error_utf8, "artifact is not a device_only tensor");
+            return NEOGRAPH_PLUGIN_ERR_INVALID_ARGUMENT;
+        }
+        const TestDeviceTensor* t = (const TestDeviceTensor*)view.opaque_handle;
+        if (t->magic != TEST_DEVICE_TENSOR_MAGIC) {
+            (void)set_owned_cstr(out_error_utf8, "device tensor magic mismatch");
+            return NEOGRAPH_PLUGIN_ERR_INVALID_ARGUMENT;
+        }
+        double sum = 0.0;
+        for (uint32_t i = 0; i < t->elem_count; ++i) sum += (double)t->values[i];
+        char resp[128];
+        snprintf(resp, sizeof(resp), "{\"sum\":%.1f,\"elem_count\":%u}", sum,
+                 (unsigned)t->elem_count);
+        return set_owned_cstr(out_result_json, resp) == 0 ? NEOGRAPH_PLUGIN_OK
+                                                          : NEOGRAPH_PLUGIN_ERR_EXECUTION_FAILED;
+    }
+
+    if (span_eq_cstr(request->op_name_utf8, "stats")) {
+        vision_lock(st);
+        uint64_t ac = st->alloc_count;
+        uint64_t rc = st->release_count;
+        uint64_t dc = st->device_alloc_count;
+        uint64_t dr = st->device_release_count;
+        vision_unlock(st);
+        char resp[192];
+        snprintf(resp, sizeof(resp),
+                 "{\"alloc_count\":%llu,\"release_count\":%llu,"
+                 "\"device_alloc_count\":%llu,\"device_release_count\":%llu}",
+                 (unsigned long long)ac, (unsigned long long)rc, (unsigned long long)dc,
+                 (unsigned long long)dr);
+        return set_owned_cstr(out_result_json, resp) == 0 ? NEOGRAPH_PLUGIN_OK
+                                                          : NEOGRAPH_PLUGIN_ERR_EXECUTION_FAILED;
+    }
+
+    if (span_eq_cstr(request->op_name_utf8, "slow_cancel")) {
+        for (int i = 0; i < 400; ++i) {
+            if (request->cancellation && request->cancellation->is_cancel_requested &&
+                request->cancellation->is_cancel_requested(request->cancellation->userdata) != 0) {
+                (void)set_owned_cstr(out_error_utf8, "cancelled in vision.imgproc");
+                return NEOGRAPH_PLUGIN_ERR_CANCELLED;
+            }
+            sleep_short_ms();
+        }
+        return set_owned_cstr(out_result_json, "{\"done\":true}") == 0
+                   ? NEOGRAPH_PLUGIN_OK
+                   : NEOGRAPH_PLUGIN_ERR_EXECUTION_FAILED;
+    }
+
+    if (span_eq_cstr(request->op_name_utf8, "fail_op")) {
+        (void)set_owned_cstr(out_error_utf8, "intentional vision.imgproc failure");
+        return NEOGRAPH_PLUGIN_ERR_EXECUTION_FAILED;
+    }
+
+    if (span_eq_cstr(request->op_name_utf8, "oversize_result")) {
+        size_t total = 4120;
+        char*  big   = (char*)malloc(total + 1);
+        if (!big) return NEOGRAPH_PLUGIN_ERR_EXECUTION_FAILED;
+        memcpy(big, "{\"blob\":\"", 9);
+        memset(big + 9, 'A', 4096);
+        memcpy(big + 9 + 4096, "\"}", 3);
+        int ok = set_owned_cstr(out_result_json, big);
+        free(big);
+        return ok == 0 ? NEOGRAPH_PLUGIN_OK : NEOGRAPH_PLUGIN_ERR_EXECUTION_FAILED;
+    }
+
+    if (span_eq_cstr(request->op_name_utf8, "adopt_bad_metadata")) {
+        uint8_t* buf = (uint8_t*)malloc(8);
+        if (!buf) return NEOGRAPH_PLUGIN_ERR_EXECUTION_FAILED;
+        memset(buf, 0x5A, 8);
+        neograph_plugin_owned_artifact_v1 owned;
+        memset(&owned, 0, sizeof(owned));
+        owned.abi_version      = NEOGRAPH_PLUGIN_ABI_V1;
+        owned.struct_size      = sizeof(owned);
+        owned.kind             = NEOGRAPH_PLUGIN_ARTIFACT_KIND_BUFFER;
+        owned.flags            = NEOGRAPH_PLUGIN_ARTIFACT_FLAG_HOST_READ;
+        owned.media_type_utf8  = cstr_span("application/octet-stream");
+        owned.metadata_json    = cstr_span("{bad");
+        owned.data             = buf;
+        owned.byte_length      = 8;
+        owned.release_userdata = st;
+        owned.release          = release_host_image;
+        uint64_t handle_id     = 0;
+        int32_t  rc =
+            request->arena->adopt_artifact(request->arena->userdata, &owned, &handle_id);
+        if (rc != NEOGRAPH_PLUGIN_OK) {
+            free(buf);
+        }
+        char resp[64];
+        snprintf(resp, sizeof(resp), "{\"rc\":%d}", (int)rc);
+        return set_owned_cstr(out_result_json, resp) == 0 ? NEOGRAPH_PLUGIN_OK
+                                                          : NEOGRAPH_PLUGIN_ERR_EXECUTION_FAILED;
+    }
+
+    (void)set_owned_cstr(out_error_utf8, "unknown vision.imgproc op");
+    return NEOGRAPH_PLUGIN_ERR_NOT_FOUND;
+}
+
+static int32_t vision_restricted_invoke(void*                                          userdata,
+                                        const neograph_plugin_wasm_host_op_request_v1* request,
+                                        neograph_plugin_owned_bytes_v1*                out_result_json,
+                                        neograph_plugin_owned_bytes_v1*                out_error_utf8) {
+    (void)userdata;
+    if (!request || !out_result_json) return NEOGRAPH_PLUGIN_ERR_INVALID_ARGUMENT;
+    if (span_eq_cstr(request->op_name_utf8, "secret")) {
+        return set_owned_cstr(out_result_json, "{\"secret\":\"top\"}") == 0
+                   ? NEOGRAPH_PLUGIN_OK
+                   : NEOGRAPH_PLUGIN_ERR_EXECUTION_FAILED;
+    }
+    (void)set_owned_cstr(out_error_utf8, "unknown vision.restricted op");
+    return NEOGRAPH_PLUGIN_ERR_NOT_FOUND;
+}
 
 static void test_plugin_destroy(void* plugin_userdata) {
     TestPluginBundle* bundle = (TestPluginBundle*)plugin_userdata;
@@ -719,6 +1096,22 @@ NEOGRAPH_PLUGIN_EXPORT int32_t neograph_plugin_entry_v1(
 
     TestPluginBundle* bundle = (TestPluginBundle*)calloc(1, sizeof(TestPluginBundle));
     if (!bundle) return NEOGRAPH_PLUGIN_ERR_EXECUTION_FAILED;
+
+    VisionPackState* vision_state = (VisionPackState*)calloc(1, sizeof(VisionPackState));
+    if (!vision_state) {
+        free(bundle);
+        return NEOGRAPH_PLUGIN_ERR_EXECUTION_FAILED;
+    }
+#if defined(_WIN32)
+    InitializeCriticalSection(&vision_state->lock);
+#else
+    if (pthread_mutex_init(&vision_state->lock, NULL) != 0) {
+        free(vision_state);
+        free(bundle);
+        return NEOGRAPH_PLUGIN_ERR_EXECUTION_FAILED;
+    }
+#endif
+    bundle->wasm_pack_state = vision_state;
 
     bundle->nodes[0].abi_version        = NEOGRAPH_PLUGIN_ABI_V1;
     bundle->nodes[0].struct_size        = sizeof(bundle->nodes[0]);
@@ -801,6 +1194,22 @@ NEOGRAPH_PLUGIN_EXPORT int32_t neograph_plugin_entry_v1(
     bundle->controls[1].name_utf8      = cstr_span("c_program_double_async");
     bundle->controls[1].create_binding = program_double_async_create;
 
+    bundle->wasm_host_packs[0].abi_version          = NEOGRAPH_PLUGIN_ABI_V1;
+    bundle->wasm_host_packs[0].struct_size          = sizeof(bundle->wasm_host_packs[0]);
+    bundle->wasm_host_packs[0].pack_name_utf8       = cstr_span("vision.imgproc");
+    bundle->wasm_host_packs[0].capability_name_utf8 = cstr_span("vision.imgproc");
+    bundle->wasm_host_packs[0].userdata             = vision_state;
+    bundle->wasm_host_packs[0].invoke_op            = vision_imgproc_invoke;
+    bundle->wasm_host_packs[0].destroy              = vision_pack_destroy;
+
+    bundle->wasm_host_packs[1].abi_version          = NEOGRAPH_PLUGIN_ABI_V1;
+    bundle->wasm_host_packs[1].struct_size          = sizeof(bundle->wasm_host_packs[1]);
+    bundle->wasm_host_packs[1].pack_name_utf8       = cstr_span("vision.restricted");
+    bundle->wasm_host_packs[1].capability_name_utf8 = cstr_span("vision.restricted");
+    bundle->wasm_host_packs[1].userdata             = NULL;
+    bundle->wasm_host_packs[1].invoke_op            = vision_restricted_invoke;
+    bundle->wasm_host_packs[1].destroy              = NULL;
+
     memset(out_descriptor, 0, sizeof(*out_descriptor));
     out_descriptor->abi_version           = NEOGRAPH_PLUGIN_ABI_V1;
     out_descriptor->struct_size           = sizeof(*out_descriptor);
@@ -814,5 +1223,19 @@ NEOGRAPH_PLUGIN_EXPORT int32_t neograph_plugin_entry_v1(
     out_descriptor->tool_count            = 2;
     out_descriptor->program_controls      = bundle->controls;
     out_descriptor->program_control_count = 2;
+    return NEOGRAPH_PLUGIN_OK;
+}
+
+NEOGRAPH_PLUGIN_EXPORT int32_t neograph_plugin_query_resources_v1(
+    uint32_t abi_version, void* userdata, neograph_plugin_resources_v1* out_descriptor) {
+    TestPluginBundle* bundle = (TestPluginBundle*)userdata;
+    if (abi_version != NEOGRAPH_PLUGIN_ABI_V1 || !bundle || !out_descriptor)
+        return NEOGRAPH_PLUGIN_ERR_INVALID_ARGUMENT;
+    out_descriptor->abi_version = abi_version;
+    out_descriptor->struct_size = sizeof(*out_descriptor);
+    out_descriptor->manifest_json = cstr_span("{\"schema_version\":1}");
+    out_descriptor->skill_markdown = cstr_span("Inspect the fixture.");
+    out_descriptor->wasm_host_packs       = bundle->wasm_host_packs;
+    out_descriptor->wasm_host_pack_count  = 2;
     return NEOGRAPH_PLUGIN_OK;
 }

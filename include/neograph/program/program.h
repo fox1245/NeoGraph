@@ -48,3 +48,5 @@
 #include <neograph/program/postgres_transition_store.h>
 #include <neograph/program/sqlite_transition_store.h>
 #include <neograph/program/version.h>
+#include <neograph/program/wasm.h>
+#include <neograph/program/custom_node_loader.h>

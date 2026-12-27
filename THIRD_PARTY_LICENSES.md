@@ -18,6 +18,7 @@ and `LICENSE` when redistributing the engine or Python wheels.
 | standalone Asio | [`COPYING`](deps/asio/COPYING), [`LICENSE_1_0.txt`](deps/asio/LICENSE_1_0.txt) | Boost Software License 1.0 | Vendored headers for the engine and SDK coroutine / network runtime |
 | cpp-httplib | [Upstream LICENSE](https://github.com/yhirose/cpp-httplib/blob/master/LICENSE); `deps/httplib.h` | MIT | Vendored headers for NeoGraph HTTP transports; both upstream and vendored-header copyright notices are retained |
 | moodycamel::ConcurrentQueue | [`deps/concurrentqueue.h`](deps/concurrentqueue.h) | BSD 2-Clause, also offered under Boost 1.0 | Vendored queue; BSD notice reproduced in the full notices |
+| WAMR 2.4.6 | [Runtime license](deps/wamr/LICENSE) | Apache-2.0 WITH LLVM-exception | Optional WASM node interpreter |
 | QuickJS | [`deps/quickjs/LICENSE`](deps/quickjs/LICENSE), source-file headers | MIT | Vendored engine for the optional JavaScript Program control runtime; includes per-file attributions |
 | Unicode data | [Unicode License V3](https://www.unicode.org/license.txt) | Unicode-3.0 | Generated Unicode tables in QuickJS |
 | Zstandard (zstd) | [`deps/zstd/LICENSE`](deps/zstd/LICENSE); `deps/zstd/lib/dictBuilder/divsufsort.c` | BSD 3-Clause, also offered under GPL 2.0 (`divsufsort` MIT) | Vendored C library for optional Program binary record compression (BSD selected; dictionary builder linked only by tests); notices reproduced in Section 23 of the full notices |

@@ -12,6 +12,7 @@
 #include "operation_lock.h"
 #include "record_v3_typed.h"
 #include "registry_access.h"
+#include "wasm_runtime.h"
 
 #include <algorithm>
 #include <array>
@@ -439,6 +440,54 @@ ClosureResult resolve_closure(const RegistrySnapshot&    registry,
                 continue;
             }
             work.push_back({requirement, pointer, node_manifest->identity});
+        }
+    }
+    for (std::size_t index = 0; index < topology.conditional_edges.size(); ++index) {
+        const auto& edge = topology.conditional_edges[index];
+        if (!edge.config.has_value()) continue;
+        const auto pointer = "/sealed_core_definitions/0/definition/conditional_edges/" +
+                             std::to_string(index) + "/config";
+        const ExecutableManifest* cond_manifest = nullptr;
+        try {
+            cond_manifest = &detail::RegistrySnapshotAccess::require_manifest(
+                registry, ExecutableKind::Condition, edge.condition);
+        } catch (const std::out_of_range&) {
+            continue;
+        }
+        std::vector<ExecutableIdentity> requirements;
+        try {
+            requirements = detail::RegistrySnapshotAccess::resolve_condition_requirements(
+                registry, edge.condition, *edge.config);
+        } catch (const std::exception& error) {
+            diagnostics.add("P_REGISTRY_REQUIREMENT_RESOLVER", pointer,
+                            "Condition executable requirement resolution failed",
+                            json{{"condition", edge.condition}, {"exception", error.what()}},
+                            CompilePhase::Resolve);
+            continue;
+        } catch (...) {
+            diagnostics.add(
+                "P_REGISTRY_REQUIREMENT_RESOLVER", pointer,
+                "Condition executable requirement resolution failed",
+                json{{"condition", edge.condition}, {"exception", "non-standard exception"}},
+                CompilePhase::Resolve);
+            continue;
+        }
+        std::sort(requirements.begin(), requirements.end(), identity_less);
+        requirements.erase(std::unique(requirements.begin(), requirements.end()),
+                           requirements.end());
+        for (const auto& requirement : requirements) {
+            if (requirement.kind != ExecutableKind::Provider &&
+                requirement.kind != ExecutableKind::Tool &&
+                requirement.kind != ExecutableKind::Imported) {
+                diagnostics.add(
+                    "P_REGISTRY_REQUIREMENT_KIND", pointer,
+                    "Condition config resolver returned an unsupported executable kind",
+                    json{{"condition", edge.condition},
+                         {"requirement", identity_json(requirement)}},
+                    CompilePhase::Resolve);
+                continue;
+            }
+            work.push_back({requirement, pointer, cond_manifest->identity});
         }
     }
 
@@ -1415,6 +1464,81 @@ asio::awaitable<ProgramVersion> ProgramCatalog::materialize_async(
                     detail::RegistrySnapshotAccess::validate_local(impl_->registry, *topology),
                     diagnostics);
                 closure = resolve_closure(impl_->registry, *topology, diagnostics);
+                const auto host_node_limits = detail::RegistrySnapshotAccess::find_wasm_limits(
+                    impl_->registry, ExecutableKind::Node, CORE_WASM_NODE_NAME);
+                const auto host_cond_limits = detail::RegistrySnapshotAccess::find_wasm_limits(
+                    impl_->registry, ExecutableKind::Condition, CORE_WASM_CONDITION_NAME);
+                const auto host_node_host_limits =
+                    detail::RegistrySnapshotAccess::find_wasm_host_call_limits(
+                        impl_->registry, ExecutableKind::Node, CORE_WASM_NODE_NAME);
+                const auto host_cond_host_limits =
+                    detail::RegistrySnapshotAccess::find_wasm_host_call_limits(
+                        impl_->registry, ExecutableKind::Condition, CORE_WASM_CONDITION_NAME);
+                const auto host_pack_table =
+                    detail::RegistrySnapshotAccess::wasm_host_pack_table(impl_->registry);
+                std::vector<detail::WasmArtifactDiagnostic> wasm_diagnostics;
+                const auto recomputed_wasm = detail::extract_and_validate_wasm_artifacts(
+                    definition.definition, std::nullopt, host_node_limits, host_cond_limits,
+                    wasm_diagnostics, std::nullopt, host_node_host_limits,
+                    host_cond_host_limits, host_pack_table.get());
+                for (const auto& wd : wasm_diagnostics) {
+                    diagnostics.add(wd.code, wd.pointer, wd.message, wd.witness);
+                }
+                const auto& bundle_wasm = bundle.sealed_wasm_artifacts();
+                if (wasm_diagnostics.empty()) {
+                    bool wasm_matches = (recomputed_wasm.size() == bundle_wasm.size());
+                    for (std::size_t i = 0; wasm_matches && i < recomputed_wasm.size(); ++i) {
+                        const auto& expected = recomputed_wasm[i];
+                        const auto& actual   = bundle_wasm[i];
+                        if (actual.target_path != expected.target_path ||
+                            actual.role != expected.role ||
+                            actual.wasm_sha256 != expected.wasm_sha256 ||
+                            actual.entry_export != expected.entry_export ||
+                            actual.abi_version != expected.abi_version ||
+                            actual.wasm_byte_length != expected.wasm_byte_length ||
+                            actual.host_capabilities != expected.host_capabilities ||
+                            actual.allow_artifact_handles != expected.allow_artifact_handles ||
+                            actual.host_call_limits.has_value() !=
+                                expected.host_call_limits.has_value() ||
+                            actual.resource_limits.max_module_bytes >
+                                expected.resource_limits.max_module_bytes ||
+                            actual.wasm_byte_length > actual.resource_limits.max_module_bytes ||
+                            actual.resource_limits.max_linear_memory_bytes >
+                                expected.resource_limits.max_linear_memory_bytes ||
+                            actual.resource_limits.max_stack_bytes >
+                                expected.resource_limits.max_stack_bytes ||
+                            actual.resource_limits.max_instruction_fuel >
+                                expected.resource_limits.max_instruction_fuel ||
+                            actual.resource_limits.max_input_bytes >
+                                expected.resource_limits.max_input_bytes ||
+                            actual.resource_limits.max_output_bytes >
+                                expected.resource_limits.max_output_bytes) {
+                            wasm_matches = false;
+                        }
+                        if (wasm_matches && actual.host_call_limits &&
+                            expected.host_call_limits) {
+                            if (actual.host_call_limits->max_host_calls_per_invocation >
+                                    expected.host_call_limits->max_host_calls_per_invocation ||
+                                actual.host_call_limits->max_host_arg_bytes >
+                                    expected.host_call_limits->max_host_arg_bytes ||
+                                actual.host_call_limits->max_host_result_bytes >
+                                    expected.host_call_limits->max_host_result_bytes ||
+                                actual.host_call_limits->max_slice_read_bytes >
+                                    expected.host_call_limits->max_slice_read_bytes ||
+                                actual.host_call_limits->fuel_cost_per_host_call <
+                                    expected.host_call_limits->fuel_cost_per_host_call) {
+                                wasm_matches = false;
+                            }
+                        }
+                    }
+                    if (!wasm_matches) {
+                        diagnostics.add(
+                            "P_ADMIT_SEMANTIC_MISMATCH", "/sealed_wasm_artifacts",
+                            "Bundle sealed WASM artifacts do not match the Core topology or host limits",
+                            json{{"recomputed_count", recomputed_wasm.size()},
+                                 {"bundle_count", bundle_wasm.size()}});
+                    }
+                }
             }
         } catch (const std::exception& error) {
             diagnostics.add("P_ADMIT_SEMANTIC_MISMATCH", "/sealed_core_definitions/0/definition",
@@ -1701,6 +1825,8 @@ asio::awaitable<ProgramVersion> ProgramCatalog::materialize_async(
         generation = cached->second;
     } else {
         try {
+            detail::ScopedWasmLimitsOverride wasm_limits_scope(bundle.sealed_wasm_artifacts(),
+                                                               *topology);
             graph::NodeContext context = std::move(binding.node_context);
             auto               compiled =
                 detail::RegistrySnapshotAccess::link_local(impl_->registry, *topology, context);

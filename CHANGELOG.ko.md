@@ -1,4 +1,4 @@
-<!-- neograph-i18n: source=CHANGELOG.md locale=ko source_sha256=1bba920976937d9d20814714061c8292081622776eb1ef3b9205f915ec990613 -->
+<!-- neograph-i18n: source=CHANGELOG.md locale=ko source_sha256=97f15aab800331e76c674a546e75c62e1da545da50387e28b389283fc3c9179a -->
 # 변경 로그
 
 **Languages:** [English](CHANGELOG.md) | [한국어](CHANGELOG.ko.md) | [日本語](CHANGELOG.ja.md) | [简体中文](CHANGELOG.zh-CN.md)
@@ -12,6 +12,12 @@ NeoGraph에 대한 모든 주요 변경 사항은 이 파일에 기록됩니다.
 ---
 
 ## [Unreleased]
+
+## [0.18.1] - 2026-12-27
+
+- WAMR 기반 노드와 조건 분기, C/C++ 및 Rust 게스트 SDK, 실행 단위 아티팩트 핸들을 추가했다.
+- 선택적인 네이티브 리소스 조회 함수가 플러그인에 스킬과 WASM 모듈을 연결한다. 하나의 토폴로지에서 Ego Lite와 Blender 어댑터를 교체할 수 있다. [CustomNodeLoader](examples/custom_nodes/swappable_plugins/README.md)
+- 0.18.1에서 GraphRegistry, RunResources, ProgramInvocation과 컴파일러 및 번들 타입의 C++ 레이아웃이 바뀌었다. WASM을 꺼도 C++ 사용자 코드와 확장을 함께 다시 빌드한다. 기존 C 진입점의 v1 구조체 크기는 유지한다.
 
 ## [0.18.0] - 2026-12-12
 
